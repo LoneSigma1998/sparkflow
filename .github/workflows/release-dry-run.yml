@@ -1,0 +1,41 @@
+name: Release dry run
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "tools/**"
+      - ".github/workflows/release-dry-run.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  package-layout:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist-release
+          mkdir -p dist-release/bin dist-release/resources
+          if [ -f tools/alfred-importer/Cargo.toml ]; then
+            cargo build --manifest-path tools/alfred-importer/Cargo.toml --release
+            find tools/alfred-importer/target/release -maxdepth 1 -type f -perm -111 -exec cp {} dist-release/bin/ \; || true
+          fi
+          cp -R tools dist-release/resources/tools
+          test -d dist-release/bin
+          test -d dist-release/resources/tools
+      - name: Verify install layout skeleton
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d dist-release/bin
+          test -d dist-release/resources
+          find dist-release -type f -print | sort

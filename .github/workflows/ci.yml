@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  governance-and-rust:
+    name: L1 / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Governance unit tests
+        shell: bash
+        run: node --test tools/check-workspace-bounds/*.test.mjs tools/lint/*.test.mjs
+      - name: Run local governance gates
+        shell: bash
+        run: node tools/lint/run-all.mjs
+      - name: Check workspace dependency bounds
+        shell: bash
+        run: node tools/check-workspace-bounds/index.mjs
+      - name: Supply-chain audit with cargo-deny
+        shell: bash
+        run: |
+          if [ -f Cargo.toml ]; then
+            cargo install cargo-deny --locked
+            cargo deny check
+          else
+            echo "Root Cargo workspace is absent; skipping cargo-deny"
+          fi
+      - name: Rust format and lint importer
+        shell: bash
+        run: |
+          if [ -f tools/alfred-importer/Cargo.toml ]; then
+            cargo fmt --manifest-path tools/alfred-importer/Cargo.toml -- --check
+            cargo clippy --manifest-path tools/alfred-importer/Cargo.toml --all-targets -- -D warnings
+          else
+            echo "No importer manifest yet; skipping Rust importer checks"
+          fi
+      - name: Rust unit tests
+        shell: bash
+        run: |
+          if [ -f tools/alfred-importer/Cargo.toml ]; then
+            cargo test --manifest-path tools/alfred-importer/Cargo.toml
+          else
+            echo "No importer manifest yet; skipping Rust tests"
+          fi
+      - name: Root Rust checks when workspace exists
+        shell: bash
+        run: |
+          if [ -f Cargo.toml ] && grep -q '^\[workspace\]' Cargo.toml; then
+            cargo fmt --all -- --check
+            cargo clippy --workspace --all-targets -- -D warnings
+            cargo test --workspace
+          else
+            echo "Root Cargo workspace is absent; importer-only M0 layout"
+          fi

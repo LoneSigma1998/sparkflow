@@ -1,0 +1,35 @@
+name: PR guard
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate title and required template fields
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          title=$(jq -r '.pull_request.title' "$GITHUB_EVENT_PATH")
+          body=$(jq -r '.pull_request.body // ""' "$GITHUB_EVENT_PATH")
+          if ! [[ "$title" =~ ^(feat|fix|docs|refactor|test|chore|perf|build|ci|revert)(\([^)]+\))?:\ .+ ]]; then
+            echo "PR title must follow Conventional Commits"
+            exit 1
+          fi
+          required=("## Summary" "## Impact and architecture" "## Security and permissions self-check" "## UI evidence" "## Verification")
+          for heading in "${required[@]}"; do
+            if ! grep -Fq "$heading" <<<"$body"; then
+              echo "Missing required template field: $heading"
+              exit 1
+            fi
+          done
