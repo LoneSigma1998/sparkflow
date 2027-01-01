@@ -13,8 +13,8 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::thread::JoinHandle;
+use std::time::Duration;
 use std::{env, fs};
 
 use serde::Deserialize;
@@ -39,8 +39,8 @@ pub use plugin_invoke::{
 
 use plugin_exec::{
     AsyncRequest, AsyncSink, BridgeChannels, BridgeCore, ExecTask, StdoutJob, WasmManifestRaw,
-    WorkflowToml, build_bridge_channels, default_async_timeout, parse_wasm_manifest,
-    parse_workflow_toml_with_bytes, workflow_keyword,
+    build_bridge_channels, default_async_timeout, extract_workflow_script, join_bounded,
+    manifest_indicates_wasm, parse_wasm_manifest, parse_workflow_toml_with_bytes, workflow_keyword,
 };
 use plugin_invoke::{
     build_script_trust, build_wasm_trust, build_workflow_ir, build_workflow_trust,
@@ -428,48 +428,6 @@ fn validate_script_spec(
     })
 }
 
-fn extract_workflow_script(
-    dir: &Path,
-    wf: &WorkflowToml,
-) -> Result<Option<WorkflowScript>, PluginError> {
-    if let (Some(sc), Some(ip)) = (
-        non_empty(wf.script.as_deref()),
-        non_empty(wf.interpreter.as_deref()),
-    ) {
-        return validate_script_spec(dir, ip, sc, wf.args.clone(), wf.timeout_ms).map(Some);
-    }
-    for node in &wf.nodes {
-        if let Some(c) = &node.config
-            && (node.node_type.eq_ignore_ascii_case("script")
-                || (c.script.is_some() && c.interpreter.is_some()))
-            && let (Some(sc), Some(ip)) = (
-                non_empty(c.script.as_deref()),
-                non_empty(c.interpreter.as_deref()),
-            )
-        {
-            return validate_script_spec(
-                dir,
-                ip,
-                sc,
-                c.args.clone(),
-                c.timeout_ms.or(c.max_duration_ms).or(wf.timeout_ms),
-            )
-            .map(Some);
-        }
-    }
-    Ok(None)
-}
-
-fn manifest_indicates_wasm(bytes: &[u8]) -> bool {
-    decode_bounded_json::<serde_json::Value>(bytes, MAX_MANIFEST_BYTES)
-        .map(|v| {
-            v.as_object().is_some_and(|o| {
-                o.contains_key("wasm") || o.contains_key("entry") || o.contains_key("quota")
-            })
-        })
-        .unwrap_or(true)
-}
-
 fn load_wasm_dir(
     dir: &Path,
     bytes: &[u8],
@@ -699,18 +657,59 @@ fn resolve_safe_path(plugin_dir: &Path, raw: &str) -> Result<PathBuf, PluginErro
     target.starts_with(&root).then_some(target).ok_or_else(err)
 }
 
-pub(crate) fn read_bounded(root: &Path, name: &str, max: usize) -> Result<Vec<u8>, PluginError> {
-    let path = resolve_safe_path(root, name)?;
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "arm", target_arch = "aarch64"))
+))]
+const O_NOFOLLOW: i32 = 0x20000;
+
+#[cfg(unix)]
+fn open_regular_nofollow(path: &Path, raw: &str) -> Result<fs::File, PluginError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(40) if cfg!(target_os = "linux") => PluginError::UnsafePath(raw.to_owned()),
+            Some(62) if cfg!(not(target_os = "linux")) => PluginError::UnsafePath(raw.to_owned()),
+            Some(31) if cfg!(target_os = "freebsd") => PluginError::UnsafePath(raw.to_owned()),
+            _ => PluginError::Io(e),
+        })
+}
+
+#[cfg(windows)]
+fn open_regular_nofollow(path: &Path, raw: &str) -> Result<fs::File, PluginError> {
+    let sm = fs::symlink_metadata(path).map_err(|_| PluginError::UnsafePath(raw.to_owned()))?;
+    if sm.file_type().is_symlink() || !sm.is_file() {
+        return Err(PluginError::UnsafePath(raw.to_owned()));
+    }
+    Ok(fs::File::open(path)?)
+}
+
+fn read_bounded_file(path: &Path, raw: &str, max: usize) -> Result<Vec<u8>, PluginError> {
     let too_big = || PluginError::InvalidManifest(format!("exceeds {max}"));
-    let len = fs::metadata(&path)?.len();
+    let file = open_regular_nofollow(path, raw)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(PluginError::UnsafePath(raw.to_owned()));
+    }
+    let len = meta.len();
     if len > max as u64 {
         return Err(too_big());
     }
     let mut buf = Vec::with_capacity(len as usize);
-    fs::File::open(&path)?
-        .take(max as u64 + 1)
-        .read_to_end(&mut buf)?;
+    file.take(max as u64 + 1).read_to_end(&mut buf)?;
     (buf.len() <= max).then_some(buf).ok_or_else(too_big)
+}
+
+pub(crate) fn read_bounded(root: &Path, name: &str, max: usize) -> Result<Vec<u8>, PluginError> {
+    let path = resolve_safe_path(root, name)?;
+    read_bounded_file(&path, name, max)
 }
 
 fn find_sibling_binary(name: &str) -> Option<PathBuf> {
@@ -845,35 +844,21 @@ impl WarmPluginBridge {
     }
 }
 
-fn join_bounded(handles: &mut Vec<JoinHandle<()>>, budget: Duration) {
-    let deadline = Instant::now() + budget;
-    for handle in handles.drain(..) {
-        while !handle.is_finished() {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            thread::sleep(rem.min(Duration::from_millis(2)));
-        }
-        if handle.is_finished() {
-            let _ = handle.join();
-        }
-    }
-}
-
 impl Drop for WarmPluginBridge {
     fn drop(&mut self) {
         self.core.begin_shutdown();
+        self.core.kill_active_children();
         drop(self.async_tx.take());
-        join_bounded(&mut self.stages[0], Duration::from_millis(300));
         drop(self.exec_tx.take());
+        drop(self.stdout_tx.take());
+        self.core.shutdown_hosts_bounded(Duration::from_millis(120));
+        join_bounded(&mut self.stages[0], Duration::from_millis(300));
         self.core.kill_active_children();
         join_bounded(&mut self.stages[1], Duration::from_millis(300));
-        // Terminate all remaining host sessions and tracked child process trees
-        // BEFORE joining stdout drainer threads so inherited pipe write-ends close immediately.
-        self.core.shutdown_hosts();
+        // Final kill + bounded host sweep in case a worker finished late, so no
+        // inherited stdout pipe write-end keeps any drainer thread blocked.
         self.core.kill_active_children();
-        drop(self.stdout_tx.take());
+        self.core.shutdown_hosts_bounded(Duration::from_millis(50));
         join_bounded(&mut self.stages[2], Duration::from_millis(400));
     }
 }
@@ -1173,5 +1158,36 @@ mod tests {
         )
         .unwrap();
         assert!(v2[0].content.contains("a b") && v2[0].content.contains("autocomplete:v2-auto"));
+    }
+
+    #[test]
+    fn read_bounded_rejects_symlinks_atomically() {
+        let (tmp, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        put(outside.path(), "secret.txt", b"secret-content");
+        put(tmp.path(), "ok.txt", b"hello");
+        assert_eq!(read_bounded(tmp.path(), "ok.txt", 16).unwrap(), b"hello");
+        assert!(matches!(
+            read_bounded(tmp.path(), "ok.txt", 3),
+            Err(PluginError::InvalidManifest(_))
+        ));
+        fs::create_dir_all(tmp.path().join("subdir")).unwrap();
+        assert!(matches!(
+            read_bounded_file(&tmp.path().join("subdir"), "subdir", 16),
+            Err(PluginError::UnsafePath(_))
+        ));
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("sym.txt");
+            std::os::unix::fs::symlink(outside.path().join("secret.txt"), &link).unwrap();
+            assert!(matches!(
+                read_bounded(tmp.path(), "sym.txt", 64),
+                Err(PluginError::UnsafePath(_))
+            ));
+            // Directly exercise atomic O_NOFOLLOW open without resolve_safe_path pre-check.
+            assert!(matches!(
+                read_bounded_file(&link, "sym.txt", 64),
+                Err(PluginError::UnsafePath(_))
+            ));
+        }
     }
 }
