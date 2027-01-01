@@ -450,11 +450,21 @@ fn real_examples_plugins_smart_dev_tools_and_timestamp_converter_e2e() {
     )
     .expect("open kernel runtime with real examples/plugins");
 
-    // Warm up python3 page cache once so 120ms warm-path timeout never flakes on CI.
-    let python_available = Command::new("python3")
-        .args(["-c", "pass"])
-        .output()
-        .is_ok_and(|out| out.status.success());
+    // Warm up the exact sanitized-PATH python3 binary (avoiding cold Apple xcrun
+    // shim stalls on CI runners) before exercising the 120ms warm-path timeout.
+    let warmup_path = if cfg!(target_os = "macos") {
+        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    } else {
+        "/usr/bin:/bin:/usr/local/bin"
+    };
+    let mut warmup_cmd = Command::new("python3");
+    warmup_cmd
+        .arg(examples_dir.join("smart-dev-tools/run.py"))
+        .arg("");
+    if !cfg!(windows) {
+        warmup_cmd.env_clear().env("PATH", warmup_path);
+    }
+    let python_available = warmup_cmd.output().is_ok_and(|out| out.status.success());
     if cfg!(windows) && !python_available {
         return;
     }

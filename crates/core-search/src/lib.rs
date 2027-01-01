@@ -566,49 +566,77 @@ fn rank_core_with_scratch(
         .filter(|ch| !ch.is_whitespace())
         .fold(0u128, |mask, ch| mask | char_bit(ch));
 
+    let query_has_newline = scratch.query_lower.as_bytes().contains(&b'\n');
     let mut direct_matches = 0usize;
     for index in 0..items.len() {
         if query_mask & !char_masks[index] != 0 {
             continue;
         }
         let text = &texts[index];
-        if query_len > text.len() {
+        let text_bytes = text.as_bytes();
+        if query_len > text_bytes.len() {
             continue;
         }
         let title_len = title_byte_lens[index] as usize;
         let title = &text[..title_len];
         let query_lower = scratch.query_lower.as_str();
+        let query_bytes = query_lower.as_bytes();
 
-        if title == query_lower {
-            direct_matches += 1;
+        let matched_score = if query_len <= title_len && &text_bytes[..query_len] == query_bytes {
             let frec = effective_frecency(index);
-            scratch.update(index, exact_title_score(frec));
-        } else if title.starts_with(query_lower) {
-            direct_matches += 1;
-            let frec = effective_frecency(index);
-            scratch.update(index, title_prefix_score(query_len, title_len, frec));
+            Some(if title_len == query_len {
+                exact_title_score(frec)
+            } else {
+                title_prefix_score(query_len, title_len, frec)
+            })
         } else if !query_has_whitespace
             && let Some(acronym_match) = acronyms.match_query(index, query_lower)
         {
-            direct_matches += 1;
-            let frec = effective_frecency(index);
-            scratch.update(
-                index,
-                acronym_score(acronym_match, query_len, title_len, frec),
-            );
+            Some(acronym_score(
+                acronym_match,
+                query_len,
+                title_len,
+                effective_frecency(index),
+            ))
+        } else if !query_has_newline {
+            find_bytes(text_bytes, query_bytes).map(|pos| {
+                let frec = effective_frecency(index);
+                if pos < title_len {
+                    title_substring_score(title, pos, query_len, frec)
+                } else {
+                    let content_offset = title_len + 1;
+                    let rest_len = text_bytes.len().saturating_sub(content_offset);
+                    content_substring_score(
+                        pos.saturating_sub(content_offset),
+                        query_len,
+                        rest_len,
+                        frec,
+                    )
+                }
+            })
         } else if let Some(pos) = title.find(query_lower) {
-            direct_matches += 1;
-            let frec = effective_frecency(index);
-            scratch.update(index, title_substring_score(title, pos, query_len, frec));
+            Some(title_substring_score(
+                title,
+                pos,
+                query_len,
+                effective_frecency(index),
+            ))
         } else if let Some(rest) = text.get(title_len + 1..)
             && let Some(pos) = rest.find(query_lower)
         {
+            Some(content_substring_score(
+                pos,
+                query_len,
+                rest.len(),
+                effective_frecency(index),
+            ))
+        } else {
+            None
+        };
+
+        if let Some(score) = matched_score {
             direct_matches += 1;
-            let frec = effective_frecency(index);
-            scratch.update(
-                index,
-                content_substring_score(pos, query_len, rest.len(), frec),
-            );
+            scratch.update(index, score);
         } else {
             scratch.fuzzy_candidates.push(index);
         }
@@ -626,21 +654,37 @@ fn rank_core_with_scratch(
 
         for candidate_position in 0..scratch.fuzzy_candidates.len() {
             let index = scratch.fuzzy_candidates[candidate_position];
-            let subsequence_match = if query_is_ascii && texts[index].is_ascii() {
+            let subsequence_match = if query_is_ascii {
+                // In UTF-8, ASCII bytes (0x00..=0x7F) never appear inside
+                // multi-byte code points, so byte subsequence scanning is exact
+                // even on mixed CJK/emoji haystacks without touching utf32_texts.
                 let text = texts[index].as_bytes();
-                scratch
+                if !query_has_whitespace {
+                    is_ascii_subsequence(scratch.query_lower.as_bytes(), text)
+                } else {
+                    scratch
+                        .query_lower
+                        .split_whitespace()
+                        .all(|token| is_ascii_subsequence(token.as_bytes(), text))
+                }
+            } else {
+                let text_bytes = texts[index].as_bytes();
+                if scratch
                     .query_lower
                     .split_whitespace()
-                    .all(|token| is_ascii_subsequence(token.as_bytes(), text))
-            } else {
-                if !unicode_tokens_ready {
-                    scratch.populate_unicode_tokens();
-                    unicode_tokens_ready = true;
+                    .all(|token| find_bytes(text_bytes, token.as_bytes()).is_some())
+                {
+                    true
+                } else {
+                    if !unicode_tokens_ready {
+                        scratch.populate_unicode_tokens();
+                        unicode_tokens_ready = true;
+                    }
+                    let utf32 = &snapshot.utf32_texts[index];
+                    scratch.query_token_spans.iter().all(|&(start, end)| {
+                        is_subsequence(&scratch.query_token_chars[start..end], utf32)
+                    })
                 }
-                let utf32 = &snapshot.utf32_texts[index];
-                scratch.query_token_spans.iter().all(|&(start, end)| {
-                    is_subsequence(&scratch.query_token_chars[start..end], utf32)
-                })
             };
             if !subsequence_match {
                 continue;
@@ -863,6 +907,35 @@ fn char_bit(ch: char) -> u128 {
     hash = hash.wrapping_mul(0xff51afd7ed558ccd);
     hash ^= hash >> 29;
     1u128 << (hash & 127)
+}
+
+#[inline]
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    if nlen == 1 {
+        return haystack.iter().position(|&b| b == first);
+    }
+    let last = needle[nlen - 1];
+    let last_offset = nlen - 1;
+    let limit = haystack.len() - last_offset;
+    let mut i = 0;
+    while i < limit {
+        if haystack[i] == first
+            && haystack[i + last_offset] == last
+            && &haystack[i..i + nlen] == needle
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn is_subsequence(needle: &[char], haystack: &[char]) -> bool {

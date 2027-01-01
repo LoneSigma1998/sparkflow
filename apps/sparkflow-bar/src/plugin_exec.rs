@@ -585,8 +585,10 @@ fn sanitized_env(plugin_id: &str, query_arg: &str) -> BTreeMap<String, String> {
     let path = std::env::var("SystemRoot")
         .map(|r| format!("{r}\\System32;{r}"))
         .unwrap_or_else(|_| "C:\\Windows\\System32".to_owned());
-    #[cfg(not(windows))]
-    let path = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".to_owned();
+    #[cfg(target_os = "macos")]
+    let path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_owned();
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let path = "/usr/bin:/bin:/usr/local/bin".to_owned();
     BTreeMap::from([
         ("PATH".into(), path),
         ("SPARKFLOW_PLUGIN_ID".into(), plugin_id.to_owned()),

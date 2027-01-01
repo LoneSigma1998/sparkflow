@@ -14,9 +14,14 @@ pub(crate) const MAX_ACRONYM_BYTES: usize = 64;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AcronymSpan {
     start: u32,
-    word_len: u16,
+    word_len: u8,
     /// `0` indicates the CamelCase acronym is identical to the word acronym.
-    camel_len: u16,
+    camel_len: u8,
+    /// First byte of the lowercase word/camel acronym (`0` when empty).
+    /// Checked inline before dereferencing `AcronymTable::buf` to avoid
+    /// random cache misses on 50k-item scans.
+    first_byte: u8,
+    _pad: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -51,12 +56,13 @@ impl AcronymTable {
                 }
             };
             buf.push_str(&word_scratch);
-            let word_len = word_scratch.len() as u16;
+            let word_len = word_scratch.len() as u8;
+            let first_byte = word_scratch.as_bytes().first().copied().unwrap_or(0);
             let camel_len = if camel_scratch == word_scratch {
                 0
             } else if u32::try_from(buf.len().saturating_add(camel_scratch.len())).is_ok() {
                 buf.push_str(&camel_scratch);
-                camel_scratch.len() as u16
+                camel_scratch.len() as u8
             } else {
                 0
             };
@@ -64,6 +70,8 @@ impl AcronymTable {
                 start,
                 word_len,
                 camel_len,
+                first_byte,
+                _pad: 0,
             });
         }
 
@@ -75,11 +83,15 @@ impl AcronymTable {
 
     #[inline]
     pub(crate) fn match_query(&self, index: usize, query_lower: &str) -> Option<AcronymMatch> {
-        let qlen = query_lower.len();
+        let qbytes = query_lower.as_bytes();
+        let qlen = qbytes.len();
         if qlen == 0 || qlen > MAX_ACRONYM_BYTES {
             return None;
         }
         let &span = self.spans.get(index)?;
+        if span.first_byte != qbytes[0] {
+            return None;
+        }
         let word_len = span.word_len as usize;
         let camel_len = if span.camel_len == 0 {
             word_len
