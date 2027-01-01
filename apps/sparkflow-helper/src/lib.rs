@@ -20,7 +20,7 @@ pub use focus_and_selection::{
 };
 pub use hotkey::{
     Hotkey, HotkeyError, HotkeyEvent, HotkeyLease, HotkeyLeaseRegistry, HotkeyOwner, HotkeyScope,
-    MAX_HOTKEY_LEASES, MacOsHotkeyBackend, MockOsBackend, OsHotkeyBackend,
+    MAX_HOTKEY_LEASES, MacOsHotkeyBackend, MockOsBackend, MockOsHotkeyBackend, OsHotkeyBackend,
 };
 pub use ipc::{
     AuthenticatedConnection, DEFAULT_MAX_FRAME_BYTES, IpcConfig, IpcError, IpcListener, IpcStream,
