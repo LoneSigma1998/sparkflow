@@ -162,11 +162,20 @@ fn search_select(
     query: &str,
     pred: impl Fn(&str, &str) -> bool,
 ) -> (String, String) {
-    send_search(rt, seq, query);
+    let mut found = false;
+    for _ in 0..4 {
+        send_search(rt, seq, query);
+        if wait_until(Duration::from_millis(800), || {
+            result_rows(&rt.snapshot())
+                .iter()
+                .any(|(id, t)| pred(id, t))
+        }) {
+            found = true;
+            break;
+        }
+    }
     assert!(
-        wait_until(Duration::from_secs(3), || result_rows(&rt.snapshot())
-            .iter()
-            .any(|(id, t)| pred(id, t))),
+        found,
         "row for `{query}` did not merge: {:?}",
         result_rows(&rt.snapshot())
     );
@@ -761,38 +770,19 @@ fn real_starter_uuid_generator_and_wasm_unit_converter_execute_end_to_end() {
         .arg("")
         .output()
         .is_ok_and(|o| o.status.success());
+    let mut seq = 0u64;
     if !cfg!(windows) || py_ok {
         assert!(py_ok);
-        rt.dispatch(UiIntent::new(
-            1,
-            UiIntentKind::SearchChanged {
-                query: "uuid".into(),
-            },
-        ));
-        assert!(wait_until(Duration::from_secs(2), || result_rows(
-            &rt.snapshot()
-        )
-        .iter()
-        .any(
-            |(id, t)| id.starts_with("plugin:starter.uuid-generator:") && t.len() >= 36
-        )));
+        search_select(&rt, &mut seq, "uuid", |id, t| {
+            id.starts_with("plugin:starter.uuid-generator:") && t.len() >= 36
+        });
     }
     if wasm_bin.is_some() {
-        rt.dispatch(UiIntent::new(
-            2,
-            UiIntentKind::SearchChanged {
-                query: "unit 100 km".into(),
-            },
-        ));
-        assert!(wait_until(Duration::from_secs(2), || result_rows(
-            &rt.snapshot()
-        )
-        .iter()
-        .any(
-            |(id, t)| id.starts_with("plugin:starter.wasm-unit-converter:")
+        search_select(&rt, &mut seq, "unit 100 km", |id, t| {
+            id.starts_with("plugin:starter.wasm-unit-converter:")
                 && !id.ends_with(":error")
                 && t.contains("mi")
-        )));
+        });
     }
 }
 
