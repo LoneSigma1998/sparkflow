@@ -1,5 +1,12 @@
+use crate::sanitizer::PromptContextSanitizer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sparkflow_core_ir::{Edge, Layout, LayoutNode, Node, NodeKind, Workflow};
+use sparkflow_ui_protocol::{
+    Component, KeyboardMode, KeyboardState, Notice, NoticeTone, PrimitiveCommon, SemanticNode,
+    UI_PROTOCOL_VERSION, UiCapabilities, UiLimits, UiStateSnapshot, validate_snapshot,
+};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 use thiserror::Error;
@@ -111,6 +118,8 @@ pub enum ProviderError {
     ResponseTooLarge,
     #[error("deterministic prompt must not be empty")]
     EmptyPrompt,
+    #[error("deterministic workflow generation failed: {0}")]
+    Generation(String),
 }
 
 /// Validates endpoint, response and timeout boundaries without opening a socket.
@@ -181,23 +190,72 @@ fn endpoint_parts(endpoint: &str) -> Result<(&str, &str), ProviderError> {
 }
 
 fn is_private_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    if lower == "169.254.169.254"
+    let lower = host.to_ascii_lowercase().trim_end_matches('.').to_owned();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".internal")
         || lower.ends_with(".local")
-        || lower == "0.0.0.0"
         || lower == "::1"
     {
         return true;
     }
-    let octets: Option<Vec<u8>> = lower.split('.').map(|part| part.parse().ok()).collect();
-    matches!(
-        octets.as_deref(),
-        Some([10, ..])
-            | Some([127, ..])
-            | Some([192, 168, ..])
-            | Some([172, 16..=31, ..])
-            | Some([169, 254, ..])
-    )
+    if let Some(octets) = parse_ipv4_literal(&lower) {
+        return octets[0] == 0
+            || octets[0] == 10
+            || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+            || octets[0] == 127
+            || (octets[0] == 169 && octets[1] == 254)
+            || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+            || (octets[0] == 192 && octets[1] == 168);
+    }
+    looks_like_numeric_host(&lower)
+}
+
+fn parse_ipv4_literal(host: &str) -> Option<[u8; 4]> {
+    let labels = host.split('.').collect::<Vec<_>>();
+    if labels.len() == 1 {
+        let value = parse_numeric_label(labels[0])?;
+        return Some([
+            (value >> 24) as u8,
+            (value >> 16) as u8,
+            (value >> 8) as u8,
+            value as u8,
+        ]);
+    }
+    if labels.len() != 4 {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (index, label) in labels.into_iter().enumerate() {
+        let value = parse_numeric_label(label)?;
+        if value > u32::from(u8::MAX) {
+            return None;
+        }
+        octets[index] = value as u8;
+    }
+    Some(octets)
+}
+
+fn parse_numeric_label(label: &str) -> Option<u32> {
+    if label.is_empty() {
+        return None;
+    }
+    let (digits, radix) = if let Some(value) = label.strip_prefix("0x") {
+        (value, 16)
+    } else if label.starts_with('0') && label.len() > 1 {
+        (label, 8)
+    } else {
+        (label, 10)
+    };
+    u32::from_str_radix(digits, radix).ok()
+}
+
+fn looks_like_numeric_host(host: &str) -> bool {
+    let has_dot = host.contains('.');
+    let numericish = host.bytes().all(|byte| {
+        byte.is_ascii_digit() || byte == b'.' || byte == b'x' || (b'a'..=b'f').contains(&byte)
+    });
+    (has_dot || host.bytes().all(|byte| byte.is_ascii_digit())) && numericish
 }
 
 /// A provider request with secrets already removed from context.
@@ -266,130 +324,6 @@ impl AiProvider for OllamaProvider {
     }
 }
 
-/// Bounded redaction before any model transport is called.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PromptContextSanitizer {
-    pub max_input_bytes: usize,
-}
-impl Default for PromptContextSanitizer {
-    fn default() -> Self {
-        Self {
-            max_input_bytes: 64 * 1024,
-        }
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SanitizedPrompt {
-    pub text: String,
-    pub redactions: usize,
-}
-impl PromptContextSanitizer {
-    #[must_use]
-    pub const fn new(max_input_bytes: usize) -> Self {
-        Self { max_input_bytes }
-    }
-
-    pub fn sanitize(&self, input: &str) -> Result<SanitizedPrompt, ProviderError> {
-        if input.len() > self.max_input_bytes {
-            return Err(ProviderError::ContextTooLarge {
-                limit: self.max_input_bytes,
-            });
-        }
-        let mut output = String::with_capacity(input.len());
-        let mut redactions = 0usize;
-        let mut pem = false;
-        for line in input.lines() {
-            if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
-                pem = true;
-                output.push_str("[REDACTED_PEM_PRIVATE_KEY]\n");
-                redactions = redactions.saturating_add(1);
-                continue;
-            }
-            if pem {
-                if line.contains("-----END") && line.contains("PRIVATE KEY") {
-                    pem = false;
-                }
-                continue;
-            }
-            let (clean, count) = redact_line(line);
-            output.push_str(&clean);
-            output.push('\n');
-            redactions = redactions.saturating_add(count);
-        }
-        if !input.ends_with(['\n', '\r']) {
-            output.pop();
-        }
-        Ok(SanitizedPrompt {
-            text: output,
-            redactions,
-        })
-    }
-}
-
-fn redact_line(line: &str) -> (String, usize) {
-    let mut out = String::with_capacity(line.len());
-    let mut count = 0usize;
-    let mut bearer = false;
-    for (index, token) in line.split_inclusive(char::is_whitespace).enumerate() {
-        let trimmed = token.trim_end_matches(char::is_whitespace);
-        let whitespace = &token[trimmed.len()..];
-        let lower = trimmed.to_ascii_lowercase();
-        let env_secret = lower.split_once('=').is_some_and(|(key, _)| {
-            [
-                "api_key",
-                "apikey",
-                "secret",
-                "token",
-                "password",
-                "private_key",
-                "clipboard",
-            ]
-            .iter()
-            .any(|needle| key.contains(needle))
-        });
-        let sensitive = bearer
-            || env_secret
-            || trimmed.starts_with("sk-")
-            || trimmed.starts_with("ghp_")
-            || trimmed.starts_with("gho_")
-            || trimmed.starts_with("AKIA")
-            || trimmed.starts_with("xoxb-")
-            || trimmed.starts_with("xoxp-");
-        if index > 0 && bearer {
-            bearer = false;
-        }
-        if lower == "bearer" {
-            out.push_str(trimmed);
-            out.push_str(whitespace);
-            bearer = true;
-        } else if sensitive {
-            if let Some((key, _)) = trimmed.split_once('=') {
-                out.push_str(key);
-                out.push_str("=[REDACTED]");
-            } else {
-                out.push_str("[REDACTED]");
-            }
-            out.push_str(whitespace);
-            count = count.saturating_add(1);
-        } else {
-            out.push_str(trimmed);
-            out.push_str(whitespace);
-        }
-    }
-    if !line.is_empty() && !line.ends_with(char::is_whitespace) {
-        let last = line.split_whitespace().last().unwrap_or_default();
-        let already = out.split_whitespace().last().unwrap_or_default();
-        if already == last
-            && (last.starts_with("sk-") || last.starts_with("ghp_") || last.starts_with("AKIA"))
-        {
-            out.truncate(out.len().saturating_sub(last.len()));
-            out.push_str("[REDACTED]");
-            count = count.saturating_add(1);
-        }
-    }
-    (out, count)
-}
-
 /// Offline deterministic generator used by Studio smoke tests and demos.
 #[derive(Debug, Clone)]
 pub struct DeterministicTemplateProvider {
@@ -397,6 +331,7 @@ pub struct DeterministicTemplateProvider {
     pub include_ui: bool,
     sanitizer: PromptContextSanitizer,
 }
+
 impl Default for DeterministicTemplateProvider {
     fn default() -> Self {
         Self {
@@ -410,6 +345,7 @@ impl Default for DeterministicTemplateProvider {
         }
     }
 }
+
 impl DeterministicTemplateProvider {
     #[must_use]
     pub fn new() -> Self {
@@ -421,6 +357,7 @@ impl DeterministicTemplateProvider {
         self.include_ui = include_ui;
         self
     }
+
     pub fn generate_workflow(&self, description: &str) -> Result<GeneratedWorkflow, ProviderError> {
         let generated = self.generate(description, "")?;
         Ok(GeneratedWorkflow {
@@ -438,6 +375,7 @@ impl DeterministicTemplateProvider {
         <Self as AiProvider>::generate(self, description, context)
     }
 }
+
 impl AiProvider for DeterministicTemplateProvider {
     fn kind(&self) -> ProviderKind {
         self.config.kind
@@ -445,30 +383,145 @@ impl AiProvider for DeterministicTemplateProvider {
     fn config(&self) -> &ProviderConfig {
         &self.config
     }
+
     fn generate(&self, description: &str, context: &str) -> Result<AiGeneration, ProviderError> {
+        let description = self.sanitizer.sanitize(description)?.text;
+        let context = self.sanitizer.sanitize(context)?.text;
         if description.trim().is_empty() {
             return Err(ProviderError::EmptyPrompt);
         }
-        let _ = self.sanitizer.sanitize(context)?;
-        let digest = Sha256::digest(description.trim().as_bytes());
+        let digest = Sha256::digest(format!("{description}\n{context}").as_bytes());
         let short = digest[..6]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         let workflow_id = format!("ai.generated.{short}");
-        let name = toml_string(&description.trim().replace(['\n', '\r'], " "));
-        let workflow_toml = format!(
-            "schema_version = 1\nid = \"{workflow_id}\"\nname = {name}\n\n[[nodes]]\nid = \"start\"\nkind = \"start\"\n\n[[nodes]]\nid = \"describe\"\nkind = \"transform\"\nconfig = {{ description = {name} }}\n\n[[nodes]]\nid = \"end\"\nkind = \"end\"\n\n[[edges]]\nfrom = \"start\"\nto = \"describe\"\n\n[[edges]]\nfrom = \"describe\"\nto = \"end\"\n"
+        let mut parameters = BTreeMap::new();
+        parameters.insert(
+            "description".to_owned(),
+            toml::Value::String(description.clone()),
         );
-        let layout_json = format!(
-            "{{\"schema_version\":1,\"workflow_id\":\"{workflow_id}\",\"nodes\":[{{\"id\":\"start\",\"x\":0,\"y\":0}},{{\"id\":\"describe\",\"x\":220,\"y\":0}},{{\"id\":\"end\",\"x\":440,\"y\":0}}]}}"
-        );
+        if !context.trim().is_empty() {
+            parameters.insert("context".to_owned(), toml::Value::String(context));
+        }
+        let workflow = Workflow {
+            schema_version: 1,
+            id: workflow_id.clone(),
+            name: description.trim().to_owned(),
+            signer: None,
+            dependencies_lock_hash: None,
+            description: Some(description.clone()),
+            triggers: Vec::new(),
+            nodes: vec![
+                template_node("start", NodeKind::Start, BTreeMap::new()),
+                template_node("describe", NodeKind::Transform, parameters),
+                template_node("end", NodeKind::End, BTreeMap::new()),
+            ],
+            edges: vec![
+                Edge {
+                    from: "start".into(),
+                    to: "describe".into(),
+                    label: None,
+                    condition: None,
+                },
+                Edge {
+                    from: "describe".into(),
+                    to: "end".into(),
+                    label: None,
+                    condition: None,
+                },
+            ],
+            capabilities: Vec::new(),
+            entrypoints: Vec::new(),
+            policy_version: None,
+            metadata: None,
+        };
+        let layout = Layout {
+            schema_version: 1,
+            workflow_id: workflow_id.clone(),
+            nodes: vec![
+                LayoutNode {
+                    id: "start".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: 160.0,
+                    height: 160.0,
+                    collapsed: false,
+                },
+                LayoutNode {
+                    id: "describe".into(),
+                    x: 220.0,
+                    y: 0.0,
+                    width: 160.0,
+                    height: 160.0,
+                    collapsed: false,
+                },
+                LayoutNode {
+                    id: "end".into(),
+                    x: 440.0,
+                    y: 0.0,
+                    width: 160.0,
+                    height: 160.0,
+                    collapsed: false,
+                },
+            ],
+            groups: Vec::new(),
+        };
+        let workflow_toml = toml::to_string_pretty(&workflow)
+            .map_err(|error| ProviderError::Generation(error.to_string()))?;
+        let layout_json = serde_json::to_string_pretty(&layout)
+            .map_err(|error| ProviderError::Generation(error.to_string()))?;
+        sparkflow_core_ir::parse_files(&workflow_toml, &layout_json)
+            .map_err(|error| ProviderError::Generation(error.to_string()))?;
+        let ui_json = self
+            .include_ui
+            .then(|| build_ui_json(&workflow_id, &description))
+            .transpose()?;
         Ok(AiGeneration {
             workflow_toml,
             layout_json,
-            ui_json: self.include_ui.then(|| minimal_ui_json(&workflow_id)),
+            ui_json,
         })
     }
+}
+
+fn template_node(id: &str, kind: NodeKind, parameters: BTreeMap<String, toml::Value>) -> Node {
+    Node {
+        id: id.to_owned(),
+        kind,
+        label: None,
+        effect: None,
+        capabilities: Vec::new(),
+        resources: Vec::new(),
+        compensation: None,
+        parameters,
+        effect_scope: None,
+    }
+}
+
+fn build_ui_json(workflow_id: &str, description: &str) -> Result<String, ProviderError> {
+    let root = SemanticNode::new(
+        "root",
+        "Generated workflow",
+        Component::Notice(Notice {
+            common: PrimitiveCommon::new("root", "Generated workflow"),
+            title: "Generated workflow".into(),
+            body: format!("{workflow_id}: {description}"),
+            tone: NoticeTone::Info,
+        }),
+    );
+    let snapshot = UiStateSnapshot {
+        protocol_version: UI_PROTOCOL_VERSION,
+        sequence: 0,
+        keyboard: KeyboardState::new(KeyboardMode::List, 1, 0),
+        capabilities: UiCapabilities::default(),
+        root,
+        execution: None,
+    };
+    validate_snapshot(&snapshot, &UiLimits::default())
+        .map_err(|error| ProviderError::Generation(error.to_string()))?;
+    serde_json::to_string_pretty(&snapshot)
+        .map_err(|error| ProviderError::Generation(error.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -476,14 +529,4 @@ pub struct GeneratedWorkflow {
     pub workflow_toml: String,
     pub layout_json: String,
     pub ui_json: Option<String>,
-}
-fn toml_string(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-fn minimal_ui_json(workflow_id: &str) -> String {
-    format!(
-        r##"{{"schema_version":1,"theme":{{"colors":{{"surface":"#FFFFFF","text":"#111111","accent":"#0066CC","danger":"#CC0000"}},"typography":{{"family":"system-ui","size":14,"weight":400}},"radii":{{"window":8,"card":6,"control":4}},"spacing":{{"xs":4,"sm":8,"md":12,"lg":16}},"density":"compact"}},"limits":{{"max_nodes":100,"max_text_bytes":10000,"max_depth":8,"max_image_pixels":1000000,"max_stream_events":4096}},"root":{{"id":"root","type":"notice","accessibility_label":"Generated workflow","props":{{"message":"{}"}}}}}}"##,
-        workflow_id
-    )
 }
