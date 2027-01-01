@@ -118,7 +118,12 @@ fn main() {
     {
         let mode = native_mode(options.mode);
         if let Some(path) = options.screenshot.as_deref() {
-            match sparkflow_platform_macos::run_panel(&snapshot, mode, Some(path)) {
+            match sparkflow_platform_macos::run_panel_with_theme(
+                &snapshot,
+                mode,
+                Some(path),
+                native_theme_mode(options.theme),
+            ) {
                 Ok(result) => println!(
                     "sparkflow-bar screenshot exported to {} ({} bytes)",
                     result

@@ -145,16 +145,17 @@ fn chip_colors(tone: ChipTone, theme: PlainSurfaceTheme) -> (RgbColor, RgbColor,
 /// natively via `NSImage::initWithContentsOfFile` and scaled proportionally
 /// inside a rounded bordered frame. Video assets and missing/invalid sources
 /// render a clean semantic media placeholder with title and caption metadata.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_media_preview(
     container: &NSView,
     preview: &MediaPreview,
     x: f64,
     top_y: f64,
     width: f64,
+    box_height: f64,
     theme: PlainSurfaceTheme,
     mtm: MainThreadMarker,
 ) -> f64 {
-    let box_height = 192.0;
     let box_y = top_y - box_height;
     let box_frame = NSRect::new(NSPoint::new(x, box_y), NSSize::new(width, box_height));
     let frame_view = NSView::initWithFrame(NSView::alloc(mtm), box_frame);
@@ -194,6 +195,23 @@ pub(crate) fn render_media_preview(
     }
 
     if !rendered_native {
+        let compact = box_height <= 120.0;
+        let icon_size = if compact { 24.0 } else { 36.0 };
+        let icon_y = if compact {
+            box_y + box_height - icon_size - 14.0
+        } else {
+            box_y + box_height / 2.0 + 4.0
+        };
+        let title_y = if compact {
+            box_y + 34.0
+        } else {
+            box_y + box_height / 2.0 - 22.0
+        };
+        let sub_y = if compact {
+            box_y + 14.0
+        } else {
+            box_y + box_height / 2.0 - 42.0
+        };
         let symbol = match target {
             MediaPreviewTarget::VideoPlaceholder => "film",
             MediaPreviewTarget::LocalImage(_) | MediaPreviewTarget::FallbackPlaceholder => "photo",
@@ -205,8 +223,8 @@ pub(crate) fn render_media_preview(
             let icon_view = NSImageView::initWithFrame(
                 NSImageView::alloc(mtm),
                 NSRect::new(
-                    NSPoint::new(x + (width - 36.0) / 2.0, box_y + box_height / 2.0 + 4.0),
-                    NSSize::new(36.0, 36.0),
+                    NSPoint::new(x + (width - icon_size) / 2.0, icon_y),
+                    NSSize::new(icon_size, icon_size),
                 ),
             );
             icon_view.setImage(Some(&icon_img));
@@ -222,7 +240,7 @@ pub(crate) fn render_media_preview(
         let placeholder_title = label(
             title_text,
             NSRect::new(
-                NSPoint::new(x + 16.0, box_y + box_height / 2.0 - 22.0),
+                NSPoint::new(x + 16.0, title_y),
                 NSSize::new((width - 32.0).max(40.0), 18.0),
             ),
             12.5,
@@ -242,7 +260,7 @@ pub(crate) fn render_media_preview(
         let placeholder_sub = label(
             sub_text,
             NSRect::new(
-                NSPoint::new(x + 16.0, box_y + box_height / 2.0 - 42.0),
+                NSPoint::new(x + 16.0, sub_y),
                 NSSize::new((width - 32.0).max(40.0), 16.0),
             ),
             11.0,
@@ -254,7 +272,7 @@ pub(crate) fn render_media_preview(
         container.addSubview(&placeholder_sub);
     }
 
-    let caption_y = box_y - 22.0;
+    let caption_y = box_y - 20.0;
     let meta = build_media_caption(preview);
     container.addSubview(&label(
         &meta,
@@ -300,6 +318,7 @@ pub(crate) fn render_auxiliary_components(
     mtm: MainThreadMarker,
     show_metric_primary: bool,
     top: f64,
+    min_y: f64,
 ) {
     let mut entries = Vec::new();
     for component in components {
@@ -330,6 +349,9 @@ pub(crate) fn render_auxiliary_components(
         let row = index / 2;
         let x = 24.0 + 215.0 * column as f64;
         let y = top - 20.0 * row as f64;
+        if y < min_y {
+            break;
+        }
         container.addSubview(&label(
             text,
             NSRect::new(NSPoint::new(x, y), NSSize::new(205.0, 18.0)),

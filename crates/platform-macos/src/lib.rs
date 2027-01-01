@@ -61,7 +61,8 @@ mod render_helpers;
 
 #[cfg(target_os = "macos")]
 pub use appkit::{
-    measure_panel, run_panel, run_panel_with_sink, run_panel_with_source, run_resident_panel,
+    measure_panel, run_panel, run_panel_with_sink, run_panel_with_source, run_panel_with_theme,
+    run_resident_panel,
 };
 
 /// Non-macOS compatibility stub for [`run_resident_panel`].

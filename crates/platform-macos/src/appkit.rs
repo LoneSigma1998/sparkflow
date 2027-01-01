@@ -133,7 +133,16 @@ pub fn run_panel(
     mode: RenderMode,
     screenshot: Option<&Path>,
 ) -> Result<ScreenshotResult, String> {
-    run_panel_with_source(snapshot, mode, screenshot, None, None, None)
+    run_panel_with_theme(snapshot, mode, screenshot, ThemeMode::Auto)
+}
+
+pub fn run_panel_with_theme(
+    snapshot: &UiStateSnapshot,
+    mode: RenderMode,
+    screenshot: Option<&Path>,
+    theme_mode: ThemeMode,
+) -> Result<ScreenshotResult, String> {
+    run_panel_inner(snapshot, mode, screenshot, theme_mode, None, None, None)
 }
 
 pub fn run_panel_with_sink(
@@ -153,13 +162,33 @@ pub fn run_panel_with_source(
     sink: Option<IntentSink>,
     decisions: Option<DecisionSink>,
 ) -> Result<ScreenshotResult, String> {
+    run_panel_inner(
+        snapshot,
+        mode,
+        screenshot,
+        ThemeMode::Auto,
+        source,
+        sink,
+        decisions,
+    )
+}
+
+fn run_panel_inner(
+    snapshot: &UiStateSnapshot,
+    mode: RenderMode,
+    screenshot: Option<&Path>,
+    theme_mode: ThemeMode,
+    source: Option<SnapshotSource>,
+    sink: Option<IntentSink>,
+    decisions: Option<DecisionSink>,
+) -> Result<ScreenshotResult, String> {
     let mtm =
         MainThreadMarker::new().ok_or_else(|| "AppKit requires the main thread".to_owned())?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     if let Some(path) = screenshot {
-        let session = make_session(snapshot, mode, ThemeMode::Auto, mtm, Rc::new(|_| {}))?;
+        let session = make_session(snapshot, mode, theme_mode, mtm, Rc::new(|_| {}))?;
         session.panel.center();
         session.panel.makeKeyAndOrderFront(None);
         session.panel.displayIfNeeded();
@@ -175,7 +204,7 @@ pub fn run_panel_with_source(
     let session = build_interactive_session(
         snapshot,
         mode,
-        ThemeMode::Auto,
+        theme_mode,
         source,
         sink,
         decisions,
@@ -749,15 +778,15 @@ fn render_search_static(
     let search = NSTextField::initWithFrame(
         NSTextField::alloc(mtm),
         NSRect::new(
-            NSPoint::new(48.0, layout.height - 47.0),
-            NSSize::new(layout.left_width - 96.0, 24.0),
+            NSPoint::new(42.0, layout.height - 46.0),
+            NSSize::new(layout.left_width - 88.0, 22.0),
         ),
     );
     let placeholder =
         find_search_placeholder(&snapshot.root).unwrap_or("搜索应用、文件、命令或工作流");
     search.setPlaceholderString(Some(&NSString::from_str(placeholder)));
     search.setStringValue(&NSString::from_str(search_query(snapshot)));
-    search.setFont(Some(&NSFont::systemFontOfSize(14.0)));
+    search.setFont(Some(&NSFont::systemFontOfSize(13.5)));
     search.setTextColor(Some(&color(theme.text)));
     search.setDrawsBackground(false);
     search.setBezeled(false);
@@ -773,8 +802,8 @@ fn render_search_static(
     let hint = label(
         "⌘K",
         NSRect::new(
-            NSPoint::new(layout.left_width - 52.0, layout.height - 44.0),
-            NSSize::new(32.0, 18.0),
+            NSPoint::new(layout.left_width - 44.0, layout.height - 44.0),
+            NSSize::new(26.0, 18.0),
         ),
         11.0,
         theme.text_muted,
@@ -792,8 +821,8 @@ fn render_search_static(
         let view = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
             NSRect::new(
-                NSPoint::new(24.0, layout.height - 44.0),
-                NSSize::new(18.0, 18.0),
+                NSPoint::new(22.0, layout.height - 43.0),
+                NSSize::new(16.0, 16.0),
             ),
         );
         view.setImage(Some(&image));
@@ -1046,56 +1075,65 @@ fn render_right(
             ));
         }
     }
-    let mut next_y = if show_metric_primary { 268.0 } else { 370.0 };
+    let is_confirm = snapshot.keyboard.mode == KeyboardMode::PermissionConfirm;
+    let min_y = if is_confirm { 88.0 } else { 14.0 };
+    let code_block = components.iter().find_map(|component| match component {
+        Component::CodeBlock(value) => Some(value),
+        _ => None,
+    });
+    let resource_list = components.iter().find_map(|component| match component {
+        Component::ResourceList(value) => Some(value),
+        _ => None,
+    });
+    let mut next_y = if show_metric_primary { 268.0 } else { 372.0 };
     if let Some(preview) = components.iter().find_map(|component| match component {
         Component::MediaPreview(value) => Some(value),
         _ => None,
     }) {
-        next_y = render_media_preview(container, preview, x, next_y, width, theme, mtm);
+        let compact = code_block.is_some() || resource_list.is_some() || is_confirm;
+        let box_height = if compact { 104.0 } else { 192.0 };
+        next_y = render_media_preview(container, preview, x, next_y, width, box_height, theme, mtm);
     }
-    let code_y = if show_metric_primary {
-        (next_y - 54.0).min(214.0)
-    } else {
-        (next_y - 54.0).min(292.0)
-    };
-    if let Some(code) = components.iter().find_map(|component| match component {
-        Component::CodeBlock(value) => Some(value),
-        _ => None,
-    }) {
-        let box_view = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            NSRect::new(NSPoint::new(x, code_y), NSSize::new(width, 54.0)),
-        );
-        style_view(&box_view, theme.surface_subtle, theme.border, 8.0, false);
-        box_view.setAccessibilityLabel(Some(&NSString::from_str(&code.common.accessibility_label)));
-        container.addSubview(&box_view);
-        let text = label(
-            &code.code,
-            NSRect::new(
-                NSPoint::new(x + 12.0, code_y + 18.0),
-                NSSize::new(width - 24.0, 20.0),
-            ),
-            12.0,
-            theme.text,
-            "将执行的命令",
-            mtm,
-        );
-        text.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
-        container.addSubview(&text);
-        next_y = code_y - 12.0;
-    }
-    if let Some(resources) = components.iter().find_map(|component| match component {
-        Component::ResourceList(value) => Some(value),
-        _ => None,
-    }) {
-        let mut y = next_y.min(if show_metric_primary { 188.0 } else { 260.0 });
-        for resource in &resources.resources {
-            render_resource(container, resource, x, y, width, theme, mtm);
-            y -= 24.0;
+    if let Some(code) = code_block {
+        let code_height = 48.0;
+        let code_y = next_y - code_height;
+        if code_y >= min_y {
+            let box_view = NSView::initWithFrame(
+                NSView::alloc(mtm),
+                NSRect::new(NSPoint::new(x, code_y), NSSize::new(width, code_height)),
+            );
+            style_view(&box_view, theme.surface_subtle, theme.border, 8.0, false);
+            box_view
+                .setAccessibilityLabel(Some(&NSString::from_str(&code.common.accessibility_label)));
+            container.addSubview(&box_view);
+            let text = label(
+                &code.code,
+                NSRect::new(
+                    NSPoint::new(x + 12.0, code_y + 15.0),
+                    NSSize::new(width - 24.0, 20.0),
+                ),
+                12.0,
+                theme.text,
+                "将执行的命令",
+                mtm,
+            );
+            text.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
+            container.addSubview(&text);
+            next_y = code_y - 12.0;
         }
-        next_y = y;
     }
-    if snapshot.keyboard.mode == KeyboardMode::PermissionConfirm {
+    if let Some(resources) = resource_list {
+        let mut y = next_y - 18.0;
+        for resource in &resources.resources {
+            if y < min_y {
+                break;
+            }
+            render_resource(container, resource, x, y, width, theme, mtm);
+            y -= 22.0;
+        }
+        next_y = y + 10.0;
+    }
+    if is_confirm {
         let buttons = components
             .iter()
             .filter_map(|component| match component {
@@ -1132,15 +1170,16 @@ fn render_right(
             x_button += button_width + 10.0;
         }
     }
-    let aux_top = next_y
-        .min(if show_metric_primary { 140.0 } else { 196.0 })
-        .max(84.0);
-    render_auxiliary_components(
-        container,
-        &components,
-        theme,
-        mtm,
-        show_metric_primary,
-        aux_top,
-    );
+    let aux_top = next_y - 18.0;
+    if aux_top >= min_y {
+        render_auxiliary_components(
+            container,
+            &components,
+            theme,
+            mtm,
+            show_metric_primary,
+            aux_top,
+            min_y,
+        );
+    }
 }
