@@ -1980,6 +1980,7 @@ dependencies = [
  "prost",
  "serde",
  "serde_json",
+ "sparkflow-core-control-plane",
  "sparkflow-core-protocol",
  "tempfile",
  "thiserror",
