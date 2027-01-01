@@ -1,0 +1,123 @@
+syntax = "proto3";
+package sparkflow.control.v1;
+
+option java_multiple_files = true;
+option java_package = "dev.sparkflow.control.v1";
+
+message ProtocolVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+  string revision = 3;
+}
+
+message CapabilitySet {
+  repeated string capabilities = 1;
+  uint32 max_message_bytes = 2;
+  uint32 max_stream_events = 3;
+  bool supports_cancellation = 4;
+  bool supports_resume = 5;
+}
+
+message Hello {
+  ProtocolVersion version = 1;
+  string peer_id = 2;
+  CapabilitySet capabilities = 3;
+  bytes one_time_session_token = 4;
+}
+
+message HelloAck {
+  ProtocolVersion negotiated_version = 1;
+  CapabilitySet negotiated_capabilities = 2;
+  bytes session_id = 3;
+  bool accepted = 4;
+  string rejection_reason = 5;
+}
+
+message SessionToken {
+  bytes token = 1;
+  uint64 issued_at_unix_ms = 2;
+  uint64 expires_at_unix_ms = 3;
+  bool one_time = 4;
+}
+
+message ResourceLimit {
+  uint64 max_bytes = 1;
+  uint32 max_items = 2;
+  uint32 timeout_ms = 3;
+}
+
+message RpcEnvelope {
+  string request_id = 1;
+  ProtocolVersion version = 2;
+  bytes session_id = 3;
+  bytes session_token = 4;
+  string method = 5;
+  bytes payload = 6;
+  ResourceLimit limit = 7;
+}
+
+message RpcReply {
+  string request_id = 1;
+  uint32 status_code = 2;
+  string error_code = 3;
+  string error_message = 4;
+  bytes payload = 5;
+}
+
+message ExecuteRequest {
+  RpcEnvelope envelope = 1;
+  string workflow_id = 2;
+  bytes canonical_workflow_hash = 3;
+  bool dry_run = 4;
+}
+
+message CancelToken {
+  string token_id = 1;
+  string request_id = 2;
+  string reason = 3;
+}
+
+message ExecutionStarted {
+  string execution_id = 1;
+  uint64 started_at_unix_ms = 2;
+}
+
+message ExecutionProgress {
+  string execution_id = 1;
+  uint32 completed = 2;
+  uint32 total = 3;
+  string message = 4;
+}
+
+message ExecutionOutput {
+  string execution_id = 1;
+  string stream = 2;
+  bytes data = 3;
+  bool final_chunk = 4;
+}
+
+message ExecutionCompleted {
+  string execution_id = 1;
+  bool success = 2;
+  string error_code = 3;
+  string summary = 4;
+}
+
+message ExecutionEvent {
+  string execution_id = 1;
+  uint64 sequence = 2;
+  oneof event {
+    ExecutionStarted started = 3;
+    ExecutionProgress progress = 4;
+    ExecutionOutput output = 5;
+    ExecutionCompleted completed = 6;
+    CancelToken cancelled = 7;
+  }
+}
+
+service ControlPlane {
+  rpc Negotiate(Hello) returns (HelloAck);
+  rpc Call(RpcEnvelope) returns (RpcReply);
+  rpc Execute(stream ExecuteRequest) returns (stream ExecutionEvent);
+  rpc Cancel(CancelToken) returns (RpcReply);
+}

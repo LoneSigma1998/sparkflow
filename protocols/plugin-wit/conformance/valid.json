@@ -1,0 +1,1 @@
+{"id":"example.plugin","version":"1.0.0","signer":"sig","capabilities":[],"quota":{"max-memory-bytes":1048576,"max-fuel":1000,"max-output-bytes":1024,"max-duration-ms":120,"max-concurrent-requests":1}}

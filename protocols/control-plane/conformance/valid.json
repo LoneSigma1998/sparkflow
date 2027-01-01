@@ -1,0 +1,1 @@
+{"kind":"hello","version":{"major":1,"minor":0},"peer_id":"sparkflow-bar","capabilities":{"capabilities":["execute"],"max_message_bytes":65536,"max_stream_events":100,"supports_cancellation":true}}

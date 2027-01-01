@@ -1,0 +1,1 @@
+{"id":"oversized.plugin","version":"1.0.0","signer":"sig","capabilities":[],"quota":{"max-memory-bytes":999999999999,"max-fuel":999999999999,"max-output-bytes":999999999999,"max-duration-ms":600000,"max-concurrent-requests":9999}}

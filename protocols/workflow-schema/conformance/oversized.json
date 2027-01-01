@@ -1,0 +1,1 @@
+{"schema_version":"1","id":"oversized","name":"Oversized","nodes":[{"id":"start","type":"input","effect":"pure"}],"edges":[],"description":"This fixture is intentionally documented as oversized. A generated harness should append 513 nodes to exercise maxItems."}

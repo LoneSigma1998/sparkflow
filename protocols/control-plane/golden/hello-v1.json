@@ -1,0 +1,1 @@
+{"version":{"major":1,"minor":0,"revision":"m0"},"peer_id":"sparkflow-studio","capabilities":{"capabilities":["execute","cancel"],"max_message_bytes":1048576,"max_stream_events":4096,"supports_cancellation":true,"supports_resume":false},"one_time_session_token":"AQIDBAUGBwgJCgsMDQ4PEA=="}

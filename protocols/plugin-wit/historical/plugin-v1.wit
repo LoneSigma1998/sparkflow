@@ -1,0 +1,73 @@
+package sparkflow:plugin@1.0.0;
+
+interface types {
+  enum effect-class { pure, reversible, compensable, irreversible }
+
+  record resource-quota {
+    max-memory-bytes: u64,
+    max-fuel: u64,
+    max-output-bytes: u64,
+    max-duration-ms: u32,
+    max-concurrent-requests: u32,
+  }
+
+  record capability {
+    name: string,
+    parameters: list<tuple<string, string>>,
+    sensitive: bool,
+  }
+
+  record plugin-manifest {
+    id: string,
+    version: string,
+    signer: string,
+    capabilities: list<capability>,
+    quota: resource-quota,
+  }
+
+  record query {
+    sequence: u64,
+    text: string,
+    limit: u32,
+  }
+
+  record result {
+    id: string,
+    title: string,
+    subtitle: string,
+    score: f32,
+    effect: effect-class,
+  }
+
+  record execution-request {
+    request-id: string,
+    capability: string,
+    parameters: list<tuple<string, string>>,
+    cancel-token: option<string>,
+  }
+
+  variant execution-event {
+    started(string),
+    progress(tuple<u32, u32, string>),
+    output(string),
+    completed(bool),
+    failed(string),
+    cancelled,
+  }
+}
+
+interface host {
+  use types.{resource-quota, query, result, execution-request, execution-event};
+
+  query: func(request: query) -> result;
+  emit: func(event: execution-event);
+  check-capability: func(request: execution-request) -> bool;
+  remaining-quota: func() -> resource-quota;
+}
+
+world plugin {
+  export manifest: func() -> types.plugin-manifest;
+  export search: func(request: types.query) -> list<types.result>;
+  export execute: func(request: types.execution-request) -> stream<types.execution-event>;
+  import host;
+}

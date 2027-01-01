@@ -1,0 +1,1 @@
+{"kind":"rpc","request_id":"too-large","limit":{"max_bytes":1048577,"max_items":1000000,"timeout_ms":0},"payload_bytes":1048577}

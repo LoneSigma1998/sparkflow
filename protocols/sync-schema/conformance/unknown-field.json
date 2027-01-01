@@ -1,0 +1,1 @@
+{"schema_version":"1","object_id":"workflow.test","object_type":"workflow","ciphertext":"AAE=","nonce":"AAECAwQFBgcICQ==","key_id":"k1","version_vector":{"device-a":1},"sqlite_path":"catalog.sqlite"}
