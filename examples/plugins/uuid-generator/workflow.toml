@@ -1,0 +1,45 @@
+schema_version = 1
+id = "starter.uuid-generator"
+name = "UUID Generator"
+description = "Generate RFC 4122 UUID v4, 12-character short ID, and SHA-256 digest."
+signer = "sparkflow.starter"
+dependencies_lock_hash = "4f57a00037437780f43248057bd1f588be25e1da05d325e6f34c2eb88e4f0ab2"
+entrypoints = ["input"]
+policy_version = "v1"
+
+[metadata]
+author = "Sparkflow Starter Pack"
+tags = ["starter", "uuid", "hash", "generator"]
+
+[[triggers]]
+kind = "keyword"
+value = "uuid"
+
+[[nodes]]
+id = "input"
+type = "input"
+label = "Optional seed text for SHA-256"
+effect = "pure"
+
+[[nodes]]
+id = "generate"
+type = "script"
+label = "Generate UUID v4, Short ID, and SHA-256"
+effect = "reversible"
+config = { interpreter = "python3", script = "run.py", timeout_ms = 120 }
+
+[[nodes]]
+id = "copy_result"
+type = "output"
+label = "Copy selected identifier to clipboard"
+effect = "reversible"
+capabilities = ["clipboard.write"]
+resources = [{ kind = "clipboard", resource = "clipboard://default", operation = "write" }]
+
+[[edges]]
+from = "input"
+to = "generate"
+
+[[edges]]
+from = "generate"
+to = "copy_result"

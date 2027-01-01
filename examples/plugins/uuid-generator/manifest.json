@@ -1,0 +1,20 @@
+{
+  "id": "starter.uuid-generator",
+  "name": "UUID Generator",
+  "version": "1.0.0",
+  "publisher_id": "sparkflow.starter",
+  "canonical_workflow_hash": "",
+  "dependency_lock_hash": "",
+  "artifact_sha256": "",
+  "capabilities": [
+    {
+      "name": "clipboard.write",
+      "resources": [
+        "clipboard://default"
+      ],
+      "effect": "reversible"
+    }
+  ],
+  "entitlement_product": null,
+  "min_core_version": "0.1.0"
+}

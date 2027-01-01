@@ -1,0 +1,8 @@
+{
+  "id": "starter.git-status",
+  "name": "Git Quick Status",
+  "keyword": "gs",
+  "script": "run.sh",
+  "interpreter": "/bin/sh",
+  "timeout_ms": 120
+}

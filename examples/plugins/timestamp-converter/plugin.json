@@ -1,0 +1,8 @@
+{
+  "id": "starter.timestamp",
+  "name": "Timestamp Converter",
+  "keyword": "ts",
+  "script": "run.py",
+  "interpreter": "python3",
+  "timeout_ms": 120
+}
