@@ -7,12 +7,15 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   assertHomeUnchanged,
+  buildWindowsWasmHostPipePath,
+  connectFramedIpcWithRetry,
   copyStarterPlugins,
   formatMarkdownSummary,
   parseAndValidateAlfredV2,
   parseAndVerifyBenchmarkReport,
   parseArgs,
   resolveBinary,
+  runStarterPluginsE2EStep,
   snapshotHomeState,
   validateInstalledPluginsDir,
   validateWasmMagic,
@@ -393,7 +396,7 @@ test('formatMarkdownSummary includes benchmark, CLI, plugins, pluginE2E, signing
       uuidGenerator: { id: 'starter.uuid-generator', invocations: 2, distinctUuids: true, lockHashVerified: true },
       wasmConverter: {
         id: 'starter.wasm-unit-converter',
-        mode: 'sparkflow-wasm-host-uds',
+        mode: 'wasm-host-uds',
         queriesChecked: 4,
         staleDropVerified: true,
         invokeVerified: true,
@@ -415,11 +418,101 @@ test('formatMarkdownSummary includes benchmark, CLI, plugins, pluginE2E, signing
 
   assert.match(markdown, /5k hot index cold query p95.*0\.920 ms/);
   assert.match(markdown, /Plugins executed end-to-end.*5\/5/);
-  assert.match(markdown, /starter\.wasm-unit-converter.*sparkflow-wasm-host-uds/);
-  assert.match(markdown, /invoke=true, tamperedLockRejected=true/);
+  assert.match(markdown, /starter\.wasm-unit-converter.*wasm-host-uds/);
+  assert.match(markdown, /staleDrop=true, invoke=true, tamperedLockRejected=true, childCleanup=true/);
   assert.match(markdown, /HOME\/USERPROFILE isolation.*clean/);
   assert.match(markdown, /escalated=true/);
   assert.match(markdown, /2 signed packages/);
+});
+
+test('buildWindowsWasmHostPipePath generates validated unique pipe paths and connectFramedIpcWithRetry retries Named Pipe startup', async () => {
+  const pipeA = buildWindowsWasmHostPipePath({ pid: 4242, now: 1700000000000, nonce: 123456 });
+  assert.equal(pipeA, '\\\\.\\pipe\\sparkflow-dogfood-wasm-4242-1700000000000-123456');
+  assert.match(pipeA, /^\\\\\.\\pipe\\sparkflow-[a-z0-9-]+$/);
+  assert.ok(pipeA.length <= 256);
+
+  const pipeB = buildWindowsWasmHostPipePath();
+  const pipeC = buildWindowsWasmHostPipePath();
+  assert.match(pipeB, /^\\\\\.\\pipe\\sparkflow-dogfood-wasm-\d+-\d+-\d+$/);
+  assert.match(pipeC, /^\\\\\.\\pipe\\sparkflow-dogfood-wasm-\d+-\d+-\d+$/);
+  assert.notEqual(pipeB, pipeC);
+
+  assert.throws(
+    () => buildWindowsWasmHostPipePath({ pid: '../evil', now: 1, nonce: 1 }),
+    /invalid Windows Named Pipe path/,
+  );
+
+  // Named Pipe connection must retry ENOENT/EPIPE without calling fs.existsSync
+  let attempts = 0;
+  const fakeClient = { request: async () => 'Pong', close() {} };
+  const connected = await connectFramedIpcWithRetry({
+    endpointPath: pipeA,
+    isNamedPipe: true,
+    pollIntervalMs: 5,
+    timeoutMs: 1000,
+    connectFn: async (ep) => {
+      assert.equal(ep, pipeA);
+      attempts += 1;
+      if (attempts === 1) throw Object.assign(new Error('pipe not created yet'), { code: 'ENOENT' });
+      if (attempts === 2) throw Object.assign(new Error('pipe not listening yet'), { code: 'EPIPE' });
+      return fakeClient;
+    },
+  });
+  assert.equal(connected, fakeClient);
+  assert.equal(attempts, 3);
+
+  // Must fail closed immediately if child exits or returns non-retryable error
+  await assert.rejects(
+    () => connectFramedIpcWithRetry({
+      endpointPath: pipeA,
+      isNamedPipe: true,
+      isChildExited: () => true,
+      getExitDetail: () => 'code=1: fatal',
+      pollIntervalMs: 5,
+      timeoutMs: 1000,
+      connectFn: async () => { throw Object.assign(new Error('no pipe'), { code: 'ENOENT' }); },
+    }),
+    /exited before accepting connections.*code=1: fatal/,
+  );
+  await assert.rejects(
+    () => connectFramedIpcWithRetry({
+      endpointPath: pipeA,
+      isNamedPipe: true,
+      pollIntervalMs: 5,
+      timeoutMs: 1000,
+      connectFn: async () => { throw Object.assign(new Error('access denied'), { code: 'EACCES' }); },
+    }),
+    /failed to connect to sparkflow-wasm-host.*access denied/,
+  );
+});
+
+test('run-dogfood-e2e removes wasm-direct-abi-win32 shortcut and fails closed on non-runnable win32 host', async (t) => {
+  const source = fs.readFileSync(SCRIPT_PATH, 'utf8');
+  assert.equal(source.includes('wasm-direct-abi-win32'), false, 'wasm-direct-abi-win32 shortcut must not exist');
+  assert.equal(source.includes('runWasmDirectAbiCheck'), false, 'direct WASM ABI bypass must not exist');
+  assert.match(source, /wasm-host-named-pipe/);
+  assert.match(source, /wasm-host-uds/);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-dogfood-win-fail-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const pluginsDir = path.join(tmp, 'plugins');
+  const workDir = path.join(tmp, 'work');
+  const binDir = path.join(tmp, 'bin');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  copyStarterPlugins(path.join(REPO_ROOT, 'examples', 'plugins'), pluginsDir);
+
+  fs.writeFileSync(path.join(binDir, 'sparkflow-wasm-host.exe'), 'not-a-real-binary');
+  await assert.rejects(
+    () => verifyWasmUnitConverterPlugin({
+      pluginDir: path.join(pluginsDir, 'wasm-unit-converter'),
+      binDir,
+      workDir,
+      env: process.env,
+      platform: 'win32',
+    }),
+    /sparkflow-wasm-host/,
+  );
 });
 
 test('copyStarterPlugins and validateInstalledPluginsDir verify starter plugins and WASM magic', (t) => {
@@ -482,21 +575,20 @@ test('all 5 starter plugin E2E verifiers execute end-to-end against real starter
     const wasm = await verifyWasmUnitConverterPlugin({
       pluginDir: path.join(pluginsDir, 'wasm-unit-converter'), binDir, workDir, env: isolatedEnv,
     });
-    assert.equal(wasm.mode, 'sparkflow-wasm-host-uds');
+    assert.equal(wasm.mode, 'wasm-host-uds');
     assert.equal(wasm.staleDropVerified, true);
     assert.equal(wasm.invokeVerified, true);
     assert.equal(wasm.tamperedLockRejected, true);
     assert.equal(wasm.childCleanupVerified, true);
-  }
 
-  // Also verify win32 direct WASM ABI path works cross-platform
-  fs.writeFileSync(path.join(binDir, 'sparkflow-wasm-host.exe'), 'stub');
-  const wasmWin = await verifyWasmUnitConverterPlugin({
-    pluginDir: path.join(pluginsDir, 'wasm-unit-converter'), binDir, workDir, env: isolatedEnv, platform: 'win32',
-  });
-  assert.equal(wasmWin.mode, 'wasm-direct-abi-win32');
-  assert.equal(wasmWin.invokeVerified, true);
-  assert.equal(wasmWin.tamperedLockRejected, false);
+    const stepResult = await runStarterPluginsE2EStep({ pluginsDir, binDir, workDir, env: isolatedEnv });
+    assert.equal(stepResult.executedCount, 5);
+    assert.equal(stepResult.wasmConverter.mode, 'wasm-host-uds');
+    assert.equal(stepResult.wasmConverter.staleDropVerified, true);
+    assert.equal(stepResult.wasmConverter.invokeVerified, true);
+    assert.equal(stepResult.wasmConverter.tamperedLockRejected, true);
+    assert.equal(stepResult.wasmConverter.childCleanupVerified, true);
+  }
 
   assertHomeUnchanged(before, isolatedEnv);
 });
@@ -655,7 +747,7 @@ test('CLI executes full isolated dogfood pipeline with all 5 starter plugins wit
   assert.equal(res.status, 0, `expected status 0, stderr=${res.stderr}\nstdout=${res.stdout}`);
   assert.match(res.stdout, /Sparkflow Release Dogfood E2E Summary/);
   assert.match(res.stdout, /Plugins executed end-to-end.*5\/5/);
-  assert.match(res.stdout, /starter\.wasm-unit-converter.*sparkflow-wasm-host-uds/);
+  assert.match(res.stdout, /starter\.wasm-unit-converter.*wasm-host-uds/);
   assert.match(res.stdout, /staleDrop=true, invoke=true, tamperedLockRejected=true, childCleanup=true/);
   assert.match(res.stdout, /HOME\/USERPROFILE isolation.*clean/);
   assert.match(res.stdout, /escalated=true/);
@@ -664,6 +756,8 @@ test('CLI executes full isolated dogfood pipeline with all 5 starter plugins wit
   assert.equal(fs.existsSync(path.join(workDir, 'dogfood-summary.md')), true);
   assert.equal(fs.existsSync(path.join(workDir, 'dogfood-summary.json')), true);
   const jsonReport = JSON.parse(fs.readFileSync(path.join(workDir, 'dogfood-summary.json'), 'utf8'));
+  assert.equal(jsonReport.pluginE2E.wasmConverter.mode, 'wasm-host-uds');
+  assert.equal(jsonReport.pluginE2E.wasmConverter.staleDropVerified, true);
   assert.equal(jsonReport.pluginE2E.wasmConverter.invokeVerified, true);
   assert.equal(jsonReport.pluginE2E.wasmConverter.tamperedLockRejected, true);
   assert.equal(jsonReport.pluginE2E.uuidGenerator.lockHashVerified, true);

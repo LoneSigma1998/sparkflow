@@ -48,6 +48,8 @@ const REQUIRED_MANIFEST_KEYS = [
   'dependency_lock_hash', 'artifact_sha256', 'capabilities', 'entitlement_product', 'min_core_version',
 ];
 const REQUIRED_SCRIPT_PLUGIN_KEYS = ['id', 'name', 'keyword', 'script', 'interpreter', 'timeout_ms'];
+const WINDOWS_WASM_PIPE_RE = /^\\\\\.\\pipe\\sparkflow-[a-z0-9-]+$/;
+const RETRYABLE_IPC_CONNECT_CODES = new Set(['ENOENT', 'EPIPE', 'ECONNREFUSED', 'EBUSY', 'EAGAIN', 'ETIMEDOUT']);
 
 const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const assertCond = (cond, msg) => { if (!cond) throw new Error(msg); };
@@ -639,23 +641,31 @@ export function verifyUuidGeneratorPlugin({
   return { id: 'starter.uuid-generator', invocations: 2, distinctUuids: true, lockHashVerified: true, lockSha256 };
 }
 
-function isProcessGroupAlive(pid) {
-  for (const target of [-pid, pid]) {
+export function buildWindowsWasmHostPipePath({ pid = process.pid, now = Date.now(), nonce = crypto.randomInt(0, 1_000_000) } = {}) {
+  const pipePath = `\\\\.\\pipe\\sparkflow-dogfood-wasm-${pid}-${now}-${nonce}`;
+  assertCond(pipePath.length <= 256 && WINDOWS_WASM_PIPE_RE.test(pipePath), `invalid Windows Named Pipe path: ${pipePath}`);
+  return pipePath;
+}
+
+function isProcessAlive(pid, platform = process.platform) {
+  for (const target of platform === 'win32' ? [pid] : [-pid, pid]) {
     try { process.kill(target, 0); return true; }
     catch (error) { if (error && error.code === 'EPERM') return true; }
   }
   return false;
 }
 
-function createFramedUdsClient(socketPath, timeoutMs = 5000) {
+function createFramedIpcClient(endpointPath, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection({ path: socketPath });
-    let buffer = Buffer.alloc(0);
-    let pending = null;
-    let closedError = null;
+    const socket = net.connect(endpointPath);
+    let settled = false, buffer = Buffer.alloc(0), pending = null, closedError = null;
     const failPending = (err) => {
       closedError = err;
       if (pending) { const p = pending; pending = null; clearTimeout(p.timer); p.reject(err); }
+    };
+    const rejectConnect = (err) => {
+      if (settled) return;
+      settled = true; clearTimeout(connectTimer); socket.destroy(); reject(err);
     };
     const tryDeliver = () => {
       if (!pending || buffer.length < 4) return;
@@ -663,15 +673,16 @@ function createFramedUdsClient(socketPath, timeoutMs = 5000) {
       if (buffer.length < 4 + frameLen) return;
       const payload = buffer.subarray(4, 4 + frameLen);
       buffer = buffer.subarray(4 + frameLen);
-      const p = pending;
-      pending = null;
-      clearTimeout(p.timer);
+      const p = pending; pending = null; clearTimeout(p.timer);
       try { p.resolve(JSON.parse(payload.toString('utf8'))); }
       catch (error) { p.reject(new Error(`wasm-host emitted invalid JSON frame: ${error.message}`)); }
     };
-    const connectTimer = setTimeout(() => { socket.destroy(); reject(new Error(`timed out connecting to wasm-host socket: ${socketPath}`)); }, timeoutMs);
+    const connectTimer = setTimeout(() => {
+      rejectConnect(Object.assign(new Error(`timed out connecting to wasm-host endpoint: ${endpointPath}`), { code: 'ETIMEDOUT' }));
+    }, timeoutMs);
     socket.once('connect', () => {
-      clearTimeout(connectTimer);
+      if (settled) return;
+      settled = true; clearTimeout(connectTimer);
       resolve({
         request(value, reqTimeoutMs = 5000) {
           if (closedError) return Promise.reject(closedError);
@@ -690,9 +701,34 @@ function createFramedUdsClient(socketPath, timeoutMs = 5000) {
       });
     });
     socket.on('data', (chunk) => { buffer = Buffer.concat([buffer, chunk]); tryDeliver(); });
-    socket.on('error', (error) => { clearTimeout(connectTimer); failPending(error); reject(error); });
-    socket.on('close', () => failPending(new Error('wasm-host socket closed unexpectedly')));
+    socket.on('error', (error) => { failPending(error); rejectConnect(error); });
+    socket.on('close', () => { const err = new Error('wasm-host socket closed unexpectedly'); failPending(err); rejectConnect(err); });
   });
+}
+
+export async function connectFramedIpcWithRetry({
+  endpointPath, isNamedPipe = false, isChildExited = () => false, getExitDetail = () => '',
+  timeoutMs = 5000, pollIntervalMs = 30, connectFn = createFramedIpcClient,
+}) {
+  const deadline = Date.now() + timeoutMs;
+  if (!isNamedPipe) {
+    while (!fs.existsSync(endpointPath)) {
+      if (isChildExited()) throw new Error(`sparkflow-wasm-host exited before binding socket (${getExitDetail()})`);
+      if (Date.now() > deadline) throw new Error(`sparkflow-wasm-host did not bind socket within ${timeoutMs}ms (${getExitDetail()})`);
+      await sleep(20);
+    }
+  }
+  let lastErr = null;
+  while (true) {
+    if (isChildExited()) throw new Error(`sparkflow-wasm-host exited before accepting connections (${getExitDetail()})`);
+    try { return await connectFn(endpointPath, Math.min(2000, Math.max(250, deadline - Date.now()))); }
+    catch (error) {
+      lastErr = error;
+      if (isChildExited() || (error?.code && !RETRYABLE_IPC_CONNECT_CODES.has(error.code)) || Date.now() >= deadline) break;
+      await sleep(pollIntervalMs);
+    }
+  }
+  throw new Error(`failed to connect to sparkflow-wasm-host (${endpointPath}): ${lastErr?.message ?? 'unknown error'} (${getExitDetail()})`);
 }
 
 function assertWasmQueryOutputs(kmItems, tempItems, helpItems, label) {
@@ -715,36 +751,10 @@ function assertWasmQueryOutputs(kmItems, tempItems, helpItems, label) {
   );
 }
 
-async function runWasmDirectAbiCheck(wasmBytes) {
-  const { instance } = await WebAssembly.instantiate(wasmBytes);
-  const { memory, alloc, query, execute } = instance.exports;
-  assertCond(Boolean(memory && alloc && query && execute), 'plugin.wasm missing required exports');
-  const callQuery = (text, sequence) => {
-    const req = Buffer.from(JSON.stringify({ sequence, text, limit: 8 }), 'utf8');
-    const ptr = alloc(req.length);
-    new Uint8Array(memory.buffer, ptr, req.length).set(req);
-    const packed = query(ptr, req.length);
-    const outPtr = Number((packed >> 32n) & 0xffffffffn);
-    const outLen = Number(packed & 0xffffffffn);
-    return JSON.parse(Buffer.from(memory.buffer, outPtr, outLen).toString('utf8'));
-  };
-  assertWasmQueryOutputs(callQuery('100 km', 1), callQuery('37 c', 2), callQuery('', 3), 'wasm-unit-converter(direct)');
-  const execPacked = execute(0, 0);
-  const events = JSON.parse(Buffer.from(memory.buffer, Number((execPacked >> 32n) & 0xffffffffn), Number(execPacked & 0xffffffffn)).toString('utf8'));
-  assertCond(
-    Array.isArray(events) &&
-      events.some((ev) => ev?.output === 'Pure WASM unit converter executed inside sandbox') &&
-      events.some((ev) => ev?.completed === true),
-    `wasm-unit-converter(direct execute): unexpected events: ${JSON.stringify(events)}`,
-  );
-}
-
 export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir, env, platform = process.platform }) {
   const manifestPath = path.join(pluginDir, 'manifest.json');
   const wasmPath = path.join(pluginDir, 'plugin.wasm');
-  for (const required of [manifestPath, wasmPath]) {
-    assertCond(fs.existsSync(required), `wasm-unit-converter missing file: ${required}`);
-  }
+  for (const required of [manifestPath, wasmPath]) assertCond(fs.existsSync(required), `wasm-unit-converter missing file: ${required}`);
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   assertCond(
     JSON.stringify(Object.keys(manifest).sort()) === JSON.stringify(['capabilities', 'id', 'quota', 'signer', 'version']) &&
@@ -755,74 +765,52 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
   validateWasmMagic(wasmPath);
   const wasmBytes = fs.readFileSync(wasmPath);
   assertCond(wasmBytes.length > 128, `plugin.wasm unexpectedly small: ${wasmBytes.length}B`);
-  for (const sym of ['memory', 'alloc', 'query', 'execute']) {
-    assertCond(wasmBytes.includes(Buffer.from(sym)), `plugin.wasm missing export '${sym}'`);
-  }
-  const lockSha256 = verifyWorkflowDependencyLock(pluginDir, 'unit', 'wasm-unit-converter');
-  const lockHash = `sha256:${lockSha256}`;
+  for (const sym of ['memory', 'alloc', 'query', 'execute']) assertCond(wasmBytes.includes(Buffer.from(sym)), `plugin.wasm missing export '${sym}'`);
+  const lockHash = `sha256:${verifyWorkflowDependencyLock(pluginDir, 'unit', 'wasm-unit-converter')}`;
   const policyVersion = 'sparkflow.wasm-host.policy.v1';
 
+  const isWin = platform === 'win32';
   const hostBin = resolveBinary(binDir, 'sparkflow-wasm-host', platform);
-  if (platform === 'win32') {
-    await runWasmDirectAbiCheck(wasmBytes);
-    return {
-      id: 'starter.wasm-unit-converter', mode: 'wasm-direct-abi-win32',
-      queriesChecked: 3, staleDropVerified: false, invokeVerified: true, tamperedLockRejected: false,
-      childCleanupVerified: true, wasmBytes: wasmBytes.length,
-    };
+  let socketDir = null;
+  let endpointPath;
+  if (isWin) {
+    endpointPath = buildWindowsWasmHostPipePath();
+  } else {
+    // Keep socket path short (< 88 bytes) to respect macOS 104-byte sun_path limit.
+    const candidateDir = path.join(fs.realpathSync(workDir), 'wh');
+    socketDir = path.join(candidateDir, 'h.sock').length > 88
+      ? fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sfwh-'))
+      : (fs.rmSync(candidateDir, { recursive: true, force: true }), fs.mkdirSync(candidateDir, { recursive: true, mode: 0o700 }), candidateDir);
+    fs.chmodSync(socketDir, 0o700);
+    endpointPath = path.join(socketDir, 'h.sock');
   }
-
-  // Keep socket path short (< 88 bytes) to respect macOS 104-byte sun_path limit.
-  const realWorkDir = fs.realpathSync(workDir);
-  const candidateDir = path.join(realWorkDir, 'wh');
-  const socketDir = path.join(candidateDir, 'h.sock').length > 88
-    ? fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sfwh-'))
-    : (fs.rmSync(candidateDir, { recursive: true, force: true }), fs.mkdirSync(candidateDir, { recursive: true, mode: 0o700 }), candidateDir);
-  fs.chmodSync(socketDir, 0o700);
-  const socketPath = path.join(socketDir, 'h.sock');
   const tokenBytes = crypto.randomBytes(32);
 
-  let stderrBuf = '';
+  let stderrBuf = '', exited = false, exitInfo = '';
   const child = spawn(hostBin, [], {
     cwd: workDir,
-    env: { ...env, SPARKFLOW_WASM_HOST_SOCKET: socketPath, SPARKFLOW_WASM_HOST_SESSION_TOKEN: tokenBytes.toString('hex') },
-    detached: true,
-    stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ...env, SPARKFLOW_WASM_HOST_SOCKET: endpointPath, SPARKFLOW_WASM_HOST_SESSION_TOKEN: tokenBytes.toString('hex') },
+    detached: !isWin, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
   });
-  let exited = false;
-  let exitInfo = '';
   const exitPromise = new Promise((resolve) => {
+    child.once('error', (error) => { exited = true; exitInfo = `spawn-error=${error.message}`; resolve(); });
     child.once('exit', (code, signal) => { exited = true; exitInfo = `code=${code}, signal=${signal}`; resolve(); });
   });
   child.stderr.on('data', (chunk) => { if (stderrBuf.length < 4096) stderrBuf += chunk.toString('utf8'); });
 
   let client = null;
   try {
-    const deadline = Date.now() + 5000;
-    while (!fs.existsSync(socketPath)) {
-      if (exited) throw new Error(`sparkflow-wasm-host exited before binding socket (${exitInfo}): ${stderrBuf.trim()}`);
-      if (Date.now() > deadline) throw new Error(`sparkflow-wasm-host did not bind socket within 5s: ${stderrBuf.trim()}`);
-      await sleep(20);
-    }
-    let connectErr = null;
-    for (let attempt = 0; attempt < 25; attempt += 1) {
-      try { client = await createFramedUdsClient(socketPath, 2000); connectErr = null; break; }
-      catch (error) { connectErr = error; if (exited) break; await sleep(30); }
-    }
-    if (!client) throw new Error(`failed to connect to sparkflow-wasm-host: ${connectErr?.message} (${stderrBuf.trim()})`);
+    client = await connectFramedIpcWithRetry({
+      endpointPath, isNamedPipe: isWin, isChildExited: () => exited,
+      getExitDetail: () => [exitInfo, stderrBuf.trim()].filter(Boolean).join(': '), timeoutMs: 5000,
+    });
 
     const hello = await client.request({ Hello: { token: Array.from(tokenBytes), session_id: [] } });
     assertCond(isPlainObject(hello?.Accepted) && Array.isArray(hello.Accepted.session_id), `wasm-host rejected handshake: ${JSON.stringify(hello)}`);
     assertCond((await client.request('Ping')) === 'Pong', 'wasm-host Ping failed');
     assertCond(
       (await client.request({
-        Register: {
-          plugin_id: manifest.id,
-          wasm: Array.from(wasmBytes),
-          manifest,
-          dependency_lock_hash: lockHash,
-          policy_version: policyVersion,
-        },
+        Register: { plugin_id: manifest.id, wasm: Array.from(wasmBytes), manifest, dependency_lock_hash: lockHash, policy_version: policyVersion },
       })) === 'Registered',
       'wasm-host Register failed',
     );
@@ -843,49 +831,42 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
       Invoke: {
         plugin_id: manifest.id,
         request: { request_id: requestId, capability: 'pure.compute', parameters: [['query', '100 km']], cancel_token: null },
-        grant_id: null,
-        effect: 'pure',
-        sensitive: false,
-        batch: false,
-        cross_boundary_write: false,
-        resource: `plugin://${manifest.id}/pure.compute`,
-        dependency_lock_hash: dependencyLockHash,
-        policy_version: policyVersion,
+        grant_id: null, effect: 'pure', sensitive: false, batch: false, cross_boundary_write: false,
+        resource: `plugin://${manifest.id}/pure.compute`, dependency_lock_hash: dependencyLockHash, policy_version: policyVersion,
       },
     });
     const invokeRes = await client.request(buildInvokeFrame('dogfood-invoke-1', lockHash));
     assertCond(
-      isPlainObject(invokeRes?.Invoke) &&
-        Array.isArray(invokeRes.Invoke.events) &&
+      isPlainObject(invokeRes?.Invoke) && Array.isArray(invokeRes.Invoke.events) &&
         invokeRes.Invoke.events.some((ev) => ev?.output === 'Pure WASM unit converter executed inside sandbox') &&
         invokeRes.Invoke.events.some((ev) => ev?.completed === true),
       `wasm-host Invoke failed: ${JSON.stringify(invokeRes)}`,
     );
     const tamperedRes = await client.request(buildInvokeFrame('dogfood-invoke-tampered-1', `sha256:${'0'.repeat(64)}`));
     assertCond(
-      isPlainObject(tamperedRes?.Error) &&
-        typeof tamperedRes.Error.message === 'string' &&
-        /mismatch/i.test(tamperedRes.Error.message),
+      isPlainObject(tamperedRes?.Error) && typeof tamperedRes.Error.message === 'string' && /mismatch/i.test(tamperedRes.Error.message),
       `wasm-host failed to reject tampered dependency_lock_hash: ${JSON.stringify(tamperedRes)}`,
     );
   } finally {
     if (client) client.close();
     if (!exited && child.pid) {
-      try { process.kill(-child.pid, 'SIGTERM'); } catch { /* gone */ }
-      await Promise.race([exitPromise, sleep(2500)]);
-      if (!exited) {
-        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ }
-        await Promise.race([exitPromise, sleep(2000)]);
+      if (isWin) {
+        try { child.kill(); } catch { /* gone */ }
+        await Promise.race([exitPromise, sleep(2500)]);
+      } else {
+        try { process.kill(-child.pid, 'SIGTERM'); } catch { /* gone */ }
+        await Promise.race([exitPromise, sleep(2500)]);
+        if (!exited) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } await Promise.race([exitPromise, sleep(2000)]); }
       }
     }
     const cleanupDeadline = Date.now() + 1500;
-    while (child.pid && isProcessGroupAlive(child.pid) && Date.now() < cleanupDeadline) await sleep(25);
-    const leftover = Boolean(child.pid && isProcessGroupAlive(child.pid));
-    fs.rmSync(socketDir, { recursive: true, force: true });
-    if (leftover) throw new Error(`sparkflow-wasm-host left orphaned child process(es) in pgid ${child.pid}`);
+    while (child.pid && isProcessAlive(child.pid, platform) && Date.now() < cleanupDeadline) await sleep(25);
+    const leftover = Boolean(child.pid && isProcessAlive(child.pid, platform));
+    if (socketDir) fs.rmSync(socketDir, { recursive: true, force: true });
+    if (leftover) throw new Error(`sparkflow-wasm-host left orphaned child process(es) (pid ${child.pid})`);
   }
   return {
-    id: 'starter.wasm-unit-converter', mode: 'sparkflow-wasm-host-uds',
+    id: 'starter.wasm-unit-converter', mode: isWin ? 'wasm-host-named-pipe' : 'wasm-host-uds',
     queriesChecked: 4, staleDropVerified: true, invokeVerified: true, tamperedLockRejected: true,
     childCleanupVerified: true, wasmBytes: wasmBytes.length,
   };
@@ -898,6 +879,12 @@ export async function runStarterPluginsE2EStep({ pluginsDir, binDir, workDir, en
   const devTools = verifySmartDevToolsPlugin({ pluginDir: path.join(pluginsDir, 'smart-dev-tools'), env, platform, python });
   const uuidGenerator = verifyUuidGeneratorPlugin({ pluginDir: path.join(pluginsDir, 'uuid-generator'), workDir, env, platform, python });
   const wasmConverter = await verifyWasmUnitConverterPlugin({ pluginDir: path.join(pluginsDir, 'wasm-unit-converter'), binDir, workDir, env, platform });
+  const expectedMode = platform === 'win32' ? 'wasm-host-named-pipe' : 'wasm-host-uds';
+  assertCond(
+    wasmConverter.mode === expectedMode && wasmConverter.staleDropVerified === true &&
+      wasmConverter.invokeVerified === true && wasmConverter.tamperedLockRejected === true && wasmConverter.childCleanupVerified === true,
+    `wasm-unit-converter must verify live host on ${platform}: ${JSON.stringify(wasmConverter)}`,
+  );
   return { executedCount: 5, gitStatus, timestamp, devTools, uuidGenerator, wasmConverter };
 }
 
