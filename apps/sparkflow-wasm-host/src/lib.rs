@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 mod dispatch;
@@ -34,16 +34,24 @@ pub use transport::validate_windows_pipe_name;
 
 use dispatch::{build_trust_binding, dispatch_request};
 use helpers::{SessionCredential, generate_session, unix_now_ms};
+#[cfg(test)]
+use transport::connect_stream;
 use transport::{
-    HostListener, HostStream, bind_listener, cleanup_endpoint, connect_stream, decode_token,
-    prepare_socket_parent, read_frame, read_json_frame, wake_listener, write_frame,
-    write_json_frame,
+    HostListener, HostStream, bind_listener, cleanup_endpoint, connect_stream_with_deadline,
+    deadline_exceeded_error, decode_token, is_timeout_io_error, prepare_socket_parent, read_frame,
+    read_frame_with_deadline, read_json_frame, read_json_frame_with_deadline, remaining_until,
+    wake_listener, write_frame, write_frame_with_deadline, write_json_frame,
+    write_json_frame_with_deadline,
 };
 
 /// Hard wall-clock ceiling (in milliseconds) enforced on every warm-path query.
 pub const MAX_QUERY_DURATION_MS: u32 = 120;
 /// The query deadline required by the warm-path contract.
 pub const QUERY_TIMEOUT: Duration = Duration::from_millis(MAX_QUERY_DURATION_MS as u64);
+/// Hard wall-clock ceiling (in milliseconds) enforced on every warm-path invoke.
+pub const MAX_INVOKE_TIMEOUT_MS: u64 = MAX_QUERY_DURATION_MS as u64;
+/// The invoke deadline required by the warm-path contract.
+pub const INVOKE_TIMEOUT: Duration = Duration::from_millis(MAX_INVOKE_TIMEOUT_MS);
 /// Default explicit capability policy version for the isolated WASM host.
 pub const DEFAULT_POLICY_VERSION: &str = "sparkflow.wasm-host.policy.v1";
 /// Handshake I/O is short enough to reject probes without tying up a worker.
@@ -388,8 +396,20 @@ pub struct WasmHostClient {
     retry_limit: usize,
 }
 
+fn clamp_client_timeout(timeout: Duration, max_ms: u64) -> Duration {
+    timeout.clamp(Duration::from_millis(1), Duration::from_millis(max_ms))
+}
+
 impl WasmHostClient {
     pub fn connect(path: impl Into<PathBuf>, token: &str) -> Result<Self, HostError> {
+        Self::connect_with_deadline(path, token, Instant::now() + HANDSHAKE_TIMEOUT)
+    }
+
+    pub fn connect_with_deadline(
+        path: impl Into<PathBuf>,
+        token: &str,
+        deadline: Instant,
+    ) -> Result<Self, HostError> {
         let token = decode_token(token)?;
         let mut client = Self {
             path: path.into(),
@@ -400,7 +420,7 @@ impl WasmHostClient {
             next_sequence: 0,
             retry_limit: 4,
         };
-        client.reconnect(true)?;
+        client.reconnect_with_deadline(true, deadline)?;
         Ok(client)
     }
 
@@ -410,7 +430,7 @@ impl WasmHostClient {
     }
 
     pub fn ping(&mut self) -> Result<(), HostError> {
-        match self.request(HostRequest::Ping)? {
+        match self.request_with_deadline(HostRequest::Ping, Instant::now() + HANDSHAKE_TIMEOUT)? {
             HostReply::Pong => Ok(()),
             HostReply::Error { message } => Err(HostError::Runtime(message)),
             _ => Err(HostError::HandshakeRejected(
@@ -458,14 +478,34 @@ impl WasmHostClient {
         manifest: PluginManifest,
         metadata: PluginRegistrationMetadata,
     ) -> Result<(), HostError> {
-        match self.request(HostRequest::Register {
-            plugin_id: plugin_id.into(),
+        self.register_with_deadline(
+            plugin_id,
             wasm,
             manifest,
-            expected_workflow_hash: metadata.expected_workflow_hash,
-            dependency_lock_hash: metadata.dependency_lock_hash,
-            policy_version: metadata.policy_version,
-        })? {
+            metadata,
+            Instant::now() + HANDSHAKE_TIMEOUT,
+        )
+    }
+
+    pub fn register_with_deadline(
+        &mut self,
+        plugin_id: impl Into<String>,
+        wasm: Vec<u8>,
+        manifest: PluginManifest,
+        metadata: PluginRegistrationMetadata,
+        deadline: Instant,
+    ) -> Result<(), HostError> {
+        match self.request_with_deadline(
+            HostRequest::Register {
+                plugin_id: plugin_id.into(),
+                wasm,
+                manifest,
+                expected_workflow_hash: metadata.expected_workflow_hash,
+                dependency_lock_hash: metadata.dependency_lock_hash,
+                policy_version: metadata.policy_version,
+            },
+            deadline,
+        )? {
             HostReply::Registered => Ok(()),
             HostReply::Error { message } => Err(HostError::Runtime(message)),
             _ => Err(HostError::Runtime("unexpected register reply".to_owned())),
@@ -477,7 +517,12 @@ impl WasmHostClient {
         plugin_id: impl Into<String>,
         request: QueryRequest,
     ) -> Result<Vec<QueryItem>, HostError> {
-        self.query_internal(plugin_id, request, None)
+        self.query_internal(
+            plugin_id,
+            request,
+            None,
+            Duration::from_millis(u64::from(MAX_QUERY_DURATION_MS)),
+        )
     }
 
     pub fn query_with_timeout(
@@ -486,10 +531,11 @@ impl WasmHostClient {
         request: QueryRequest,
         timeout: Duration,
     ) -> Result<Vec<QueryItem>, HostError> {
-        let clamped_ms = u32::try_from(clamp_query_timeout(timeout).as_millis())
+        let bounded_timeout = clamp_client_timeout(timeout, u64::from(MAX_QUERY_DURATION_MS));
+        let clamped_ms = u32::try_from(bounded_timeout.as_millis())
             .unwrap_or(MAX_QUERY_DURATION_MS)
-            .min(MAX_QUERY_DURATION_MS);
-        self.query_internal(plugin_id, request, Some(clamped_ms))
+            .clamp(1, MAX_QUERY_DURATION_MS);
+        self.query_internal(plugin_id, request, Some(clamped_ms), bounded_timeout)
     }
 
     fn query_internal(
@@ -497,14 +543,19 @@ impl WasmHostClient {
         plugin_id: impl Into<String>,
         mut request: QueryRequest,
         timeout_ms: Option<u32>,
+        bounded_timeout: Duration,
     ) -> Result<Vec<QueryItem>, HostError> {
         self.next_sequence = self.next_sequence.saturating_add(1);
         request.sequence = self.next_sequence;
-        match self.request(HostRequest::Query {
-            plugin_id: plugin_id.into(),
-            request,
-            timeout_ms,
-        })? {
+        let deadline = Instant::now() + bounded_timeout;
+        match self.request_with_deadline(
+            HostRequest::Query {
+                plugin_id: plugin_id.into(),
+                request,
+                timeout_ms,
+            },
+            deadline,
+        )? {
             HostReply::Query { items, stale, .. } if !stale => Ok(items),
             HostReply::Query { .. } => Ok(Vec::new()),
             HostReply::Error { message } => Err(HostError::Runtime(message)),
@@ -520,68 +571,124 @@ impl WasmHostClient {
         self.invoke_with_authorization(plugin_id, request, CapabilityAuthorization::default())
     }
 
+    pub fn invoke_with_timeout(
+        &mut self,
+        plugin_id: impl Into<String>,
+        request: ExecutionRequest,
+        timeout: Duration,
+    ) -> Result<Vec<ExecutionEvent>, HostError> {
+        self.invoke_with_authorization_and_timeout(
+            plugin_id,
+            request,
+            CapabilityAuthorization::default(),
+            timeout,
+        )
+    }
+
     pub fn invoke_with_authorization(
         &mut self,
         plugin_id: impl Into<String>,
         request: ExecutionRequest,
         authorization: CapabilityAuthorization,
     ) -> Result<Vec<ExecutionEvent>, HostError> {
-        match self.request(HostRequest::Invoke {
-            plugin_id: plugin_id.into(),
+        self.invoke_with_authorization_and_timeout(
+            plugin_id,
             request,
-            grant_id: authorization.grant_id,
-            effect: authorization.effect,
-            sensitive: authorization.sensitive,
-            batch: authorization.batch,
-            cross_boundary_write: authorization.cross_boundary_write,
-            resource: authorization.resource,
-            expected_workflow_hash: authorization.expected_workflow_hash,
-            dependency_lock_hash: authorization.dependency_lock_hash,
-            policy_version: authorization.policy_version,
-        })? {
+            authorization,
+            Duration::from_millis(MAX_INVOKE_TIMEOUT_MS),
+        )
+    }
+
+    pub fn invoke_with_authorization_and_timeout(
+        &mut self,
+        plugin_id: impl Into<String>,
+        request: ExecutionRequest,
+        authorization: CapabilityAuthorization,
+        timeout: Duration,
+    ) -> Result<Vec<ExecutionEvent>, HostError> {
+        let bounded_timeout = clamp_client_timeout(timeout, MAX_INVOKE_TIMEOUT_MS);
+        let deadline = Instant::now() + bounded_timeout;
+        match self.request_with_deadline(
+            HostRequest::Invoke {
+                plugin_id: plugin_id.into(),
+                request,
+                grant_id: authorization.grant_id,
+                effect: authorization.effect,
+                sensitive: authorization.sensitive,
+                batch: authorization.batch,
+                cross_boundary_write: authorization.cross_boundary_write,
+                resource: authorization.resource,
+                expected_workflow_hash: authorization.expected_workflow_hash,
+                dependency_lock_hash: authorization.dependency_lock_hash,
+                policy_version: authorization.policy_version,
+            },
+            deadline,
+        )? {
             HostReply::Invoke { events } => Ok(events),
             HostReply::Error { message } => Err(HostError::Runtime(message)),
             _ => Err(HostError::Runtime("unexpected invoke reply".to_owned())),
         }
     }
 
-    fn request(&mut self, request: HostRequest) -> Result<HostReply, HostError> {
+    fn request_with_deadline(
+        &mut self,
+        request: HostRequest,
+        deadline: Instant,
+    ) -> Result<HostReply, HostError> {
         let payload = serde_json::to_vec(&request)?;
         let mut last_error = None;
         for attempt in 0..=self.retry_limit {
-            if let Err(error) = self.ensure_connected() {
+            remaining_until(deadline)?;
+            if let Err(error) = self.ensure_connected_with_deadline(deadline) {
+                if is_timeout_io_error(&error) {
+                    return Err(deadline_exceeded_error());
+                }
+                if matches!(error, HostError::Authentication(_)) {
+                    return Err(error);
+                }
                 last_error = Some(error);
             } else if let Some(stream) = self.stream.as_mut() {
-                let result = write_frame(stream, &payload, self.max_frame_bytes)
-                    .and_then(|()| read_frame(stream, self.max_frame_bytes))
-                    .and_then(|bytes| serde_json::from_slice(&bytes).map_err(HostError::Json));
+                let result =
+                    write_frame_with_deadline(stream, &payload, self.max_frame_bytes, deadline)
+                        .and_then(|()| {
+                            read_frame_with_deadline(stream, self.max_frame_bytes, deadline)
+                        })
+                        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(HostError::Json));
                 match result {
                     Ok(reply) => return Ok(reply),
                     Err(error) => {
                         self.stream = None;
+                        if is_timeout_io_error(&error) {
+                            return Err(deadline_exceeded_error());
+                        }
                         last_error = Some(error);
                     }
                 }
             }
             if attempt < self.retry_limit {
-                let delay_ms = 10_u64.saturating_mul(1_u64 << attempt.min(6));
-                thread::sleep(Duration::from_millis(delay_ms));
-                let _ = self.reconnect(false);
+                let rem = remaining_until(deadline)?;
+                let delay = Duration::from_millis(10_u64.saturating_mul(1_u64 << attempt.min(6)));
+                thread::sleep(delay.min(rem));
+                remaining_until(deadline)?;
             }
         }
         Err(last_error.unwrap_or_else(|| HostError::Io(io::Error::other("request failed"))))
     }
 
-    fn ensure_connected(&mut self) -> Result<(), HostError> {
+    fn ensure_connected_with_deadline(&mut self, deadline: Instant) -> Result<(), HostError> {
         if self.stream.is_none() {
-            self.reconnect(false)?;
+            self.reconnect_with_deadline(false, deadline)?;
         }
         Ok(())
     }
 
-    fn reconnect(&mut self, initial: bool) -> Result<(), HostError> {
-        let mut stream = connect_stream(&self.path)?;
-        stream.set_timeouts(Some(HANDSHAKE_TIMEOUT), Some(HANDSHAKE_TIMEOUT))?;
+    fn reconnect_with_deadline(
+        &mut self,
+        initial: bool,
+        deadline: Instant,
+    ) -> Result<(), HostError> {
+        remaining_until(deadline)?;
+        let mut stream = connect_stream_with_deadline(&self.path, deadline)?;
         let hello = Handshake::Hello {
             token: if initial {
                 self.token.clone()
@@ -594,12 +701,15 @@ impl WasmHostClient {
                 self.session_id.clone()
             },
         };
-        write_json_frame(&mut stream, &hello, self.max_frame_bytes)?;
-        let reply: HandshakeReply = read_json_frame(&mut stream, self.max_frame_bytes)?;
+        write_json_frame_with_deadline(&mut stream, &hello, self.max_frame_bytes, deadline)?;
+        let reply: HandshakeReply =
+            read_json_frame_with_deadline(&mut stream, self.max_frame_bytes, deadline)?;
         match reply {
             HandshakeReply::Accepted { session_id } => {
                 self.session_id = session_id;
-                stream.set_timeouts(Some(CONNECTION_IO_TIMEOUT), Some(CONNECTION_IO_TIMEOUT))?;
+                if let Ok(rem) = remaining_until(deadline) {
+                    stream.set_timeouts(Some(rem), Some(rem))?;
+                }
                 self.stream = Some(stream);
                 Ok(())
             }
@@ -740,3 +850,5 @@ fn handle_connection(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_deadline;
