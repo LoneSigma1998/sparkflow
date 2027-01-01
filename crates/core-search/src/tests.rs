@@ -324,3 +324,293 @@ fn release_real_fixture_cold_queries() {
         );
     }
 }
+
+fn uniform_item(id: &str, title: &str, content: &str) -> SearchItem {
+    let mut item = SearchItem::new(id, title, content);
+    item.last_used_unix_ms = 1_000_000;
+    item.use_count = 0;
+    item
+}
+
+#[test]
+fn acronym_extraction_covers_word_boundaries_and_camel_case() {
+    let cases = [
+        ("Visual Studio Code", "vsc", "vsc"),
+        ("Activity Monitor", "am", "am"),
+        ("System Settings", "ss", "ss"),
+        ("Sparkflow Studio", "ss", "ss"),
+        ("GitHub Desktop", "gd", "ghd"),
+        ("XMLHttpRequest", "x", "xhr"),
+        ("1Password", "1", "1p"),
+        ("iTerm2", "i", "it"),
+    ];
+    let mut word = String::new();
+    let mut camel = String::new();
+    for (title, expected_word, expected_camel) in cases {
+        acronym::extract_acronyms_into(title, &mut word, &mut camel);
+        assert_eq!(word, expected_word, "word acronym mismatch for {title:?}");
+        assert_eq!(
+            camel, expected_camel,
+            "camel acronym mismatch for {title:?}"
+        );
+    }
+}
+
+#[test]
+fn five_tier_ranking_hierarchy_is_strict_for_vsc_and_am() {
+    let vsc_items = vec![
+        uniform_item("fuzzy", "Version Control", "git tool"),
+        uniform_item("content", "Editor", "vsc workspace"),
+        uniform_item("title-sub", "My vsc Helper", "utility"),
+        uniform_item("acronym-prefix", "Visual Studio Code Insiders", "ide"),
+        uniform_item("acronym-exact", "Visual Studio Code", "ide"),
+        uniform_item("prefix", "VSCode", "ide"),
+        uniform_item("exact", "VSC", "cli"),
+    ];
+    let engine = SearchEngine::new(vsc_items, 8);
+    let results = engine.query("vsc", 10).results;
+    let ids: Vec<&str> = results.iter().map(|r| r.item.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "exact",
+            "prefix",
+            "acronym-exact",
+            "acronym-prefix",
+            "title-sub",
+            "content",
+            "fuzzy",
+        ]
+    );
+    assert!(
+        results
+            .iter()
+            .all(|r| r.score > 0.0 && r.score <= CORE_SCORE_BUDGET)
+    );
+    assert!(results.windows(2).all(|pair| pair[0].score > pair[1].score));
+
+    let am_items = vec![
+        uniform_item("fuzzy", "Alarm Clock", "utility"),
+        uniform_item("title-sub", "Camera", "media"),
+        uniform_item("acronym", "Activity Monitor", "system"),
+        uniform_item("prefix", "Amazon", "shopping"),
+        uniform_item("exact", "AM", "radio"),
+    ];
+    let am_engine = SearchEngine::new(am_items, 8);
+    let am_ids: Vec<String> = am_engine
+        .query("am", 10)
+        .results
+        .into_iter()
+        .map(|r| r.item.id)
+        .collect();
+    assert_eq!(am_ids, ["exact", "prefix", "acronym", "title-sub", "fuzzy"]);
+}
+
+#[test]
+fn camel_case_acronym_ghd_and_word_acronym_gd_outrank_scattered_fuzzy() {
+    let items = vec![
+        uniform_item("gh-desktop", "GitHub Desktop", "git client"),
+        uniform_item("ghost-data", "Ghost Data", "storage"),
+        uniform_item("gold", "Goldfish", "pet"),
+        uniform_item("google-drive", "Google Drive", "cloud"),
+    ];
+    let engine = SearchEngine::new(items, 8);
+
+    let ghd_results = engine.query("ghd", 10).results;
+    assert_eq!(ghd_results[0].item.id, "gh-desktop");
+    if let Some(ghost) = ghd_results.iter().find(|r| r.item.id == "ghost-data") {
+        assert!(ghd_results[0].score > ghost.score);
+    }
+
+    let gd_results = engine.query("gd", 10).results;
+    let top_three: Vec<&str> = gd_results
+        .iter()
+        .take(3)
+        .map(|r| r.item.id.as_str())
+        .collect();
+    assert!(top_three.contains(&"gh-desktop"));
+    assert!(top_three.contains(&"google-drive"));
+    assert!(top_three.contains(&"ghost-data"));
+    assert!(!top_three.contains(&"gold"));
+    let gh_score = gd_results
+        .iter()
+        .find(|r| r.item.id == "gh-desktop")
+        .unwrap()
+        .score;
+    let gold_score = gd_results
+        .iter()
+        .find(|r| r.item.id == "gold")
+        .unwrap()
+        .score;
+    assert!(gh_score > gold_score);
+}
+
+#[test]
+fn mixed_cjk_english_prefix_outranks_substring_and_content() {
+    let items = vec![
+        uniform_item("content", "备忘录", "Sparkflow 笔记 同步"),
+        uniform_item("title-sub", "我的 Sparkflow 笔记", "docs"),
+        uniform_item("prefix", "Sparkflow 笔记", "docs"),
+        uniform_item("open-term", "打开终端 Terminal", "shell"),
+        uniform_item("other-term", "常用工具 打开终端 Terminal", "shell"),
+    ];
+    let engine = SearchEngine::new(items, 8);
+
+    let sf_ids: Vec<String> = engine
+        .query("sparkflow 笔", 10)
+        .results
+        .into_iter()
+        .map(|r| r.item.id)
+        .collect();
+    assert_eq!(sf_ids, ["prefix", "title-sub", "content"]);
+
+    let term_ids: Vec<String> = engine
+        .query("打开终端 te", 10)
+        .results
+        .into_iter()
+        .map(|r| r.item.id)
+        .collect();
+    assert_eq!(term_ids[0], "open-term");
+    assert_eq!(term_ids[1], "other-term");
+}
+
+#[test]
+fn frecency_record_selection_lifts_recent_app_within_same_tier_and_decays() {
+    let items = vec![
+        uniform_item("system-settings", "System Settings", "preferences"),
+        uniform_item("sparkflow-studio", "Sparkflow Studio", "launcher"),
+        uniform_item("ss-prefix", "SSH Client", "terminal"),
+    ];
+    let engine = SearchEngine::new(items, 8);
+    let t0 = 1_700_000_000_u64;
+
+    assert_eq!(engine.frecency_score("sparkflow-studio", t0), 0.0);
+
+    // Selecting Sparkflow Studio once immediately lifts it above System Settings
+    // within the Acronym tier, while still respecting Title Prefix ("SSH Client").
+    engine.record_selection("sparkflow-studio", t0);
+    let s0 = engine.frecency_score("sparkflow-studio", t0);
+    assert!(s0 > 0.0);
+
+    let half_life = FRECENCY_HALF_LIFE_SECS as u64;
+    let s_half = engine.frecency_score("sparkflow-studio", t0 + half_life);
+    assert!(
+        (s_half - s0 * 0.5).abs() < 1e-9,
+        "expected half-life decay: s0={s0}, s_half={s_half}"
+    );
+
+    let results = engine.query("ss", 10).results;
+    let ids: Vec<&str> = results.iter().map(|r| r.item.id.as_str()).collect();
+    assert_eq!(ids, ["ss-prefix", "sparkflow-studio", "system-settings"]);
+
+    // Heavy historical usage (100x) does not squat forever: after 14 days,
+    // a single fresh selection of System Settings overtakes Sparkflow Studio.
+    for _ in 0..99 {
+        engine.record_selection("sparkflow-studio", t0);
+    }
+    let s_hundred = engine.frecency_score("sparkflow-studio", t0);
+    assert!(
+        s_hundred < s0 * 10.0,
+        "frequency must be logarithmically damped: s0={s0}, s_hundred={s_hundred}"
+    );
+
+    let two_weeks_later = t0 + 14 * 86_400;
+    engine.record_selection("system-settings", two_weeks_later);
+    assert!(
+        engine.frecency_score("system-settings", two_weeks_later)
+            > engine.frecency_score("sparkflow-studio", two_weeks_later)
+    );
+    let later_ids: Vec<String> = engine
+        .query("ss", 10)
+        .results
+        .into_iter()
+        .map(|r| r.item.id)
+        .collect();
+    assert_eq!(
+        later_ids,
+        ["ss-prefix", "system-settings", "sparkflow-studio"]
+    );
+
+    // Learned dynamic frecency persists across snapshot republish.
+    engine.publish(vec![
+        uniform_item("system-settings", "System Settings", "preferences"),
+        uniform_item("sparkflow-studio", "Sparkflow Studio", "launcher"),
+    ]);
+    assert_eq!(engine.query("ss", 10).results[0].item.id, "system-settings");
+    assert_eq!(engine.query("", 10).results[0].item.id, "system-settings");
+}
+
+#[test]
+fn frecency_table_is_strictly_bounded_with_lru_eviction() {
+    let engine = SearchEngine::new(Vec::new(), 4);
+    let base_ts = 1_700_000_000_u64;
+
+    for i in 0..MAX_FRECENCY_ENTRIES {
+        engine.record_selection(&format!("item-{i}"), base_ts + i as u64);
+    }
+    assert_eq!(engine.tracked_frecency_len(), MAX_FRECENCY_ENTRIES);
+
+    // Promote item-0 so item-1 becomes the least-recently-used entry.
+    let promote_ts = base_ts + MAX_FRECENCY_ENTRIES as u64 + 1;
+    engine.record_selection("item-0", promote_ts);
+    assert_eq!(engine.tracked_frecency_len(), MAX_FRECENCY_ENTRIES);
+
+    // Insert one more distinct item; item-1 must be evicted while item-0 survives.
+    let overflow_ts = promote_ts + 1;
+    engine.record_selection("item-overflow", overflow_ts);
+    assert_eq!(engine.tracked_frecency_len(), MAX_FRECENCY_ENTRIES);
+    assert_eq!(engine.frecency_score("item-1", overflow_ts), 0.0);
+    assert!(engine.frecency_score("item-0", overflow_ts) > 0.0);
+    assert!(engine.frecency_score("item-overflow", overflow_ts) > 0.0);
+
+    // Sustained inserts never exceed MAX_FRECENCY_ENTRIES.
+    for extra in 0..500 {
+        engine.record_selection(&format!("extra-{extra}"), overflow_ts + 1 + extra as u64);
+    }
+    assert_eq!(engine.tracked_frecency_len(), MAX_FRECENCY_ENTRIES);
+}
+
+#[test]
+fn concurrent_record_selection_and_query_is_safe_and_consistent() {
+    let engine = Arc::new(SearchEngine::new(
+        vec![
+            uniform_item("vsc", "Visual Studio Code", "ide"),
+            uniform_item("am", "Activity Monitor", "system"),
+            uniform_item("ghd", "GitHub Desktop", "git"),
+        ],
+        8,
+    ));
+
+    let writer = {
+        let engine = Arc::clone(&engine);
+        thread::spawn(move || {
+            for step in 0..300_u64 {
+                let id = match step % 3 {
+                    0 => "vsc",
+                    1 => "am",
+                    _ => "ghd",
+                };
+                engine.record_selection(id, 1_700_000_000 + step);
+            }
+        })
+    };
+
+    let readers = (0..4)
+        .map(|_| {
+            let engine = Arc::clone(&engine);
+            thread::spawn(move || {
+                for _ in 0..300 {
+                    assert_eq!(engine.query("vsc", 5).results[0].item.id, "vsc");
+                    assert_eq!(engine.query("ghd", 5).results[0].item.id, "ghd");
+                    let _ = engine.frecency_score("am", 1_700_000_500);
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+
+    writer.join().unwrap();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    assert!(engine.frecency_score("vsc", 1_700_000_500) > 0.0);
+}
