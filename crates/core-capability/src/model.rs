@@ -16,6 +16,20 @@ pub struct Capability {
     pub parameters: serde_json::Value,
 }
 
+impl Capability {
+    pub fn normalized(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            parameters: canonicalize(self.parameters.clone()),
+        }
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.name == other.name
+            && canonicalize(self.parameters.clone()) == canonicalize(other.parameters.clone())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entitlement {
@@ -81,6 +95,7 @@ impl ResourceScope {
 #[serde(deny_unknown_fields)]
 pub struct GrantBinding {
     pub workflow_hash: String,
+    pub dependency_lock_hash: String,
     pub capability: Capability,
     pub scope: ResourceScope,
     pub signer: String,
@@ -90,6 +105,7 @@ pub struct GrantBinding {
 impl GrantBinding {
     pub fn validate(&self) -> Result<(), ScopeError> {
         if self.workflow_hash.trim().is_empty()
+            || self.dependency_lock_hash.trim().is_empty()
             || self.signer.trim().is_empty()
             || self.policy_version.trim().is_empty()
         {
@@ -101,9 +117,23 @@ impl GrantBinding {
         ResourceScope::exact(self.scope.resources.clone()).map(|_| ())
     }
 
+    pub fn normalized(&self) -> Self {
+        Self {
+            workflow_hash: self.workflow_hash.clone(),
+            dependency_lock_hash: self.dependency_lock_hash.clone(),
+            capability: self.capability.normalized(),
+            scope: self.scope.clone(),
+            signer: self.signer.clone(),
+            policy_version: self.policy_version.clone(),
+        }
+    }
+
     pub fn matches(&self, request: &AuthorizationRequest) -> bool {
-        self.workflow_hash == request.workflow_hash
-            && self.capability == request.capability
+        self.validate().is_ok()
+            && request.grant_binding().is_ok()
+            && self.workflow_hash == request.workflow_hash
+            && self.dependency_lock_hash == request.dependency_lock_hash
+            && self.capability.matches(&request.capability)
             && self.scope.contains(&request.resource)
             && self.signer == request.signer
             && self.policy_version == request.policy_version
@@ -129,14 +159,17 @@ impl TrustBinding {
         hex::encode(Sha256::digest(bytes))
     }
 
-    pub fn grant_binding(&self) -> GrantBinding {
-        GrantBinding {
+    pub fn grant_binding(&self) -> Result<GrantBinding, ScopeError> {
+        let binding = GrantBinding {
             workflow_hash: self.workflow_hash.clone(),
-            capability: self.capability.clone(),
+            dependency_lock_hash: self.dependency_lock_hash.clone(),
+            capability: self.capability.normalized(),
             scope: self.scope.clone(),
             signer: self.signer.clone(),
             policy_version: self.policy_version.clone(),
-        }
+        };
+        binding.validate()?;
+        Ok(binding)
     }
 }
 
@@ -180,7 +213,8 @@ impl AuthorizationRequest {
         let scope = ResourceScope::exact([self.resource.clone()])?;
         let binding = GrantBinding {
             workflow_hash: self.workflow_hash.clone(),
-            capability: self.capability.clone(),
+            dependency_lock_hash: self.dependency_lock_hash.clone(),
+            capability: self.capability.normalized(),
             scope,
             signer: self.signer.clone(),
             policy_version: self.policy_version.clone(),
@@ -235,7 +269,7 @@ fn validate_resources(resources: &[String]) -> Result<(), ScopeError> {
         return Err(ScopeError::Empty);
     }
     for resource in resources {
-        if resource.is_empty() {
+        if resource.trim().is_empty() {
             return Err(ScopeError::Empty);
         }
         if resource.contains('\0') {

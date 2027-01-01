@@ -121,7 +121,7 @@ impl CapabilityBroker {
         binding.validate().map_err(BrokerError::InvalidScope)?;
         let id = id.into();
         self.insert_grant(id.clone(), GrantKind::AllowOnce)?;
-        self.grant_bindings.insert(id, binding);
+        self.grant_bindings.insert(id, binding.normalized());
         Ok(())
     }
 
@@ -167,7 +167,7 @@ impl CapabilityBroker {
         binding.validate().map_err(BrokerError::InvalidScope)?;
         let id = id.into();
         self.insert_grant(id.clone(), GrantKind::SessionTtl { expires_at })?;
-        self.grant_bindings.insert(id, binding);
+        self.grant_bindings.insert(id, binding.normalized());
         Ok(())
     }
 
@@ -176,23 +176,17 @@ impl CapabilityBroker {
         id: impl Into<String>,
         binding: TrustBinding,
     ) -> Result<(), BrokerError> {
-        binding
-            .grant_binding()
-            .validate()
-            .map_err(BrokerError::InvalidScope)?;
-        if binding.dependency_lock_hash.trim().is_empty() {
-            return Err(BrokerError::InvalidScope(ScopeError::Empty));
-        }
+        let grant_binding = binding.grant_binding().map_err(BrokerError::InvalidScope)?;
         let digest = binding.digest();
         let id = id.into();
         self.insert_grant(
             id.clone(),
             GrantKind::ScopedTrust {
-                binding: binding.clone(),
+                binding,
                 binding_digest: digest,
             },
         )?;
-        self.grant_bindings.insert(id, binding.grant_binding());
+        self.grant_bindings.insert(id, grant_binding);
         Ok(())
     }
 
@@ -213,7 +207,7 @@ impl CapabilityBroker {
         if self.kill_switch {
             return AuthorizationDecision::Denied(DenialReason::KillSwitch);
         }
-        if ResourceScope::exact([request.resource.clone()]).is_err() {
+        if request.grant_binding().is_err() {
             return AuthorizationDecision::Denied(DenialReason::InvalidScope);
         }
         if !self.identity_allows(request) {
@@ -276,7 +270,7 @@ impl CapabilityBroker {
             && self
                 .capabilities
                 .get(&request.capability.name)
-                .is_some_and(|capability| capability == &request.capability)
+                .is_some_and(|capability| capability.matches(&request.capability))
     }
 
     fn static_policy_allows(&self, request: &AuthorizationRequest) -> bool {
@@ -347,9 +341,12 @@ impl CapabilityBroker {
                 binding,
                 binding_digest,
             } => {
+                let Ok(grant_binding) = binding.grant_binding() else {
+                    return AuthorizationDecision::Denied(DenialReason::BindingMismatch);
+                };
                 if binding.digest() != binding_digest
                     || binding.dependency_lock_hash != request.dependency_lock_hash
-                    || !binding.grant_binding().matches(request)
+                    || !grant_binding.matches(request)
                 {
                     return AuthorizationDecision::Denied(DenialReason::BindingMismatch);
                 }
@@ -547,6 +544,322 @@ mod tests {
         trojan.dependency_lock_hash = "deps-TROJAN-999".into();
         assert_eq!(
             broker.authorize("trust", &trojan, 0),
+            AuthorizationDecision::Denied(DenialReason::BindingMismatch)
+        );
+    }
+
+    #[test]
+    fn dependency_lock_hash_change_invalidates_allow_once_session_and_scoped_grants() {
+        let mut broker = broker();
+        let req_v1 = request(EffectClass::Irreversible);
+        let mut req_v2 = req_v1.clone();
+        req_v2.dependency_lock_hash = "deps-v2".into();
+
+        // AllowOnce
+        broker
+            .grant_allow_once_for("once", &req_v1)
+            .expect("allow_once grant");
+        assert_eq!(
+            broker.authorize("once", &req_v2, 0),
+            AuthorizationDecision::Denied(DenialReason::BindingMismatch)
+        );
+        assert_eq!(
+            broker.authorize("", &req_v2, 0),
+            AuthorizationDecision::RequiresConfirmation {
+                reason: ConfirmationReason::IrreversibleEffect
+            }
+        );
+
+        // SessionTtl
+        let session_binding = req_v1.grant_binding().expect("session binding");
+        assert_eq!(
+            session_binding.dependency_lock_hash,
+            req_v1.dependency_lock_hash
+        );
+        broker
+            .grant_session_ttl_bound("session", 100, 0, session_binding)
+            .expect("session grant");
+        assert_eq!(
+            broker.authorize("session", &req_v1, 10),
+            AuthorizationDecision::Allowed
+        );
+        assert_eq!(
+            broker.authorize("session", &req_v2, 11),
+            AuthorizationDecision::Denied(DenialReason::BindingMismatch)
+        );
+        assert_eq!(
+            broker.authorize("", &req_v2, 11),
+            AuthorizationDecision::RequiresConfirmation {
+                reason: ConfirmationReason::IrreversibleEffect
+            }
+        );
+
+        // ScopedTrust
+        let trust = TrustBinding {
+            workflow_hash: req_v1.workflow_hash.clone(),
+            dependency_lock_hash: req_v1.dependency_lock_hash.clone(),
+            signer: req_v1.signer.clone(),
+            capability: req_v1.capability.clone(),
+            scope: ResourceScope::exact([req_v1.resource.clone()]).expect("scope"),
+            policy_version: req_v1.policy_version.clone(),
+        };
+        assert_eq!(
+            trust
+                .grant_binding()
+                .expect("trust grant binding")
+                .dependency_lock_hash,
+            req_v1.dependency_lock_hash
+        );
+        broker
+            .grant_scoped_trust("scoped", trust)
+            .expect("scoped grant");
+        assert_eq!(
+            broker.authorize("scoped", &req_v1, 12),
+            AuthorizationDecision::Allowed
+        );
+        assert_eq!(
+            broker.authorize("scoped", &req_v2, 13),
+            AuthorizationDecision::Denied(DenialReason::BindingMismatch)
+        );
+        assert_eq!(
+            broker.authorize("", &req_v2, 13),
+            AuthorizationDecision::RequiresConfirmation {
+                reason: ConfirmationReason::IrreversibleEffect
+            }
+        );
+    }
+
+    #[test]
+    fn empty_or_whitespace_binding_fields_fail_closed() {
+        let mut broker = broker();
+        let base = request(EffectClass::Pure);
+        let invalid_cases: Vec<(&str, AuthorizationRequest)> = vec![
+            ("empty workflow_hash", {
+                let mut r = base.clone();
+                r.workflow_hash = String::new();
+                r
+            }),
+            ("whitespace workflow_hash", {
+                let mut r = base.clone();
+                r.workflow_hash = "   \t ".into();
+                r
+            }),
+            ("empty dependency_lock_hash", {
+                let mut r = base.clone();
+                r.dependency_lock_hash = String::new();
+                r
+            }),
+            ("whitespace dependency_lock_hash", {
+                let mut r = base.clone();
+                r.dependency_lock_hash = " \n ".into();
+                r
+            }),
+            ("empty signer", {
+                let mut r = base.clone();
+                r.signer = String::new();
+                r
+            }),
+            ("whitespace signer", {
+                let mut r = base.clone();
+                r.signer = "   ".into();
+                r
+            }),
+            ("empty policy_version", {
+                let mut r = base.clone();
+                r.policy_version = String::new();
+                r
+            }),
+            ("whitespace policy_version", {
+                let mut r = base.clone();
+                r.policy_version = "\t".into();
+                r
+            }),
+        ];
+
+        for (label, invalid_req) in invalid_cases {
+            assert_eq!(
+                invalid_req.grant_binding(),
+                Err(ScopeError::Empty),
+                "{label}: AuthorizationRequest::grant_binding must fail closed"
+            );
+            assert_eq!(
+                broker.grant_allow_once_for("once", &invalid_req),
+                Err(BrokerError::InvalidScope(ScopeError::Empty)),
+                "{label}: grant_allow_once_for must fail closed"
+            );
+            let manual_binding = GrantBinding {
+                workflow_hash: invalid_req.workflow_hash.clone(),
+                dependency_lock_hash: invalid_req.dependency_lock_hash.clone(),
+                capability: invalid_req.capability.clone(),
+                scope: ResourceScope::exact([invalid_req.resource.clone()]).expect("scope"),
+                signer: invalid_req.signer.clone(),
+                policy_version: invalid_req.policy_version.clone(),
+            };
+            assert_eq!(
+                broker.grant_allow_once_bound("once", manual_binding.clone()),
+                Err(BrokerError::InvalidScope(ScopeError::Empty)),
+                "{label}: grant_allow_once_bound must fail closed"
+            );
+            assert_eq!(
+                broker.grant_session_ttl_bound("session", 10, 0, manual_binding),
+                Err(BrokerError::InvalidScope(ScopeError::Empty)),
+                "{label}: grant_session_ttl_bound must fail closed"
+            );
+            let trust = TrustBinding {
+                workflow_hash: invalid_req.workflow_hash.clone(),
+                dependency_lock_hash: invalid_req.dependency_lock_hash.clone(),
+                signer: invalid_req.signer.clone(),
+                capability: invalid_req.capability.clone(),
+                scope: ResourceScope::exact([invalid_req.resource.clone()]).expect("scope"),
+                policy_version: invalid_req.policy_version.clone(),
+            };
+            assert_eq!(
+                trust.grant_binding(),
+                Err(ScopeError::Empty),
+                "{label}: TrustBinding::grant_binding must fail closed"
+            );
+            assert_eq!(
+                broker.grant_scoped_trust("scoped", trust),
+                Err(BrokerError::InvalidScope(ScopeError::Empty)),
+                "{label}: grant_scoped_trust must fail closed"
+            );
+            assert_eq!(
+                broker.authorize("", &invalid_req, 0),
+                AuthorizationDecision::Denied(DenialReason::InvalidScope),
+                "{label}: authorize must fail closed even for Pure effect"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_parameter_or_policy_version_change_invalidates_grants() {
+        let mut broker = broker();
+        let req_v1 = request(EffectClass::Irreversible);
+        let binding_v1 = req_v1.grant_binding().expect("binding");
+        let trust_v1 = TrustBinding {
+            workflow_hash: req_v1.workflow_hash.clone(),
+            dependency_lock_hash: req_v1.dependency_lock_hash.clone(),
+            signer: req_v1.signer.clone(),
+            capability: req_v1.capability.clone(),
+            scope: ResourceScope::exact([req_v1.resource.clone()]).expect("scope"),
+            policy_version: req_v1.policy_version.clone(),
+        };
+
+        broker
+            .grant_allow_once_bound("once", binding_v1.clone())
+            .expect("once");
+        broker
+            .grant_session_ttl_bound("session", 100, 0, binding_v1.clone())
+            .expect("session");
+        broker
+            .grant_scoped_trust("scoped", trust_v1)
+            .expect("scoped");
+
+        // Parameter change while broker still expects old parameters -> PolicyDenied.
+        let mut changed_params = req_v1.clone();
+        changed_params.capability.parameters = json!({"mode": "rw"});
+        assert!(!binding_v1.matches(&changed_params));
+        for grant_id in ["once", "session", "scoped"] {
+            assert_eq!(
+                broker.authorize(grant_id, &changed_params, 1),
+                AuthorizationDecision::Denied(DenialReason::PolicyDenied)
+            );
+        }
+
+        // Parameter change even after broker registers the new parameters -> BindingMismatch.
+        broker.register_capability(changed_params.capability.clone());
+        for grant_id in ["once", "session", "scoped"] {
+            assert_eq!(
+                broker.authorize(grant_id, &changed_params, 2),
+                AuthorizationDecision::Denied(DenialReason::BindingMismatch)
+            );
+        }
+        assert_eq!(
+            broker.authorize("", &changed_params, 2),
+            AuthorizationDecision::RequiresConfirmation {
+                reason: ConfirmationReason::IrreversibleEffect
+            }
+        );
+
+        // Policy version change on request -> PolicyDenied & GrantBinding::matches is false.
+        let mut changed_policy = req_v1.clone();
+        changed_policy.policy_version = "p2".into();
+        assert!(!binding_v1.matches(&changed_policy));
+        broker.register_capability(req_v1.capability.clone());
+        for grant_id in ["once", "session", "scoped"] {
+            assert_eq!(
+                broker.authorize(grant_id, &changed_policy, 3),
+                AuthorizationDecision::Denied(DenialReason::PolicyDenied)
+            );
+        }
+
+        // Stale grant bound to an older policy version ("p0") when broker & request use "p1"
+        // -> BindingMismatch across AllowOnce, SessionTtl, and ScopedTrust.
+        let mut stale_binding = binding_v1;
+        stale_binding.policy_version = "p0".into();
+        let stale_trust = TrustBinding {
+            workflow_hash: stale_binding.workflow_hash.clone(),
+            dependency_lock_hash: stale_binding.dependency_lock_hash.clone(),
+            signer: stale_binding.signer.clone(),
+            capability: stale_binding.capability.clone(),
+            scope: stale_binding.scope.clone(),
+            policy_version: "p0".into(),
+        };
+        broker
+            .grant_allow_once_bound("stale-once", stale_binding.clone())
+            .expect("stale-once");
+        broker
+            .grant_session_ttl_bound("stale-session", 100, 0, stale_binding)
+            .expect("stale-session");
+        broker
+            .grant_scoped_trust("stale-scoped", stale_trust)
+            .expect("stale-scoped");
+        for grant_id in ["stale-once", "stale-session", "stale-scoped"] {
+            assert_eq!(
+                broker.authorize(grant_id, &req_v1, 4),
+                AuthorizationDecision::Denied(DenialReason::BindingMismatch)
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_parameter_normalization_matches_equivalent_objects_and_rejects_changes() {
+        let mut broker = broker();
+        let cap_a = Capability {
+            name: "http.post".into(),
+            parameters: json!({"b": 2, "a": {"y": true, "x": 1}}),
+        };
+        let cap_b = Capability {
+            name: "http.post".into(),
+            parameters: json!({"a": {"x": 1, "y": true}, "b": 2}),
+        };
+        let cap_diff = Capability {
+            name: "http.post".into(),
+            parameters: json!({"a": {"x": 2, "y": true}, "b": 2}),
+        };
+        broker.register_capability(cap_a.clone());
+
+        let mut req_a = request(EffectClass::Irreversible);
+        req_a.capability = cap_a;
+        let mut req_b = req_a.clone();
+        req_b.capability = cap_b;
+        let mut req_diff = req_a.clone();
+        req_diff.capability = cap_diff;
+
+        let binding = req_a.grant_binding().expect("binding");
+        assert!(binding.matches(&req_b));
+        assert!(!binding.matches(&req_diff));
+
+        broker
+            .grant_session_ttl_bound("norm", 100, 0, binding)
+            .expect("grant");
+        assert_eq!(
+            broker.authorize("norm", &req_b, 1),
+            AuthorizationDecision::Allowed
+        );
+        broker.register_capability(req_diff.capability.clone());
+        assert_eq!(
+            broker.authorize("norm", &req_diff, 2),
             AuthorizationDecision::Denied(DenialReason::BindingMismatch)
         );
     }
