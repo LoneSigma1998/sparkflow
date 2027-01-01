@@ -1857,12 +1857,14 @@ dependencies = [
 name = "sparkflow-mcp-runtime"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "sparkflow-core-audit",
  "sparkflow-core-capability",
  "tempfile",
  "thiserror",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1907,6 +1909,7 @@ name = "sparkflow-script-host"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "sparkflow-core-audit",
@@ -1926,6 +1929,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1940,16 +1944,21 @@ dependencies = [
 name = "sparkflow-wasm-host"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
+ "libc",
  "serde",
  "serde_json",
+ "sha2",
  "sparkflow-core-audit",
  "sparkflow-core-capability",
  "sparkflow-core-protocol",
  "sparkflow-plugin-sdk",
  "sparkflow-wasm-runtime",
+ "subtle",
  "tempfile",
  "thiserror",
  "wat",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
