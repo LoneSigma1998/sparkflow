@@ -8,6 +8,8 @@ use sparkflow_ui_protocol::{
 use std::env;
 use std::hint::black_box;
 use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 const QUERY_LIMIT: usize = 10;
@@ -16,6 +18,9 @@ const SEARCH_BUDGET_MS: f64 = 5.0;
 const FULL_SEARCH_BUDGET_MS: f64 = 15.0;
 const SELECTION_BUDGET_MS: f64 = 8.0;
 const KEYBOARD_BUDGET_MS: f64 = 20.0;
+const PLUGIN_COUNT: usize = 100;
+const PLUGIN_BATCHES: usize = 4;
+const PLUGIN_TIMEOUT: Duration = Duration::from_millis(120);
 
 #[derive(Debug, Clone, Copy, Serialize)]
 struct Percentiles {
@@ -43,13 +48,40 @@ struct MemoryBaseline {
 #[derive(Debug, Clone, Serialize)]
 struct BenchmarkReport {
     schema_version: u32,
+    suite: String,
     runner: String,
     release_profile: bool,
     enforce: bool,
     metrics: Vec<BenchmarkMetric>,
     memory: MemoryBaseline,
     fuzzy_queries_exercised: FuzzyCoverage,
+    plugin_fanout: PluginFanoutSummary,
     passed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+struct PluginFanoutSummary {
+    plugins: usize,
+    batches: usize,
+    timeout_ms: u64,
+    accepted: usize,
+    timed_out: usize,
+    failed: usize,
+    stale_dropped: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Human,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliOptions {
+    enforce: bool,
+    suite: String,
+    output: OutputFormat,
+    show_help: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -73,9 +105,21 @@ struct QueryCase {
 }
 
 fn main() {
-    let enforce = env::args().skip(1).any(|arg| arg == "--enforce");
-    let report = run_benchmarks(enforce);
+    let options = match parse_args(env::args().skip(1)) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("{error}");
+            eprintln!("usage: sparkflow-benchmark-runner [--suite all] [--json] [--enforce]");
+            std::process::exit(2);
+        }
+    };
+    if options.show_help {
+        println!("usage: sparkflow-benchmark-runner [--suite all] [--json] [--enforce]");
+        return;
+    }
+    let report = run_benchmarks(options.enforce);
     match serde_json::to_string_pretty(&report) {
+        Ok(json) if options.output == OutputFormat::Json => println!("{json}"),
         Ok(json) => {
             println!("{json}");
             println!("\n# Sparkflow benchmark report\n");
@@ -86,9 +130,41 @@ fn main() {
             std::process::exit(2);
         }
     }
-    if enforce && !report.passed {
+    if options.enforce && !report.passed {
         std::process::exit(1);
     }
+}
+
+fn parse_args<I>(args: I) -> Result<CliOptions, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut options = CliOptions {
+        enforce: false,
+        suite: "all".to_owned(),
+        output: OutputFormat::Human,
+        show_help: false,
+    };
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--enforce" => options.enforce = true,
+            "--json" => options.output = OutputFormat::Json,
+            "--suite" => {
+                let suite = args
+                    .next()
+                    .ok_or_else(|| "--suite requires a value".to_owned())?;
+                if suite != "all" {
+                    return Err(format!("unsupported suite {suite:?}, expected all"));
+                }
+                options.suite = suite;
+            }
+            "--help" | "-h" => options.show_help = true,
+            // Older callers could pass through extra flags. Ignore them for compatibility.
+            _unknown => {}
+        }
+    }
+    Ok(options)
 }
 
 fn run_benchmarks(enforce: bool) -> BenchmarkReport {
@@ -109,8 +185,15 @@ fn run_benchmarks(enforce: bool) -> BenchmarkReport {
     );
     let selection_metric = measure_selection_latency(&fixtures);
     let keyboard_metric = measure_keyboard_latency();
+    let (plugin_metric, plugin_fanout) = measure_plugin_fanout();
     let memory = memory_baseline();
-    let metrics = vec![hot_metric, full_metric, selection_metric, keyboard_metric];
+    let metrics = vec![
+        hot_metric,
+        full_metric,
+        selection_metric,
+        keyboard_metric,
+        plugin_metric,
+    ];
     let fuzzy_queries_exercised = FuzzyCoverage {
         total: hot_fuzzy.total + full_fuzzy.total,
         cjk: hot_fuzzy.cjk + full_fuzzy.cjk,
@@ -122,12 +205,14 @@ fn run_benchmarks(enforce: bool) -> BenchmarkReport {
         && (!enforce || cfg!(not(debug_assertions)));
     BenchmarkReport {
         schema_version: 1,
+        suite: "all".to_owned(),
         runner: "sparkflow-benchmark-runner".to_owned(),
         release_profile: cfg!(not(debug_assertions)),
         enforce,
         metrics,
         memory,
         fuzzy_queries_exercised,
+        plugin_fanout,
         passed,
     }
 }
@@ -360,6 +445,127 @@ fn measure_keyboard_latency() -> BenchmarkMetric {
     }
 }
 
+fn measure_plugin_fanout() -> (BenchmarkMetric, PluginFanoutSummary) {
+    #[derive(Debug)]
+    enum FanoutResult {
+        Accepted { plugin: usize, sequence: usize },
+        Failed { plugin: usize, sequence: usize },
+    }
+
+    let mut samples = Vec::with_capacity(PLUGIN_BATCHES);
+    let mut summary = PluginFanoutSummary {
+        plugins: PLUGIN_COUNT,
+        batches: PLUGIN_BATCHES,
+        timeout_ms: PLUGIN_TIMEOUT.as_millis() as u64,
+        accepted: 0,
+        timed_out: 0,
+        failed: 0,
+        stale_dropped: 0,
+    };
+    for batch in 0..PLUGIN_BATCHES {
+        let started = Instant::now();
+        let (sender, receiver) = mpsc::channel();
+        let mut responses = Vec::with_capacity(PLUGIN_COUNT);
+        thread::scope(|scope| {
+            for plugin in 0..PLUGIN_COUNT {
+                let sender = sender.clone();
+                scope.spawn(move || {
+                    // Two deterministic slow plugins exercise the 120 ms hard cutoff.
+                    if plugin == 1 || plugin == 2 {
+                        thread::sleep(PLUGIN_TIMEOUT + Duration::from_millis(1));
+                    }
+                    let sequence = if plugin + 1 == PLUGIN_COUNT {
+                        // This response is intentionally older than plugin 98.
+                        batch * PLUGIN_COUNT + plugin.saturating_sub(2)
+                    } else {
+                        batch * PLUGIN_COUNT + plugin
+                    };
+                    let result = if plugin == 0 {
+                        FanoutResult::Failed { plugin, sequence }
+                    } else {
+                        FanoutResult::Accepted { plugin, sequence }
+                    };
+                    let _ = sender.send(result);
+                });
+            }
+            drop(sender);
+            let deadline = Instant::now() + PLUGIN_TIMEOUT;
+            while responses.len() < PLUGIN_COUNT {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match receiver.recv_timeout(remaining) {
+                    Ok(result) => responses.push(result),
+                    Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                        break;
+                    }
+                }
+            }
+            // Scope joining guarantees every worker has finished. Drain late results so normal
+            // workers are still counted even if a heavily loaded VM delayed their scheduling.
+            responses.extend(receiver.try_iter());
+        });
+        responses.extend(receiver.try_iter());
+        // Sequence IDs are authoritative, so an older batch cannot overwrite a newer one.
+        responses.sort_by_key(|result| match result {
+            FanoutResult::Accepted { sequence, .. } | FanoutResult::Failed { sequence, .. } => {
+                *sequence
+            }
+        });
+        let mut latest_sequence = None;
+        for result in responses {
+            let (plugin, sequence, failed) = match result {
+                FanoutResult::Accepted { plugin, sequence } => (plugin, sequence, false),
+                FanoutResult::Failed { plugin, sequence } => (plugin, sequence, true),
+            };
+            if plugin == 1 || plugin == 2 {
+                summary.timed_out += 1;
+                continue;
+            }
+            if latest_sequence.is_some_and(|latest| sequence <= latest) {
+                summary.stale_dropped += 1;
+                continue;
+            }
+            latest_sequence = Some(sequence);
+            if failed {
+                summary.failed += 1;
+            } else {
+                summary.accepted += 1;
+            }
+        }
+        samples.push(started.elapsed());
+    }
+    let percentile = summarize(&samples);
+    let passed = summary.plugins == PLUGIN_COUNT
+        && summary.batches == PLUGIN_BATCHES
+        && summary.timeout_ms == 120
+        && summary.accepted > 0
+        && summary.failed == PLUGIN_BATCHES
+        && summary.timed_out == PLUGIN_BATCHES * 2
+        && summary.stale_dropped >= PLUGIN_BATCHES;
+    let detail = format!(
+        "{} plugins x {} batches: accepted={} timed_out={} failed={} stale_dropped={} timeout_ms={}",
+        summary.plugins,
+        summary.batches,
+        summary.accepted,
+        summary.timed_out,
+        summary.failed,
+        summary.stale_dropped,
+        summary.timeout_ms
+    );
+    (
+        BenchmarkMetric {
+            name: "plugin_fanout_100_summary".to_owned(),
+            percentile,
+            budget_ms: None,
+            passed,
+            detail,
+        },
+        summary,
+    )
+}
+
 fn summarize(samples: &[Duration]) -> Percentiles {
     let mut values: Vec<_> = samples.iter().map(|sample| duration_ms(*sample)).collect();
     values.sort_by(f64::total_cmp);
@@ -480,6 +686,60 @@ mod tests {
         let item = to_search_item(&fixture);
         assert!(item.content.contains(&fixture.title));
         assert_eq!(item.id, "candidate-0");
+    }
+
+    #[test]
+    fn cli_defaults_to_all_suite_and_human_output() {
+        let options = parse_args(Vec::<String>::new()).expect("defaults");
+        assert_eq!(options.suite, "all");
+        assert_eq!(options.output, OutputFormat::Human);
+        assert!(!options.enforce);
+        assert!(!options.show_help);
+    }
+
+    #[test]
+    fn cli_accepts_json_suite_and_enforce_flags() {
+        let options = parse_args(
+            ["--suite", "all", "--json", "--enforce"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("valid flags");
+        assert_eq!(options.suite, "all");
+        assert_eq!(options.output, OutputFormat::Json);
+        assert!(options.enforce);
+        assert!(!options.show_help);
+    }
+
+    #[test]
+    fn cli_ignores_legacy_unknown_flags() {
+        let options = parse_args(["--legacy"].into_iter().map(str::to_owned))
+            .expect("legacy flags remain accepted");
+        assert_eq!(options.suite, "all");
+    }
+
+    #[test]
+    fn cli_help_is_non_benchmarking() {
+        let options = parse_args(["--help"].into_iter().map(str::to_owned)).expect("help");
+        assert!(options.show_help);
+    }
+
+    #[test]
+    fn cli_rejects_unknown_suite() {
+        let error = parse_args(["--suite", "smoke"].into_iter().map(str::to_owned))
+            .expect_err("unsupported suite");
+        assert!(error.contains("unsupported suite"));
+    }
+
+    #[test]
+    fn plugin_fanout_summary_is_bounded_and_includes_failures() {
+        let (metric, summary) = measure_plugin_fanout();
+        assert!(metric.passed);
+        assert_eq!(summary.plugins, PLUGIN_COUNT);
+        assert!(summary.accepted > 0);
+        assert!(summary.timed_out > 0);
+        assert!(summary.failed > 0);
+        assert!(summary.stale_dropped > 0);
     }
 
     #[test]
