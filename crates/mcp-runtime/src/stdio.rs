@@ -10,6 +10,11 @@ use std::{
 };
 use thiserror::Error;
 
+#[cfg(windows)]
+type JobHandle = windows_sys::Win32::Foundation::HANDLE;
+#[cfg(not(windows))]
+type JobHandle = ();
+
 #[derive(Debug, Error)]
 pub enum StdioError {
     #[error("failed to spawn MCP child: {0}")]
@@ -77,6 +82,8 @@ pub struct StdioMcpTransport {
     responses: Receiver<Result<Vec<u8>, StdioError>>,
     timeout: Duration,
     max_frame_bytes: usize,
+    #[cfg(windows)]
+    job_handle: Option<JobHandle>,
 }
 
 impl std::fmt::Debug for StdioMcpTransport {
@@ -108,17 +115,36 @@ impl StdioMcpTransport {
         }
         let mut child = command.spawn().map_err(StdioError::Spawn)?;
         let Some(stdin) = child.stdin.take() else {
-            terminate_process_tree(&mut child);
+            terminate_process_tree(&mut child, None);
             let _ = child.wait();
             return Err(StdioError::MissingStdin);
         };
         let Some(stdout) = child.stdout.take() else {
-            terminate_process_tree(&mut child);
+            terminate_process_tree(&mut child, None);
             let _ = child.wait();
             return Err(StdioError::MissingStdout);
         };
         let (sender, responses) = mpsc::channel();
         let max_frame_bytes = config.max_frame_bytes;
+        #[cfg(windows)]
+        let job_handle = match create_job_for_child(&child) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        let cleanup_job = {
+            #[cfg(windows)]
+            {
+                job_handle
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        };
         thread::Builder::new()
             .name("sparkflow-mcp-stdio-reader".to_owned())
             .spawn(move || {
@@ -142,7 +168,9 @@ impl StdioMcpTransport {
                 }
             })
             .map_err(|error| {
-                terminate_process_tree(&mut child);
+                terminate_process_tree(&mut child, cleanup_job);
+                #[cfg(windows)]
+                close_job(cleanup_job);
                 let _ = child.wait();
                 StdioError::Spawn(error)
             })?;
@@ -152,6 +180,8 @@ impl StdioMcpTransport {
             responses,
             timeout: config.timeout,
             max_frame_bytes,
+            #[cfg(windows)]
+            job_handle,
         })
     }
 
@@ -163,15 +193,35 @@ impl StdioMcpTransport {
         }
         self.stdin.write_all(frame).map_err(StdioError::Io)?;
         self.stdin.flush().map_err(StdioError::Io)?;
+        self.receive_frame(self.max_frame_bytes)
+    }
+
+    pub fn receive_frame(&mut self, max_response_bytes: usize) -> Result<Vec<u8>, StdioError> {
+        if max_response_bytes == 0 {
+            return Err(StdioError::FrameTooLarge { limit: 0 });
+        }
         match self.responses.recv_timeout(self.timeout) {
             Ok(Err(error @ StdioError::FrameTooLarge { .. })) => {
-                terminate_process_tree(&mut self.child);
+                let job_handle = self.job_handle();
+                terminate_process_tree(&mut self.child, job_handle);
                 let _ = self.child.wait();
                 Err(error)
             }
-            Ok(result) => result,
+            Ok(result) => {
+                let frame = result?;
+                if frame.len() > max_response_bytes {
+                    let job_handle = self.job_handle();
+                    terminate_process_tree(&mut self.child, job_handle);
+                    let _ = self.child.wait();
+                    return Err(StdioError::FrameTooLarge {
+                        limit: max_response_bytes,
+                    });
+                }
+                Ok(frame)
+            }
             Err(RecvTimeoutError::Timeout) => {
-                terminate_process_tree(&mut self.child);
+                let job_handle = self.job_handle();
+                terminate_process_tree(&mut self.child, job_handle);
                 let _ = self.child.wait();
                 Err(StdioError::Timeout(self.timeout))
             }
@@ -191,7 +241,8 @@ impl StdioMcpTransport {
 
     pub fn terminate(&mut self) -> Result<(), StdioError> {
         if self.child.try_wait().map_err(StdioError::Io)?.is_none() {
-            terminate_process_tree(&mut self.child);
+            let job_handle = self.job_handle();
+            terminate_process_tree(&mut self.child, job_handle);
         }
         self.child.wait().map_err(StdioError::Io).map(|_| ())
     }
@@ -200,9 +251,24 @@ impl StdioMcpTransport {
 impl Drop for StdioMcpTransport {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
-            terminate_process_tree(&mut self.child);
+            let job_handle = self.job_handle();
+            terminate_process_tree(&mut self.child, job_handle);
             let _ = self.child.wait();
         }
+        #[cfg(windows)]
+        close_job(self.job_handle());
+    }
+}
+
+impl StdioMcpTransport {
+    #[cfg(windows)]
+    fn job_handle(&self) -> Option<JobHandle> {
+        self.job_handle
+    }
+
+    #[cfg(not(windows))]
+    fn job_handle(&self) -> Option<JobHandle> {
+        None
     }
 }
 
@@ -233,19 +299,85 @@ fn read_bounded_frame<R: BufRead>(
     }
 }
 
-fn terminate_process_tree(child: &mut Child) {
+#[cfg(windows)]
+fn create_job_for_child(child: &Child) -> Result<JobHandle, StdioError> {
+    use std::{
+        mem::{size_of, zeroed},
+        ptr::null_mut,
+    };
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::{
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+            Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
+        },
+    };
+    let job = unsafe { CreateJobObjectW(null_mut(), null_mut()) };
+    if job.is_null() {
+        return Err(StdioError::Spawn(std::io::Error::last_os_error()));
+    }
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let configured = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if configured == 0 {
+        unsafe { CloseHandle(job) };
+        return Err(StdioError::Spawn(std::io::Error::last_os_error()));
+    }
+    let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, child.id()) };
+    if process.is_null() {
+        unsafe { CloseHandle(job) };
+        return Err(StdioError::Spawn(std::io::Error::last_os_error()));
+    }
+    let assigned = unsafe { AssignProcessToJobObject(job, process) };
+    unsafe { CloseHandle(process) };
+    if assigned == 0 {
+        unsafe { CloseHandle(job) };
+        return Err(StdioError::Spawn(std::io::Error::last_os_error()));
+    }
+    Ok(job)
+}
+
+#[cfg(windows)]
+fn close_job(job: Option<JobHandle>) {
+    if let Some(job) = job {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
+    }
+}
+
+fn terminate_process_tree(child: &mut Child, job_handle: Option<JobHandle>) {
+    let mut terminated = false;
     #[cfg(unix)]
     {
-        let pid = child.id().to_string();
-        if Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .status()
-            .is_ok()
+        if let Ok(pid) = libc::pid_t::try_from(child.id())
+            && pid > 0
         {
-            return;
+            terminated = unsafe { libc::kill(-pid, libc::SIGKILL) } == 0;
         }
     }
-    let _ = child.kill();
+    #[cfg(windows)]
+    {
+        if let Some(job_handle) = job_handle {
+            terminated = unsafe {
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(job_handle, 1) != 0
+            };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = job_handle;
+    if !terminated {
+        let _ = child.kill();
+    }
 }
 
 #[cfg(test)]
