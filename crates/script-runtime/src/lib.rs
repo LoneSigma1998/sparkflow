@@ -1,1 +1,19 @@
-//! Sparkflow out-of-process script & Alfred runtime (implemented by M2-Codex-3).
+//! Sparkflow out-of-process script and Alfred Script Filter compatibility runtime.
+pub mod alfred;
+pub mod jsonrpc;
+pub mod process;
+pub use alfred::{
+    AlfredArg, AlfredCache, AlfredError, AlfredFilterResponse, AlfredIcon, AlfredItem,
+    AlfredLimits, AlfredMod, AlfredMods, AlfredResponse, AlfredText, ScriptEligibility,
+    ScriptTrustState, SearchCandidate, parse_alfred_filter, parse_alfred_filter_bounded,
+};
+pub use jsonrpc::{
+    DEFAULT_MAX_FRAME_BYTES, FrameMode, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
+    PersistentJsonRpcWorker, PersistentWorker, decode_frame, encode_frame, encode_jsonrpc_frame,
+};
+pub use process::{
+    CancellationToken, DEFAULT_GRACE_PERIOD, DEFAULT_OUTPUT_LIMIT, DEFAULT_TIMEOUT, ProcessError,
+    ProcessOutput, ProcessSpec, RunnerConfig, ScriptProcessRunner,
+};
+#[cfg(windows)]
+pub use process::{JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, WindowsJobObjectReservation};
