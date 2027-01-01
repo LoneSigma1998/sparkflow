@@ -362,10 +362,10 @@ pub fn demo_snapshot(mode: crate::ScreenshotMode) -> UiStateSnapshot {
     .with_children({
         let mut all = vec![node(
             "search",
-            "搜索工作流",
+            "搜索应用、文件、命令或工作流",
             Component::SearchField(SearchField {
-                common: common("search", "搜索工作流"),
-                placeholder: "搜索工作流".into(),
+                common: common("search", "搜索应用、文件、命令或工作流"),
+                placeholder: "搜索应用、文件、命令或工作流".into(),
                 query: if matches!(mode, crate::ScreenshotMode::Calc) {
                     "128 * 24".into()
                 } else {

@@ -1,15 +1,24 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use arc_swap::ArcSwap;
-use sparkflow_core_kernel::{KernelConfig, KernelError, PermissionChoice, SparkflowKernel};
-
+use sparkflow_core_kernel::{
+    ActionExecutor, ExecutionOutcome, KernelConfig, KernelError, PermissionChoice, SparkflowKernel,
+};
+use sparkflow_core_search::SearchItem;
 use sparkflow_ui_protocol::{
     Component, Key, KeyboardMode, SemanticNode, ThemeTokens, UiIntent, UiIntentKind,
     UiStateSnapshot,
 };
+
+use crate::plugin_merge::{
+    PluginExecutionPlan, collect_result_items, count_result_items, deduplicate_plugin_items,
+    merge_plugin_items, resolve_plugin_execution,
+};
+use crate::plugins::WarmPluginBridge;
 
 /// Immutable state and intent boundary shared by native shells.
 ///
@@ -47,19 +56,114 @@ pub trait BarRuntime: Send + Sync {
         self.dispatch_decision(index);
         completion();
     }
+
+    /// Returns whether the latest completed action requests hiding the launcher panel.
+    fn should_hide_after_action(&self) -> bool {
+        false
+    }
+
+    /// Consumes a pending request to launch Sparkflow Studio on demand.
+    fn consume_open_studio_request(&self) -> bool {
+        false
+    }
 }
 
 pub type RuntimeCompletion = Arc<dyn Fn() + Send + Sync + 'static>;
 
-/// Production adapter for the in-process hot-path kernel.
+/// Production adapter for the in-process hot-path kernel with asynchronous warm-path
+/// plugin merging.
 ///
 /// The native shell only performs an atomic snapshot load. Pure reducer/search
-/// transitions stay synchronous, while audit-bearing work is isolated on one
-/// bounded worker and reports completion through a shell-owned callback.
+/// transitions stay synchronous, warm plugin queries run asynchronously inside
+/// [`WarmPluginBridge`], and audit-bearing work is isolated on one bounded worker.
 pub struct KernelRuntime {
     kernel: Arc<SparkflowKernel>,
+    bridge: Arc<WarmPluginBridge>,
+    overlay: Arc<PluginOverlay>,
     work: SyncSender<KernelWork>,
     next_sequence: AtomicU64,
+}
+
+struct PluginOverlay {
+    snapshot: ArcSwap<UiStateSnapshot>,
+    has_overlay: AtomicBool,
+    pending_hide: AtomicBool,
+    pending_open_studio: AtomicBool,
+    lock: Mutex<OverlayState>,
+}
+
+struct OverlayState {
+    active_search_sequence: Option<u64>,
+    published_sequence: u64,
+    local_count: usize,
+    selected_index: usize,
+    plugin_items: Vec<SearchItem>,
+}
+
+impl PluginOverlay {
+    fn new(initial: Arc<UiStateSnapshot>) -> Self {
+        let published_sequence = initial.sequence;
+        let local_count = count_result_items(&initial);
+        let selected_index = initial.keyboard.selected_index;
+        Self {
+            snapshot: ArcSwap::from(initial),
+            has_overlay: AtomicBool::new(false),
+            pending_hide: AtomicBool::new(false),
+            pending_open_studio: AtomicBool::new(false),
+            lock: Mutex::new(OverlayState {
+                active_search_sequence: None,
+                published_sequence,
+                local_count,
+                selected_index,
+                plugin_items: Vec::new(),
+            }),
+        }
+    }
+
+    fn sync_outcome(&self, outcome: Option<ExecutionOutcome>) {
+        match outcome {
+            Some(outcome) => {
+                self.pending_hide
+                    .store(outcome.should_hide_panel, Ordering::Release);
+                if outcome.open_studio {
+                    self.pending_open_studio.store(true, Ordering::Release);
+                }
+            }
+            None => {
+                self.pending_hide.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn reset_from_kernel(
+        &self,
+        kernel: &SparkflowKernel,
+        active_search_sequence: Option<u64>,
+        sequence: u64,
+    ) {
+        let snapshot = kernel.snapshot();
+        if let Ok(mut state) = self.lock.lock() {
+            state.active_search_sequence = active_search_sequence;
+            state.published_sequence = state
+                .published_sequence
+                .max(sequence.max(snapshot.sequence));
+            state.local_count = count_result_items(&snapshot);
+            state.selected_index = snapshot.keyboard.selected_index;
+            state.plugin_items.clear();
+            self.has_overlay.store(false, Ordering::Release);
+            self.snapshot.store(snapshot);
+        }
+    }
+
+    fn find_plugin_item(&self, workflow_id: &str) -> Option<SearchItem> {
+        self.lock.lock().ok().and_then(|state| {
+            state
+                .plugin_items
+                .iter()
+                .find(|item| item.id == workflow_id)
+                .cloned()
+        })
+    }
 }
 
 struct KernelWork {
@@ -70,6 +174,10 @@ struct KernelWork {
 enum KernelOperation {
     Intent(UiIntent),
     Confirm(PermissionChoice, u64),
+    PluginExecute {
+        sequence: u64,
+        plan: PluginExecutionPlan,
+    },
 }
 
 impl std::fmt::Debug for KernelRuntime {
@@ -77,27 +185,107 @@ impl std::fmt::Debug for KernelRuntime {
         formatter
             .debug_struct("KernelRuntime")
             .field("kernel", &self.kernel)
+            .field("bridge", &self.bridge)
             .finish_non_exhaustive()
     }
 }
 
 impl KernelRuntime {
+    /// Opens the kernel with default `<data_dir>/plugins` warm-path discovery.
     pub fn open(config: KernelConfig) -> Result<Self, KernelError> {
+        let plugins_dir = config.data_dir.join("plugins");
+        Self::open_with_plugins_dir(config, plugins_dir)
+    }
+
+    /// Opens the kernel and scans `plugins_dir` for warm-path plugins.
+    pub fn open_with_plugins_dir(
+        config: KernelConfig,
+        plugins_dir: impl AsRef<Path>,
+    ) -> Result<Self, KernelError> {
+        let bridge = Arc::new(WarmPluginBridge::from_dir(plugins_dir.as_ref()));
+        Self::open_with_bridge(config, bridge)
+    }
+
+    /// Opens the kernel wired to a caller-supplied [`WarmPluginBridge`].
+    pub fn open_with_bridge(
+        config: KernelConfig,
+        bridge: Arc<WarmPluginBridge>,
+    ) -> Result<Self, KernelError> {
         let kernel = Arc::new(SparkflowKernel::open(config)?);
-        let initial_sequence = kernel.snapshot().sequence;
+        Self::from_parts(kernel, bridge)
+    }
+
+    /// Opens the kernel with an explicit [`ActionExecutor`] and [`WarmPluginBridge`].
+    pub fn open_with_executor_and_bridge(
+        config: KernelConfig,
+        executor: Arc<dyn ActionExecutor>,
+        bridge: Arc<WarmPluginBridge>,
+    ) -> Result<Self, KernelError> {
+        let kernel = Arc::new(SparkflowKernel::open_with_executor(config, executor)?);
+        Self::from_parts(kernel, bridge)
+    }
+
+    fn from_parts(
+        kernel: Arc<SparkflowKernel>,
+        bridge: Arc<WarmPluginBridge>,
+    ) -> Result<Self, KernelError> {
+        let initial_snapshot = kernel.snapshot();
+        let initial_sequence = initial_snapshot.sequence;
+        let overlay = Arc::new(PluginOverlay::new(initial_snapshot));
         let (work, receiver) = sync_channel::<KernelWork>(64);
         let worker_kernel = Arc::clone(&kernel);
+        let worker_overlay = Arc::clone(&overlay);
         thread::Builder::new()
             .name("sparkflow-kernel-audit-worker".into())
             .spawn(move || {
                 while let Ok(work) = receiver.recv() {
                     match work.operation {
                         KernelOperation::Intent(intent) => {
+                            let seq = intent.sequence;
                             let _ = worker_kernel.dispatch(intent);
+                            worker_overlay.reset_from_kernel(&worker_kernel, None, seq);
+                            worker_overlay.sync_outcome(worker_kernel.last_outcome());
                         }
                         KernelOperation::Confirm(choice, sequence) => {
                             let _ = worker_kernel.confirm_pending(sequence, choice);
+                            worker_overlay.reset_from_kernel(&worker_kernel, None, sequence);
+                            worker_overlay.sync_outcome(worker_kernel.last_outcome());
                         }
+                        KernelOperation::PluginExecute { sequence, plan } => match plan {
+                            PluginExecutionPlan::CopyText(text) => {
+                                let _ = worker_kernel.dispatch(UiIntent::new(
+                                    sequence,
+                                    UiIntentKind::Execute {
+                                        workflow_id: format!("text:copy:{text}"),
+                                    },
+                                ));
+                                worker_overlay.reset_from_kernel(&worker_kernel, None, sequence);
+                                worker_overlay.sync_outcome(worker_kernel.last_outcome());
+                            }
+                            PluginExecutionPlan::Workflow(workflow_id) => {
+                                let _ = worker_kernel.dispatch(UiIntent::new(
+                                    sequence,
+                                    UiIntentKind::Execute { workflow_id },
+                                ));
+                                worker_overlay.reset_from_kernel(&worker_kernel, None, sequence);
+                                worker_overlay.sync_outcome(worker_kernel.last_outcome());
+                            }
+                            PluginExecutionPlan::Autocomplete(query) => {
+                                let _ = worker_kernel.dispatch(UiIntent::new(
+                                    sequence,
+                                    UiIntentKind::SearchChanged { query },
+                                ));
+                                worker_overlay.reset_from_kernel(
+                                    &worker_kernel,
+                                    Some(sequence),
+                                    sequence,
+                                );
+                                worker_overlay.sync_outcome(Some(ExecutionOutcome::keep_open(
+                                    false,
+                                    "已补全插件搜索词",
+                                )));
+                            }
+                        },
                     }
                     (work.completion)();
                 }
@@ -105,6 +293,8 @@ impl KernelRuntime {
             .map_err(KernelError::Io)?;
         Ok(Self {
             kernel,
+            bridge,
+            overlay,
             work,
             next_sequence: AtomicU64::new(initial_sequence),
         })
@@ -115,24 +305,212 @@ impl KernelRuntime {
         Arc::clone(&self.kernel)
     }
 
-    fn sequence(&self, requested: u64) -> u64 {
-        let current = self.next_sequence.load(Ordering::Acquire);
-        let next = requested.max(current.saturating_add(1));
-        self.next_sequence.store(next, Ordering::Release);
-        next
+    #[must_use]
+    pub fn plugin_bridge(&self) -> Arc<WarmPluginBridge> {
+        Arc::clone(&self.bridge)
+    }
+
+    fn accept_sequence(&self, requested: u64) -> Option<u64> {
+        let mut current = self.next_sequence.load(Ordering::Acquire);
+        loop {
+            if requested <= current {
+                return None;
+            }
+            match self.next_sequence.compare_exchange_weak(
+                current,
+                requested,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(requested),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn alloc_sequence(&self) -> u64 {
+        self.next_sequence
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
     }
 
     fn selected_workflow_id(snapshot: &UiStateSnapshot) -> String {
-        let mut rows = Vec::new();
-        collect_list_items(&snapshot.root, &mut rows);
+        let rows = collect_result_items(snapshot);
         rows.get(snapshot.keyboard.selected_index)
             .map(|(_, id)| id.clone())
             .unwrap_or_else(|| "daily_workflow".into())
     }
+
+    fn workflow_id_at(snapshot: &UiStateSnapshot, index: usize) -> Option<String> {
+        let rows = collect_result_items(snapshot);
+        rows.get(index).map(|(_, id)| id.clone())
+    }
+
+    fn enqueue(&self, operation: KernelOperation, completion: RuntimeCompletion) {
+        if let Err(error) = self.work.try_send(KernelWork {
+            operation,
+            completion,
+        }) {
+            let work = match error {
+                std::sync::mpsc::TrySendError::Full(work)
+                | std::sync::mpsc::TrySendError::Disconnected(work) => work,
+            };
+            (work.completion)();
+        }
+    }
+
+    fn enqueue_execute(&self, sequence: u64, workflow_id: String, completion: RuntimeCompletion) {
+        if workflow_id.starts_with("plugin:") {
+            let item = self.overlay.find_plugin_item(&workflow_id);
+            let plan =
+                resolve_plugin_execution(&workflow_id, item.as_ref(), self.bridge.registry());
+            self.enqueue(
+                KernelOperation::PluginExecute { sequence, plan },
+                completion,
+            );
+        } else {
+            self.enqueue(
+                KernelOperation::Intent(UiIntent::new(
+                    sequence,
+                    UiIntentKind::Execute { workflow_id },
+                )),
+                completion,
+            );
+        }
+    }
+
+    fn handle_search_changed(&self, sequence: u64, query: String, completion: RuntimeCompletion) {
+        let _ = self.kernel.dispatch(UiIntent::new(
+            sequence,
+            UiIntentKind::SearchChanged {
+                query: query.clone(),
+            },
+        ));
+        self.overlay
+            .reset_from_kernel(&self.kernel, Some(sequence), sequence);
+        self.overlay.sync_outcome(self.kernel.last_outcome());
+        completion();
+
+        if query.trim().is_empty() || self.bridge.registry().is_empty() {
+            return;
+        }
+        let overlay = Arc::clone(&self.overlay);
+        let kernel = Arc::clone(&self.kernel);
+        let refresh = Arc::clone(&completion);
+        self.bridge.query_async(
+            &query,
+            sequence,
+            Arc::new(move |result_seq, items| {
+                if items.is_empty() {
+                    return;
+                }
+                let updated = {
+                    let Ok(mut state) = overlay.lock.lock() else {
+                        return;
+                    };
+                    if state.active_search_sequence != Some(result_seq) {
+                        return;
+                    }
+                    let base = kernel.snapshot();
+                    if base.keyboard.mode != KeyboardMode::List {
+                        return;
+                    }
+                    let filtered = deduplicate_plugin_items(&base, items);
+                    if filtered.is_empty() {
+                        return;
+                    }
+                    state.local_count = count_result_items(&base);
+                    state.plugin_items = filtered;
+                    let target_seq = state.published_sequence.max(base.sequence);
+                    if let Some(merged) = merge_plugin_items(
+                        &base,
+                        &state.plugin_items,
+                        state.selected_index,
+                        target_seq,
+                    ) {
+                        state.selected_index = merged.keyboard.selected_index;
+                        overlay.snapshot.store(merged);
+                        overlay.has_overlay.store(true, Ordering::Release);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if updated {
+                    refresh();
+                }
+            }),
+        );
+    }
+
+    fn try_move_merged_selection(
+        &self,
+        sequence: u64,
+        target: SelectionMove,
+        completion: &RuntimeCompletion,
+    ) -> bool {
+        if !self.overlay.has_overlay.load(Ordering::Acquire) {
+            return false;
+        }
+        let (next_index, local_count) = {
+            let Ok(state) = self.overlay.lock.lock() else {
+                return false;
+            };
+            if state.plugin_items.is_empty() {
+                return false;
+            }
+            let total = state.local_count.saturating_add(state.plugin_items.len());
+            if total == 0 {
+                return false;
+            }
+            let next = match target {
+                SelectionMove::Up => state.selected_index.saturating_sub(1),
+                SelectionMove::Down => (state.selected_index.saturating_add(1)).min(total - 1),
+                SelectionMove::Absolute(index) => index.min(total - 1),
+            };
+            (next, state.local_count)
+        };
+        if next_index < local_count {
+            let _ = self.kernel.dispatch(UiIntent::new(
+                sequence,
+                UiIntentKind::Select { index: next_index },
+            ));
+        }
+        let base = self.kernel.snapshot();
+        if let Ok(mut state) = self.overlay.lock.lock() {
+            if state.plugin_items.is_empty() {
+                return false;
+            }
+            state.selected_index = next_index;
+            state.published_sequence = state.published_sequence.max(sequence);
+            if let Some(merged) = merge_plugin_items(
+                &base,
+                &state.plugin_items,
+                next_index,
+                state.published_sequence,
+            ) {
+                self.overlay.snapshot.store(merged);
+                self.overlay.has_overlay.store(true, Ordering::Release);
+                self.overlay.pending_hide.store(false, Ordering::Release);
+            }
+        }
+        completion();
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SelectionMove {
+    Up,
+    Down,
+    Absolute(usize),
 }
 
 impl BarRuntime for KernelRuntime {
     fn snapshot(&self) -> Arc<UiStateSnapshot> {
+        if self.overlay.has_overlay.load(Ordering::Acquire) {
+            return self.overlay.snapshot.load_full();
+        }
         self.kernel.snapshot()
     }
 
@@ -141,20 +519,89 @@ impl BarRuntime for KernelRuntime {
     }
 
     fn dispatch_with_refresh(&self, intent: UiIntent, completion: RuntimeCompletion) {
-        let snapshot = self.kernel.snapshot();
-        let sequence = self.sequence(intent.sequence);
+        let Some(sequence) = self.accept_sequence(intent.sequence) else {
+            completion();
+            return;
+        };
+        let snapshot = self.snapshot();
         match intent.kind {
+            UiIntentKind::SearchChanged { query } => {
+                self.handle_search_changed(sequence, query, completion);
+            }
+            UiIntentKind::Select { index } if snapshot.keyboard.mode == KeyboardMode::List => {
+                if !self.try_move_merged_selection(
+                    sequence,
+                    SelectionMove::Absolute(index),
+                    &completion,
+                ) {
+                    let _ = self
+                        .kernel
+                        .dispatch(UiIntent::new(sequence, UiIntentKind::Select { index }));
+                    self.overlay.sync_outcome(self.kernel.last_outcome());
+                    completion();
+                }
+            }
+            UiIntentKind::KeyPress { ref key }
+                if snapshot.keyboard.mode == KeyboardMode::List
+                    && matches!(
+                        key.trim().to_ascii_lowercase().as_str(),
+                        "up" | "arrowup" | "ctrl+p"
+                    ) =>
+            {
+                if !self.try_move_merged_selection(sequence, SelectionMove::Up, &completion) {
+                    let _ = self.kernel.dispatch(UiIntent::new(sequence, intent.kind));
+                    self.overlay.sync_outcome(self.kernel.last_outcome());
+                    completion();
+                }
+            }
+            UiIntentKind::KeyPress { ref key }
+                if snapshot.keyboard.mode == KeyboardMode::List
+                    && matches!(
+                        key.trim().to_ascii_lowercase().as_str(),
+                        "down" | "arrowdown" | "ctrl+n"
+                    ) =>
+            {
+                if !self.try_move_merged_selection(sequence, SelectionMove::Down, &completion) {
+                    let _ = self.kernel.dispatch(UiIntent::new(sequence, intent.kind));
+                    self.overlay.sync_outcome(self.kernel.last_outcome());
+                    completion();
+                }
+            }
+            UiIntentKind::KeyPress { ref key }
+                if snapshot.keyboard.mode == KeyboardMode::List
+                    && parse_quick_select_index(key).is_some() =>
+            {
+                let index = parse_quick_select_index(key).unwrap_or(0);
+                if let Some(workflow_id) = Self::workflow_id_at(&snapshot, index) {
+                    self.enqueue_execute(sequence, workflow_id, completion);
+                } else {
+                    completion();
+                }
+            }
             UiIntentKind::KeyPress { ref key }
                 if key.eq_ignore_ascii_case("enter")
                     && snapshot.keyboard.mode == KeyboardMode::List =>
             {
+                let workflow_id = Self::selected_workflow_id(&snapshot);
+                self.enqueue_execute(sequence, workflow_id, completion);
+            }
+            UiIntentKind::KeyPress { ref key }
+                if key.eq_ignore_ascii_case("enter")
+                    && snapshot.keyboard.mode == KeyboardMode::PopoverForm =>
+            {
                 self.enqueue(
-                    KernelOperation::Intent(UiIntent::new(
-                        sequence,
-                        UiIntentKind::Execute {
-                            workflow_id: Self::selected_workflow_id(&snapshot),
-                        },
-                    )),
+                    KernelOperation::Intent(UiIntent::new(sequence, intent.kind)),
+                    completion,
+                );
+            }
+            UiIntentKind::KeyPress { ref key }
+                if matches!(
+                    key.trim().to_ascii_lowercase().as_str(),
+                    "shift+enter" | "shiftenter"
+                ) =>
+            {
+                self.enqueue(
+                    KernelOperation::Intent(UiIntent::new(sequence, intent.kind)),
                     completion,
                 );
             }
@@ -179,16 +626,30 @@ impl BarRuntime for KernelRuntime {
                     completion,
                 );
             }
+            UiIntentKind::Execute { workflow_id } => {
+                self.enqueue_execute(sequence, workflow_id, completion);
+            }
             UiIntentKind::PermissionDecision { .. }
             | UiIntentKind::CancelExecution { .. }
-            | UiIntentKind::Execute { .. } => {
+            | UiIntentKind::OpenStudio { .. } => {
                 self.enqueue(
                     KernelOperation::Intent(UiIntent::new(sequence, intent.kind)),
                     completion,
                 );
             }
             kind => {
+                let clears_overlay = matches!(
+                    kind,
+                    UiIntentKind::Dismiss | UiIntentKind::OpenPopover { .. }
+                ) || matches!(&kind, UiIntentKind::KeyPress { key } if matches!(
+                    key.trim().to_ascii_lowercase().as_str(),
+                    "escape" | "esc" | "right" | "arrowright" | "tab"
+                ));
                 let _ = self.kernel.dispatch(UiIntent::new(sequence, kind));
+                if clears_overlay {
+                    self.overlay.reset_from_kernel(&self.kernel, None, sequence);
+                }
+                self.overlay.sync_outcome(self.kernel.last_outcome());
                 completion();
             }
         }
@@ -199,7 +660,7 @@ impl BarRuntime for KernelRuntime {
     }
 
     fn dispatch_decision_with_refresh(&self, index: usize, completion: RuntimeCompletion) {
-        let sequence = self.sequence(self.snapshot().sequence.saturating_add(1));
+        let sequence = self.alloc_sequence();
         self.enqueue(
             KernelOperation::Confirm(decision_choice(index), sequence),
             completion,
@@ -209,22 +670,19 @@ impl BarRuntime for KernelRuntime {
     fn theme(&self) -> ThemeTokens {
         self.kernel.theme()
     }
-}
 
-impl KernelRuntime {
-    fn enqueue(&self, operation: KernelOperation, completion: RuntimeCompletion) {
-        if let Err(error) = self.work.try_send(KernelWork {
-            operation,
-            completion,
-        }) {
-            // The bounded queue is fail-fast. Still wake the shell so it can observe the
-            // unchanged snapshot and remain responsive to the next user action.
-            let work = match error {
-                std::sync::mpsc::TrySendError::Full(work)
-                | std::sync::mpsc::TrySendError::Disconnected(work) => work,
-            };
-            (work.completion)();
-        }
+    fn should_hide_after_action(&self) -> bool {
+        self.overlay.pending_hide.load(Ordering::Acquire)
+            || self
+                .kernel
+                .last_outcome()
+                .is_some_and(|outcome| outcome.should_hide_panel)
+    }
+
+    fn consume_open_studio_request(&self) -> bool {
+        self.overlay
+            .pending_open_studio
+            .swap(false, Ordering::AcqRel)
     }
 }
 
@@ -237,13 +695,30 @@ fn decision_choice(index: usize) -> PermissionChoice {
     }
 }
 
-fn collect_list_items(node: &SemanticNode, rows: &mut Vec<(String, String)>) {
-    if let Component::ListItem(item) = &node.component {
-        rows.push((item.title.clone(), node.id.clone()));
+fn parse_quick_select_index(value: &str) -> Option<usize> {
+    let trimmed = value.trim();
+    if let Some(digit) = trimmed.strip_prefix('⌘') {
+        return parse_shortcut_digit(digit);
     }
-    for child in &node.children {
-        collect_list_items(child, rows);
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "cmd+", "command+", "super+", "meta+", "alt+", "option+", "opt+", "ctrl+",
+    ] {
+        if let Some(digit) = lower.strip_prefix(prefix) {
+            return parse_shortcut_digit(digit);
+        }
     }
+    None
+}
+
+fn parse_shortcut_digit(value: &str) -> Option<usize> {
+    if value.len() == 1 {
+        let byte = value.as_bytes()[0];
+        if (b'1'..=b'9').contains(&byte) {
+            return Some(usize::from(byte - b'1'));
+        }
+    }
+    None
 }
 
 #[derive(Debug)]
@@ -469,11 +944,9 @@ mod tests {
 
     #[test]
     fn kernel_runtime_uses_the_real_kernel_snapshot() {
-        let data_dir = std::env::temp_dir().join(format!(
-            "sparkflow-bar-kernel-runtime-{}",
-            std::process::id()
-        ));
-        let runtime = KernelRuntime::open(KernelConfig::new(&data_dir)).expect("kernel opens");
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let runtime =
+            KernelRuntime::open(KernelConfig::new(data_dir.path())).expect("kernel opens");
         let initial = runtime.snapshot();
         assert_eq!(
             initial.protocol_version,
@@ -488,18 +961,15 @@ mod tests {
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.sequence, 1);
         assert_eq!(find_metric(&snapshot.root), Some("3"));
-        drop(runtime);
-        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]
     fn audit_work_is_async_and_calls_completion_after_publish() {
-        use std::sync::atomic::AtomicBool;
         use std::time::{Duration, Instant};
 
-        let data_dir =
-            std::env::temp_dir().join(format!("sparkflow-bar-kernel-async-{}", std::process::id()));
-        let runtime = KernelRuntime::open(KernelConfig::new(&data_dir)).expect("kernel opens");
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let runtime =
+            KernelRuntime::open(KernelConfig::new(data_dir.path())).expect("kernel opens");
         let completed = Arc::new(AtomicBool::new(false));
         let marker = Arc::clone(&completed);
         runtime.dispatch_with_refresh(
@@ -523,8 +993,35 @@ mod tests {
             runtime.snapshot().keyboard.mode,
             KeyboardMode::PermissionConfirm
         );
-        drop(runtime);
-        let _ = std::fs::remove_dir_all(data_dir);
+        assert!(!runtime.should_hide_after_action());
+    }
+
+    #[test]
+    fn studio_intent_sets_open_studio_and_should_hide_flags() {
+        use std::time::{Duration, Instant};
+
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let runtime =
+            KernelRuntime::open(KernelConfig::new(data_dir.path())).expect("kernel opens");
+        let completed = Arc::new(AtomicBool::new(false));
+        let marker = Arc::clone(&completed);
+        runtime.dispatch_with_refresh(
+            UiIntent::new(
+                1,
+                UiIntentKind::OpenStudio {
+                    workflow_id: "studio:open".into(),
+                },
+            ),
+            Arc::new(move || marker.store(true, Ordering::Release)),
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline && !completed.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(completed.load(Ordering::Acquire));
+        assert!(runtime.should_hide_after_action());
+        assert!(runtime.consume_open_studio_request());
+        assert!(!runtime.consume_open_studio_request());
     }
 
     fn find_metric(node: &SemanticNode) -> Option<&str> {

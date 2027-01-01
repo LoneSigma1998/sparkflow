@@ -1,8 +1,9 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use sparkflow_bar::{BarRuntime, CliOptions, KernelRuntime, cli_usage, cli_version, demo_runtime};
 #[cfg(target_os = "macos")]
-use sparkflow_bar::ScreenshotMode;
-use sparkflow_bar::{BarRuntime, CliOptions, KernelRuntime, demo_runtime};
+use sparkflow_bar::{ScreenshotMode, spawn_studio_on_demand};
 use sparkflow_core_kernel::KernelConfig;
 
 #[cfg(target_os = "macos")]
@@ -18,16 +19,36 @@ fn main() {
     let options = match CliOptions::parse(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(error) => {
-            eprintln!("sparkflow-bar: {error}");
+            eprintln!("sparkflow-bar: {error}\n\n{}", cli_usage());
             std::process::exit(2);
         }
     };
+    if options.show_help {
+        print!("{}", cli_usage());
+        return;
+    }
+    if options.show_version {
+        println!("{}", cli_version());
+        return;
+    }
+
+    let data_dir = options.data_dir.clone().unwrap_or_else(default_data_dir);
+    let plugins_dir = options
+        .plugins_dir
+        .clone()
+        .unwrap_or_else(|| data_dir.join("plugins"));
+    let is_interactive = !options.demo && options.is_resident_mode();
+
     let runtime: Arc<dyn BarRuntime> = if options.demo || options.screenshot.is_some() {
         demo_runtime(options.mode)
     } else {
-        let data_dir = default_data_dir();
+        let config = if is_interactive {
+            KernelConfig::interactive(&data_dir)
+        } else {
+            KernelConfig::new(&data_dir)
+        };
         Arc::new(
-            KernelRuntime::open(KernelConfig::new(data_dir)).unwrap_or_else(|error| {
+            KernelRuntime::open_with_plugins_dir(config, &plugins_dir).unwrap_or_else(|error| {
                 eprintln!("sparkflow-bar: kernel failed to open: {error}");
                 std::process::exit(1);
             }),
@@ -84,15 +105,35 @@ fn main() {
             Arc::new(move |index, completion| {
                 decision_runtime.dispatch_decision_with_refresh(index, completion);
             });
-        if let Err(error) = sparkflow_platform_macos::run_panel_with_source(
+        let studio_data_dir = data_dir.clone();
+        let open_studio: sparkflow_platform_macos::OpenStudioCallback = Arc::new(move || {
+            if let Err(error) = spawn_studio_on_demand(&studio_data_dir) {
+                eprintln!("sparkflow-bar: failed to launch sparkflow-studio: {error}");
+            }
+        });
+        let hide_runtime = Arc::clone(&runtime);
+        let studio_launcher = Arc::clone(&open_studio);
+        let should_hide_hook: sparkflow_platform_macos::ShouldHideHook = Arc::new(move || {
+            if hide_runtime.consume_open_studio_request() {
+                studio_launcher();
+            }
+            hide_runtime.should_hide_after_action()
+        });
+        let resident_options = sparkflow_platform_macos::ResidentOptions::default()
+            .with_hotkey(options.hotkey.clone())
+            .with_enable_hotkey(!options.no_hotkey)
+            .with_open_studio(open_studio)
+            .with_should_hide_hook(should_hide_hook);
+
+        if let Err(error) = sparkflow_platform_macos::run_resident_panel(
             &snapshot,
             mode,
-            None,
-            Some(source),
-            Some(sink),
+            source,
+            sink,
             Some(decisions),
+            resident_options,
         ) {
-            eprintln!("sparkflow-bar failed to start panel: {error}");
+            eprintln!("sparkflow-bar failed to start resident panel: {error}");
             std::process::exit(1);
         }
     }
@@ -109,20 +150,21 @@ fn main() {
             println!("sparkflow-bar RSS measurement requested");
         } else {
             println!(
-                "sparkflow-bar ready (protocol v{}, sequence {})",
-                snapshot.protocol_version, snapshot.sequence
+                "sparkflow-bar ready (protocol v{}, sequence {}, hotkey {}, enabled={})",
+                snapshot.protocol_version, snapshot.sequence, options.hotkey, !options.no_hotkey
             );
         }
     }
 }
 
-fn default_data_dir() -> std::path::PathBuf {
+fn default_data_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("SPARKFLOW_DATA_DIR") {
         return path.into();
     }
     std::env::var_os("HOME")
-        .map(|home| std::path::PathBuf::from(home).join(".sparkflow"))
-        .unwrap_or_else(|| std::path::PathBuf::from(".sparkflow"))
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| PathBuf::from(home).join(".sparkflow"))
+        .unwrap_or_else(|| PathBuf::from(".sparkflow"))
 }
 
 #[cfg(target_os = "macos")]

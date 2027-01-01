@@ -111,16 +111,16 @@
     "accessibility_label": "工作流列表",
     "children": [
       {
-        "accessibility_label": "搜索工作流",
+        "accessibility_label": "搜索应用、文件、命令或工作流",
         "children": [],
         "component": {
           "type": "search_field",
           "value": {
             "common": {
-              "accessibility_label": "搜索工作流",
+              "accessibility_label": "搜索应用、文件、命令或工作流",
               "id": "search"
             },
-            "placeholder": "搜索工作流",
+            "placeholder": "搜索应用、文件、命令或工作流",
             "query": "",
             "shortcut": "⌘K"
           }
