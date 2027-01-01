@@ -1,7 +1,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use arc_swap::ArcSwap;
+use sparkflow_core_kernel::{KernelConfig, KernelError, SparkflowKernel};
 
 use sparkflow_ui_protocol::{
     Component, Key, KeyboardMode, SemanticNode, ThemeTokens, UiIntent, UiIntentKind,
@@ -21,6 +24,62 @@ pub trait BarRuntime: Send + Sync {
 
     /// Returns the token-only theme used by the current snapshot.
     fn theme(&self) -> ThemeTokens;
+}
+
+/// Production adapter for the in-process hot-path kernel.
+///
+/// The native shell only performs an atomic snapshot load. Intents are sent to
+/// one bounded worker so SQLite, audit and capability work never runs on the UI
+/// thread. A full queue drops the newest intent and lets the next key event
+/// refresh the state, preserving the bounded hot path.
+pub struct KernelRuntime {
+    kernel: Arc<SparkflowKernel>,
+    intents: SyncSender<UiIntent>,
+}
+
+impl std::fmt::Debug for KernelRuntime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("KernelRuntime")
+            .field("kernel", &self.kernel)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KernelRuntime {
+    pub fn open(config: KernelConfig) -> Result<Self, KernelError> {
+        let kernel = Arc::new(SparkflowKernel::open(config)?);
+        let (intents, receiver) = sync_channel::<UiIntent>(64);
+        let worker_kernel = Arc::clone(&kernel);
+        thread::Builder::new()
+            .name("sparkflow-kernel-intents".into())
+            .spawn(move || {
+                while let Ok(intent) = receiver.recv() {
+                    let _ = worker_kernel.dispatch(intent);
+                }
+            })
+            .map_err(KernelError::Io)?;
+        Ok(Self { kernel, intents })
+    }
+
+    #[must_use]
+    pub fn kernel(&self) -> Arc<SparkflowKernel> {
+        Arc::clone(&self.kernel)
+    }
+}
+
+impl BarRuntime for KernelRuntime {
+    fn snapshot(&self) -> Arc<UiStateSnapshot> {
+        self.kernel.snapshot()
+    }
+
+    fn dispatch(&self, intent: UiIntent) {
+        let _ = self.intents.try_send(intent);
+    }
+
+    fn theme(&self) -> ThemeTokens {
+        self.kernel.theme()
+    }
 }
 
 #[derive(Debug)]
@@ -205,5 +264,34 @@ mod tests {
             UiIntentKind::KeyPress { key: "down".into() },
         ));
         assert_eq!(runtime.snapshot().keyboard.selected_index, 1);
+    }
+
+    #[test]
+    fn kernel_runtime_uses_the_real_kernel_snapshot() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "sparkflow-bar-kernel-runtime-{}",
+            std::process::id()
+        ));
+        let runtime = KernelRuntime::open(KernelConfig::new(&data_dir)).expect("kernel opens");
+        let initial = runtime.snapshot();
+        assert_eq!(
+            initial.protocol_version,
+            sparkflow_ui_protocol::UI_PROTOCOL_VERSION
+        );
+        runtime.dispatch(UiIntent::new(
+            1,
+            UiIntentKind::SearchChanged {
+                query: "sqrt(9)".into(),
+            },
+        ));
+        for _ in 0..100 {
+            if runtime.snapshot().sequence == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(runtime.snapshot().sequence, 1);
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }

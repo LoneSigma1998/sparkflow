@@ -1,4 +1,7 @@
-use sparkflow_bar::{BarRuntime, CliOptions, ScreenshotMode, demo_runtime};
+use std::sync::Arc;
+
+use sparkflow_bar::{BarRuntime, CliOptions, KernelRuntime, ScreenshotMode, demo_runtime};
+use sparkflow_core_kernel::KernelConfig;
 
 #[cfg(target_os = "macos")]
 fn native_mode(mode: ScreenshotMode) -> sparkflow_platform_macos::RenderMode {
@@ -17,7 +20,17 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let runtime = demo_runtime();
+    let runtime: Arc<dyn BarRuntime> = if options.demo || options.screenshot.is_some() {
+        demo_runtime()
+    } else {
+        let data_dir = default_data_dir();
+        Arc::new(
+            KernelRuntime::open(KernelConfig::new(data_dir)).unwrap_or_else(|error| {
+                eprintln!("sparkflow-bar: kernel failed to open: {error}");
+                std::process::exit(1);
+            }),
+        )
+    };
     let snapshot = runtime.snapshot();
 
     #[cfg(target_os = "macos")]
@@ -47,7 +60,21 @@ fn main() {
             measure_panel(&snapshot, mode);
             return;
         }
-        if let Err(error) = sparkflow_platform_macos::run_panel(&snapshot, mode, None) {
+        let event_runtime = Arc::clone(&runtime);
+        let sink: sparkflow_platform_macos::IntentSink = Arc::new(move |intent| {
+            event_runtime.dispatch(intent);
+        });
+        let source: sparkflow_platform_macos::SnapshotSource = {
+            let source_runtime = Arc::clone(&runtime);
+            Arc::new(move || source_runtime.snapshot())
+        };
+        if let Err(error) = sparkflow_platform_macos::run_panel_with_source(
+            &snapshot,
+            mode,
+            None,
+            Some(source),
+            Some(sink),
+        ) {
             eprintln!("sparkflow-bar failed to start panel: {error}");
             std::process::exit(1);
         }
@@ -72,21 +99,27 @@ fn main() {
     }
 }
 
+fn default_data_dir() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("SPARKFLOW_DATA_DIR") {
+        return path.into();
+    }
+    std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join(".sparkflow"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".sparkflow"))
+}
+
 #[cfg(target_os = "macos")]
 fn measure_panel(
     snapshot: &sparkflow_ui_protocol::UiStateSnapshot,
     mode: sparkflow_platform_macos::RenderMode,
 ) {
-    let output =
-        std::env::temp_dir().join(format!("sparkflow-bar-measure-{}.png", std::process::id()));
-    let (result, metrics) = sparkflow_platform_macos::measure_render(|| {
-        sparkflow_platform_macos::run_panel(snapshot, mode, Some(output.as_path()))
-    });
-    let _ = std::fs::remove_file(&output);
-    if let Err(error) = result {
-        eprintln!("sparkflow-bar RSS measurement failed: {error}");
-        std::process::exit(1);
-    }
+    let metrics = match sparkflow_platform_macos::measure_panel(snapshot, mode) {
+        Ok(metrics) => metrics,
+        Err(error) => {
+            eprintln!("sparkflow-bar RSS measurement failed: {error}");
+            std::process::exit(1);
+        }
+    };
     print_metrics(metrics.memory, metrics.elapsed);
 }
 

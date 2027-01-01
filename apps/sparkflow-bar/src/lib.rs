@@ -14,7 +14,7 @@ mod runtime;
 use sparkflow_core_kernel as _;
 
 pub use demo::{DemoRuntime, demo_runtime, demo_snapshot};
-pub use runtime::{BarRuntime, LocalSnapshotRuntime};
+pub use runtime::{BarRuntime, KernelRuntime, LocalSnapshotRuntime};
 
 use std::path::PathBuf;
 
@@ -33,6 +33,7 @@ pub struct CliOptions {
     pub screenshot: Option<PathBuf>,
     pub mode: ScreenshotMode,
     pub measure_rss: bool,
+    pub demo: bool,
 }
 
 impl CliOptions {
@@ -71,6 +72,7 @@ impl CliOptions {
                     };
                 }
                 "--measure-rss" => options.measure_rss = true,
+                "--demo" => options.demo = true,
                 "--help" | "-h" => {}
                 other => return Err(format!("unknown option {other}")),
             }

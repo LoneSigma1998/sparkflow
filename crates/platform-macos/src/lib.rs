@@ -16,6 +16,11 @@ pub use theme::{PlainSurfaceTheme, RgbColor};
 
 #[cfg(target_os = "macos")]
 pub mod appkit;
+#[cfg(target_os = "macos")]
+mod events;
 
 #[cfg(target_os = "macos")]
-pub use appkit::{RenderMode, ScreenshotResult, run_panel};
+pub use appkit::{
+    IntentSink, RenderMode, ScreenshotResult, SnapshotSource, measure_panel, run_panel,
+    run_panel_with_sink, run_panel_with_source,
+};
