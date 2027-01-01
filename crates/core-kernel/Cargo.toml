@@ -10,6 +10,7 @@ description = "Hot-path in-process Sparkflow microkernel and built-in daily-driv
 arc-swap = "1.7"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 getrandom.workspace = true
 sparkflow-core-audit = { version = "0.1.0", path = "../core-audit" }
 sparkflow-core-capability = { version = "0.1.0", path = "../core-capability" }

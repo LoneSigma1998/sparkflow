@@ -1931,6 +1931,7 @@ dependencies = [
  "getrandom 0.3.4",
  "serde",
  "serde_json",
+ "sha2",
  "sparkflow-core-audit",
  "sparkflow-core-capability",
  "sparkflow-core-index",
