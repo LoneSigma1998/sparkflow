@@ -104,13 +104,14 @@ impl Lcg {
     }
 
     fn choose<'a>(&mut self, values: &'a [&'a str]) -> &'a str {
-        let index = (self.next_u64() as usize) % values.len();
+        let index = ((self.next_u64() >> 32) as usize) % values.len();
         values[index]
     }
 
     fn range_u8(&mut self, low: u8, high: u8) -> u8 {
         debug_assert!(low <= high);
-        low + ((self.next_u64() % (u64::from(high) - u64::from(low) + 1)) as u8)
+        let span = u64::from(high) - u64::from(low) + 1;
+        low + (((self.next_u64() >> 32) % span) as u8)
     }
 }
 
@@ -250,6 +251,12 @@ mod tests {
         assert!(records.iter().all(|item| item.path_depth >= 3));
         assert!(records.iter().all(|item| item.frecency.is_finite()));
         assert!(records.iter().any(|item| item.frecency > 100.0));
+        for root in ["文件", "日本語", "한국어", "Build", "🚀"] {
+            assert!(
+                records.iter().any(|item| item.title.contains(root)),
+                "fixture corpus is missing required query root {root:?}"
+            );
+        }
     }
 
     #[test]

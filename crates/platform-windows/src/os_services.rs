@@ -114,17 +114,32 @@ impl ClipboardMonitorPolicy {
         }
     }
 
-    /// Evaluates a complete clipboard frame. One sensitive or unknown format
-    /// rejects the entire frame so mixed-format data cannot bypass filtering.
+    /// Evaluates a complete clipboard frame. Sensitive exclusion markers reject
+    /// the whole frame. Unknown private formats are ignored when a whitelisted
+    /// payload is present, and a frame containing only unknown formats is not
+    /// persisted.
     #[must_use]
     pub fn for_frame(formats: &[ClipboardFormat]) -> Self {
-        if formats.is_empty()
-            || formats
-                .iter()
-                .any(|format| !Self::for_format(*format).allow_format)
-        {
+        let has_sensitive = formats.iter().any(|format| {
+            matches!(
+                format,
+                ClipboardFormat::SensitiveText
+                    | ClipboardFormat::Password
+                    | ClipboardFormat::AuthenticationToken
+            )
+        });
+        let has_whitelisted = formats.iter().any(|format| {
+            matches!(
+                format,
+                ClipboardFormat::Text
+                    | ClipboardFormat::Html
+                    | ClipboardFormat::Image
+                    | ClipboardFormat::FileList
+            )
+        });
+        if has_sensitive || !has_whitelisted {
             return Self {
-                exclude_from_monitor_processing: true,
+                exclude_from_monitor_processing: has_sensitive,
                 can_include_in_history: false,
                 allow_format: false,
             };
@@ -141,13 +156,19 @@ impl ClipboardMonitorPolicy {
     pub fn for_registered_names(names: &[&str]) -> Self {
         let formats = names
             .iter()
-            .map(|name| match name.to_ascii_lowercase().as_str() {
+            .map(|name| match name.trim().to_ascii_lowercase().as_str() {
                 "excludeclipboardcontentfrommonitorprocessing"
                 | "clipboard viewer ignore"
                 | "password"
                 | "authenticationtoken" => ClipboardFormat::SensitiveText,
-                "canincludeinclipboardhistory" | "text" | "unicode text" => ClipboardFormat::Text,
-                "html" | "image" | "filelist" => ClipboardFormat::Unknown,
+                "canincludeinclipboardhistory"
+                | "text"
+                | "unicode text"
+                | "cf_text"
+                | "cf_unicodetext" => ClipboardFormat::Text,
+                "html" | "html format" => ClipboardFormat::Html,
+                "image" | "png" | "cf_dib" | "cf_dibv5" => ClipboardFormat::Image,
+                "filelist" | "cf_hdrop" | "filenamew" => ClipboardFormat::FileList,
                 _ => ClipboardFormat::Unknown,
             })
             .collect::<Vec<_>>();
@@ -269,7 +290,7 @@ mod tests {
         assert!(!p.can_include_in_history);
         assert!(!p.allow_format);
         assert!(
-            !ClipboardMonitorPolicy::for_frame(&[ClipboardFormat::Text, ClipboardFormat::Unknown])
+            ClipboardMonitorPolicy::for_frame(&[ClipboardFormat::Text, ClipboardFormat::Unknown])
                 .allow_format
         );
         assert!(
@@ -278,6 +299,40 @@ mod tests {
             ])
             .exclude_from_monitor_processing
         );
+        assert!(!ClipboardMonitorPolicy::for_frame(&[ClipboardFormat::Unknown]).allow_format);
+    }
+
+    #[test]
+    fn registered_clipboard_formats_keep_safe_mixed_frames() {
+        let safe = ClipboardMonitorPolicy::for_registered_names(&[
+            "CF_UNICODETEXT",
+            "HTML Format",
+            "Chromium Web Custom MIME Data Format",
+        ]);
+        assert!(safe.allow_format);
+        assert!(safe.can_include_in_history);
+        assert!(!safe.exclude_from_monitor_processing);
+
+        let blocked = ClipboardMonitorPolicy::for_registered_names(&[
+            "CF_UNICODETEXT",
+            "ExcludeClipboardContentFromMonitorProcessing",
+        ]);
+        assert!(!blocked.allow_format);
+        assert!(!blocked.can_include_in_history);
+        assert!(blocked.exclude_from_monitor_processing);
+
+        for name in ["html", "html format", "png", "cf_dib", "cf_dibv5"] {
+            assert!(
+                ClipboardMonitorPolicy::for_registered_names(&["CF_UNICODETEXT", name])
+                    .allow_format
+            );
+        }
+        for name in ["filelist", "cf_hdrop", "filenamew"] {
+            assert!(
+                ClipboardMonitorPolicy::for_registered_names(&["CF_UNICODETEXT", name])
+                    .allow_format
+            );
+        }
     }
     #[test]
     fn focus_recovery_is_four_state() {

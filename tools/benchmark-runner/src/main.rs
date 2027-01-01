@@ -161,6 +161,13 @@ fn measure_search(
     for query in &queries {
         let started = Instant::now();
         let response = engine.query(&query.text, QUERY_LIMIT);
+        if query.text != "nonexistent-query" {
+            assert!(
+                !response.results.is_empty(),
+                "positive benchmark query {:?} returned no results",
+                query.text
+            );
+        }
         black_box(response.results.len());
         samples.push(started.elapsed());
         match query.kind {
