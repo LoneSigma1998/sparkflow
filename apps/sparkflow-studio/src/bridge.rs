@@ -9,19 +9,37 @@ use sparkflow_core_protocol::{
 };
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 const DEFAULT_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const FRAME_PREFIX_BYTES: usize = 4;
-const ALLOWED_PREFIXES: [&str; 6] = [
-    "workflow.",
-    "ai.",
-    "capability.",
-    "audit.",
-    "theme.",
-    "hotkey.",
+const ALLOWED_METHODS: [&str; 24] = [
+    "workflow.list",
+    "workflow.get",
+    "workflow.save",
+    "workflow.validate",
+    "workflow.simulate",
+    "workflow.execute",
+    "workflow.cancel",
+    "ai.draft",
+    "ai.typecheck",
+    "ai.permission_diff",
+    "ai.simulate",
+    "ai.install",
+    "ai.rewrite_platform",
+    "capability.list_grants",
+    "capability.revoke",
+    "capability.kill_switch",
+    "audit.query",
+    "audit.verify_chain",
+    "audit.export_jsonl",
+    "theme.get_tokens",
+    "theme.set_tokens",
+    "hotkey.list_leases",
+    "hotkey.check_conflicts",
+    "studio.close",
 ];
 
 #[derive(Debug, Error)]
@@ -121,6 +139,7 @@ enum LocalStream {
     Unix(std::os::unix::net::UnixStream),
     #[cfg(windows)]
     NamedPipe(std::fs::File),
+    Closed,
 }
 
 impl Read for LocalStream {
@@ -130,6 +149,10 @@ impl Read for LocalStream {
             Self::Unix(stream) => stream.read(buffer),
             #[cfg(windows)]
             Self::NamedPipe(stream) => stream.read(buffer),
+            Self::Closed => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stream is closed",
+            )),
         }
     }
 }
@@ -140,6 +163,10 @@ impl Write for LocalStream {
             Self::Unix(stream) => stream.write(buffer),
             #[cfg(windows)]
             Self::NamedPipe(stream) => stream.write(buffer),
+            Self::Closed => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "stream is closed",
+            )),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -148,6 +175,7 @@ impl Write for LocalStream {
             Self::Unix(stream) => stream.flush(),
             #[cfg(windows)]
             Self::NamedPipe(stream) => stream.flush(),
+            Self::Closed => Ok(()),
         }
     }
 }
@@ -173,6 +201,7 @@ impl From<RpcReply> for RpcResponse {
 }
 
 pub struct StudioControlClient {
+    socket_path: PathBuf,
     stream: LocalStream,
     session_id: Vec<u8>,
     max_message_bytes: usize,
@@ -195,9 +224,25 @@ impl StudioControlClient {
                 "session token must be exactly 32 bytes".into(),
             ));
         }
-        let mut stream = connect_local(path.as_ref())?;
+        let socket_path = path.as_ref().to_path_buf();
+        let (stream, session_id, max_message_bytes) =
+            Self::open_authenticated_stream(&socket_path, token)?;
+        Ok(Self {
+            socket_path,
+            stream,
+            session_id,
+            max_message_bytes,
+            next_request_id: AtomicU64::new(1),
+        })
+    }
+
+    fn open_authenticated_stream(
+        path: &Path,
+        candidate: &[u8],
+    ) -> Result<(LocalStream, Vec<u8>, usize), BridgeError> {
+        let mut stream = connect_local(path)?;
         set_handshake_timeouts(&mut stream)?;
-        let hello = Hello {
+        let mut hello = Hello {
             version: Some(ProtocolVersion {
                 major: PROTOCOL_MAJOR,
                 minor: PROTOCOL_MINOR,
@@ -219,10 +264,9 @@ impl StudioControlClient {
                 supports_cancellation: true,
                 supports_resume: false,
             }),
-            one_time_session_token: token.to_vec(),
+            one_time_session_token: candidate.to_vec(),
         };
         send_message(&mut stream, &hello, DEFAULT_MAX_MESSAGE_BYTES)?;
-        let mut hello = hello;
         hello.one_time_session_token.fill(0);
         let ack: HelloAck = receive_message(&mut stream, DEFAULT_MAX_MESSAGE_BYTES)?;
         if !ack.accepted {
@@ -245,19 +289,14 @@ impl StudioControlClient {
                 "session id must be exactly 32 bytes".to_owned(),
             ));
         }
-        let max = usize::try_from(capabilities.max_message_bytes)
+        let max_message_bytes = usize::try_from(capabilities.max_message_bytes)
             .map_err(|_| BridgeError::MissingCapabilities)?
             .min(DEFAULT_MAX_MESSAGE_BYTES);
-        if max == 0 {
+        if max_message_bytes == 0 {
             return Err(BridgeError::MissingCapabilities);
         }
         clear_handshake_timeouts(&mut stream)?;
-        Ok(Self {
-            stream,
-            session_id: ack.session_id,
-            max_message_bytes: max,
-            next_request_id: AtomicU64::new(1),
-        })
+        Ok((stream, ack.session_id, max_message_bytes))
     }
 
     pub fn session_id(&self) -> &[u8] {
@@ -268,6 +307,15 @@ impl StudioControlClient {
     }
 
     pub fn call(&mut self, method: &str, payload: &[u8]) -> Result<RpcResponse, BridgeError> {
+        let response = self.call_once(method, payload)?;
+        if response.status_code == 401 && is_idempotent_method(method) {
+            self.rotate_session()?;
+            return self.call_once(method, payload);
+        }
+        Ok(response)
+    }
+
+    fn call_once(&mut self, method: &str, payload: &[u8]) -> Result<RpcResponse, BridgeError> {
         if method.trim().is_empty() {
             return Err(BridgeError::InvalidJson("method is required".into()));
         }
@@ -309,6 +357,24 @@ impl StudioControlClient {
         Ok(reply.into())
     }
 
+    pub fn rotate_session(&mut self) -> Result<(), BridgeError> {
+        if self.session_id.len() != 32 {
+            return Err(BridgeError::MissingSessionId);
+        }
+        let candidate = self.session_id.clone();
+        let old_stream = std::mem::replace(&mut self.stream, LocalStream::Closed);
+        drop(old_stream);
+        let result = Self::open_authenticated_stream(&self.socket_path, &candidate);
+        let mut candidate = candidate;
+        candidate.fill(0);
+        let (stream, session_id, max_message_bytes) = result?;
+        self.stream = stream;
+        self.session_id.fill(0);
+        self.session_id = session_id;
+        self.max_message_bytes = max_message_bytes;
+        Ok(())
+    }
+
     pub fn close(&mut self) {
         self.session_id.fill(0);
         self.session_id.clear();
@@ -318,6 +384,27 @@ impl Drop for StudioControlClient {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn is_idempotent_method(method: &str) -> bool {
+    matches!(
+        method,
+        "workflow.list"
+            | "workflow.get"
+            | "workflow.validate"
+            | "workflow.simulate"
+            | "ai.typecheck"
+            | "ai.permission_diff"
+            | "ai.simulate"
+            | "ai.rewrite_platform"
+            | "capability.list_grants"
+            | "audit.query"
+            | "audit.verify_chain"
+            | "audit.export_jsonl"
+            | "theme.get_tokens"
+            | "hotkey.list_leases"
+            | "hotkey.check_conflicts"
+    )
 }
 
 fn connect_local(path: &Path) -> Result<LocalStream, BridgeError> {
@@ -341,8 +428,7 @@ fn connect_local(path: &Path) -> Result<LocalStream, BridgeError> {
 }
 fn set_handshake_timeouts(stream: &mut LocalStream) -> Result<(), BridgeError> {
     #[cfg(unix)]
-    {
-        let LocalStream::Unix(inner) = stream;
+    if let LocalStream::Unix(inner) = stream {
         inner.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
         inner.set_write_timeout(Some(std::time::Duration::from_secs(2)))?;
     }
@@ -351,8 +437,7 @@ fn set_handshake_timeouts(stream: &mut LocalStream) -> Result<(), BridgeError> {
 }
 fn clear_handshake_timeouts(stream: &mut LocalStream) -> Result<(), BridgeError> {
     #[cfg(unix)]
-    {
-        let LocalStream::Unix(inner) = stream;
+    if let LocalStream::Unix(inner) = stream {
         inner.set_read_timeout(None)?;
         inner.set_write_timeout(None)?;
     }
@@ -412,14 +497,7 @@ impl FrontendBridge {
         self.max_payload_bytes
     }
     pub fn is_allowed_method(method: &str) -> bool {
-        method == "studio.close"
-            || ALLOWED_PREFIXES.iter().any(|prefix| {
-                method.starts_with(prefix)
-                    && method.len() > prefix.len()
-                    && method[prefix.len()..]
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-            })
+        ALLOWED_METHODS.contains(&method)
     }
     pub fn handle_json_line(
         &mut self,
@@ -438,7 +516,12 @@ impl FrontendBridge {
         if !Self::is_allowed_method(&request.method) {
             return Err(BridgeError::MethodNotAllowed(request.method));
         }
-        let payload = serde_json::to_vec(&request.params)
+        let params = if request.params.is_null() {
+            json!({})
+        } else {
+            request.params
+        };
+        let payload = serde_json::to_vec(&params)
             .map_err(|error| BridgeError::InvalidJson(error.to_string()))?;
         if payload.len() > self.max_payload_bytes || payload.len() > client.max_message_bytes() {
             return Err(BridgeError::PayloadTooLarge {

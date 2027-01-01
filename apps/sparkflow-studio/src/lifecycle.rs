@@ -204,6 +204,7 @@ pub struct StudioHost {
     state: StudioState,
     client: Option<StudioControlClient>,
     frontend: FrontendBridge,
+    assets: Option<AssetLoader>,
     buffers: Vec<Vec<u8>>,
 }
 
@@ -214,6 +215,7 @@ impl std::fmt::Debug for StudioHost {
             .field("options", &self.options)
             .field("state", &self.state)
             .field("client_connected", &self.client.is_some())
+            .field("assets_configured", &self.assets.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -225,9 +227,14 @@ impl StudioHost {
                 "token must be exactly 32 bytes".to_owned(),
             ));
         }
-        if let Some(directory) = options.assets_dir.as_ref() {
-            // Validate the root before connecting to Core so malformed local paths fail closed.
-            let _ = AssetLoader::new(directory, 16 * 1024 * 1024)?;
+        let assets = options
+            .assets_dir
+            .as_ref()
+            .map(|directory| AssetLoader::new(directory, 16 * 1024 * 1024))
+            .transpose()?;
+        if let Some(loader) = assets.as_ref() {
+            // Validate the entry point before connecting to Core so malformed local assets fail closed.
+            loader.load("index.html")?;
         }
         Ok(Self {
             options,
@@ -235,12 +242,24 @@ impl StudioHost {
             state: StudioState::Starting,
             client: None,
             frontend: FrontendBridge::new(DEFAULT_MAX_PAYLOAD_BYTES),
+            assets,
             buffers: Vec::new(),
         })
     }
 
     pub fn state(&self) -> StudioState {
         self.state
+    }
+
+    pub fn assets(&self) -> Option<&AssetLoader> {
+        self.assets.as_ref()
+    }
+
+    fn validate_assets(&self) -> Result<(), StudioError> {
+        if let Some(loader) = self.assets.as_ref() {
+            loader.load("index.html")?;
+        }
+        Ok(())
     }
 
     pub fn handle_command(
@@ -269,6 +288,7 @@ impl StudioHost {
 
     pub fn run(&mut self) -> Result<(), StudioError> {
         install_termination_handler();
+        self.validate_assets()?;
         let token = std::mem::take(&mut self.token);
         let client = StudioControlClient::connect(&self.options.socket, &token);
         let mut token = token;
@@ -289,6 +309,7 @@ impl StudioHost {
     }
 
     fn run_headless_smoke(&mut self) -> Result<(), StudioError> {
+        self.validate_assets()?;
         let client = self
             .client
             .as_mut()
@@ -443,5 +464,18 @@ mod tests {
         host.close();
         assert_eq!(host.state(), StudioState::Exited);
         assert!(host.buffers.is_empty());
+    }
+
+    #[test]
+    fn configured_assets_are_retained_and_index_is_validated() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::write(directory.path().join("index.html"), b"<main />").expect("index");
+        let options = CliOptions {
+            assets_dir: Some(directory.path().to_path_buf()),
+            ..CliOptions::default()
+        };
+        let host = StudioHost::new(options, vec![7; 32]).expect("host");
+        let loader = host.assets().expect("assets retained");
+        assert_eq!(loader.load("index.html").expect("index").body, b"<main />");
     }
 }

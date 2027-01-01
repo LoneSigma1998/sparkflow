@@ -5,8 +5,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
-pub const CONTENT_SECURITY_POLICY: &str =
-    "default-src 'self'; connect-src 'none'; object-src 'none'";
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'none'; object-src 'none'";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asset {
@@ -126,15 +125,26 @@ impl AssetLoader {
 
 fn validate_relative_path(path: &Path) -> Result<(), AssetError> {
     let text = path.to_string_lossy();
-    if path.as_os_str().is_empty()
-        || path.is_absolute()
-        || text.contains('\0')
-        || text.contains('\\')
-        || path
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
+    if path.as_os_str().is_empty() || path.as_os_str().to_string_lossy().contains('\0') {
         return Err(AssetError::InvalidPath(text.into_owned()));
+    }
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => {
+                #[cfg(unix)]
+                if name.to_string_lossy().contains('\\') {
+                    return Err(AssetError::InvalidPath(text.into_owned()));
+                }
+                #[cfg(not(unix))]
+                let _ = name;
+            }
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
+                return Err(AssetError::InvalidPath(text.into_owned()));
+            }
+        }
     }
     Ok(())
 }
@@ -168,6 +178,14 @@ mod tests {
         let asset = loader.load("app.js").expect("read asset");
         assert_eq!(asset.mime_type, "text/javascript; charset=utf-8");
         assert_eq!(asset.content_security_policy, CONTENT_SECURITY_POLICY);
+        assert_eq!(
+            CONTENT_SECURITY_POLICY,
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'none'; object-src 'none'"
+        );
+        fs::create_dir_all(directory.path().join("assets")).expect("nested dir");
+        fs::write(directory.path().join("assets/index.js"), b"nested").expect("nested asset");
+        let nested = Path::new("assets").join("index.js");
+        assert_eq!(loader.load(nested).expect("nested read").body, b"nested");
         assert!(matches!(
             loader.load("../../etc/passwd"),
             Err(AssetError::InvalidPath(_))

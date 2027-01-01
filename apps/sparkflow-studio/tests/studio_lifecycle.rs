@@ -19,11 +19,16 @@ use sparkflow_studio::bridge::{BridgeError, decode_frame, encode_frame};
 #[cfg(unix)]
 use prost::Message;
 #[cfg(unix)]
+use sparkflow_core_control_plane::{ControlPlaneConfig, ControlPlaneServer, ControlPlaneService};
+#[cfg(unix)]
 use sparkflow_core_protocol::{
     CapabilitySet, ControlPlaneRpcEnvelope, Hello, HelloAck, PROTOCOL_MAJOR, ProtocolVersion,
-    RpcReply,
+    RpcReply, SessionToken,
 };
+#[cfg(unix)]
+use std::sync::Arc;
 
+#[cfg(unix)]
 const TEST_TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 const TOKEN_ENV: &str = "SPARKFLOW_STUDIO_TEST_TOKEN";
 
@@ -89,32 +94,54 @@ mod unix_lifecycle {
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
 
-    struct Fixture {
-        socket_path: PathBuf,
+    pub(super) struct Fixture {
+        pub(super) socket_path: PathBuf,
         token_seen: Receiver<Vec<u8>>,
         methods: Receiver<Vec<String>>,
+        pub(super) payloads: Receiver<Vec<u8>>,
+        release_handshake: Option<Sender<()>>,
         join: Option<thread::JoinHandle<io::Result<()>>>,
         dir: tempfile::TempDir,
     }
 
     impl Fixture {
-        fn start() -> Self {
+        pub(super) fn start() -> Self {
+            let mut fixture = Self::start_internal();
+            fixture
+                .release_handshake
+                .take()
+                .expect("release channel")
+                .send(())
+                .expect("release handshake");
+            fixture
+        }
+
+        pub(super) fn start_blocked() -> Self {
+            Self::start_internal()
+        }
+
+        fn start_internal() -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let socket_path = dir.path().join("control.sock");
             let listener = UnixListener::bind(&socket_path).expect("bind UDS");
             let (token_tx, token_seen) = mpsc::channel();
             let (method_tx, methods) = mpsc::channel();
-            let join = thread::spawn(move || serve(listener, token_tx, method_tx));
+            let (payload_tx, payloads) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let join =
+                thread::spawn(move || serve(listener, token_tx, method_tx, payload_tx, release_rx));
             Self {
                 socket_path,
                 token_seen,
                 methods,
+                payloads,
+                release_handshake: Some(release_tx),
                 join: Some(join),
                 dir,
             }
         }
 
-        fn finish(mut self) {
+        pub(super) fn finish(mut self) {
             if let Some(join) = self.join.take() {
                 join.join()
                     .expect("control-plane fixture thread")
@@ -151,6 +178,8 @@ mod unix_lifecycle {
         listener: UnixListener,
         token_tx: Sender<Vec<u8>>,
         method_tx: Sender<Vec<String>>,
+        payload_tx: Sender<Vec<u8>>,
+        release_rx: Receiver<()>,
     ) -> io::Result<()> {
         let (mut stream, _) = listener.accept()?;
         let hello = Hello::decode(read_frame(&mut stream)?.as_slice())
@@ -174,6 +203,9 @@ mod unix_lifecycle {
             minor: 0,
             revision: String::new(),
         });
+        release_rx
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "handshake release dropped"))?;
         let ack = HelloAck {
             negotiated_version: Some(version),
             negotiated_capabilities: Some(CapabilitySet {
@@ -206,6 +238,9 @@ mod unix_lifecycle {
             let envelope = ControlPlaneRpcEnvelope::decode(bytes.as_slice())
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             seen.push(envelope.method.clone());
+            payload_tx.send(envelope.payload.clone()).map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "payload receiver dropped")
+            })?;
             let reply = RpcReply {
                 request_id: envelope.request_id,
                 status_code: 200,
@@ -247,7 +282,7 @@ mod unix_lifecycle {
             .expect("spawn sparkflow-studio")
     }
 
-    fn wait_for_exit(child: &mut Child) -> Output {
+    pub(super) fn wait_for_exit(child: &mut Child) -> Output {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(status) = child.try_wait().expect("poll child") {
@@ -334,16 +369,28 @@ mod unix_lifecycle {
 
     #[test]
     fn argv_does_not_contain_session_token() {
-        let fixture = Fixture::start();
-        let child = spawn_smoke(&fixture);
+        let mut fixture = Fixture::start_blocked();
+        let mut child = spawn_smoke(&fixture);
+        fixture
+            .token_seen
+            .recv_timeout(Duration::from_secs(2))
+            .expect("handshake reached server");
         #[cfg(target_os = "linux")]
         {
             let cmdline = fs::read(format!("/proc/{}/cmdline", child.id())).expect("read cmdline");
+            assert!(
+                !cmdline.is_empty(),
+                "child cmdline must be observable while handshake is blocked"
+            );
             assert!(!String::from_utf8_lossy(&cmdline).contains(TEST_TOKEN));
         }
-        let mut child = child;
+        fixture
+            .release_handshake
+            .take()
+            .expect("release channel")
+            .send(())
+            .expect("release handshake");
         let _ = wait_for_exit(&mut child);
-        let _ = fixture.token_seen.recv_timeout(Duration::from_secs(2));
         let _ = fixture.methods.recv_timeout(Duration::from_secs(2));
         fixture.finish();
     }
@@ -377,4 +424,165 @@ fn frontend_bridge_rejects_methods_outside_control_plane_allowlist() {
     assert!(sparkflow_studio::FrontendBridge::is_allowed_method(
         "workflow.list"
     ));
+}
+
+#[test]
+fn frontend_bridge_has_exact_control_plane_allowlist() {
+    let allowed = [
+        "workflow.list",
+        "workflow.get",
+        "workflow.save",
+        "workflow.validate",
+        "workflow.simulate",
+        "workflow.execute",
+        "workflow.cancel",
+        "ai.draft",
+        "ai.typecheck",
+        "ai.permission_diff",
+        "ai.simulate",
+        "ai.install",
+        "ai.rewrite_platform",
+        "capability.list_grants",
+        "capability.revoke",
+        "capability.kill_switch",
+        "audit.query",
+        "audit.verify_chain",
+        "audit.export_jsonl",
+        "theme.get_tokens",
+        "theme.set_tokens",
+        "hotkey.list_leases",
+        "hotkey.check_conflicts",
+        "studio.close",
+    ];
+    for method in allowed {
+        assert!(
+            sparkflow_studio::FrontendBridge::is_allowed_method(method),
+            "{method}"
+        );
+    }
+    for method in [
+        "workflow.list_extra",
+        "workflow.list/evil",
+        "filesystem.read",
+        "studio.open",
+    ] {
+        assert!(
+            !sparkflow_studio::FrontendBridge::is_allowed_method(method),
+            "{method}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn frontend_bridge_normalizes_missing_and_null_params_to_json_objects() {
+    let fixture = unix_lifecycle::Fixture::start();
+    let mut child = Command::new(studio_binary())
+        .args([
+            "--socket",
+            fixture.socket_path.to_str().expect("socket path utf8"),
+            "--token-env",
+            TOKEN_ENV,
+        ])
+        .env(TOKEN_ENV, TEST_TOKEN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn studio stdio host");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin pipe");
+        writeln!(stdin, r#"{{"id":1,"method":"workflow.list"}}"#).expect("missing params");
+        writeln!(
+            stdin,
+            r#"{{"id":2,"method":"workflow.list","params":null}}"#
+        )
+        .expect("null params");
+        writeln!(stdin, r#"{{"id":3,"method":"studio.close","params":{{}}}}"#).expect("close");
+    }
+    drop(child.stdin.take());
+    let output = unix_lifecycle::wait_for_exit(&mut child);
+    assert!(output.status.success(), "stderr={:?}", output.stderr);
+    let payloads: Vec<serde_json::Value> = (0..3)
+        .map(|_| {
+            serde_json::from_slice(
+                &fixture
+                    .payloads
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("payload"),
+            )
+            .expect("JSON object payload")
+        })
+        .collect();
+    assert_eq!(
+        payloads,
+        vec![
+            serde_json::json!({}),
+            serde_json::json!({}),
+            serde_json::json!({})
+        ]
+    );
+    fixture.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn control_client_rotates_short_ttl_session_and_rejects_old_id() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let socket_path = directory.path().join("private").join("control.sock");
+    let launch_token = [0x2a_u8; 32];
+    let validator =
+        SessionToken::from_plaintext_with_expiry(&launch_token, u64::MAX).expect("launch token");
+    let config = ControlPlaneConfig {
+        session_ttl: Duration::from_millis(100),
+        ..ControlPlaneConfig::default()
+    };
+    let server = ControlPlaneServer::bind_with_config(
+        &socket_path,
+        validator,
+        Arc::new(ControlPlaneService::default()),
+        config,
+    )
+    .expect("bind control plane");
+    let join = std::thread::spawn(move || server.serve_connections(3));
+    let mut client = sparkflow_studio::StudioControlClient::connect(&socket_path, &launch_token)
+        .expect("initial handshake");
+    let old_session = client.session_id().to_vec();
+    std::thread::sleep(Duration::from_millis(60));
+    client.rotate_session().expect("explicit session rotation");
+    assert_ne!(client.session_id(), old_session.as_slice());
+    std::thread::sleep(Duration::from_millis(50));
+    let reply = client
+        .call("workflow.list", br"{}")
+        .expect("rotated session");
+    assert_eq!(reply.status_code, 200);
+    assert_ne!(client.session_id(), old_session.as_slice());
+    assert!(sparkflow_studio::StudioControlClient::connect(&socket_path, &old_session).is_err());
+    drop(client);
+    let _ = join.join().expect("control-plane thread");
+}
+
+#[cfg(unix)]
+#[test]
+fn real_control_plane_rejects_non_object_json_payloads() {
+    let envelope = ControlPlaneRpcEnvelope {
+        request_id: "negative-payload".into(),
+        version: Some(ProtocolVersion {
+            major: PROTOCOL_MAJOR,
+            minor: 0,
+            revision: String::new(),
+        }),
+        session_id: vec![0x11; 32],
+        session_token: vec![0x22; 32],
+        method: "workflow.list".into(),
+        payload: b"null".to_vec(),
+        limit: None,
+    };
+    let reply = sparkflow_core_control_plane::ControlPlaneService::default()
+        .call(&envelope)
+        .expect("service reply");
+    assert!(
+        reply.status_code >= 400,
+        "non-object payload must fail closed"
+    );
 }
