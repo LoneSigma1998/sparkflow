@@ -1162,6 +1162,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkflow-fixture-generator"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sparkflow-ui-protocol"
 version = "0.1.0"
 dependencies = [

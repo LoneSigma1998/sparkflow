@@ -43,7 +43,8 @@ apps/*  ──►  crates/core-*  ──►  protocols/*
 - **Protocol & persistence changes**: Never overwrite committed format generations; migrations are strictly adjacent-step (`vN -> vN+1`); plugins are forbidden from registering historical format migrations; unknown fields/events fail closed unless explicitly marked ignorable/fallback.
 - **Rule-as-Gate (G.3)**: Whenever a bug or review catches a recurring hazard (unbounded `HashMap`, hot-path blocking IO, bypassing Capability Broker, IME key swallow, unsafe casts), encode it as an automated lint/gate script with a ratchet baseline list instead of relying on human memory.
 - **File-size ratchet**: Keep source files focused (target ≤ 1,200 lines; hard cap 1,500 lines for new files; legacy exemptions in `tools/lint/file-size.json` may only shrink).
-- **Decisions**: Architectural, protocol, security, or cross-process decisions require a Decision Note in `docs/decisions/{proposed,implemented,rejected}/YYYY-MM-DD-topic.md` including `## Problem`, `## Decision`, `## Alternatives considered`, and `## Consequences`.
+- **Decisions & Progress (Path-as-Lifecycle)**: Never maintain a centralized `PROGRESS.md` or `INDEX.md` (status text rots and causes merge contention). Track active unshipped milestones/proposals in `docs/decisions/proposed/YYYY-MM-DD-topic.md` (with `## Acceptance criteria` and `## Risks`), move them to `docs/decisions/implemented/` in the same commit that ships them (rewritten in present tense as `## Decision` / `## Consequences`), and follow `.agents/skills/sparkflow-decision-note/SKILL.md`.
+- **Defensive Patterns & Skills**: Before editing or reviewing code, read `docs/defensive-patterns/README.md` (and relevant pages for the touched modules). Follow `.agents/skills/sparkflow-pre-push-checks/SKILL.md` before committing and `.agents/skills/sparkflow-code-review/SKILL.md` during reviews.
 
 ## 4. Verification & Testing Rules
 
