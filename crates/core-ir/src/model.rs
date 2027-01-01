@@ -199,10 +199,37 @@ pub enum EffectBoundary {
     Payment,
 }
 
+impl EffectScopeDeclaration {
+    pub const fn boundary_name(&self) -> &'static str {
+        match self.boundary {
+            EffectBoundary::Local => "local",
+            EffectBoundary::Filesystem => "filesystem",
+            EffectBoundary::Network => "network",
+            EffectBoundary::ExternalProcess => "external_process",
+            EffectBoundary::Publication => "publication",
+            EffectBoundary::Payment => "payment",
+        }
+    }
+
+    pub const fn implied_effect(&self) -> EffectLevel {
+        match self.boundary {
+            EffectBoundary::Network | EffectBoundary::Publication | EffectBoundary::Payment => {
+                EffectLevel::Irreversible
+            }
+            EffectBoundary::ExternalProcess => EffectLevel::Compensable,
+            EffectBoundary::Local | EffectBoundary::Filesystem => EffectLevel::Reversible,
+        }
+    }
+}
+
 impl Node {
     /// Returns the declared or inferred effect. Irreversible node kinds always win.
     pub fn effective_effect(&self) -> EffectLevel {
         let implied = self.kind.implied_effect();
+        let implied = self
+            .effect_scope
+            .as_ref()
+            .map_or(implied, |scope| implied.max(scope.implied_effect()));
         match self.effect {
             Some(_) if implied == EffectLevel::Irreversible => EffectLevel::Irreversible,
             Some(explicit) => explicit.max(implied),
@@ -211,10 +238,18 @@ impl Node {
     }
 
     pub fn effect_scope(&self) -> EffectScope {
+        let mut resources = self.resources.clone();
+        if let Some(declaration) = &self.effect_scope {
+            resources.extend(declaration.resources.iter().map(|resource| ResourceScope {
+                kind: declaration.boundary_name().to_owned(),
+                resource: resource.clone(),
+                operation: None,
+            }));
+        }
         EffectScope {
             id: self.id.clone(),
             level: self.effective_effect(),
-            resources: self.resources.clone(),
+            resources,
             compensation: self.compensation.clone(),
         }
     }
