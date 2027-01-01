@@ -237,15 +237,22 @@ fn list_directory(path: &Path, limit: usize) -> Vec<FileEntry> {
     }
     output
 }
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
 fn expand_user_path(value: &str) -> PathBuf {
     if value == "~" {
-        return std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(value));
+        return user_home_dir().unwrap_or_else(|| PathBuf::from(value));
     }
-    if let Some(rest) = value.strip_prefix("~/") {
-        return std::env::var_os("HOME")
-            .map(|home| PathBuf::from(home).join(rest))
+    if let Some(rest) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+    {
+        return user_home_dir()
+            .map(|home| home.join(rest))
             .unwrap_or_else(|| PathBuf::from(value));
     }
     PathBuf::from(value)
@@ -284,14 +291,28 @@ pub struct DirectoryBrowseResult {
     pub entries: Vec<DirectoryEntry>,
 }
 
-/// Returns true when the query triggers Alfred-style live filesystem navigation (`/` or `~`).
-pub fn is_path_navigation_query(query: &str) -> bool {
-    let trimmed = query.trim_start();
-    trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/")
+fn is_windows_drive_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
 }
 
-/// Reads bounded directory entries for live `/` or `~` navigation with directory-first ordering,
-/// case-insensitive prefix filtering, and fail-safe degradation on traversal or missing paths.
+/// Returns true when the query triggers Alfred-style live filesystem navigation
+/// (`/`, `~`, or Windows drive paths such as `C:\` / `C:/`).
+pub fn is_path_navigation_query(query: &str) -> bool {
+    let trimmed = query.trim_start();
+    trimmed.starts_with('/')
+        || trimmed == "~"
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
+        || is_windows_drive_path(trimmed)
+}
+
+/// Reads bounded directory entries for live `/`, `~`, or Windows drive navigation
+/// with directory-first ordering, case-insensitive prefix filtering, and
+/// fail-safe degradation on traversal or missing paths.
 pub fn browse_directory_query(query: &str, limit: usize) -> Option<DirectoryBrowseResult> {
     let trimmed = query.trim();
     if !is_path_navigation_query(trimmed) {
@@ -312,7 +333,9 @@ pub fn browse_directory_query(query: &str, limit: usize) -> Option<DirectoryBrow
     let (directory, prefix) = if trimmed == "/"
         || trimmed == "~"
         || trimmed == "~/"
+        || trimmed == "~\\"
         || trimmed.ends_with('/')
+        || trimmed.ends_with('\\')
         || expanded.is_dir()
     {
         (expanded, String::new())
