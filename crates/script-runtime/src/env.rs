@@ -1,11 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) fn default_path() -> String {
-    if cfg!(windows) {
+pub fn default_controlled_path() -> String {
+    #[cfg(windows)]
+    {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| String::from(r"C:\Windows"));
         format!(r"{root}\System32;{root}")
-    } else {
-        String::from("/usr/bin:/bin:/usr/sbin:/sbin")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        String::from("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        String::from("/usr/bin:/bin:/usr/local/bin")
     }
 }
 

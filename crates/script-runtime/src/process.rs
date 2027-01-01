@@ -1,8 +1,10 @@
 //! Bounded process-group execution for untrusted scripts.
-use crate::env::{default_path, sanitized_environment};
+use crate::env::{default_controlled_path, sanitized_environment};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     io::{self, Read},
+    path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc,
@@ -42,6 +44,8 @@ impl Default for WindowsJobObjectReservation {
 pub enum ProcessError {
     #[error("script command is empty")]
     EmptyCommand,
+    #[error("script program path must be an absolute executable path: {0}")]
+    InvalidProgram(String),
     #[error("failed to spawn script: {0}")]
     Spawn(#[source] io::Error),
     #[error("script output exceeded the configured limit")]
@@ -64,6 +68,7 @@ pub struct RunnerConfig {
     pub max_stderr_bytes: usize,
     pub controlled_path: String,
     pub allowed_sensitive_env: BTreeSet<String>,
+    pub require_absolute_program: bool,
 }
 
 impl Default for RunnerConfig {
@@ -73,22 +78,23 @@ impl Default for RunnerConfig {
             grace_period: DEFAULT_GRACE_PERIOD,
             max_stdout_bytes: DEFAULT_OUTPUT_LIMIT,
             max_stderr_bytes: DEFAULT_OUTPUT_LIMIT,
-            controlled_path: default_path(),
+            controlled_path: default_controlled_path(),
             allowed_sensitive_env: BTreeSet::new(),
+            require_absolute_program: false,
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct ProcessSpec {
-    pub program: String,
+    pub program: PathBuf,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
-    pub current_dir: Option<std::path::PathBuf>,
+    pub current_dir: Option<PathBuf>,
 }
 
 impl ProcessSpec {
-    pub fn new(program: impl Into<String>) -> Self {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
         Self {
             program: program.into(),
             args: Vec::new(),
@@ -143,8 +149,13 @@ impl ScriptProcessRunner {
         spec: &ProcessSpec,
         cancellation: Option<&CancellationToken>,
     ) -> Result<ProcessOutput, ProcessError> {
-        if spec.program.trim().is_empty() {
+        if spec.program.as_os_str().is_empty()
+            || spec.program.to_str().is_some_and(|s| s.trim().is_empty())
+        {
             return Err(ProcessError::EmptyCommand);
+        }
+        if self.config.require_absolute_program {
+            validate_absolute_program(&spec.program)?;
         }
         let mut command = Command::new(&spec.program);
         command
@@ -244,6 +255,55 @@ impl ScriptProcessRunner {
             cancelled,
         })
     }
+}
+
+pub(crate) fn validate_absolute_program(program: &Path) -> Result<(), ProcessError> {
+    if program.as_os_str().is_empty() || program.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(ProcessError::EmptyCommand);
+    }
+    if program.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(ProcessError::InvalidProgram(
+            "program path contains NUL byte".into(),
+        ));
+    }
+    if !program.is_absolute() {
+        return Err(ProcessError::InvalidProgram(format!(
+            "`{}` is not an absolute path",
+            program.display()
+        )));
+    }
+    if program
+        .components()
+        .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(ProcessError::InvalidProgram(format!(
+            "`{}` contains unnormalized path segments",
+            program.display()
+        )));
+    }
+    let metadata = fs::metadata(program).map_err(|error| {
+        ProcessError::InvalidProgram(format!(
+            "`{}` is not accessible: {error}",
+            program.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(ProcessError::InvalidProgram(format!(
+            "`{}` is not a regular file",
+            program.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (metadata.permissions().mode() & 0o111) == 0 {
+            return Err(ProcessError::InvalidProgram(format!(
+                "`{}` is not executable",
+                program.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn spawn_reader<R: Read + Send + 'static>(
@@ -501,5 +561,48 @@ mod tests {
         let started = Instant::now();
         runner.run(&spec, None).expect("script");
         assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn require_absolute_program_fails_closed_on_non_absolute_or_invalid_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let runner = ScriptProcessRunner::new(RunnerConfig {
+            require_absolute_program: true,
+            ..RunnerConfig::default()
+        });
+
+        for rejected in [
+            "sh",
+            "./sh",
+            "../bin/sh",
+            "/bin/../bin/sh",
+            "/nonexistent/bin",
+        ] {
+            let spec = ProcessSpec::new(rejected);
+            assert!(
+                matches!(
+                    runner.run(&spec, None),
+                    Err(ProcessError::InvalidProgram(_))
+                ),
+                "expected InvalidProgram for {rejected}"
+            );
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let non_exec = dir.path().join("plain.sh");
+        fs::write(&non_exec, "#!/bin/sh\necho nope\n").expect("write non_exec");
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        assert!(matches!(
+            runner.run(&ProcessSpec::new(&non_exec), None),
+            Err(ProcessError::InvalidProgram(_))
+        ));
+
+        let mut ok_spec = ProcessSpec::new("/bin/sh");
+        ok_spec.args = vec!["-c".into(), "printf exact".into()];
+        let output = runner
+            .run(&ok_spec, None)
+            .expect("absolute executable must run");
+        assert_eq!(output.stdout, b"exact");
     }
 }

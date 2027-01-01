@@ -1,12 +1,13 @@
 //! Length-bounded JSON-RPC framing and reusable script workers.
 use crate::{
-    env::{default_path, sanitized_environment},
-    process::CancellationToken,
+    env::{default_controlled_path, sanitized_environment},
+    process::{CancellationToken, validate_absolute_program},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, BufReader, Read, Write},
+    path::Path,
     process::{Child, Command, Stdio},
     sync::{
         Mutex,
@@ -204,6 +205,8 @@ pub struct PersistentWorkerConfig {
     pub args: Vec<String>,
     pub mode: FrameMode,
     pub max_frame_bytes: usize,
+    pub controlled_path: String,
+    pub require_absolute_program: bool,
 }
 
 impl PersistentWorkerConfig {
@@ -213,6 +216,8 @@ impl PersistentWorkerConfig {
             args: Vec::new(),
             mode: FrameMode::Ndjson,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            controlled_path: default_controlled_path(),
+            require_absolute_program: false,
         }
     }
 }
@@ -244,10 +249,10 @@ impl PersistentJsonRpcWorker {
         max_frame_bytes: usize,
     ) -> Result<Self, JsonRpcError> {
         Self::spawn_config(PersistentWorkerConfig {
-            program: program.to_owned(),
             args: args.to_vec(),
             mode,
             max_frame_bytes,
+            ..PersistentWorkerConfig::new(program)
         })
     }
 
@@ -264,16 +269,16 @@ impl PersistentJsonRpcWorker {
     ) -> Result<Self, JsonRpcError> {
         Self::spawn_config_with_env(
             PersistentWorkerConfig {
-                program: program.to_owned(),
                 args: args.to_vec(),
                 mode,
                 max_frame_bytes,
+                ..PersistentWorkerConfig::new(program)
             },
             env,
         )
     }
 
-    fn spawn_config_with_env(
+    pub fn spawn_config_with_env(
         config: PersistentWorkerConfig,
         env: &BTreeMap<String, String>,
     ) -> Result<Self, JsonRpcError> {
@@ -283,6 +288,14 @@ impl PersistentJsonRpcWorker {
                 "empty worker",
             )));
         }
+        if config.require_absolute_program {
+            validate_absolute_program(Path::new(&config.program)).map_err(|error| {
+                JsonRpcError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    error.to_string(),
+                ))
+            })?;
+        }
         let mut command = Command::new(&config.program);
         command
             .args(&config.args)
@@ -290,7 +303,7 @@ impl PersistentJsonRpcWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         command.env_clear();
-        for (key, value) in sanitized_environment(&default_path(), env, &BTreeSet::new()) {
+        for (key, value) in sanitized_environment(&config.controlled_path, env, &BTreeSet::new()) {
             command.env(key, value);
         }
         #[cfg(unix)]

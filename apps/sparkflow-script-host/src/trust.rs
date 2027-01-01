@@ -14,11 +14,12 @@ use sparkflow_core_capability::{
     AuthorizationRequest, Capability, CapabilityBroker, EffectClass, Policy, ResourceScope,
     Signature, TrustBinding,
 };
+use sparkflow_script_runtime::default_controlled_path;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 pub const SCRIPT_EXECUTE_CAPABILITY: &str = "script.execute";
@@ -31,9 +32,18 @@ const DEPENDENCY_LOCK_FILENAME: &str = "dependency.lock";
 const QUERY_ENV_KEY: &str = "SPARKFLOW_QUERY";
 const SHA256_PREFIX: &str = "sha256:";
 const MAX_SCRIPT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PROGRAM_HASH_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DEPENDENCY_LOCK_BYTES: u64 = 1024 * 1024;
 const MAX_SIGNER_LEN: usize = 256;
 const MAX_POLICY_VERSION_LEN: usize = 128;
+
+/// Authorized script trust tuple paired with the single canonical absolute
+/// executable path bound into `workflow_hash` and `capability.parameters`.
+#[derive(Clone, Debug)]
+pub struct AuthorizedExecutionSpec {
+    pub request: AuthorizationRequest,
+    pub resolved_program: PathBuf,
+}
 
 #[derive(Serialize)]
 struct CanonicalWorkflowDoc<'a> {
@@ -41,10 +51,24 @@ struct CanonicalWorkflowDoc<'a> {
     env_entries_sha256: &'a str,
     env_keys: Vec<&'a str>,
     program: &'a str,
+    program_digest: &'a str,
+    program_digest_source: &'static str,
     schema: &'static str,
     script_digest_source: &'static str,
     script_path: Option<&'a str>,
     script_sha256: &'a str,
+}
+
+#[derive(Serialize)]
+struct ProgramMetadataFingerprint {
+    ctime: i64,
+    ctime_nsec: i64,
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    mtime: i64,
+    mtime_nsec: i64,
+    size: u64,
 }
 
 #[derive(Serialize)]
@@ -54,13 +78,31 @@ struct UnlockedDependencyDoc<'a> {
     script_sha256: &'a str,
 }
 
-/// Computes the canonical `AuthorizationRequest` binding all six trust dimensions
-/// for a script execution request.
-pub fn build_script_authorization_request(
+/// Computes the canonical `AuthorizedExecutionSpec` binding all six trust
+/// dimensions and returning the single canonical executable path that MUST be
+/// spawned.
+pub fn build_authorized_execution_spec(
     spec: &ScriptSpec,
     default_timeout: Duration,
-) -> Result<AuthorizationRequest, HostError> {
-    let resolved_program = resolve_program(&spec.program, &spec.env)?;
+) -> Result<AuthorizedExecutionSpec, HostError> {
+    build_authorized_execution_spec_with_path(spec, default_timeout, &default_controlled_path())
+}
+
+/// Computes the canonical `AuthorizedExecutionSpec` using an explicit
+/// controlled PATH for bare command resolution.
+pub fn build_authorized_execution_spec_with_path(
+    spec: &ScriptSpec,
+    default_timeout: Duration,
+    controlled_path: &str,
+) -> Result<AuthorizedExecutionSpec, HostError> {
+    let resolved_program = resolve_controlled_program(&spec.program, controlled_path)?;
+    let resolved_program_str = resolved_program
+        .to_str()
+        .ok_or_else(|| {
+            HostError::CapabilityDenied("resolved script program path must be valid UTF-8".into())
+        })?
+        .to_owned();
+    let (program_digest, program_digest_source) = compute_program_digest(&resolved_program)?;
     let script_path = discover_script_file(&spec.args);
     let (script_path_str, script_digest, digest_source) =
         compute_script_digest(script_path.as_deref(), &spec.args)?;
@@ -78,7 +120,9 @@ pub fn build_script_authorization_request(
         args: &spec.args,
         env_entries_sha256: &env_entries_sha256,
         env_keys,
-        program: &resolved_program,
+        program: &resolved_program_str,
+        program_digest: &program_digest,
+        program_digest_source,
         schema: WORKFLOW_SCHEMA,
         script_digest_source: digest_source,
         script_path: script_path_str.as_deref(),
@@ -89,7 +133,7 @@ pub fn build_script_authorization_request(
     let dependency_lock_hash = compute_dependency_lock_hash(
         spec.dependency_lock_hash.as_deref(),
         script_path.as_deref(),
-        &resolved_program,
+        &resolved_program_str,
         &script_digest,
     )?;
 
@@ -108,7 +152,7 @@ pub fn build_script_authorization_request(
         name: SCRIPT_EXECUTE_CAPABILITY.into(),
         parameters: serde_json::json!({
             "args": spec.args,
-            "program": resolved_program,
+            "program": resolved_program_str,
             "script_path": script_path_str,
             "timeout_ms": effective_timeout_ms,
         }),
@@ -117,24 +161,36 @@ pub fn build_script_authorization_request(
 
     let scope_target = script_path_str
         .as_deref()
-        .unwrap_or(resolved_program.as_str());
+        .unwrap_or(resolved_program_str.as_str());
     let resource = script_resource(scope_target)?;
     ResourceScope::exact([resource.as_str()]).map_err(|error| {
         HostError::CapabilityDenied(format!("invalid resource scope: {error:?}"))
     })?;
 
-    Ok(AuthorizationRequest {
-        capability,
-        resource,
-        effect: EffectClass::Reversible,
-        sensitive: false,
-        batch: false,
-        cross_boundary_write: false,
-        workflow_hash,
-        dependency_lock_hash,
-        signer,
-        policy_version,
+    Ok(AuthorizedExecutionSpec {
+        request: AuthorizationRequest {
+            capability,
+            resource,
+            effect: EffectClass::Reversible,
+            sensitive: false,
+            batch: false,
+            cross_boundary_write: false,
+            workflow_hash,
+            dependency_lock_hash,
+            signer,
+            policy_version,
+        },
+        resolved_program,
     })
+}
+
+/// Computes the canonical `AuthorizationRequest` binding all six trust dimensions
+/// for a script execution request.
+pub fn build_script_authorization_request(
+    spec: &ScriptSpec,
+    default_timeout: Duration,
+) -> Result<AuthorizationRequest, HostError> {
+    build_authorized_execution_spec(spec, default_timeout).map(|authorized| authorized.request)
 }
 
 /// Computes the canonical `TrustBinding` for a script specification.
@@ -189,7 +245,14 @@ fn is_forbidden_sentinel(value: &str) -> bool {
         || value.eq_ignore_ascii_case("sparkflow-script-host")
 }
 
-fn resolve_program(program: &str, env: &BTreeMap<String, String>) -> Result<String, HostError> {
+/// Resolves `program` once against `controlled_path` (never the ambient process
+/// `PATH` or untrusted request `env["PATH"]`), canonicalizes it, and verifies
+/// it is an existing regular executable file. Relative paths and unresolved
+/// binaries fail closed.
+pub fn resolve_controlled_program(
+    program: &str,
+    controlled_path: &str,
+) -> Result<PathBuf, HostError> {
     if program.is_empty()
         || program != program.trim()
         || program.contains('\0')
@@ -197,29 +260,147 @@ fn resolve_program(program: &str, env: &BTreeMap<String, String>) -> Result<Stri
     {
         return Err(HostError::CapabilityDenied("invalid script program".into()));
     }
-    if program.contains('/') {
-        let resolved = fs::canonicalize(program)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| program.to_owned());
-        return Ok(resolved);
+    if program.contains('/') || program.contains('\\') {
+        let path = Path::new(program);
+        if !path.is_absolute() {
+            return Err(HostError::CapabilityDenied(format!(
+                "relative script program path `{program}` is forbidden"
+            )));
+        }
+        let canonical = fs::canonicalize(path).map_err(|error| {
+            HostError::CapabilityDenied(format!(
+                "script program `{program}` cannot be resolved: {error}"
+            ))
+        })?;
+        validate_canonical_executable(&canonical)?;
+        return Ok(canonical);
     }
-    let path_var = env
-        .get("PATH")
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"));
-    if let Some(paths) = path_var {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join(program);
-            if let Ok(meta) = fs::metadata(&candidate)
-                && meta.is_file()
-                && (meta.permissions().mode() & 0o111) != 0
-            {
-                let resolved = fs::canonicalize(&candidate).unwrap_or(candidate);
-                return Ok(resolved.to_string_lossy().into_owned());
-            }
+    let mut components = Path::new(program).components();
+    let is_bare_name = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    );
+    if !is_bare_name {
+        return Err(HostError::CapabilityDenied(format!(
+            "invalid bare script program name `{program}`"
+        )));
+    }
+    for dir in std::env::split_paths(controlled_path) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(program);
+        if let Ok(meta) = fs::metadata(&candidate)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111) != 0
+        {
+            let canonical = fs::canonicalize(&candidate).map_err(|error| {
+                HostError::CapabilityDenied(format!(
+                    "resolved script program `{}` cannot be canonicalized: {error}",
+                    candidate.display()
+                ))
+            })?;
+            validate_canonical_executable(&canonical)?;
+            return Ok(canonical);
         }
     }
-    Ok(program.to_owned())
+    Err(HostError::CapabilityDenied(format!(
+        "script program `{program}` not found in controlled PATH"
+    )))
+}
+
+fn validate_canonical_executable(path: &Path) -> Result<(), HostError> {
+    if !path.is_absolute() {
+        return Err(HostError::CapabilityDenied(format!(
+            "resolved script program `{}` is not absolute",
+            path.display()
+        )));
+    }
+    if path.to_str().is_none() {
+        return Err(HostError::CapabilityDenied(
+            "resolved script program path must be valid UTF-8".into(),
+        ));
+    }
+    let meta = fs::metadata(path).map_err(|error| {
+        HostError::CapabilityDenied(format!(
+            "resolved script program `{}` is not accessible: {error}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(HostError::CapabilityDenied(format!(
+            "resolved script program `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    if (meta.permissions().mode() & 0o111) == 0 {
+        return Err(HostError::CapabilityDenied(format!(
+            "resolved script program `{}` is not executable",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn compute_program_digest(path: &Path) -> Result<(String, &'static str), HostError> {
+    match fs::File::open(path) {
+        Ok(file) => {
+            let meta = file.metadata().map_err(|error| {
+                HostError::CapabilityDenied(format!(
+                    "unable to inspect script program `{}`: {error}",
+                    path.display()
+                ))
+            })?;
+            if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+                return Err(HostError::CapabilityDenied(format!(
+                    "script program `{}` is not a regular executable file",
+                    path.display()
+                )));
+            }
+            if meta.len() <= MAX_PROGRAM_HASH_BYTES {
+                let mut bytes = Vec::with_capacity(meta.len() as usize);
+                file.take(MAX_PROGRAM_HASH_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 <= MAX_PROGRAM_HASH_BYTES {
+                    return Ok((sha256_hex(&bytes), "file"));
+                }
+            }
+            Ok((program_metadata_digest(&meta)?, "metadata"))
+        }
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            let meta = fs::metadata(path).map_err(|meta_err| {
+                HostError::CapabilityDenied(format!(
+                    "unable to inspect script program `{}`: {meta_err}",
+                    path.display()
+                ))
+            })?;
+            if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+                return Err(HostError::CapabilityDenied(format!(
+                    "script program `{}` is not a regular executable file",
+                    path.display()
+                )));
+            }
+            Ok((program_metadata_digest(&meta)?, "metadata"))
+        }
+        Err(error) => Err(HostError::CapabilityDenied(format!(
+            "unable to open script program `{}`: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn program_metadata_digest(meta: &fs::Metadata) -> Result<String, HostError> {
+    let fingerprint = ProgramMetadataFingerprint {
+        ctime: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mode: meta.mode(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        size: meta.size(),
+    };
+    Ok(sha256_hex(&serde_json::to_vec(&fingerprint)?))
 }
 
 fn is_inline_code_flag(arg: &str) -> bool {
@@ -745,5 +926,151 @@ mod tests {
         let mut unknown = legacy;
         unknown.grant_id = Some("does-not-exist".into());
         assert!(server.authorize_spec(&unknown).is_err());
+    }
+
+    fn write_executable(path: &Path, body: &str) {
+        fs::write(path, body).expect("write executable");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+
+    #[test]
+    fn process_spec_uses_exact_canonical_resolved_program_bound_in_capability_and_workflow_hash() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_a = dir.path().join("bin_a");
+        let bin_b = dir.path().join("bin_b");
+        fs::create_dir_all(&bin_a).expect("mkdir bin_a");
+        fs::create_dir_all(&bin_b).expect("mkdir bin_b");
+        let tool_a = bin_a.join("tool");
+        let tool_b = bin_b.join("tool");
+        write_executable(&tool_a, "#!/bin/sh\nprintf from-a\n");
+        write_executable(&tool_b, "#!/bin/sh\nprintf from-b\n");
+
+        let canonical_a = fs::canonicalize(&tool_a).expect("canonical bin_a/tool");
+        let config = HostConfig {
+            controlled_path: bin_a.to_string_lossy().into_owned(),
+            ..HostConfig::default()
+        };
+        let (server, _token) = ScriptHostServer::bind(config).expect("bind");
+
+        // Even if untrusted spec.env["PATH"] points to bin_b, resolution uses ONLY controlled_path.
+        let mut spec = ScriptSpec::new("tool");
+        spec.env
+            .insert("PATH".into(), bin_b.to_string_lossy().into_owned());
+
+        let authorized = server.authorize_spec(&spec).expect("authorize bare tool");
+        assert!(authorized.resolved_program.is_absolute());
+        assert_eq!(authorized.resolved_program, canonical_a);
+        assert_eq!(
+            authorized.request.capability.parameters["program"],
+            canonical_a.to_string_lossy().as_ref()
+        );
+
+        let process = crate::helpers::build_process_spec(&spec, &authorized);
+        assert!(process.program.is_absolute());
+        assert_eq!(process.program, authorized.resolved_program);
+        assert_eq!(
+            process.program.to_string_lossy().as_ref(),
+            authorized.request.capability.parameters["program"]
+                .as_str()
+                .expect("program param")
+        );
+
+        // Comparing against bin_b proves workflow_hash binds the resolved program path & bytes.
+        let mut spec_b = ScriptSpec::new(tool_b.to_string_lossy().into_owned());
+        spec_b
+            .env
+            .insert("PATH".into(), bin_b.to_string_lossy().into_owned());
+        let authorized_b = server
+            .build_authorized_execution(&spec_b)
+            .expect("build spec_b");
+        assert_ne!(
+            authorized.request.workflow_hash,
+            authorized_b.request.workflow_hash
+        );
+    }
+
+    #[test]
+    fn relative_nonexistent_directory_and_non_executable_programs_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let non_exec = dir.path().join("plain.sh");
+        fs::write(&non_exec, "#!/bin/sh\necho hi\n").expect("write non_exec");
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        let controlled = default_controlled_path();
+        for bad in [
+            "",
+            "   ",
+            "./tool",
+            "../bin/sh",
+            "bin/sh",
+            ".",
+            "..",
+            "/definitely/missing/sparkflow-binary",
+            "definitely-missing-sparkflow-binary",
+            dir.path().to_str().expect("dir utf8"),
+            non_exec.to_str().expect("non_exec utf8"),
+        ] {
+            let spec = ScriptSpec::new(bad);
+            assert!(
+                build_authorized_execution_spec_with_path(&spec, QUERY_TIMEOUT, &controlled)
+                    .is_err(),
+                "expected fail-closed rejection for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn path_hijack_symlink_retarget_and_binary_replacement_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_a = dir.path().join("bin_a");
+        let bin_b = dir.path().join("bin_b");
+        let link_dir = dir.path().join("links");
+        fs::create_dir_all(&bin_a).expect("mkdir bin_a");
+        fs::create_dir_all(&bin_b).expect("mkdir bin_b");
+        fs::create_dir_all(&link_dir).expect("mkdir links");
+
+        let tool_a = bin_a.join("tool");
+        let tool_b = bin_b.join("tool");
+        let link_tool = link_dir.join("tool");
+        write_executable(&tool_a, "#!/bin/sh\nprintf bin-a\n");
+        write_executable(&tool_b, "#!/bin/sh\nprintf bin-b\n");
+        symlink(&tool_a, &link_tool).expect("symlink to tool_a");
+
+        let (server, _token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+        let mut granted_spec = ScriptSpec::new(link_tool.to_string_lossy().into_owned());
+        server
+            .grant_scoped_trust("g-program", &granted_spec)
+            .expect("grant scoped trust");
+        granted_spec.grant_id = Some("g-program".into());
+
+        // Initially resolves to canonical bin_a/tool and authorizes cleanly.
+        let authorized = server
+            .authorize_spec(&granted_spec)
+            .expect("authorized for bin_a/tool");
+        assert_eq!(
+            authorized.resolved_program,
+            fs::canonicalize(&tool_a).expect("canonical a")
+        );
+
+        // Retargeting the symlink to bin_b/tool changes canonical resolved_program -> fails closed.
+        fs::remove_file(&link_tool).expect("rm link");
+        symlink(&tool_b, &link_tool).expect("symlink to tool_b");
+        assert!(
+            server.authorize_spec(&granted_spec).is_err(),
+            "retargeted symlink must invalidate prior grant"
+        );
+
+        // Restore symlink to bin_a/tool, then replace bin_a/tool contents in-place -> fails closed.
+        fs::remove_file(&link_tool).expect("rm link");
+        symlink(&tool_a, &link_tool).expect("restore symlink");
+        server
+            .authorize_spec(&granted_spec)
+            .expect("restored bin_a/tool matches grant again");
+
+        write_executable(&tool_a, "#!/bin/sh\nprintf hijacked\n");
+        assert!(
+            server.authorize_spec(&granted_spec).is_err(),
+            "in-place binary substitution must invalidate prior grant"
+        );
     }
 }
