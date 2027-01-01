@@ -1,0 +1,16 @@
+[package]
+name = "sparkflow-gpui-gate"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+gpui-ui = ["dep:gpui_platform"]
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "0.3.0", default-features = false, optional = true }
+
+sparkflow-fixture-generator = { path = "../../tools/fixture-generator" }
