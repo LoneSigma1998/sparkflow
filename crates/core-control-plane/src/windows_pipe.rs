@@ -1,11 +1,14 @@
 //! Windows Named Pipe transport for the authenticated local control plane.
 //!
 //! Uses direct `kernel32` FFI (`CreateNamedPipeW`, `ConnectNamedPipe`, `ReadFile`,
-//! `WriteFile`, `FlushFileBuffers`, `DisconnectNamedPipe`, `CloseHandle`) with
-//! overlapped I/O so `sparkflow-core-control-plane` stays free of `windows-sys`
-//! and UI/platform crate dependencies (`core-no-ui-platform-dependency`).
+//! `WriteFile`, `CancelIoEx`, `GetOverlappedResult`, `DisconnectNamedPipe`,
+//! `CloseHandle`) with overlapped I/O so `sparkflow-core-control-plane` stays
+//! free of `windows-sys` and UI/platform crate dependencies
+//! (`core-no-ui-platform-dependency`).
 
 use std::path::Path;
+#[cfg(any(windows, test))]
+use std::time::{Duration, Instant};
 
 use crate::transport::ControlPlaneError;
 
@@ -14,6 +17,41 @@ pub const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\sparkflow-";
 
 /// Maximum Windows Named Pipe name length in UTF-16 code units (Win32 limit is 256).
 pub const MAX_WINDOWS_PIPE_NAME_LEN: usize = 256;
+
+#[cfg(any(windows, test))]
+const WIN32_INFINITE: u32 = 0xFFFF_FFFF;
+
+#[cfg(any(windows, test))]
+const CONNECT_WAIT_SLICE_MS: u32 = 50;
+
+#[cfg(any(windows, test))]
+fn duration_to_win32_ms(timeout: Option<Duration>) -> u32 {
+    match timeout {
+        None => WIN32_INFINITE,
+        Some(duration) => {
+            let millis = duration.as_millis();
+            if millis == 0 && !duration.is_zero() {
+                1
+            } else {
+                u32::try_from(millis)
+                    .unwrap_or(WIN32_INFINITE - 1)
+                    .min(WIN32_INFINITE - 1)
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn clamped_wait_named_pipe_ms(remaining: Duration) -> u32 {
+    // WaitNamedPipeW treats 0 as NMPWAIT_USE_DEFAULT_WAIT (server default, e.g. 2000ms),
+    // so clamp to 1..=50ms to avoid ever overshooting <= 120ms deadlines.
+    duration_to_win32_ms(Some(remaining)).clamp(1, CONNECT_WAIT_SLICE_MS)
+}
+
+#[cfg(any(windows, test))]
+fn bounded_connect_deadline(now: Instant, timeout: Duration) -> Instant {
+    now + timeout.max(Duration::from_millis(1))
+}
 
 /// Validates that a control-plane Windows Named Pipe endpoint strictly matches
 /// `\\.\pipe\sparkflow-<name>` with no traversal, remote UNC host, NUL bytes,
@@ -53,7 +91,10 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use crate::transport::{ControlPlaneError, MAX_CONNECTIONS};
-    use crate::windows_pipe::validate_windows_pipe_name;
+    use crate::windows_pipe::{
+        WIN32_INFINITE, bounded_connect_deadline, clamped_wait_named_pipe_ms, duration_to_win32_ms,
+        validate_windows_pipe_name,
+    };
 
     type Handle = *mut c_void;
 
@@ -73,20 +114,23 @@ mod imp {
     const OPEN_EXISTING: u32 = 3;
     const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
 
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
     const ERROR_BROKEN_PIPE: u32 = 109;
+    const ERROR_SEM_TIMEOUT: u32 = 121;
     const ERROR_PIPE_BUSY: u32 = 231;
+    const ERROR_NO_DATA: u32 = 232;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const ERROR_OPERATION_ABORTED: u32 = 995;
     const ERROR_IO_PENDING: u32 = 997;
 
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
     const WAIT_TIMEOUT: u32 = 0x0000_0102;
-    const INFINITE: u32 = 0xFFFF_FFFF;
 
     const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
     const PIPE_DEFAULT_TIMEOUT_MS: u32 = 2_000;
     const PIPE_MAX_INSTANCES: u32 = (MAX_CONNECTIONS as u32) + 2;
     const CONNECT_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+    const CONNECT_NOT_FOUND_SLEEP: Duration = Duration::from_millis(5);
 
     #[repr(C)]
     struct SecurityAttributes {
@@ -161,8 +205,6 @@ mod imp {
             lp_overlapped: *mut Overlapped,
         ) -> i32;
 
-        fn FlushFileBuffers(h_file: Handle) -> i32;
-
         fn CloseHandle(h_object: Handle) -> i32;
 
         fn CreateEventW(
@@ -207,22 +249,6 @@ mod imp {
 
     fn encode_wide_nul(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    fn duration_to_win32_ms(timeout: Option<Duration>) -> u32 {
-        match timeout {
-            None => INFINITE,
-            Some(duration) => {
-                let millis = duration.as_millis();
-                if millis == 0 && !duration.is_zero() {
-                    1
-                } else {
-                    u32::try_from(millis)
-                        .unwrap_or(INFINITE - 1)
-                        .min(INFINITE - 1)
-                }
-            }
-        }
     }
 
     struct EventHandle(Handle);
@@ -284,11 +310,15 @@ mod imp {
         fn raw(&self) -> Handle {
             self.raw
         }
-    }
 
-    impl Drop for RawPipeHandle {
-        fn drop(&mut self) {
-            if !self.raw.is_null() && self.raw != INVALID_HANDLE_VALUE {
+        fn is_open(&self) -> bool {
+            !self.raw.is_null() && self.raw != INVALID_HANDLE_VALUE
+        }
+
+        fn cancel_and_close(&mut self) {
+            if self.is_open() {
+                // SAFETY: Cancel any pending overlapped I/O on this handle before closing.
+                let _ = unsafe { CancelIoEx(self.raw, ptr::null()) };
                 if self.is_server && self.connected {
                     // SAFETY: `self.raw` is a connected server named pipe handle.
                     let _ = unsafe { DisconnectNamedPipe(self.raw) };
@@ -296,7 +326,14 @@ mod imp {
                 // SAFETY: `self.raw` is uniquely owned by this RawPipeHandle.
                 let _ = unsafe { CloseHandle(self.raw) };
                 self.raw = INVALID_HANDLE_VALUE;
+                self.connected = false;
             }
+        }
+    }
+
+    impl Drop for RawPipeHandle {
+        fn drop(&mut self) {
+            self.cancel_and_close();
         }
     }
 
@@ -366,11 +403,42 @@ mod imp {
             })
         }
 
-        /// Connects as a client to an existing validated Sparkflow Windows Named Pipe.
+        /// Connects as a client to an existing validated Sparkflow Windows Named Pipe
+        /// using the default retry timeout.
         pub fn connect(path: impl AsRef<Path>) -> Result<Self, ControlPlaneError> {
-            let canonical = validate_windows_pipe_name(path.as_ref())?;
+            Self::connect_with_timeout(path, CONNECT_RETRY_TIMEOUT)
+        }
+
+        /// Connects as a client to an existing validated Sparkflow Windows Named Pipe,
+        /// strictly bounding `ERROR_PIPE_BUSY` retries to `timeout`.
+        ///
+        /// Fails fast on `ERROR_FILE_NOT_FOUND` and returns `io::ErrorKind::TimedOut`
+        /// if the pipe remains busy past `timeout`.
+        pub fn connect_with_timeout(
+            path: impl AsRef<Path>,
+            timeout: Duration,
+        ) -> Result<Self, ControlPlaneError> {
+            Self::connect_internal(path.as_ref(), timeout, false)
+        }
+
+        /// Connects as a client to a validated Sparkflow Windows Named Pipe, retrying
+        /// both `ERROR_FILE_NOT_FOUND` (during brief host startup) and `ERROR_PIPE_BUSY`
+        /// strictly up to `timeout`, returning `io::ErrorKind::TimedOut` on expiry.
+        pub fn connect_or_wait(
+            path: impl AsRef<Path>,
+            timeout: Duration,
+        ) -> Result<Self, ControlPlaneError> {
+            Self::connect_internal(path.as_ref(), timeout, true)
+        }
+
+        fn connect_internal(
+            path: &Path,
+            timeout: Duration,
+            wait_for_not_found: bool,
+        ) -> Result<Self, ControlPlaneError> {
+            let canonical = validate_windows_pipe_name(path)?;
             let pipe_name_utf16 = encode_wide_nul(&canonical);
-            let deadline = Instant::now() + CONNECT_RETRY_TIMEOUT;
+            let deadline = bounded_connect_deadline(Instant::now(), timeout);
 
             loop {
                 let mut sa = non_inheritable_security_attributes();
@@ -397,23 +465,65 @@ mod imp {
 
                 // SAFETY: Immediately retrieves the Win32 error from CreateFileW.
                 let err = unsafe { GetLastError() };
-                if err == ERROR_PIPE_BUSY {
-                    let now = Instant::now();
-                    if now >= deadline {
+                match err {
+                    ERROR_PIPE_BUSY => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(ControlPlaneError::Io(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out waiting for busy Windows named pipe",
+                            )));
+                        }
+                        let wait_ms =
+                            clamped_wait_named_pipe_ms(deadline.saturating_duration_since(now));
+                        // SAFETY: `pipe_name_utf16` is NUL-terminated UTF-16 and `wait_ms >= 1`.
+                        let waited = unsafe { WaitNamedPipeW(pipe_name_utf16.as_ptr(), wait_ms) };
+                        if waited == 0 {
+                            // SAFETY: Immediately retrieves the Win32 error from WaitNamedPipeW.
+                            let wait_err = unsafe { GetLastError() };
+                            if wait_err == ERROR_FILE_NOT_FOUND && !wait_for_not_found {
+                                return Err(ControlPlaneError::Io(io::Error::from_raw_os_error(
+                                    wait_err as i32,
+                                )));
+                            }
+                            let after = Instant::now();
+                            if after >= deadline {
+                                return Err(ControlPlaneError::Io(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "timed out waiting for busy Windows named pipe",
+                                )));
+                            }
+                            if wait_err != ERROR_SEM_TIMEOUT {
+                                let nap = deadline
+                                    .saturating_duration_since(after)
+                                    .min(CONNECT_NOT_FOUND_SLEEP);
+                                if !nap.is_zero() {
+                                    std::thread::sleep(nap);
+                                }
+                            }
+                        }
+                    }
+                    ERROR_FILE_NOT_FOUND if wait_for_not_found => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(ControlPlaneError::Io(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "timed out waiting for Windows named pipe to appear",
+                            )));
+                        }
+                        let nap = deadline
+                            .saturating_duration_since(now)
+                            .min(CONNECT_NOT_FOUND_SLEEP);
+                        if !nap.is_zero() {
+                            std::thread::sleep(nap);
+                        }
+                    }
+                    other => {
                         return Err(ControlPlaneError::Io(io::Error::from_raw_os_error(
-                            err as i32,
+                            other as i32,
                         )));
                     }
-                    let remaining_ms =
-                        duration_to_win32_ms(Some(deadline.saturating_duration_since(now)));
-                    // SAFETY: `pipe_name_utf16` is NUL-terminated UTF-16.
-                    let _ =
-                        unsafe { WaitNamedPipeW(pipe_name_utf16.as_ptr(), remaining_ms.min(250)) };
-                    continue;
                 }
-                return Err(ControlPlaneError::Io(io::Error::from_raw_os_error(
-                    err as i32,
-                )));
             }
         }
 
@@ -423,6 +533,19 @@ mod imp {
 
         pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
             self.write_timeout = timeout;
+        }
+
+        pub fn read_timeout(&self) -> Option<Duration> {
+            self.read_timeout
+        }
+
+        pub fn write_timeout(&self) -> Option<Duration> {
+            self.write_timeout
+        }
+
+        /// Cancels any pending overlapped I/O on this handle and closes it immediately.
+        pub fn cancel_and_close(&mut self) {
+            self.handle.cancel_and_close();
         }
 
         fn finish_overlapped(
@@ -446,7 +569,7 @@ mod imp {
                 }
                 // SAFETY: Immediately retrieves the Win32 error from GetOverlappedResult.
                 let err = unsafe { GetLastError() };
-                if is_read && err == ERROR_BROKEN_PIPE {
+                if is_read && (err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA) {
                     return Ok(0);
                 }
                 return Err(io::Error::from_raw_os_error(err as i32));
@@ -469,7 +592,7 @@ mod imp {
                         "named pipe operation timed out",
                     ));
                 }
-                if is_read && err == ERROR_BROKEN_PIPE {
+                if is_read && (err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA) {
                     return Ok(0);
                 }
                 return Err(io::Error::from_raw_os_error(err as i32));
@@ -488,6 +611,12 @@ mod imp {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if buf.is_empty() {
                 return Ok(0);
+            }
+            if !self.handle.is_open() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "named pipe stream is closed",
+                ));
             }
             let to_read = u32::try_from(buf.len()).unwrap_or(u32::MAX);
             self.io_event.reset()?;
@@ -511,7 +640,7 @@ mod imp {
                 } == 0
                 {
                     let err = unsafe { GetLastError() };
-                    if err == ERROR_BROKEN_PIPE {
+                    if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
                         return Ok(0);
                     }
                     return Err(io::Error::from_raw_os_error(err as i32));
@@ -521,7 +650,7 @@ mod imp {
 
             // SAFETY: Immediately retrieves the Win32 error from ReadFile.
             let err = unsafe { GetLastError() };
-            if err == ERROR_BROKEN_PIPE {
+            if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
                 return Ok(0);
             }
             if err != ERROR_IO_PENDING {
@@ -535,6 +664,12 @@ mod imp {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if buf.is_empty() {
                 return Ok(0);
+            }
+            if !self.handle.is_open() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "named pipe stream is closed",
+                ));
             }
             let to_write = u32::try_from(buf.len()).unwrap_or(u32::MAX);
             self.io_event.reset()?;
@@ -572,11 +707,15 @@ mod imp {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            // SAFETY: `self.handle.raw()` is an open named pipe handle until Drop.
-            if unsafe { FlushFileBuffers(self.handle.raw()) } == 0 {
-                let err = unsafe { GetLastError() };
-                return Err(io::Error::from_raw_os_error(err as i32));
+            if !self.handle.is_open() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "named pipe stream is closed",
+                ));
             }
+            // WriteFile on an unbuffered Named Pipe writes directly into the kernel pipe
+            // buffer. Calling synchronous FlushFileBuffers would block indefinitely waiting
+            // for a stalled peer to drain the pipe and bypass `write_timeout`.
             Ok(())
         }
     }
@@ -641,8 +780,9 @@ mod imp {
                     ERROR_IO_PENDING => {
                         let handles = [connect_event.raw(), self.stop_event.raw()];
                         // SAFETY: Both handles are valid manual-reset events.
-                        let wait =
-                            unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                        let wait = unsafe {
+                            WaitForMultipleObjects(2, handles.as_ptr(), 0, WIN32_INFINITE)
+                        };
                         if wait == WAIT_OBJECT_0 {
                             let mut transferred = 0_u32;
                             // SAFETY: Connect event was signaled; fetch completion status.
@@ -741,3 +881,204 @@ mod imp {
 pub use imp::NamedPipeStream;
 #[cfg(windows)]
 pub(crate) use imp::WindowsPipeListener;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_named_pipe_slice_is_clamped_between_1ms_and_50ms() {
+        assert_eq!(duration_to_win32_ms(None), WIN32_INFINITE);
+        assert_eq!(duration_to_win32_ms(Some(Duration::ZERO)), 0);
+        assert_eq!(duration_to_win32_ms(Some(Duration::from_nanos(100))), 1);
+        assert_eq!(duration_to_win32_ms(Some(Duration::from_millis(60))), 60);
+        assert_eq!(
+            duration_to_win32_ms(Some(Duration::from_secs(u64::MAX))),
+            WIN32_INFINITE - 1
+        );
+
+        // Must never pass 0 (NMPWAIT_USE_DEFAULT_WAIT) or overshoot 50ms slices.
+        assert_eq!(clamped_wait_named_pipe_ms(Duration::ZERO), 1);
+        assert_eq!(clamped_wait_named_pipe_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(clamped_wait_named_pipe_ms(Duration::from_millis(12)), 12);
+        assert_eq!(clamped_wait_named_pipe_ms(Duration::from_millis(50)), 50);
+        assert_eq!(clamped_wait_named_pipe_ms(Duration::from_millis(120)), 50);
+        assert_eq!(clamped_wait_named_pipe_ms(Duration::from_secs(2)), 50);
+
+        let now = Instant::now();
+        assert_eq!(
+            bounded_connect_deadline(now, Duration::ZERO),
+            now + Duration::from_millis(1)
+        );
+        assert_eq!(
+            bounded_connect_deadline(now, Duration::from_millis(80)),
+            now + Duration::from_millis(80)
+        );
+    }
+
+    #[cfg(windows)]
+    mod windows_overlapped_tests {
+        use super::*;
+        use std::io::{self, Read, Write};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static OVERLAPPED_PIPE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+        fn unique_wasm_pipe_path(label: &str) -> PathBuf {
+            let pid = std::process::id();
+            let seq = OVERLAPPED_PIPE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            PathBuf::from(format!(r"\\.\pipe\sparkflow-wasm-test-{label}-{pid}-{seq}"))
+        }
+
+        #[test]
+        fn connect_with_timeout_bounds_busy_pipe_and_fails_fast_on_missing() {
+            let pipe_path = unique_wasm_pipe_path("busy");
+            let listener = WindowsPipeListener::bind(&pipe_path).expect("bind pipe");
+            // Occupy the single pre-created pipe instance without calling accept(), so
+            // subsequent CreateFileW calls hit ERROR_PIPE_BUSY until the deadline expires.
+            let _occupier =
+                NamedPipeStream::connect_with_timeout(&pipe_path, Duration::from_millis(120))
+                    .expect("occupy first pipe instance");
+
+            let start = Instant::now();
+            let err = NamedPipeStream::connect_with_timeout(&pipe_path, Duration::from_millis(60))
+                .expect_err("busy pipe must time out");
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(
+                    err,
+                    ControlPlaneError::Io(ref io_err) if io_err.kind() == io::ErrorKind::TimedOut
+                ),
+                "expected TimedOut for busy pipe, got: {err:?}"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(30),
+                "busy connect returned too early: {elapsed:?}"
+            );
+            assert!(
+                elapsed <= Duration::from_millis(250),
+                "busy connect exceeded bounded timeout: {elapsed:?}"
+            );
+            drop(_occupier);
+            drop(listener);
+
+            // Missing pipe fails fast on connect_with_timeout (ERROR_FILE_NOT_FOUND).
+            let missing_path = unique_wasm_pipe_path("missing");
+            let err =
+                NamedPipeStream::connect_with_timeout(&missing_path, Duration::from_millis(120))
+                    .expect_err("missing pipe must fail fast");
+            assert!(
+                matches!(
+                    err,
+                    ControlPlaneError::Io(ref io_err) if io_err.kind() == io::ErrorKind::NotFound
+                ),
+                "expected NotFound for missing pipe, got: {err:?}"
+            );
+
+            // connect_or_wait retries missing pipes up to timeout and returns TimedOut.
+            let start = Instant::now();
+            let err = NamedPipeStream::connect_or_wait(&missing_path, Duration::from_millis(60))
+                .expect_err("missing pipe must time out on connect_or_wait");
+            let elapsed = start.elapsed();
+            assert!(
+                matches!(
+                    err,
+                    ControlPlaneError::Io(ref io_err) if io_err.kind() == io::ErrorKind::TimedOut
+                ),
+                "expected TimedOut on connect_or_wait, got: {err:?}"
+            );
+            assert!(
+                elapsed <= Duration::from_millis(250),
+                "connect_or_wait exceeded bounded timeout: {elapsed:?}"
+            );
+
+            // connect_or_wait succeeds when the server binds slightly after the client starts.
+            let delayed_path = unique_wasm_pipe_path("delayed");
+            let server_path = delayed_path.clone();
+            let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
+            let server = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let listener = WindowsPipeListener::bind(&server_path).expect("delayed bind");
+                let _stream = listener.accept().expect("accept");
+                let _ = accepted_tx.send(());
+            });
+            let mut client =
+                NamedPipeStream::connect_or_wait(&delayed_path, Duration::from_millis(500))
+                    .expect("connect_or_wait should attach after delayed bind");
+            accepted_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("server should complete accept before client closes");
+            client.cancel_and_close();
+            server.join().expect("delayed server thread");
+        }
+
+        #[test]
+        fn overlapped_read_timeout_cancels_cleanly_via_cancel_io_ex_on_silent_server() {
+            let pipe_path = unique_wasm_pipe_path("silent-read");
+            let listener = Arc::new(WindowsPipeListener::bind(&pipe_path).expect("bind pipe"));
+            let (allow_reply_tx, allow_reply_rx) = std::sync::mpsc::channel::<()>();
+            let server_listener = Arc::clone(&listener);
+            let server = std::thread::spawn(move || {
+                let mut stream = server_listener
+                    .accept()
+                    .expect("accept")
+                    .expect("connected server stream");
+                let _ = allow_reply_rx.recv();
+                let mut req = [0_u8; 4];
+                stream.read_exact(&mut req).expect("read ping");
+                assert_eq!(&req, b"ping");
+                stream.write_all(b"pong").expect("write pong");
+                stream.flush().expect("flush pong");
+            });
+
+            let mut client =
+                NamedPipeStream::connect_with_timeout(&pipe_path, Duration::from_millis(120))
+                    .expect("connect to silent server");
+            client.set_read_timeout(Some(Duration::from_millis(60)));
+            client.set_write_timeout(Some(Duration::from_millis(60)));
+            assert_eq!(client.read_timeout(), Some(Duration::from_millis(60)));
+            assert_eq!(client.write_timeout(), Some(Duration::from_millis(60)));
+
+            // Writing + flushing against a silent server must never deadlock in FlushFileBuffers.
+            client.write_all(b"ping").expect("write ping");
+            client.flush().expect("flush ping");
+
+            let mut buf = [0_u8; 32];
+            let start = Instant::now();
+            let err = client
+                .read(&mut buf)
+                .expect_err("overlapped read against silent server must time out");
+            let elapsed = start.elapsed();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                elapsed >= Duration::from_millis(30),
+                "read timeout returned too early: {elapsed:?}"
+            );
+            assert!(
+                elapsed <= Duration::from_millis(250),
+                "read timeout exceeded bounded deadline: {elapsed:?}"
+            );
+
+            // Prove CancelIoEx + GetOverlappedResult left the pipe handle intact.
+            allow_reply_tx.send(()).expect("signal server to reply");
+            client.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut reply = [0_u8; 4];
+            client
+                .read_exact(&mut reply)
+                .expect("stream must remain healthy after read timeout");
+            assert_eq!(&reply, b"pong");
+
+            // cancel_and_close closes cleanly and prevents further I/O on the closed handle.
+            client.cancel_and_close();
+            let closed_err = client
+                .read(&mut buf)
+                .expect_err("read after cancel_and_close must fail");
+            assert_eq!(closed_err.kind(), io::ErrorKind::BrokenPipe);
+
+            listener.stop();
+            server.join().expect("silent server thread");
+        }
+    }
+}
