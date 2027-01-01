@@ -1,10 +1,13 @@
 use super::{PROTOCOLS, protocols_root};
 use serde_json::Value;
 use sparkflow_core_ir::{Workflow, parse_workflow};
-use sparkflow_core_protocol::{ExecutionEvent, ExecutionStarted, Hello};
+use sparkflow_core_protocol::{
+    ControlPlaneRpcEnvelope, ExecutionEvent, ExecutionStarted, Hello, ProtocolVersion,
+    ResourceLimit, RpcLimits,
+};
 use sparkflow_core_sync::EncryptedBlob;
+use sparkflow_plugin_sdk::{parse_manifest_json, validate_manifest};
 use sparkflow_ui_protocol::{UiLimits, UiStateSnapshot, validate_snapshot};
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -119,8 +122,18 @@ fn all_positive_golden_fixtures_parse_with_production_types() {
     }
 
     for path in sorted_files(&root.join("plugin-wit/golden")) {
-        validate_plugin_manifest(&read_json_value(&path)).expect("WIT manifest golden validates");
+        let manifest = parse_manifest_json(&read_text(&path)).expect("WIT manifest parses");
+        validate_manifest(&manifest).expect("WIT manifest golden validates");
     }
+}
+
+#[test]
+fn plugin_manifest_zero_quota_is_rejected_by_the_sdk() {
+    let manifest = parse_manifest_json(
+        r#"{"id":"zero.quota","version":"1.0.0","signer":"test","capabilities":[],"quota":{"max-memory-bytes":0,"max-fuel":1000,"max-output-bytes":1024,"max-duration-ms":120,"max-concurrent-requests":1}}"#,
+    )
+    .expect("zero-quota manifest should still be structurally typed");
+    assert!(validate_manifest(&manifest).is_err());
 }
 
 #[test]
@@ -165,48 +178,145 @@ fn parse_conformance(protocol: &str, path: &Path) -> Result<(), String> {
             validate_snapshot(&snapshot, &limits).map_err(|e| e.to_string())
         }
         "control-plane" => {
-            let mut value = read_json_value(path);
-            if let Some(object) = value.as_object_mut() {
-                object.remove("kind");
+            let value = read_json_value(path);
+            match value.get("kind").and_then(Value::as_str) {
+                Some("hello") => parse_hello_fixture(value),
+                Some("rpc") => parse_rpc_fixture(value),
+                Some(kind) => Err(format!("unknown control-plane fixture kind {kind}")),
+                None => Err("control-plane fixture kind is required".into()),
             }
-            if let Some(version) = value.get_mut("version").and_then(Value::as_object_mut)
-                && version.get("revision").is_none()
-            {
-                version.insert("revision".into(), Value::String(String::new()));
-            }
-            if value.get("one_time_session_token").is_none() {
-                value["one_time_session_token"] = Value::Array(Vec::new());
-            }
-            if let Some(capabilities) = value.get_mut("capabilities").and_then(Value::as_object_mut)
-                && capabilities.get("supports_resume").is_none()
-            {
-                capabilities.insert("supports_resume".into(), Value::Bool(false));
-            }
-            let hello: Hello = serde_json::from_value(value).map_err(|e| e.to_string())?;
-            let version = hello
-                .version
-                .ok_or_else(|| "missing protocol version".to_owned())?;
-            if version.major != sparkflow_core_protocol::PROTOCOL_MAJOR
-                || version.minor > sparkflow_core_protocol::PROTOCOL_MINOR
-            {
-                return Err("unsupported protocol version".into());
-            }
-            if hello.peer_id.trim().is_empty() {
-                return Err("peer id is required".into());
-            }
-            if let Some(capabilities) = hello.capabilities
-                && (capabilities.max_message_bytes == 0 || capabilities.max_stream_events == 0)
-            {
-                return Err("invalid capability limits".into());
-            }
-            Ok(())
         }
-        "plugin-wit" => validate_plugin_manifest(&read_json_value(path)),
+        "plugin-wit" => {
+            let manifest =
+                parse_manifest_json(&read_text(path)).map_err(|error| error.to_string())?;
+            validate_manifest(&manifest).map_err(|error| error.to_string())
+        }
         "sync-schema" => serde_json::from_str::<EncryptedBlob>(&read_text(path))
             .map(|_| ())
             .map_err(|error| error.to_string()),
         _ => Err("unknown protocol".into()),
     }
+}
+
+fn parse_hello_fixture(mut value: Value) -> Result<(), String> {
+    value
+        .as_object_mut()
+        .expect("control-plane fixture is an object")
+        .remove("kind");
+    if let Some(version) = value.get_mut("version").and_then(Value::as_object_mut)
+        && version.get("revision").is_none()
+    {
+        version.insert("revision".into(), Value::String(String::new()));
+    }
+    if value.get("one_time_session_token").is_none() {
+        value["one_time_session_token"] = Value::Array(Vec::new());
+    }
+    if let Some(capabilities) = value.get_mut("capabilities").and_then(Value::as_object_mut)
+        && capabilities.get("supports_resume").is_none()
+    {
+        capabilities.insert("supports_resume".into(), Value::Bool(false));
+    }
+    let hello: Hello = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    let version = hello
+        .version
+        .ok_or_else(|| "missing protocol version".to_owned())?;
+    if version.major != sparkflow_core_protocol::PROTOCOL_MAJOR
+        || version.minor > sparkflow_core_protocol::PROTOCOL_MINOR
+    {
+        return Err("unsupported protocol version".into());
+    }
+    if hello.peer_id.trim().is_empty() {
+        return Err("peer id is required".into());
+    }
+    if let Some(capabilities) = hello.capabilities
+        && (capabilities.max_message_bytes == 0 || capabilities.max_stream_events == 0)
+    {
+        return Err("invalid capability limits".into());
+    }
+    Ok(())
+}
+
+fn parse_rpc_fixture(value: Value) -> Result<(), String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| "RPC fixture must be an object".to_owned())?;
+    reject_unknown_fields(object, ["kind", "request_id", "limit", "payload_bytes"])?;
+    if object.get("kind").and_then(Value::as_str) != Some("rpc") {
+        return Err("RPC fixture kind mismatch".into());
+    }
+    let request_id = object
+        .get("request_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "RPC request_id must be a string".to_owned())?;
+    let limit = object
+        .get("limit")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "RPC limit must be an object".to_owned())?;
+    reject_unknown_fields(limit, ["max_bytes", "max_items", "timeout_ms"])?;
+    let max_bytes = limit
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "RPC max_bytes must be an unsigned integer".to_owned())?;
+    let max_items = limit
+        .get("max_items")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "RPC max_items must be an unsigned integer".to_owned())?
+        .try_into()
+        .map_err(|_| "RPC max_items does not fit in u32".to_owned())?;
+    let timeout_ms = limit
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "RPC timeout_ms must be an unsigned integer".to_owned())?
+        .try_into()
+        .map_err(|_| "RPC timeout_ms does not fit in u32".to_owned())?;
+    let payload_bytes = object
+        .get("payload_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "RPC payload_bytes must be an unsigned integer".to_owned())?;
+    let payload_len = payload_bytes
+        .try_into()
+        .map_err(|_| "RPC payload size does not fit in usize".to_owned())?;
+    let envelope = ControlPlaneRpcEnvelope {
+        request_id: request_id.into(),
+        version: Some(ProtocolVersion {
+            major: sparkflow_core_protocol::PROTOCOL_MAJOR,
+            minor: sparkflow_core_protocol::PROTOCOL_MINOR,
+            revision: String::new(),
+        }),
+        session_id: vec![0; 32],
+        session_token: vec![0; 32],
+        method: "fixture.rpc".into(),
+        payload: vec![0; payload_len],
+        limit: Some(ResourceLimit {
+            max_bytes,
+            max_items,
+            timeout_ms,
+        }),
+    };
+    envelope
+        .validate(&RpcLimits {
+            max_payload_bytes: 1024 * 1024,
+            max_in_flight: 32,
+        })
+        .map_err(|error| error.to_string())?;
+    if payload_bytes > max_bytes {
+        return Err("RPC payload exceeds its declared resource limit".into());
+    }
+    Ok(())
+}
+
+fn reject_unknown_fields<T: AsRef<str>>(
+    object: &serde_json::Map<String, Value>,
+    allowed: impl IntoIterator<Item = T>,
+) -> Result<(), String> {
+    let allowed = allowed
+        .into_iter()
+        .map(|key| key.as_ref().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    if let Some(key) = object.keys().find(|key| !allowed.contains(*key)) {
+        return Err(format!("unknown field {key}"));
+    }
+    Ok(())
 }
 
 fn sorted_files(directory: &Path) -> Vec<PathBuf> {
@@ -257,122 +367,4 @@ fn decode_base64(value: &str) -> Result<Vec<u8>, String> {
         _ => return Err("invalid base64 length".into()),
     }
     Ok(output)
-}
-
-fn validate_plugin_manifest(value: &Value) -> Result<(), String> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| "manifest is not an object".to_owned())?;
-    reject_keys(object, ["id", "version", "signer", "capabilities", "quota"])?;
-    let id = object.get("id").and_then(Value::as_str).unwrap_or_default();
-    let version = object
-        .get("version")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let signer = object
-        .get("signer")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if id.is_empty() || signer.is_empty() || !is_semver(version) {
-        return Err("invalid plugin identity".into());
-    }
-    let capabilities = object
-        .get("capabilities")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "capabilities must be an array".to_owned())?;
-    for capability in capabilities {
-        let capability = capability
-            .as_object()
-            .ok_or_else(|| "invalid capability".to_owned())?;
-        reject_keys(capability, ["name", "parameters", "sensitive"])?;
-        if capability
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .is_empty()
-        {
-            return Err("capability name is required".into());
-        }
-        let parameters = capability
-            .get("parameters")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "capability parameters must be an array".to_owned())?;
-        for pair in parameters {
-            let pair = pair
-                .as_array()
-                .ok_or_else(|| "parameter must be a pair".to_owned())?;
-            if pair.len() != 2 || !pair.iter().all(Value::is_string) {
-                return Err("parameter pair must contain two strings".into());
-            }
-        }
-    }
-    let quota = object
-        .get("quota")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "quota is required".to_owned())?;
-    reject_keys(
-        quota,
-        [
-            "max-memory-bytes",
-            "max-fuel",
-            "max-output-bytes",
-            "max-duration-ms",
-            "max-concurrent-requests",
-        ],
-    )?;
-    let memory = quota
-        .get("max-memory-bytes")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "invalid memory quota".to_owned())?;
-    let fuel = quota
-        .get("max-fuel")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "invalid fuel quota".to_owned())?;
-    let output = quota
-        .get("max-output-bytes")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "invalid output quota".to_owned())?;
-    let duration = quota
-        .get("max-duration-ms")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "invalid duration quota".to_owned())?;
-    let concurrent = quota
-        .get("max-concurrent-requests")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| "invalid concurrency quota".to_owned())?;
-    if memory == 0
-        || memory > 64 * 1024 * 1024
-        || fuel == 0
-        || fuel > 1_000_000
-        || output == 0
-        || output > 1024 * 1024
-        || duration == 0
-        || duration > 120
-        || concurrent == 0
-        || concurrent > 64
-    {
-        return Err("quota exceeds host limits".into());
-    }
-    Ok(())
-}
-
-fn reject_keys<T: AsRef<str>>(
-    object: &serde_json::Map<String, Value>,
-    allowed: impl IntoIterator<Item = T>,
-) -> Result<(), String> {
-    let allowed = allowed
-        .into_iter()
-        .map(|key| key.as_ref().to_owned())
-        .collect::<BTreeSet<_>>();
-    if let Some(key) = object.keys().find(|key| !allowed.contains(*key)) {
-        return Err(format!("unknown field {key}"));
-    }
-    Ok(())
-}
-
-fn is_semver(value: &str) -> bool {
-    let mut parts = value.split('.');
-    let valid = parts.clone().count() == 3
-        && parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
-    valid && value.starts_with("1.")
 }

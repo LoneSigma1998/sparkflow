@@ -161,19 +161,23 @@ fn script_timeout_kills_process_group_and_descendants() {
         marker.path().display().to_string(),
     ];
     let runner = ScriptProcessRunner::new(RunnerConfig {
-        timeout: Duration::from_millis(30),
-        grace_period: Duration::from_millis(20),
+        timeout: Duration::from_millis(250),
+        grace_period: Duration::from_millis(50),
         ..RunnerConfig::default()
     });
     assert!(matches!(
         runner.run(&spec, None),
         Err(ProcessError::TimedOut(_))
     ));
-    let pid = fs::read_to_string(marker.path())
-        .expect("child pid marker")
+    let raw_pid = fs::read_to_string(marker.path()).expect("child pid marker");
+    assert!(
+        !raw_pid.trim().is_empty(),
+        "child pid marker must contain the forked sleep PID, got {raw_pid:?}"
+    );
+    let pid = raw_pid
         .trim()
         .parse::<i32>()
-        .expect("pid");
+        .expect("child pid must be an integer");
     let alive = std::process::Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
         .status()
