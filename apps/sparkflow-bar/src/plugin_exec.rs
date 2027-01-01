@@ -483,13 +483,19 @@ impl BridgeCore {
     #[cfg(not(unix))]
     fn run_wasm_plugin(&self, task: &ExecTask) -> PluginQueryBatch {
         let _ = &self.wasm_host_sessions;
-        let msg = match &task.0.kind {
+        let (code, msg) = match &task.0.kind {
             PluginKind::Wasm {
                 host_binary: None, ..
-            } => "未找到隔离进程 sparkflow-wasm-host，已安全降级（不在主进程加载 WASM）",
-            _ => "当前平台暂未启用 UDS WASM 宿主通信，已安全降级",
+            } => (
+                "missing_host_binary",
+                "未找到隔离进程 sparkflow-wasm-host，已安全降级（不在主进程加载 WASM）",
+            ),
+            _ => (
+                "wasm_host_unavailable",
+                "当前平台暂未启用 UDS WASM 宿主通信，已安全降级",
+            ),
         };
-        degraded_wasm_batch(&task.0, "wasm_host_unavailable", msg)
+        degraded_wasm_batch(&task.0, code, msg)
     }
 }
 
@@ -570,7 +576,16 @@ fn interp_args(interp: &str, script: &Path, extra: &[String]) -> Vec<String> {
         "cmd" => vec!["/C".into()],
         _ => Vec::new(),
     };
-    args.push(script.to_string_lossy().into_owned());
+    let raw = script.to_string_lossy();
+    let script_arg = if cfg!(windows) {
+        raw.strip_prefix(r"\\?\")
+            .filter(|rest| !rest.starts_with(r"UNC\"))
+            .unwrap_or(&raw)
+            .to_owned()
+    } else {
+        raw.into_owned()
+    };
+    args.push(script_arg);
     args.extend(extra.iter().cloned());
     args
 }
@@ -582,20 +597,32 @@ fn kill_child(child: &mut Child) {
 
 fn sanitized_env(plugin_id: &str, query_arg: &str) -> BTreeMap<String, String> {
     #[cfg(windows)]
-    let path = std::env::var("SystemRoot")
-        .map(|r| format!("{r}\\System32;{r}"))
-        .unwrap_or_else(|_| "C:\\Windows\\System32".to_owned());
-    #[cfg(target_os = "macos")]
-    let path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".to_owned();
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    let path = "/usr/bin:/bin:/usr/local/bin".to_owned();
-    BTreeMap::from([
-        ("PATH".into(), path),
-        ("SPARKFLOW_PLUGIN_ID".into(), plugin_id.to_owned()),
-        ("SPARKFLOW_QUERY".into(), query_arg.to_owned()),
-        ("LANG".into(), "C.UTF-8".into()),
-        ("LC_ALL".into(), "C.UTF-8".into()),
-    ])
+    {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        return BTreeMap::from([
+            ("PATH".into(), format!(r"{root}\System32;{root}")),
+            ("SystemRoot".into(), root.clone()),
+            ("COMSPEC".into(), format!(r"{root}\System32\cmd.exe")),
+            ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()),
+            ("SPARKFLOW_PLUGIN_ID".into(), plugin_id.to_owned()),
+            ("SPARKFLOW_QUERY".into(), query_arg.to_owned()),
+        ]);
+    }
+    #[cfg(not(windows))]
+    {
+        let path = if cfg!(target_os = "macos") {
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        } else {
+            "/usr/bin:/bin:/usr/local/bin"
+        };
+        BTreeMap::from([
+            ("PATH".into(), path.to_owned()),
+            ("SPARKFLOW_PLUGIN_ID".into(), plugin_id.to_owned()),
+            ("SPARKFLOW_QUERY".into(), query_arg.to_owned()),
+            ("LANG".into(), "C.UTF-8".into()),
+            ("LC_ALL".into(), "C.UTF-8".into()),
+        ])
+    }
 }
 
 fn read_bounded_stdout(stdout: std::process::ChildStdout) -> Result<Vec<u8>, PluginError> {

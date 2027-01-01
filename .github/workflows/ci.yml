@@ -26,6 +26,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@cargo-deny
+        if: runner.os != 'Windows'
       - name: Governance unit tests
         shell: bash
         run: node --test tools/check-workspace-bounds/*.test.mjs tools/lint/*.test.mjs
@@ -38,7 +39,9 @@ jobs:
       - name: Rust format, lint, and test workspace
         shell: bash
         run: |
-          cargo deny check
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            cargo deny check
+          fi
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --locked

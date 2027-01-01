@@ -559,7 +559,7 @@ fn control_client_rotates_short_ttl_session_and_rejects_old_id() {
     let validator =
         SessionToken::from_plaintext_with_expiry(&launch_token, u64::MAX).expect("launch token");
     let config = ControlPlaneConfig {
-        session_ttl: Duration::from_millis(400),
+        session_ttl: Duration::from_millis(900),
         ..ControlPlaneConfig::default()
     };
     let server = ControlPlaneServer::bind_with_config(
@@ -573,10 +573,10 @@ fn control_client_rotates_short_ttl_session_and_rejects_old_id() {
     let mut client = sparkflow_studio::StudioControlClient::connect(&socket_path, &launch_token)
         .expect("initial handshake");
     let old_session = client.session_id().to_vec();
-    std::thread::sleep(Duration::from_millis(120));
+    std::thread::sleep(Duration::from_millis(450));
     client.rotate_session().expect("explicit session rotation");
     assert_ne!(client.session_id(), old_session.as_slice());
-    std::thread::sleep(Duration::from_millis(320));
+    std::thread::sleep(Duration::from_millis(550));
     let reply = client
         .call("workflow.list", br"{}")
         .expect("rotated session");
