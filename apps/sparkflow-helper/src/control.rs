@@ -1,0 +1,444 @@
+//! Versioned helper control-plane routing over an authenticated local stream.
+
+use crate::focus_and_selection::{FocusBackend, FocusController};
+use crate::hotkey::{Hotkey, HotkeyLease, HotkeyLeaseRegistry, HotkeyScope};
+use crate::ipc::{AuthenticatedConnection, IpcError};
+use crate::snippet_expander::{SecureInputDetector, SecureInputGuard, SnippetExpander};
+use prost::Message;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sparkflow_core_protocol::{
+    ControlPlaneRpcEnvelope, RpcError, RpcLimits, RpcReply, decode_bounded_json,
+    decode_bounded_message,
+};
+use std::collections::HashMap;
+use thiserror::Error;
+
+const MAX_RPC_PAYLOAD_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Error)]
+pub enum ControlError {
+    #[error("IPC: {0}")]
+    Ipc(#[from] IpcError),
+    #[error("protobuf: {0}")]
+    Decode(String),
+    #[error("JSON: {0}")]
+    Json(String),
+    #[error("RPC rejected: {0}")]
+    Request(String),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JsonRpcRequest {
+    #[serde(default)]
+    jsonrpc: Option<String>,
+    id: Value,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+pub struct HelperControlPlane<B> {
+    hotkeys: HotkeyLeaseRegistry,
+    leases: HashMap<u64, HotkeyLease>,
+    snippets: SnippetExpander,
+    focus: FocusController<B>,
+    secure_input_detector: Option<Box<dyn SecureInputDetector>>,
+}
+
+impl<B> HelperControlPlane<B>
+where
+    B: FocusBackend,
+{
+    pub fn new(focus_backend: B) -> Self {
+        Self {
+            hotkeys: HotkeyLeaseRegistry::new(),
+            leases: HashMap::new(),
+            snippets: SnippetExpander::with_guard(SecureInputGuard::native()),
+            focus: FocusController::new(focus_backend),
+            secure_input_detector: None,
+        }
+    }
+
+    #[must_use]
+    pub fn hotkeys(&self) -> &HotkeyLeaseRegistry {
+        &self.hotkeys
+    }
+
+    pub fn set_secure_input_detector(&mut self, detector: Box<dyn SecureInputDetector>) {
+        self.secure_input_detector = Some(detector);
+    }
+
+    fn refresh_secure_input(&mut self) {
+        if let Some(detector) = self.secure_input_detector.as_ref() {
+            self.snippets
+                .set_secure_input(detector.is_secure_input_enabled());
+        }
+    }
+
+    pub fn handle_envelope(&mut self, envelope: &ControlPlaneRpcEnvelope) -> RpcReply {
+        let request_id = envelope.request_id.clone();
+        let result = self.dispatch(&envelope.method, &envelope.payload);
+        match result {
+            Ok(payload) => RpcReply {
+                request_id,
+                status_code: 200,
+                error_code: String::new(),
+                error_message: String::new(),
+                payload,
+            },
+            Err(error) => RpcReply {
+                request_id,
+                status_code: 400,
+                error_code: "helper_rpc_error".to_owned(),
+                error_message: error.to_string(),
+                payload: Vec::new(),
+            },
+        }
+    }
+
+    fn dispatch(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, ControlError> {
+        if method == "ping" || method == "health.ping" {
+            return encode_json(&json!({"status": "ok"}));
+        }
+        let params: Value = if payload.is_empty() {
+            Value::Object(Default::default())
+        } else {
+            decode_bounded_json(payload, MAX_RPC_PAYLOAD_BYTES)
+                .map_err(|error| ControlError::Decode(error.to_string()))?
+        };
+        match method {
+            "hotkey.register" => {
+                let hotkey = parse_hotkey(&params)?;
+                let scope = parse_scope(&params)?;
+                let owner = params
+                    .get("owner")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ControlError::Request("owner is required".into()))?;
+                let lease = self
+                    .hotkeys
+                    .register(scope, hotkey, owner)
+                    .map_err(|error| ControlError::Request(error.to_string()))?;
+                let id = lease.id();
+                self.leases.insert(id, lease);
+                encode_json(&json!({"lease_id": id}))
+            }
+            "hotkey.release" => {
+                let id = params
+                    .get("lease_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| ControlError::Request("lease_id is required".into()))?;
+                let lease = self
+                    .leases
+                    .remove(&id)
+                    .ok_or_else(|| ControlError::Request("unknown lease".into()))?;
+                lease
+                    .release()
+                    .map_err(|error| ControlError::Request(error.to_string()))?;
+                encode_json(&json!({"released": true}))
+            }
+            "hotkey.resolve" => {
+                let hotkey = parse_hotkey(&params)?;
+                let workspace = params.get("workspace").and_then(Value::as_str);
+                let owner = self.hotkeys.resolve(workspace, &hotkey);
+                encode_json(
+                    &json!({"owner": owner.as_ref().map(|value| value.owner.clone()), "lease_id": owner.map(|value| value.lease_id)}),
+                )
+            }
+            "snippet.register" => {
+                let trigger = params
+                    .get("trigger")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ControlError::Request("trigger is required".into()))?;
+                let template = params
+                    .get("template")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ControlError::Request("template is required".into()))?;
+                self.snippets
+                    .register_snippet(trigger, template)
+                    .map_err(|error| ControlError::Request(error.to_string()))?;
+                encode_json(&json!({"registered": true}))
+            }
+            "snippet.feed" => {
+                self.refresh_secure_input();
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ControlError::Request("key is required".into()))?;
+                let mut chars = key.chars();
+                let character = chars
+                    .next()
+                    .ok_or_else(|| ControlError::Request("key cannot be empty".into()))?;
+                if chars.next().is_some() {
+                    return Err(ControlError::Request("key must be one character".into()));
+                }
+                let expanded = self.snippets.feed_key(character);
+                encode_json(
+                    &json!({"expanded": expanded, "buffer": self.snippets.buffer_contents()}),
+                )
+            }
+            "snippet.state" => {
+                self.refresh_secure_input();
+                encode_json(
+                    &json!({"buffer": self.snippets.buffer_contents(), "secure_input": self.snippets.secure_input_guard().is_secure_input_enabled()}),
+                )
+            }
+            "focus.capture" => {
+                let snapshot = self
+                    .focus
+                    .capture()
+                    .map_err(|error| ControlError::Request(error.to_string()))?;
+                serde_json::to_vec(&snapshot).map_err(|error| ControlError::Json(error.to_string()))
+            }
+            "focus.restore" => {
+                let status = self
+                    .focus
+                    .restore()
+                    .map_err(|error| ControlError::Request(error.to_string()))?;
+                encode_json(&json!({"status": status}))
+            }
+            _ => Err(ControlError::Request(format!("unknown method {method}"))),
+        }
+    }
+}
+
+pub fn serve_connection<B>(
+    connection: &mut AuthenticatedConnection,
+    service: &mut HelperControlPlane<B>,
+) -> Result<usize, ControlError>
+where
+    B: FocusBackend,
+{
+    let mut handled = 0;
+    loop {
+        let frame = match connection.recv_frame() {
+            Ok(frame) => frame,
+            Err(IpcError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(IpcError::TruncatedLength | IpcError::TruncatedFrame { .. }) => break,
+            Err(error) => return Err(error.into()),
+        };
+        let reply = match decode_bounded_message::<ControlPlaneRpcEnvelope>(
+            &frame,
+            MAX_RPC_PAYLOAD_BYTES,
+        ) {
+            Ok(envelope) => {
+                match envelope.validate(&RpcLimits {
+                    max_payload_bytes: MAX_RPC_PAYLOAD_BYTES as u64,
+                    max_in_flight: 32,
+                }) {
+                    Ok(()) => service.handle_envelope(&envelope),
+                    Err(error) => RpcReply {
+                        request_id: envelope.request_id,
+                        status_code: if matches!(error, RpcError::UnsupportedVersion { .. }) {
+                            426
+                        } else {
+                            400
+                        },
+                        error_code: "invalid_rpc_envelope".into(),
+                        error_message: error.to_string(),
+                        payload: Vec::new(),
+                    },
+                }
+            }
+            Err(_) => {
+                let request: JsonRpcRequest = decode_bounded_json(&frame, MAX_RPC_PAYLOAD_BYTES)
+                    .map_err(|error| ControlError::Decode(error.to_string()))?;
+                if let Some(version) = request.jsonrpc.as_deref()
+                    && version != "2.0"
+                {
+                    return Err(ControlError::Request("unsupported JSON-RPC version".into()));
+                }
+                let payload = serde_json::to_vec(&request.params)
+                    .map_err(|error| ControlError::Json(error.to_string()))?;
+                let result = service.dispatch(&request.method, &payload);
+                let response = match result {
+                    Ok(bytes) => {
+                        json!({"jsonrpc":"2.0","id":request.id,"result":serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null)})
+                    }
+                    Err(error) => {
+                        json!({"jsonrpc":"2.0","id":request.id,"error":{"code":-32000,"message":error.to_string()}})
+                    }
+                };
+                connection.send_frame(
+                    &serde_json::to_vec(&response)
+                        .map_err(|error| ControlError::Json(error.to_string()))?,
+                )?;
+                handled += 1;
+                continue;
+            }
+        };
+        let mut encoded = Vec::new();
+        reply
+            .encode(&mut encoded)
+            .map_err(|error| ControlError::Decode(error.to_string()))?;
+        connection.send_frame(&encoded)?;
+        handled += 1;
+    }
+    Ok(handled)
+}
+
+fn parse_hotkey(params: &Value) -> Result<Hotkey, ControlError> {
+    params
+        .get("hotkey")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ControlError::Request("hotkey is required".into()))
+        .and_then(|value| {
+            Hotkey::parse(value).map_err(|error| ControlError::Request(error.to_string()))
+        })
+}
+
+fn parse_scope(params: &Value) -> Result<HotkeyScope, ControlError> {
+    match params
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("global")
+    {
+        "global" => Ok(HotkeyScope::Global),
+        value if value.starts_with("workspace:") => Ok(HotkeyScope::workspace(
+            value.trim_start_matches("workspace:"),
+        )),
+        _ => Err(ControlError::Request("invalid scope".into())),
+    }
+}
+
+fn encode_json(value: &Value) -> Result<Vec<u8>, ControlError> {
+    serde_json::to_vec(value).map_err(|error| ControlError::Json(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::focus_and_selection::{BackendRestoreResult, FocusSnapshot, MockFocusBackend};
+    use crate::ipc::{IpcConfig, IpcListener, accept_authenticated, connect};
+    use sparkflow_core_protocol::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolVersion, SessionToken};
+    use std::sync::Arc;
+    use std::thread;
+
+    fn request(id: &str, method: &str, params: Value) -> ControlPlaneRpcEnvelope {
+        ControlPlaneRpcEnvelope {
+            request_id: id.to_owned(),
+            version: Some(ProtocolVersion {
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+                revision: String::new(),
+            }),
+            session_id: Vec::new(),
+            session_token: vec![7; 32],
+            method: method.to_owned(),
+            payload: serde_json::to_vec(&params).unwrap_or_default(),
+            limit: None,
+        }
+    }
+
+    #[test]
+    fn local_uds_control_plane_routes_all_helper_paths() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let private = directory.path().join("private");
+        std::fs::create_dir(&private).expect("private dir");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))
+            .expect("private mode");
+        let path = private.join("control.sock");
+        let config = IpcConfig::default();
+        let token = vec![7_u8; 32];
+        let validator =
+            Arc::new(SessionToken::from_plaintext_with_expiry(&token, u64::MAX).expect("token"));
+        let listener = IpcListener::bind(&path, config.clone()).expect("bind");
+        let client_path = path.clone();
+        let client_token = token.clone();
+        let worker = thread::spawn(move || {
+            let mut client = connect(client_path, &client_token, config).expect("connect");
+            let mut call = |request: ControlPlaneRpcEnvelope| {
+                let mut bytes = Vec::new();
+                request.encode(&mut bytes).expect("encode");
+                client.send_frame(&bytes).expect("send");
+                let reply = client.recv_frame().expect("reply");
+                decode_bounded_message::<RpcReply>(&reply, MAX_RPC_PAYLOAD_BYTES)
+                    .expect("decode reply")
+            };
+            let ping = call(request("1", "ping", json!({})));
+            assert_eq!(ping.status_code, 200);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&ping.payload).expect("ping payload"),
+                json!({"status":"ok"})
+            );
+            let registered = call(request(
+                "2",
+                "hotkey.register",
+                json!({"scope":"global", "hotkey":"cmd+p", "owner":"test"}),
+            ));
+            let lease_id = serde_json::from_slice::<Value>(&registered.payload)
+                .expect("register payload")["lease_id"]
+                .as_u64()
+                .expect("lease id");
+            let resolved = call(request("3", "hotkey.resolve", json!({"hotkey":"cmd+p"})));
+            assert_eq!(resolved.status_code, 200);
+            let resolved_payload =
+                serde_json::from_slice::<Value>(&resolved.payload).expect("resolve payload");
+            assert_eq!(resolved_payload["owner"], "test");
+            assert_eq!(resolved_payload["lease_id"].as_u64(), Some(lease_id));
+            assert_eq!(
+                call(request("4", "hotkey.release", json!({"lease_id":lease_id}))).status_code,
+                200
+            );
+            assert_eq!(
+                call(request(
+                    "5",
+                    "snippet.register",
+                    json!({"trigger":":hi", "template":"Hello {cursor}"})
+                ))
+                .status_code,
+                200
+            );
+            assert_eq!(
+                call(request("6", "snippet.feed", json!({"key":":"}))).status_code,
+                200
+            );
+            assert_eq!(
+                call(request("6b", "snippet.feed", json!({"key":"h"}))).status_code,
+                200
+            );
+            let expanded = call(request("6c", "snippet.feed", json!({"key":"i"})));
+            assert_eq!(expanded.status_code, 200);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&expanded.payload).expect("snippet payload")["expanded"],
+                "Hello "
+            );
+            assert_eq!(
+                call(request("7", "snippet.state", json!({}))).status_code,
+                200
+            );
+            let captured = call(request("8", "focus.capture", json!({})));
+            assert_eq!(captured.status_code, 200);
+            assert!(serde_json::from_slice::<Value>(&captured.payload)
+                .expect("focus payload")["window"]
+                .is_object());
+            let restored = call(request("9", "focus.restore", json!({})));
+            assert_eq!(restored.status_code, 200);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&restored.payload).expect("restore payload")["status"],
+                "restored"
+            );
+
+            let json_rpc = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "health.ping",
+                "params": {}
+            }))
+            .expect("json-rpc request");
+            client.send_frame(&json_rpc).expect("json-rpc send");
+            let response =
+                serde_json::from_slice::<Value>(&client.recv_frame().expect("json-rpc response"))
+                    .expect("json-rpc payload");
+            assert_eq!(response["result"]["status"], "ok");
+        });
+        let snapshot = FocusSnapshot::default();
+        let backend = MockFocusBackend::successful(snapshot, BackendRestoreResult::Restored);
+        let mut service = HelperControlPlane::new(backend);
+        let mut connection = accept_authenticated(&listener, &validator).expect("accept");
+        serve_connection(&mut connection, &mut service).expect("serve");
+        worker.join().expect("worker");
+    }
+}

@@ -79,6 +79,8 @@ impl From<BackendRestoreResult> for FocusRestoreStatus {
 pub enum FocusError {
     #[error("Accessibility permission denied")]
     PermissionDenied,
+    #[error("focus operation unsupported: {0}")]
+    Unsupported(String),
     #[error("front-window snapshot is unavailable: {0}")]
     SnapshotUnavailable(String),
     #[error("focus restore failed: {0}")]
@@ -100,6 +102,7 @@ pub struct FocusController<B> {
     backend: B,
     snapshot: Option<FocusSnapshot>,
     pending_status: Option<FocusRestoreStatus>,
+    pending_error: Option<FocusError>,
 }
 
 impl<B> FocusController<B>
@@ -112,12 +115,14 @@ where
             backend,
             snapshot: None,
             pending_status: None,
+            pending_error: None,
         }
     }
 
     /// Capture the active window and selection immediately before an action.
     pub fn capture(&mut self) -> Result<FocusSnapshot, FocusError> {
         self.pending_status = None;
+        self.pending_error = None;
         self.snapshot = None;
         let snapshot = match self.backend.snapshot_active() {
             Ok(snapshot) => snapshot,
@@ -125,7 +130,10 @@ where
                 self.pending_status = Some(FocusRestoreStatus::PermissionDenied);
                 return Err(FocusError::PermissionDenied);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                self.pending_error = Some(error.clone());
+                return Err(error);
+            }
         };
         self.snapshot = Some(snapshot.clone());
         Ok(snapshot)
@@ -136,18 +144,20 @@ where
     /// A missing snapshot is an unsupported operation.  An OS error is mapped
     /// to `PermissionDenied` only when the backend explicitly reports that
     /// state, preserving the distinction from an implementation failure.
-    #[must_use]
-    pub fn restore(&mut self) -> FocusRestoreStatus {
+    pub fn restore(&mut self) -> Result<FocusRestoreStatus, FocusError> {
         if let Some(status) = self.pending_status.take() {
-            return status;
+            return Ok(status);
         }
-        let Some(snapshot) = self.snapshot.as_ref() else {
-            return FocusRestoreStatus::Unsupported;
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
+        let Some(snapshot) = self.snapshot.take() else {
+            return Ok(FocusRestoreStatus::Unsupported);
         };
-        match self.backend.restore_focus(snapshot) {
-            Ok(result) => result.into(),
-            Err(FocusError::PermissionDenied) => FocusRestoreStatus::PermissionDenied,
-            Err(_) => FocusRestoreStatus::BestEffort,
+        match self.backend.restore_focus(&snapshot) {
+            Ok(result) => Ok(result.into()),
+            Err(FocusError::PermissionDenied) => Ok(FocusRestoreStatus::PermissionDenied),
+            Err(error) => Err(error),
         }
     }
 
@@ -159,6 +169,7 @@ where
     pub fn clear(&mut self) {
         self.snapshot = None;
         self.pending_status = None;
+        self.pending_error = None;
     }
 
     #[must_use]
@@ -186,7 +197,10 @@ pub enum AccessibilityPermission {
 pub trait MacOsAccessibilityBridge {
     fn accessibility_permission(&self) -> AccessibilityPermission;
     fn active_window(&mut self) -> Result<FocusSnapshot, FocusError>;
-    fn activate_window(&mut self, snapshot: &FocusSnapshot) -> BackendRestoreResult;
+    fn activate_window(
+        &mut self,
+        snapshot: &FocusSnapshot,
+    ) -> Result<BackendRestoreResult, FocusError>;
 }
 
 /// Adapter that turns a macOS Accessibility bridge into a [`FocusBackend`].
@@ -229,7 +243,7 @@ where
         if self.bridge.accessibility_permission() != AccessibilityPermission::Granted {
             return Ok(BackendRestoreResult::PermissionDenied);
         }
-        Ok(self.bridge.activate_window(snapshot))
+        self.bridge.activate_window(snapshot)
     }
 }
 
@@ -304,19 +318,39 @@ mod tests {
                 backend_result,
             ));
             assert!(controller.capture().is_ok());
-            assert_eq!(controller.restore(), expected);
+            assert_eq!(controller.restore(), Ok(expected));
         }
     }
 
     #[test]
-    fn no_snapshot_is_unsupported_and_restore_error_is_best_effort() {
+    fn no_snapshot_is_unsupported_and_restore_error_is_preserved() {
         let mut controller = FocusController::new(MockFocusBackend {
             snapshot: Ok(sample_snapshot()),
             restore_result: Err(FocusError::RestoreFailed("bridge disconnected".into())),
         });
-        assert_eq!(controller.restore(), FocusRestoreStatus::Unsupported);
+        assert_eq!(controller.restore(), Ok(FocusRestoreStatus::Unsupported));
         assert!(controller.capture().is_ok());
-        assert_eq!(controller.restore(), FocusRestoreStatus::BestEffort);
+        assert_eq!(
+            controller.restore(),
+            Err(FocusError::RestoreFailed("bridge disconnected".into()))
+        );
+        assert_eq!(controller.restore(), Ok(FocusRestoreStatus::Unsupported));
+    }
+
+    #[test]
+    fn snapshot_unavailable_is_preserved_as_an_error() {
+        let mut controller = FocusController::new(MockFocusBackend {
+            snapshot: Err(FocusError::SnapshotUnavailable("window closed".into())),
+            restore_result: Ok(BackendRestoreResult::Restored),
+        });
+        assert_eq!(
+            controller.capture(),
+            Err(FocusError::SnapshotUnavailable("window closed".into()))
+        );
+        assert_eq!(
+            controller.restore(),
+            Err(FocusError::SnapshotUnavailable("window closed".into()))
+        );
     }
 
     #[derive(Debug)]
@@ -333,8 +367,11 @@ mod tests {
             Ok(sample_snapshot())
         }
 
-        fn activate_window(&mut self, _snapshot: &FocusSnapshot) -> BackendRestoreResult {
-            BackendRestoreResult::Restored
+        fn activate_window(
+            &mut self,
+            _snapshot: &FocusSnapshot,
+        ) -> Result<BackendRestoreResult, FocusError> {
+            Ok(BackendRestoreResult::Restored)
         }
     }
 
@@ -344,7 +381,10 @@ mod tests {
             permission: AccessibilityPermission::Denied,
         }));
         assert_eq!(controller.capture(), Err(FocusError::PermissionDenied));
-        assert_eq!(controller.restore(), FocusRestoreStatus::PermissionDenied);
+        assert_eq!(
+            controller.restore(),
+            Ok(FocusRestoreStatus::PermissionDenied)
+        );
     }
 
     #[test]

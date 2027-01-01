@@ -4,6 +4,7 @@
 //! workspace lease may intentionally shadow a global lease for that workspace,
 //! while two leases at the same scope always conflict.
 
+use crate::focus_and_selection::AccessibilityPermission;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,7 +34,7 @@ impl Hotkey {
     {
         let mut modifiers: Vec<String> = modifiers
             .into_iter()
-            .map(|modifier| modifier.into().trim().to_ascii_lowercase())
+            .map(|modifier| normalize_modifier(&modifier.into()))
             .filter(|modifier| !modifier.is_empty())
             .collect();
         modifiers.sort();
@@ -45,16 +46,44 @@ impl Hotkey {
     }
 
     pub fn parse(value: &str) -> Result<Self, HotkeyError> {
-        let mut parts = value
-            .split('+')
-            .map(str::trim)
-            .filter(|part| !part.is_empty());
-        let key = parts.next_back().ok_or(HotkeyError::InvalidHotkey)?;
-        if key.is_empty() {
+        let value = value.trim();
+        if value.is_empty()
+            || value.starts_with('+')
+            || value.ends_with('+')
+            || value.contains("++")
+        {
             return Err(HotkeyError::InvalidHotkey);
         }
-        Ok(Self::new(parts, key))
+        let parts: Vec<&str> = value.split('+').map(str::trim).collect();
+        if parts.iter().any(|part| part.is_empty()) {
+            return Err(HotkeyError::InvalidHotkey);
+        }
+        let key = parts.last().copied().ok_or(HotkeyError::InvalidHotkey)?;
+        let hotkey = Self::new(parts[..parts.len() - 1].iter().copied(), key);
+        if hotkey.modifiers.is_empty() && !is_function_key(&hotkey.key) {
+            return Err(HotkeyError::InvalidHotkey);
+        }
+        Ok(hotkey)
     }
+}
+
+fn normalize_modifier(modifier: &str) -> String {
+    match modifier.trim().to_ascii_lowercase().as_str() {
+        "cmd" | "command" | "meta" => "cmd".to_owned(),
+        "opt" | "option" | "alt" => "opt".to_owned(),
+        "ctrl" | "control" => "ctrl".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn is_function_key(key: &str) -> bool {
+    let Some(number) = key
+        .strip_prefix('F')
+        .and_then(|value| value.parse::<u8>().ok())
+    else {
+        return false;
+    };
+    (1..=24).contains(&number)
 }
 
 impl fmt::Display for Hotkey {
@@ -315,7 +344,7 @@ pub trait OsHotkeyBackend: Send {
 /// can implement the same trait without changing the helper protocol.
 #[derive(Debug)]
 pub struct MacOsHotkeyBackend {
-    accessibility_granted: bool,
+    accessibility_override: Option<bool>,
     registered: HashSet<Hotkey>,
     events: VecDeque<HotkeyEvent>,
 }
@@ -329,7 +358,7 @@ impl Default for MacOsHotkeyBackend {
 impl MacOsHotkeyBackend {
     pub fn new() -> Self {
         Self {
-            accessibility_granted: cfg!(not(target_os = "macos")),
+            accessibility_override: None,
             registered: HashSet::new(),
             events: VecDeque::with_capacity(256),
         }
@@ -337,12 +366,12 @@ impl MacOsHotkeyBackend {
 
     pub fn with_accessibility_permission(granted: bool) -> Self {
         let mut backend = Self::new();
-        backend.accessibility_granted = granted;
+        backend.accessibility_override = Some(granted);
         backend
     }
 
     pub fn set_accessibility_permission(&mut self, granted: bool) {
-        self.accessibility_granted = granted;
+        self.accessibility_override = Some(granted);
     }
 
     pub fn dispatch_event(&mut self, event: HotkeyEvent) {
@@ -355,17 +384,32 @@ impl MacOsHotkeyBackend {
 
 impl OsHotkeyBackend for MacOsHotkeyBackend {
     fn preflight(&self) -> Result<(), HotkeyError> {
-        if self.accessibility_granted {
-            Ok(())
-        } else {
-            Err(HotkeyError::PermissionDenied)
+        if let Some(granted) = self.accessibility_override {
+            return if granted {
+                Ok(())
+            } else {
+                Err(HotkeyError::PermissionDenied)
+            };
         }
+        #[cfg(target_os = "macos")]
+        {
+            match crate::macos::accessibility_permission() {
+                AccessibilityPermission::Granted => Ok(()),
+                AccessibilityPermission::Denied => Err(HotkeyError::PermissionDenied),
+                AccessibilityPermission::Unknown => Err(HotkeyError::Unsupported),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        Ok(())
     }
 
     fn register(&mut self, hotkey: &Hotkey) -> Result<(), HotkeyError> {
         self.preflight()?;
-        self.registered.insert(hotkey.clone());
-        Ok(())
+        if self.registered.insert(hotkey.clone()) {
+            Ok(())
+        } else {
+            Err(HotkeyError::Conflict)
+        }
     }
 
     fn unregister(&mut self, hotkey: &Hotkey) -> Result<(), HotkeyError> {
@@ -517,5 +561,26 @@ mod tests {
         );
         backend.set_accessibility_permission(false);
         assert_eq!(backend.preflight(), Err(HotkeyError::PermissionDenied));
+    }
+
+    #[test]
+    fn parse_normalizes_aliases_and_rejects_malformed_unmodified_keys() {
+        assert_eq!(
+            Hotkey::parse("command+option+P")
+                .expect("parse")
+                .to_string(),
+            "cmd+opt+P"
+        );
+        assert_eq!(
+            Hotkey::parse("meta+control+F1").expect("parse").to_string(),
+            "cmd+ctrl+F1"
+        );
+        for value in ["cmd+", "+cmd", "cmd++p", "P", "F25"] {
+            assert_eq!(Hotkey::parse(value), Err(HotkeyError::InvalidHotkey));
+        }
+        assert_eq!(
+            Hotkey::parse("F24").expect("function key").to_string(),
+            "F24"
+        );
     }
 }

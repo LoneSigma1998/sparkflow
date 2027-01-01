@@ -4,12 +4,15 @@
 //! helper binary and the supervising bar process. OS-specific work is kept
 //! behind traits so protocol and policy tests remain deterministic on CI.
 
+pub mod control;
 pub mod focus_and_selection;
 pub mod hotkey;
 pub mod ipc;
+pub mod macos;
 pub mod snippet_expander;
 pub mod supervisor;
 
+pub use control::{ControlError, HelperControlPlane, serve_connection};
 pub use focus_and_selection::{
     AccessibilityPermission, BackendRestoreResult, FocusBackend, FocusController, FocusError,
     FocusRestoreStatus, FocusSnapshot, MacOsAccessibilityBridge, MacOsFocusBackend,
@@ -23,13 +26,16 @@ pub use ipc::{
     AuthenticatedConnection, DEFAULT_MAX_FRAME_BYTES, IpcConfig, IpcError, IpcListener, IpcStream,
     accept_authenticated, connect, read_frame, write_frame,
 };
+pub use macos::{
+    CarbonHotkeyBackend, MacOsSecureInputDetector, MacOsSystemFocusBridge, accessibility_permission,
+};
 pub use snippet_expander::{
-    MAX_BUFFER_CHARS, PlaceholderContext, SecureInputGuard, SnippetError, SnippetExpander,
-    expand_placeholders,
+    MAX_BUFFER_CHARS, PlaceholderContext, SecureInputDetector, SecureInputGuard, SnippetError,
+    SnippetExpander, expand_placeholders,
 };
 pub use supervisor::{
-    FnConnector, HealthStatus, ReconnectPolicy, SupervisorClient, SupervisorConnector,
-    SupervisorError, SupervisorTransport,
+    FnConnector, HealthStatus, ReconnectCancellation, ReconnectPolicy, SupervisorClient,
+    SupervisorConnector, SupervisorError, SupervisorTransport,
 };
 
 /// Errors emitted while starting the standalone helper binary.
@@ -43,16 +49,14 @@ pub enum HelperStartupError {
     Token(#[from] sparkflow_core_protocol::TokenError),
     #[error("helper IPC setup failed: {0}")]
     Ipc(#[from] IpcError),
+    #[error("helper control plane failed: {0}")]
+    Control(#[from] ControlError),
 }
 
 /// Starts the helper listener for one authenticated local client.
 ///
-/// The launcher supplies the socket and one-time token through the process
-/// environment. The function accepts one handshake and then returns so the
-/// The authenticated stream stays alive until the peer closes it. Each inbound
-/// frame remains bounded by the negotiated transport limit. Higher-level action
-/// dispatch can be layered on the reusable connection API without changing the
-/// process boundary.
+/// Invalid probes are discarded and the listener keeps accepting until a valid
+/// session is served and closed by its peer.
 pub fn run() -> Result<(), HelperStartupError> {
     let socket =
         std::env::var_os("SPARKFLOW_HELPER_SOCKET").ok_or(HelperStartupError::MissingSocketPath)?;
@@ -60,7 +64,36 @@ pub fn run() -> Result<(), HelperStartupError> {
         .map_err(|_| HelperStartupError::MissingSessionToken)?;
     let validator = std::sync::Arc::new(sparkflow_core_protocol::SessionToken::from_hex(&token)?);
     let listener = IpcListener::bind(socket, IpcConfig::default())?;
-    let mut connection = accept_authenticated(&listener, &validator)?;
-    while connection.recv_frame().is_ok() {}
-    Ok(())
+    let focus = MacOsFocusBackend::new(MacOsSystemFocusBridge);
+    let mut service = HelperControlPlane::new(focus);
+    service.set_secure_input_detector(Box::new(MacOsSecureInputDetector::new()));
+    loop {
+        match accept_authenticated(&listener, &validator) {
+            Ok(mut connection) => {
+                serve_connection(&mut connection, &mut service)?;
+                return Ok(());
+            }
+            Err(
+                IpcError::Authentication(_)
+                | IpcError::HandshakeRejected(_)
+                | IpcError::UnsupportedVersion { .. }
+                | IpcError::Decode(_)
+                | IpcError::TruncatedLength
+                | IpcError::TruncatedFrame { .. },
+            ) => continue,
+            Err(IpcError::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
