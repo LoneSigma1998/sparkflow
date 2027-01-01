@@ -7,13 +7,18 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use sparkflow_bar::plugins::{PluginRegistry, WarmPluginBridge};
-use sparkflow_bar::{BarRuntime, KernelRuntime};
-use sparkflow_core_kernel::{ActionKind, KernelConfig, RecordingExecutor};
+use sparkflow_bar::{
+    BarRuntime, CliOptions, DEFAULT_CLIPBOARD_HOTKEY, KernelRuntime, ThemePreference,
+};
+use sparkflow_core_kernel::{
+    ActionExecutor, ActionKind, ClipboardCapture, ClipboardOutcome, KernelConfig, RecordingExecutor,
+};
 use sparkflow_ui_protocol::{
-    Component, UiIntent, UiIntentKind, UiLimits, UiStateSnapshot, validate_snapshot,
+    Chip, Component, SemanticNode, UiIntent, UiIntentKind, UiLimits, UiStateSnapshot,
+    validate_snapshot,
 };
 
 fn bar_bin() -> &'static str {
@@ -96,6 +101,8 @@ fn cli_help_and_version_exit_zero_without_blocking() {
         assert!(stdout.contains("Usage: sparkflow-bar"));
         assert!(stdout.contains("--resident"));
         assert!(stdout.contains("--hotkey"));
+        assert!(stdout.contains("--clipboard-hotkey"));
+        assert!(stdout.contains("--theme"));
         assert!(stdout.contains("--plugins-dir"));
         assert!(stdout.contains("--data-dir"));
     }
@@ -365,4 +372,692 @@ fn kernel_runtime_open_with_plugins_dir_scans_custom_directory() {
         runtime.plugin_bridge().registry().plugins()[0].id,
         "deploy.staging"
     );
+}
+
+fn collect_chips(node: &SemanticNode, out: &mut Vec<Chip>) {
+    if let Component::Chip(chip) = &node.component {
+        out.push(chip.clone());
+    }
+    for child in &node.children {
+        collect_chips(child, out);
+    }
+}
+
+fn find_detail_card_summary(node: &SemanticNode) -> Option<&str> {
+    if node.id == "detail-card"
+        && let Component::ActionCard(card) = &node.component
+    {
+        return Some(card.summary.as_str());
+    }
+    node.children.iter().find_map(find_detail_card_summary)
+}
+
+fn find_detail_code(node: &SemanticNode) -> Option<&str> {
+    if node.id == "detail-code"
+        && let Component::CodeBlock(block) = &node.component
+    {
+        return Some(block.code.as_str());
+    }
+    node.children.iter().find_map(find_detail_code)
+}
+
+fn has_media_preview(node: &SemanticNode) -> bool {
+    matches!(&node.component, Component::MediaPreview(_))
+        || node.children.iter().any(has_media_preview)
+}
+
+fn dispatch_and_wait(runtime: &KernelRuntime, intent: UiIntent) {
+    let done = Arc::new(AtomicBool::new(false));
+    let marker = Arc::clone(&done);
+    runtime.dispatch_with_refresh(
+        intent,
+        Arc::new(move || marker.store(true, Ordering::Release)),
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || done.load(Ordering::Acquire)),
+        "async runtime dispatch should complete within 2s"
+    );
+}
+
+#[test]
+fn real_examples_plugins_smart_dev_tools_and_timestamp_converter_e2e() {
+    let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
+    let registry = PluginRegistry::scan_with_wasm_host(&examples_dir, None);
+    assert!(
+        registry
+            .plugins()
+            .iter()
+            .any(|p| p.id == "starter.dev-tools" && p.keyword == "dev"),
+        "expected starter.dev-tools in examples/plugins (warnings: {:?})",
+        registry.warnings()
+    );
+    assert!(
+        registry
+            .plugins()
+            .iter()
+            .any(|p| p.id == "starter.timestamp" && p.keyword == "ts"),
+        "expected starter.timestamp in examples/plugins (warnings: {:?})",
+        registry.warnings()
+    );
+
+    let data_dir = tempfile::tempdir().expect("isolated data dir");
+    let recorder = Arc::new(RecordingExecutor::new());
+    let bridge = Arc::new(WarmPluginBridge::with_options(registry, 4, None));
+    let runtime = KernelRuntime::open_with_executor_and_bridge(
+        KernelConfig::new(data_dir.path()),
+        Arc::clone(&recorder) as Arc<dyn ActionExecutor>,
+        bridge,
+    )
+    .expect("open kernel runtime with real examples/plugins");
+
+    // Warm up python3 page cache once so 120ms warm-path timeout never flakes on CI.
+    let python_available = Command::new("python3")
+        .args(["-c", "pass"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if cfg!(windows) && !python_available {
+        return;
+    }
+    assert!(python_available, "python3 must be available on Unix CI");
+
+    // On Windows sanitized_env only includes System32, so verify python3 runs via bridge before
+    // asserting child output; on Unix this must always succeed.
+    if cfg!(windows)
+        && runtime
+            .plugin_bridge()
+            .query_sync_bounded("ts 1700000000", 1, Duration::from_millis(250))
+            .is_empty()
+    {
+        return;
+    }
+
+    // 1. smart-dev-tools empty-arg menu (`dev`): verifies valid=false autocomplete + mods.cmd override.
+    runtime.dispatch(UiIntent::new(
+        8,
+        UiIntentKind::SearchChanged {
+            query: "dev".into(),
+        },
+    ));
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            result_rows(&runtime.snapshot())
+                .iter()
+                .any(|(id, _)| id == "plugin:starter.dev-tools:starter.dev-tools.menu.b64")
+        }),
+        "smart-dev-tools menu should merge: {:?}",
+        result_rows(&runtime.snapshot())
+    );
+    let menu_b64_idx = result_rows(&runtime.snapshot())
+        .iter()
+        .position(|(id, _)| id == "plugin:starter.dev-tools:starter.dev-tools.menu.b64")
+        .expect("b64 menu row index");
+    runtime.dispatch(UiIntent::new(
+        9,
+        UiIntentKind::Select {
+            index: menu_b64_idx,
+        },
+    ));
+    dispatch_and_wait(
+        &runtime,
+        UiIntent::new(
+            10,
+            UiIntentKind::KeyPress {
+                key: "cmd+enter".into(),
+            },
+        ),
+    );
+    assert!(runtime.should_hide_after_action());
+    assert!(matches!(
+        &recorder.recorded().last().expect("menu cmd+enter").request.kind,
+        ActionKind::CopyText { text, .. } if text == "dev b64 hello sparkflow"
+    ));
+
+    // 2. smart-dev-tools: `dev url hello world` -> rich PluginItemMeta detail + shift+cmd+c + cmd+p + cmd+enter + tab autocomplete.
+    runtime.dispatch(UiIntent::new(
+        11,
+        UiIntentKind::SearchChanged {
+            query: "dev url hello world".into(),
+        },
+    ));
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            result_rows(&runtime.snapshot()).iter().any(|(id, title)| {
+                id == "plugin:starter.dev-tools:starter.dev-tools.url.encode"
+                    && title == "hello%20world"
+            })
+        }),
+        "smart-dev-tools url encode item should merge: {:?}",
+        result_rows(&runtime.snapshot())
+    );
+    let url_idx = result_rows(&runtime.snapshot())
+        .iter()
+        .position(|(id, _)| id == "plugin:starter.dev-tools:starter.dev-tools.url.encode")
+        .expect("url encode row index");
+    runtime.dispatch(UiIntent::new(12, UiIntentKind::Select { index: url_idx }));
+    let selected = runtime.snapshot();
+    validate_snapshot(&selected, &UiLimits::default()).expect("plugin meta snapshot validates");
+    let summary = find_detail_card_summary(&selected.root).expect("detail-card rendered");
+    assert!(
+        summary.contains("⌘↩") && summary.contains("⌘P 预览"),
+        "expected Alfred v2 modifier & QuickLook hints in detail-card summary: {summary}"
+    );
+    let code = find_detail_code(&selected.root).expect("detail-code rendered");
+    assert!(
+        code.contains("hello%20world"),
+        "expected copy/arg preview in detail-code: {code}"
+    );
+
+    // 2a. shift+cmd+c copies text.copy without closing the window.
+    dispatch_and_wait(
+        &runtime,
+        UiIntent::new(
+            13,
+            UiIntentKind::KeyPress {
+                key: "shift+cmd+c".into(),
+            },
+        ),
+    );
+    assert!(
+        !runtime.should_hide_after_action(),
+        "shift+cmd+c on plugin item must keep panel open"
+    );
+    assert!(matches!(
+        &recorder.recorded().last().expect("copy recorded").request.kind,
+        ActionKind::CopyText { text, .. } if text == "hello%20world"
+    ));
+
+    // 2b. cmd+p opens validated quicklookurl without closing the window.
+    dispatch_and_wait(
+        &runtime,
+        UiIntent::new(
+            14,
+            UiIntentKind::KeyPress {
+                key: "cmd+p".into(),
+            },
+        ),
+    );
+    assert!(
+        !runtime.should_hide_after_action(),
+        "cmd+p QuickLook on plugin item must keep panel open"
+    );
+    assert!(matches!(
+        &recorder.recorded().last().expect("quicklook recorded").request.kind,
+        ActionKind::OpenUrl { url } if url == "https://datatracker.ietf.org/doc/html/rfc3986"
+    ));
+
+    // 2c. cmd+enter executes mods.cmd (form-encoded `hello+world`) and hides panel.
+    dispatch_and_wait(
+        &runtime,
+        UiIntent::new(
+            15,
+            UiIntentKind::KeyPress {
+                key: "cmd+enter".into(),
+            },
+        ),
+    );
+    assert!(
+        runtime.should_hide_after_action(),
+        "cmd+enter modifier execution should hide panel"
+    );
+    assert!(matches!(
+        &recorder.recorded().last().expect("mod cmd recorded").request.kind,
+        ActionKind::CopyText { text, .. } if text == "hello+world"
+    ));
+
+    // 2d. tab autocompletes search box to `dev url hello%20world` and re-triggers warm plugin decode.
+    runtime.dispatch(UiIntent::new(
+        16,
+        UiIntentKind::SearchChanged {
+            query: "dev url hello world".into(),
+        },
+    ));
+    assert!(wait_until(Duration::from_secs(2), || {
+        result_rows(&runtime.snapshot())
+            .iter()
+            .any(|(id, _)| id == "plugin:starter.dev-tools:starter.dev-tools.url.encode")
+    }));
+    let url_idx = result_rows(&runtime.snapshot())
+        .iter()
+        .position(|(id, _)| id == "plugin:starter.dev-tools:starter.dev-tools.url.encode")
+        .expect("url row");
+    runtime.dispatch(UiIntent::new(17, UiIntentKind::Select { index: url_idx }));
+    runtime.dispatch(UiIntent::new(
+        18,
+        UiIntentKind::KeyPress { key: "tab".into() },
+    ));
+    assert_eq!(
+        runtime.snapshot().keyboard.search_query,
+        "dev url hello%20world"
+    );
+    assert!(!runtime.should_hide_after_action());
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            result_rows(&runtime.snapshot()).iter().any(|(id, title)| {
+                id == "plugin:starter.dev-tools:starter.dev-tools.url.decode"
+                    && title == "hello world"
+            })
+        }),
+        "tab autocomplete should re-query smart-dev-tools and decode back to hello world: {:?}",
+        result_rows(&runtime.snapshot())
+    );
+
+    // 3. timestamp-converter: `ts 1700000000` -> renders conversions + cmd+enter copies ISO-8601 UTC.
+    runtime.dispatch(UiIntent::new(
+        20,
+        UiIntentKind::SearchChanged {
+            query: "ts 1700000000".into(),
+        },
+    ));
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            let rows = result_rows(&runtime.snapshot());
+            rows.iter().any(|(id, t)| {
+                id == "plugin:starter.timestamp:starter.timestamp.seconds" && t == "1700000000"
+            }) && rows.iter().any(|(_, t)| t == "2023-11-14T22:13:20Z")
+        }),
+        "timestamp-converter results should merge: {:?}",
+        result_rows(&runtime.snapshot())
+    );
+    let ts_idx = result_rows(&runtime.snapshot())
+        .iter()
+        .position(|(id, _)| id == "plugin:starter.timestamp:starter.timestamp.seconds")
+        .expect("ts seconds row");
+    runtime.dispatch(UiIntent::new(21, UiIntentKind::Select { index: ts_idx }));
+    dispatch_and_wait(
+        &runtime,
+        UiIntent::new(
+            22,
+            UiIntentKind::KeyPress {
+                key: "cmd+enter".into(),
+            },
+        ),
+    );
+    assert!(runtime.should_hide_after_action());
+    assert!(matches!(
+        &recorder.recorded().last().expect("ts cmd+enter").request.kind,
+        ActionKind::CopyText { text, .. } if text == "2023-11-14T22:13:20Z"
+    ));
+
+    runtime
+        .kernel()
+        .audit_log()
+        .verify_chain()
+        .expect("audit hash chain valid after real plugin operations");
+}
+
+#[test]
+fn alfred_v2_modifier_quicklook_copy_and_tab_shortcuts_work_cross_platform() {
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let plugins_dir = tempfile::tempdir().expect("plugins dir");
+    let plugin_dir = plugins_dir.path().join("rich.filter");
+    write_file(&plugin_dir, "preview.txt", "quicklook preview body");
+
+    let sh = "#!/bin/sh\n\
+              if [ \"$1\" = \"expanded\" ]; then\n\
+                printf '{\"items\":[{\"uid\":\"done\",\"title\":\"Expanded Done\",\"arg\":\"done-arg\",\"valid\":true}]}'\n\
+              else\n\
+                printf '{\"items\":[{\"uid\":\"r1\",\"title\":\"Rich Item\",\"subtitle\":\"Primary\",\"arg\":\"primary-arg\",\"valid\":true,\"autocomplete\":\"expanded\",\"text\":{\"copy\":\"copy-override\"},\"quicklookurl\":\"preview.txt\",\"mods\":{\"cmd\":{\"subtitle\":\"Cmd Variant\",\"arg\":\"cmd-arg\",\"valid\":true},\"alt\":{\"subtitle\":\"Alt Variant\",\"arg\":\"alt-arg\",\"valid\":true},\"ctrl\":{\"subtitle\":\"Ctrl Variant\",\"arg\":\"ctrl-arg\",\"valid\":true}}}]}'\n\
+              fi\n";
+    let cmd = "@echo off\r\n\
+               if \"%~1\"==\"expanded\" (\r\n\
+                 echo {\"items\":[{\"uid\":\"done\",\"title\":\"Expanded Done\",\"arg\":\"done-arg\",\"valid\":true}]}\r\n\
+               ) else (\r\n\
+                 echo {\"items\":[{\"uid\":\"r1\",\"title\":\"Rich Item\",\"subtitle\":\"Primary\",\"arg\":\"primary-arg\",\"valid\":true,\"autocomplete\":\"expanded\",\"text\":{\"copy\":\"copy-override\"},\"quicklookurl\":\"preview.txt\",\"mods\":{\"cmd\":{\"subtitle\":\"Cmd Variant\",\"arg\":\"cmd-arg\",\"valid\":true},\"alt\":{\"subtitle\":\"Alt Variant\",\"arg\":\"alt-arg\",\"valid\":true},\"ctrl\":{\"subtitle\":\"Ctrl Variant\",\"arg\":\"ctrl-arg\",\"valid\":true}}}]}\r\n\
+               )\r\n";
+    install_script_filter_plugin(plugins_dir.path(), "rich.filter", "rf", sh, cmd);
+
+    let recorder = Arc::new(RecordingExecutor::new());
+    let bridge = Arc::new(WarmPluginBridge::with_options(
+        PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None),
+        4,
+        None,
+    ));
+    let runtime = KernelRuntime::open_with_executor_and_bridge(
+        KernelConfig::new(data_dir.path()),
+        Arc::clone(&recorder) as Arc<dyn ActionExecutor>,
+        bridge,
+    )
+    .expect("open runtime");
+
+    let select_rich = |seq_search: u64, seq_select: u64| {
+        runtime.dispatch(UiIntent::new(
+            seq_search,
+            UiIntentKind::SearchChanged {
+                query: "rf init".into(),
+            },
+        ));
+        assert!(wait_until(Duration::from_secs(2), || {
+            result_rows(&runtime.snapshot())
+                .iter()
+                .any(|(id, _)| id == "plugin:rich.filter:r1")
+        }));
+        let idx = result_rows(&runtime.snapshot())
+            .iter()
+            .position(|(id, _)| id == "plugin:rich.filter:r1")
+            .expect("rich item row");
+        runtime.dispatch(UiIntent::new(
+            seq_select,
+            UiIntentKind::Select { index: idx },
+        ));
+    };
+
+    select_rich(1, 2);
+    // ctrl+shift+c copies text.copy ("copy-override") and keeps window open.
+    dispatch_and_wait(
+        &runtime,
+        UiIntent::new(
+            3,
+            UiIntentKind::KeyPress {
+                key: "ctrl+shift+c".into(),
+            },
+        ),
+    );
+    assert!(!runtime.should_hide_after_action());
+    assert!(matches!(
+        &recorder.recorded().last().expect("copy").request.kind,
+        ActionKind::CopyText { text, .. } if text == "copy-override"
+    ));
+
+    // cmd+y invokes parameterized local QuickLook without closing window.
+    dispatch_and_wait(
+        &runtime,
+        UiIntent::new(
+            4,
+            UiIntentKind::KeyPress {
+                key: "cmd+y".into(),
+            },
+        ),
+    );
+    assert!(!runtime.should_hide_after_action());
+    assert!(matches!(
+        &recorder.recorded().last().expect("quicklook").request.kind,
+        ActionKind::QuickLook { path } if path.ends_with("preview.txt")
+    ));
+
+    // alt+enter and ctrl+enter execute respective Alfred v2 mods.
+    dispatch_and_wait(
+        &runtime,
+        UiIntent::new(
+            5,
+            UiIntentKind::KeyPress {
+                key: "alt+enter".into(),
+            },
+        ),
+    );
+    assert!(runtime.should_hide_after_action());
+    assert!(matches!(
+        &recorder.recorded().last().expect("alt").request.kind,
+        ActionKind::CopyText { text, .. } if text == "alt-arg"
+    ));
+
+    select_rich(6, 7);
+    dispatch_and_wait(
+        &runtime,
+        UiIntent::new(
+            8,
+            UiIntentKind::KeyPress {
+                key: "ctrl+enter".into(),
+            },
+        ),
+    );
+    assert!(runtime.should_hide_after_action());
+    assert!(matches!(
+        &recorder.recorded().last().expect("ctrl").request.kind,
+        ActionKind::CopyText { text, .. } if text == "ctrl-arg"
+    ));
+
+    // Tab autocomplete updates query to `rf expanded` and loads `Expanded Done`.
+    select_rich(9, 10);
+    runtime.dispatch(UiIntent::new(
+        11,
+        UiIntentKind::KeyPress { key: "tab".into() },
+    ));
+    assert_eq!(runtime.snapshot().keyboard.search_query, "rf expanded");
+    assert!(wait_until(Duration::from_secs(2), || {
+        result_rows(&runtime.snapshot())
+            .iter()
+            .any(|(id, title)| id == "plugin:rich.filter:done" && title == "Expanded Done")
+    }));
+}
+
+#[test]
+fn smart_clipboard_e2e_capture_filter_chips_copy_keep_open_and_delete_next() {
+    let data_dir = tempfile::tempdir().expect("isolated smart clipboard dir");
+    let media_path = data_dir.path().join("diagram.png");
+    fs::write(&media_path, b"\x89PNG\r\n\x1a\nplaceholder").expect("write temp png");
+
+    let recorder = Arc::new(RecordingExecutor::new());
+    let bridge = Arc::new(WarmPluginBridge::with_options(
+        PluginRegistry::default(),
+        1,
+        None,
+    ));
+    let runtime = KernelRuntime::open_with_executor_and_bridge(
+        KernelConfig::new(data_dir.path()),
+        Arc::clone(&recorder) as Arc<dyn ActionExecutor>,
+        bridge,
+    )
+    .expect("open kernel runtime");
+
+    let base_time = SystemTime::now();
+    // 1. Ingest normal text (older) + image (newer) + password manager secret (must drop).
+    let text_out = runtime
+        .ingest_clipboard_capture_at(
+            ClipboardCapture {
+                source_app: "Notes".into(),
+                source_bundle_id: Some("com.apple.Notes".into()),
+                text: Some("Sparkflow M6B checklist".into()),
+                media_path: None,
+                is_concealed: false,
+                is_transient: false,
+            },
+            base_time - Duration::from_secs(60),
+        )
+        .expect("ingest text");
+    assert!(matches!(text_out, ClipboardOutcome::Stored(_)));
+
+    let img_out = runtime
+        .ingest_clipboard_capture_at(
+            ClipboardCapture {
+                source_app: "Preview".into(),
+                source_bundle_id: Some("com.apple.Preview".into()),
+                text: None,
+                media_path: Some(media_path.clone()),
+                is_concealed: false,
+                is_transient: false,
+            },
+            base_time,
+        )
+        .expect("ingest image");
+    assert!(matches!(img_out, ClipboardOutcome::Stored(_)));
+
+    let dropped = runtime
+        .ingest_clipboard_capture_at(
+            ClipboardCapture {
+                source_app: "1Password".into(),
+                source_bundle_id: Some("com.1password.1password".into()),
+                text: Some("top-secret-password-never-store".into()),
+                media_path: None,
+                is_concealed: false,
+                is_transient: false,
+            },
+            base_time + Duration::from_secs(1),
+        )
+        .expect("ingest 1password");
+    assert!(
+        matches!(dropped, ClipboardOutcome::Dropped { .. }),
+        "password manager capture must be dropped fail-closed"
+    );
+
+    // 2. Open Smart Clipboard via cmd+shift+v.
+    runtime.dispatch(UiIntent::new(
+        1,
+        UiIntentKind::KeyPress {
+            key: "cmd+shift+v".into(),
+        },
+    ));
+    assert!(runtime.kernel().is_smart_clipboard_active());
+    assert!(!runtime.should_hide_after_action());
+    let snap = runtime.snapshot();
+    validate_snapshot(&snap, &UiLimits::default()).expect("smart clipboard snapshot validates");
+    let rows = result_rows(&snap);
+    assert_eq!(rows.len(), 2, "expected 2 stored items, got {rows:?}");
+    assert!(rows[0].1.contains("diagram.png"));
+    assert!(rows[1].1.contains("Sparkflow M6B checklist"));
+    assert!(
+        rows.iter()
+            .all(|(_, title)| !title.contains("top-secret-password")),
+        "dropped password must never appear in Smart Clipboard"
+    );
+
+    // 3. Toggle filter bar with cmd+f -> renders 5 category Chips and cmd+2/cmd+3/cmd+1 filter cleanly.
+    runtime.dispatch(UiIntent::new(
+        2,
+        UiIntentKind::KeyPress {
+            key: "cmd+f".into(),
+        },
+    ));
+    assert!(!runtime.should_hide_after_action());
+    let mut chips = Vec::new();
+    collect_chips(&runtime.snapshot().root, &mut chips);
+    assert_eq!(
+        chips.len(),
+        5,
+        "cmd+f must reveal 5 category Chips: {chips:?}"
+    );
+    let chip_ids: Vec<&str> = chips.iter().map(|c| c.common.id.as_str()).collect();
+    assert_eq!(
+        chip_ids,
+        vec![
+            "sc-filter-all",
+            "sc-filter-text",
+            "sc-filter-image",
+            "sc-filter-video",
+            "sc-filter-snippet",
+        ]
+    );
+
+    // Switch to Image category via cmd+3 -> MediaPreview is present; switch back to All via cmd+1.
+    runtime.dispatch(UiIntent::new(
+        3,
+        UiIntentKind::KeyPress {
+            key: "cmd+3".into(),
+        },
+    ));
+    assert!(!runtime.should_hide_after_action());
+    assert_eq!(result_rows(&runtime.snapshot()).len(), 1);
+    assert!(has_media_preview(&runtime.snapshot().root));
+
+    runtime.dispatch(UiIntent::new(
+        4,
+        UiIntentKind::KeyPress {
+            key: "cmd+1".into(),
+        },
+    ));
+    assert_eq!(result_rows(&runtime.snapshot()).len(), 2);
+
+    // Pass-through check for cmd+d, alt+left, alt+right, cmd+k, cmd+backspace (all keep open).
+    for (seq, k) in [
+        (5, "cmd+d"),
+        (6, "alt+left"),
+        (7, "alt+right"),
+        (8, "cmd+k"),
+        (9, "cmd+backspace"),
+    ] {
+        runtime.dispatch(UiIntent::new(seq, UiIntentKind::KeyPress { key: k.into() }));
+        assert!(
+            !runtime.should_hide_after_action(),
+            "Smart Clipboard shortcut {k} must keep panel open"
+        );
+    }
+
+    // 4. shift+cmd+c copies selected item without closing the window.
+    let first_id = result_rows(&runtime.snapshot())[0].0.clone();
+    let second_id = result_rows(&runtime.snapshot())[1].0.clone();
+    runtime.dispatch(UiIntent::new(
+        10,
+        UiIntentKind::KeyPress {
+            key: "shift+cmd+c".into(),
+        },
+    ));
+    assert!(
+        !runtime.should_hide_after_action(),
+        "shift+cmd+c in Smart Clipboard must keep window open"
+    );
+    assert!(matches!(
+        &recorder.recorded().last().expect("copied").request.kind,
+        ActionKind::CopyText { text, .. } if text.contains("diagram.png")
+    ));
+
+    // 5. delete physically removes selected item from vault and advances selection to next item.
+    runtime.dispatch(UiIntent::new(
+        11,
+        UiIntentKind::KeyPress {
+            key: "delete".into(),
+        },
+    ));
+    assert!(
+        !runtime.should_hide_after_action(),
+        "delete in Smart Clipboard must keep window open"
+    );
+    let after_delete = runtime.snapshot();
+    let remaining_rows = result_rows(&after_delete);
+    assert_eq!(remaining_rows.len(), 1);
+    assert_eq!(remaining_rows[0].0, second_id);
+    assert_eq!(after_delete.keyboard.selected_index, 0);
+    let deleted_clip_id = first_id.strip_prefix("clipboard:").expect("clip id prefix");
+    assert!(
+        runtime
+            .kernel()
+            .clipboard()
+            .paste_plain_text(deleted_clip_id)
+            .is_err(),
+        "deleted clipboard record must be physically destroyed"
+    );
+
+    runtime
+        .kernel()
+        .audit_log()
+        .verify_chain()
+        .expect("audit hash chain valid after Smart Clipboard operations");
+}
+
+#[test]
+fn cli_theme_and_clipboard_hotkey_parse_and_reject_invalid_with_exit_two() {
+    let dark = CliOptions::parse(["--theme", "dark", "--clipboard-hotkey", "ctrl+shift+v"])
+        .expect("parse dark + clipboard hotkey");
+    assert_eq!(dark.theme, ThemePreference::Dark);
+    assert_eq!(dark.clipboard_hotkey, "ctrl+shift+v");
+
+    let light = CliOptions::parse(["--theme=light", "--clipboard-hotkey=alt+shift+v"])
+        .expect("parse equals syntax");
+    assert_eq!(light.theme, ThemePreference::Light);
+    assert_eq!(light.clipboard_hotkey, "alt+shift+v");
+
+    let defaults = CliOptions::parse(Vec::<String>::new()).expect("defaults");
+    assert_eq!(defaults.theme, ThemePreference::Auto);
+    assert_eq!(defaults.clipboard_hotkey, DEFAULT_CLIPBOARD_HOTKEY);
+
+    for bad in [
+        vec!["--theme"],
+        vec!["--theme", "invalid"],
+        vec!["--theme=sepia"],
+        vec!["--clipboard-hotkey"],
+        vec!["--clipboard-hotkey", "   "],
+        vec!["--clipboard-hotkey=cmd+"],
+        vec!["--clipboard-hotkey", "v"],
+    ] {
+        let output = Command::new(bar_bin())
+            .args(&bad)
+            .output()
+            .expect("run sparkflow-bar with invalid theme/clipboard-hotkey");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "invalid args {bad:?} must exit 2"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("sparkflow-bar:"));
+        assert!(stderr.contains("Usage: sparkflow-bar"));
+    }
 }

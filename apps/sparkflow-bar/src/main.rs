@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sparkflow_bar::{BarRuntime, CliOptions, KernelRuntime, cli_usage, cli_version, demo_runtime};
+use sparkflow_bar::{
+    BarRuntime, CliOptions, KernelRuntime, LocalSnapshotRuntime, ThemePreference,
+    apply_theme_preference, cli_usage, cli_version, demo_snapshot,
+};
 #[cfg(target_os = "macos")]
 use sparkflow_bar::{ScreenshotMode, spawn_studio_on_demand};
 use sparkflow_core_kernel::KernelConfig;
@@ -12,6 +15,46 @@ fn native_mode(mode: ScreenshotMode) -> sparkflow_platform_macos::RenderMode {
         ScreenshotMode::List => sparkflow_platform_macos::RenderMode::List,
         ScreenshotMode::Confirm => sparkflow_platform_macos::RenderMode::Confirm,
         ScreenshotMode::Calc => sparkflow_platform_macos::RenderMode::Calc,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn native_theme_mode(theme: ThemePreference) -> sparkflow_platform_macos::ThemeMode {
+    match theme {
+        ThemePreference::Auto => sparkflow_platform_macos::ThemeMode::Auto,
+        ThemePreference::Light => sparkflow_platform_macos::ThemeMode::Light,
+        ThemePreference::Dark => sparkflow_platform_macos::ThemeMode::Dark,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn to_clipboard_capture(
+    event: sparkflow_platform_macos::NativeClipboardEvent,
+) -> sparkflow_core_kernel::ClipboardCapture {
+    sparkflow_core_kernel::ClipboardCapture {
+        source_app: event.source_app,
+        source_bundle_id: event.source_bundle_id,
+        text: event.text,
+        media_path: event.media_path.map(PathBuf::from),
+        is_concealed: event.is_concealed,
+        is_transient: event.is_transient,
+    }
+}
+
+fn resolve_dark_mode(theme: ThemePreference) -> bool {
+    match theme {
+        ThemePreference::Dark => true,
+        ThemePreference::Light => false,
+        ThemePreference::Auto => {
+            #[cfg(target_os = "macos")]
+            {
+                sparkflow_platform_macos::detect_system_dark_mode()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        }
     }
 }
 
@@ -39,20 +82,26 @@ fn main() {
         .unwrap_or_else(|| data_dir.join("plugins"));
     let is_interactive = !options.demo && options.is_resident_mode();
 
+    let mut kernel_runtime: Option<Arc<KernelRuntime>> = None;
     let runtime: Arc<dyn BarRuntime> = if options.demo || options.screenshot.is_some() {
-        demo_runtime(options.mode)
+        let mut snap = demo_snapshot(options.mode);
+        apply_theme_preference(&mut snap, options.theme);
+        Arc::new(LocalSnapshotRuntime::new(snap))
     } else {
-        let config = if is_interactive {
+        let mut config = if is_interactive {
             KernelConfig::interactive(&data_dir)
         } else {
             KernelConfig::new(&data_dir)
         };
-        Arc::new(
+        config.dark_mode = resolve_dark_mode(options.theme);
+        let kr = Arc::new(
             KernelRuntime::open_with_plugins_dir(config, &plugins_dir).unwrap_or_else(|error| {
                 eprintln!("sparkflow-bar: kernel failed to open: {error}");
                 std::process::exit(1);
             }),
-        )
+        );
+        kernel_runtime = Some(Arc::clone(&kr));
+        kr
     };
     if options.measure_rss && options.screenshot.is_none() && (!options.demo || options.steady) {
         let sequence = runtime.snapshot().sequence.saturating_add(1);
@@ -117,13 +166,32 @@ fn main() {
             if hide_runtime.consume_open_studio_request() {
                 studio_launcher();
             }
+            if let Some(paste_text) = hide_runtime.consume_paste_to_frontmost_text()
+                && let Err(error) = sparkflow_platform_macos::paste_to_previous_app(&paste_text)
+            {
+                eprintln!("sparkflow-bar: paste_to_previous_app failed: {error}");
+            }
             hide_runtime.should_hide_after_action()
         });
-        let resident_options = sparkflow_platform_macos::ResidentOptions::default()
+        let secondary_hotkey = if options.no_hotkey {
+            None
+        } else {
+            Some(options.clipboard_hotkey.clone())
+        };
+        let mut resident_options = sparkflow_platform_macos::ResidentOptions::default()
             .with_hotkey(options.hotkey.clone())
+            .with_secondary_hotkey(secondary_hotkey)
             .with_enable_hotkey(!options.no_hotkey)
+            .with_theme_mode(native_theme_mode(options.theme))
             .with_open_studio(open_studio)
             .with_should_hide_hook(should_hide_hook);
+        if let Some(kr) = kernel_runtime {
+            let clipboard_sink: sparkflow_platform_macos::ClipboardEventSink =
+                Arc::new(move |event| {
+                    kr.enqueue_clipboard_capture(to_clipboard_capture(event));
+                });
+            resident_options = resident_options.with_clipboard_event_sink(clipboard_sink);
+        }
 
         if let Err(error) = sparkflow_platform_macos::run_resident_panel(
             &snapshot,
@@ -140,18 +208,25 @@ fn main() {
 
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = &kernel_runtime;
         if let Some(path) = options.screenshot {
             println!(
-                "sparkflow-bar screenshot requested at {} ({:?})",
+                "sparkflow-bar screenshot requested at {} ({:?}, theme={:?})",
                 path.display(),
-                options.mode
+                options.mode,
+                options.theme
             );
         } else if options.measure_rss {
             println!("sparkflow-bar RSS measurement requested");
         } else {
             println!(
-                "sparkflow-bar ready (protocol v{}, sequence {}, hotkey {}, enabled={})",
-                snapshot.protocol_version, snapshot.sequence, options.hotkey, !options.no_hotkey
+                "sparkflow-bar ready (protocol v{}, sequence {}, hotkey {}, clipboard_hotkey {}, theme {:?}, enabled={})",
+                snapshot.protocol_version,
+                snapshot.sequence,
+                options.hotkey,
+                options.clipboard_hotkey,
+                options.theme,
+                !options.no_hotkey
             );
         }
     }
