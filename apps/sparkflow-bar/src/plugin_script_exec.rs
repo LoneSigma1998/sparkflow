@@ -277,7 +277,7 @@ pub(super) fn kill_process_tree(child: &mut Child) {
             "kill"
         };
         let _ = Command::new(kill_bin)
-            .args(["-9", &format!("-{pid}")])
+            .args(["-s", "KILL", "--", &format!("-{pid}")])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -370,20 +370,26 @@ mod tests {
                 .is_empty()
         );
         assert!(t0.elapsed() < Duration::from_millis(350));
-        thread::sleep(Duration::from_millis(40));
         if let Ok(raw_pid) = fs::read_to_string(&pid_file)
             && !raw_pid.trim().is_empty()
         {
-            let alive = Command::new("/bin/kill")
-                .args(["-0", raw_pid.trim()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
+            let pid_str = raw_pid.trim();
+            let mut alive = true;
+            for _ in 0..25 {
+                alive = Command::new("/bin/kill")
+                    .args(["-0", pid_str])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !alive {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             assert!(
                 !alive,
-                "grandchild pid {} survived process-group kill!",
-                raw_pid.trim()
+                "grandchild pid {pid_str} survived process-group kill!"
             );
         }
     }
@@ -420,13 +426,19 @@ mod tests {
         }
         assert!(ok);
         let b = WarmPluginBridge::with_options(reg, 2, None);
-        let mut r1 = b.query_batch_sync_bounded("uuid sparkflow", 1, Duration::from_millis(120));
-        if r1.items.is_empty() {
-            r1 = b.query_batch_sync_bounded("uuid sparkflow", 2, Duration::from_millis(120));
+        let mut r1 = PluginQueryBatch::default();
+        for seq in 1..=4 {
+            r1 = b.query_batch_sync_bounded("uuid sparkflow", seq, Duration::from_millis(120));
+            if r1.items.len() == 3 {
+                break;
+            }
         }
-        let mut r2 = b.query_batch_sync_bounded("uuid", 3, Duration::from_millis(120));
-        if r2.items.is_empty() {
-            r2 = b.query_batch_sync_bounded("uuid", 4, Duration::from_millis(120));
+        let mut r2 = PluginQueryBatch::default();
+        for seq in 5..=8 {
+            r2 = b.query_batch_sync_bounded("uuid", seq, Duration::from_millis(120));
+            if r2.items.len() == 3 {
+                break;
+            }
         }
         assert!(r1.items.len() == 3 && r2.items.len() == 3);
         let (u1, u2) = (&r1.items[0], &r2.items[0]);

@@ -3,15 +3,30 @@
 
 import hashlib
 import json
-import secrets
+import os
 import sys
-import uuid
 
 ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
+def generate_uuid_v4():
+    raw = bytearray(os.urandom(16))
+    raw[6] = (raw[6] & 0x0F) | 0x40
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    h = raw.hex()
+    return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
+
+
 def generate_short_id(length=12):
-    return "".join(secrets.choice(ALPHABET) for _ in range(length))
+    chars = []
+    limit = 256 - (256 % len(ALPHABET))
+    while len(chars) < length:
+        for b in os.urandom(length * 2):
+            if b < limit:
+                chars.append(ALPHABET[b % len(ALPHABET)])
+                if len(chars) == length:
+                    break
+    return "".join(chars)
 
 
 def build_item(uid, title, subtitle, value):
@@ -32,7 +47,7 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     query = " ".join(sys.argv[1:]).strip() if len(sys.argv) > 1 else ""
-    uid_v4 = str(uuid.uuid4())
+    uid_v4 = generate_uuid_v4()
     short_id = generate_short_id(12)
     hash_source = query if query else uid_v4
     sha256_hex = hashlib.sha256(hash_source.encode("utf-8")).hexdigest()
