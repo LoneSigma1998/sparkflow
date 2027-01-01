@@ -168,6 +168,7 @@ pub(super) fn atomic_write(path: &Path, b: &[u8]) -> Result<(), StoreError> {
     let mut f = fs::File::create(&temp)?;
     f.write_all(b)?;
     f.sync_all()?;
+    drop(f);
     fs::rename(temp, path)?;
     Ok(())
 }

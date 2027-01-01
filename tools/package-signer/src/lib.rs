@@ -313,6 +313,7 @@ fn read_verifying(path: &Path) -> Result<VerifyingKey, SigningError> {
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), SigningError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
@@ -339,6 +340,7 @@ fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), Sign
         .open(&temp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
+    drop(file);
     fs::rename(temp, path)?;
     Ok(())
 }
