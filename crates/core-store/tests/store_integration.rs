@@ -161,3 +161,125 @@ fn entitlement_is_checked_independently_from_signature() {
             .is_empty()
     );
 }
+
+#[test]
+fn empty_payload_cannot_verify_or_install() {
+    let key = SigningKey::from_bytes(&[11; 32]);
+    let (manifest, payload) = package("1.0.0", Vec::new(), None);
+    let mut envelope = signed(manifest, payload, &key);
+    envelope.payload_bytes.clear();
+    let mut keyring = TrustedKeyring::new();
+    keyring.insert("publisher-key", key.verifying_key());
+    assert!(matches!(
+        envelope.verify(&keyring),
+        Err(StoreError::ArtifactHashMismatch { .. })
+    ));
+    let dir = tempdir().expect("tempdir");
+    let mut store = ExtensionStore::new(dir.path()).expect("store");
+    assert!(store.install(&envelope, &keyring).is_err());
+    assert!(store.list_installed().expect("list").is_empty());
+    assert!(!dir.path().join("packages/demo.extension").exists());
+}
+
+#[test]
+fn duplicate_install_and_non_increasing_or_historical_versions_fail() {
+    let key = SigningKey::from_bytes(&[12; 32]);
+    let mut keyring = TrustedKeyring::new();
+    keyring.insert("publisher-key", key.verifying_key());
+    let dir = tempdir().expect("tempdir");
+    let mut store = ExtensionStore::new(dir.path()).expect("store");
+    let (manifest, payload) = package("1.0.0", Vec::new(), None);
+    let first = signed(manifest, payload, &key);
+    store.install(&first, &keyring).expect("first install");
+    assert!(matches!(
+        store.install(&first, &keyring),
+        Err(StoreError::AlreadyInstalled(_))
+    ));
+
+    let (same_manifest, same_payload) = package("1.0.0", Vec::new(), None);
+    let same = signed(same_manifest, same_payload, &key);
+    assert!(store.upgrade(&same, &keyring, None).is_err());
+    let (pre_manifest, pre_payload) = package("1.0.0-alpha.1", Vec::new(), None);
+    let pre = signed(pre_manifest, pre_payload, &key);
+    assert!(store.upgrade(&pre, &keyring, None).is_err());
+
+    let (new_manifest, new_payload) = package("2.0.0", Vec::new(), None);
+    let newer = signed(new_manifest, new_payload, &key);
+    store.upgrade(&newer, &keyring, None).expect("upgrade");
+    assert!(matches!(
+        store.upgrade(&first, &keyring, None),
+        Err(StoreError::HistoricalVersionImmutable(_))
+    ));
+}
+
+#[test]
+fn fresh_preview_and_duplicate_capability_validation_fail_closed() {
+    let key = SigningKey::from_bytes(&[13; 32]);
+    let (manifest, payload) = package(
+        "1.0.0",
+        vec![CapabilityClaim {
+            name: "files.read".into(),
+            resources: vec!["/tmp/input".into()],
+            effect: EffectClass::Pure,
+        }],
+        None,
+    );
+    let envelope = signed(manifest, payload, &key);
+    let dir = tempdir().expect("tempdir");
+    let store = ExtensionStore::new(dir.path()).expect("store");
+    let diff = store.preview_candidate(&envelope).expect("fresh preview");
+    assert!(diff.escalated);
+    assert_eq!(diff.added_capabilities, vec!["files.read"]);
+
+    let (valid, payload) = package("1.0.0", Vec::new(), None);
+    let mut duplicate = signed(valid, payload, &key);
+    duplicate.manifest.capabilities = vec![
+        CapabilityClaim {
+            name: "files.read".into(),
+            resources: vec!["/tmp/a".into()],
+            effect: EffectClass::Pure,
+        },
+        CapabilityClaim {
+            name: "files.read".into(),
+            resources: vec!["/tmp/b".into()],
+            effect: EffectClass::Pure,
+        },
+    ];
+    assert!(matches!(
+        duplicate.verify(&TrustedKeyring::new()),
+        Err(StoreError::InvalidManifest(_))
+    ));
+}
+
+#[test]
+fn ssrf_validation_handles_trailing_dots_mapped_ipv6_numeric_hosts_and_labels() {
+    for url in [
+        "https://localhost./index.json",
+        "https://service.internal./index.json",
+        "https://[::ffff:127.0.0.1]/index.json",
+        "https://[::ffff:169.254.169.254]/index.json",
+        "https://0.0.0.1/index.json",
+        "https://224.0.0.1/index.json",
+        "https://2130706433/index.json",
+        "https://0x7f000001/index.json",
+        "https://0177.0.0.1/index.json",
+        "https://127.1/index.json",
+        "https://127.0.0x0.1/index.json",
+        "https://bad_host.example/index.json",
+        "https://example.123/index.json",
+    ] {
+        assert!(
+            RegistrySource::StaticHttps { url: url.into() }
+                .validate()
+                .is_err(),
+            "{url}"
+        );
+    }
+    assert!(
+        RegistrySource::StaticHttps {
+            url: "https://example.com./index.json".into()
+        }
+        .validate()
+        .is_ok()
+    );
+}
