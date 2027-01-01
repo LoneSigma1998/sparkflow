@@ -102,4 +102,4 @@ tools/
 
 ## 许可证
 
-工作区 Cargo manifest 当前声明 Apache-2.0。发布包、商店条款和第三方依赖的许可证以各自 manifest 与包元数据为准。
+工作区 Cargo manifest 当前声明 Apache-2.0；供第三方插件链接的 `crates/plugin-sdk` 单独采用 MIT 许可证。发布包、商店条款和第三方依赖的许可证以各自 manifest 与包元数据为准。

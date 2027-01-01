@@ -1816,6 +1816,7 @@ dependencies = [
  "sparkflow-core-sync",
  "sparkflow-platform-macos",
  "sparkflow-platform-windows",
+ "sparkflow-plugin-sdk",
  "sparkflow-ui-protocol",
  "toml",
 ]

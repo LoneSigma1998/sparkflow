@@ -17,5 +17,6 @@ sparkflow-core-protocol = { version = "0.1.0", path = "../../crates/core-protoco
 sparkflow-core-sync = { version = "0.1.0", path = "../../crates/core-sync" }
 sparkflow-platform-macos = { version = "0.1.0", path = "../../crates/platform-macos" }
 sparkflow-platform-windows = { version = "0.1.0", path = "../../crates/platform-windows" }
+sparkflow-plugin-sdk = { version = "0.1.0", path = "../../crates/plugin-sdk" }
 sparkflow-ui-protocol = { version = "0.1.0", path = "../../crates/ui-protocol" }
 toml.workspace = true

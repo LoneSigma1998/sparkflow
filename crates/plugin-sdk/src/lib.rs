@@ -36,10 +36,15 @@ pub enum EffectClass {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceQuota {
+    #[serde(alias = "max-memory-bytes")]
     pub max_memory_bytes: u64,
+    #[serde(alias = "max-fuel")]
     pub max_fuel: u64,
+    #[serde(alias = "max-output-bytes")]
     pub max_output_bytes: u64,
+    #[serde(alias = "max-duration-ms")]
     pub max_duration_ms: u32,
+    #[serde(alias = "max-concurrent-requests")]
     pub max_concurrent_requests: u32,
 }
 
@@ -55,12 +60,17 @@ impl ResourceQuota {
         }
     }
 
-    /// Returns true when every field is within the SDK's admission limits.
+    /// Returns true when every field is positive and within the SDK's admission limits.
     pub const fn within_limits(&self) -> bool {
-        self.max_memory_bytes <= MAX_MEMORY_BYTES
+        self.max_memory_bytes > 0
+            && self.max_memory_bytes <= MAX_MEMORY_BYTES
+            && self.max_fuel > 0
             && self.max_fuel <= MAX_FUEL
+            && self.max_output_bytes > 0
             && self.max_output_bytes <= MAX_OUTPUT_BYTES
+            && self.max_duration_ms > 0
             && self.max_duration_ms <= MAX_DURATION_MS
+            && self.max_concurrent_requests > 0
             && self.max_concurrent_requests <= MAX_CONCURRENT_REQUESTS
     }
 }
@@ -161,6 +171,8 @@ pub enum ManifestValidationError {
         capability: String,
         parameter: String,
     },
+    #[error("resource quota field `{field}` must be greater than zero")]
+    QuotaZero { field: &'static str },
     #[error("resource quota field `{field}` exceeds its maximum ({actual}, maximum {maximum})")]
     QuotaExceeded {
         field: &'static str,
@@ -268,6 +280,9 @@ fn validate_quota(quota: &ResourceQuota) -> Result<(), ManifestValidationError> 
         ),
     ];
     for (field, actual, maximum) in checks {
+        if actual == 0 {
+            return Err(ManifestValidationError::QuotaZero { field });
+        }
         if actual > maximum {
             return Err(ManifestValidationError::QuotaExceeded {
                 field,
