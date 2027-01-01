@@ -9,9 +9,13 @@ description = "Isolated OS host process for executing Sparkflow WASM plugins"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sparkflow-core-audit = { version = "0.1.0", path = "../../crates/core-audit" }
+sparkflow-core-capability = { version = "0.1.0", path = "../../crates/core-capability" }
 sparkflow-core-protocol = { version = "0.1.0", path = "../../crates/core-protocol" }
+sparkflow-plugin-sdk = { version = "0.1.0", path = "../../crates/plugin-sdk" }
 sparkflow-wasm-runtime = { version = "0.1.0", path = "../../crates/wasm-runtime" }
 thiserror.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+wat = "1.219.1"

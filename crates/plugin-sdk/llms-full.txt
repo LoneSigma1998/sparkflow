@@ -1,0 +1,44 @@
+Sparkflow Plugin SDK 0.1
+
+Purpose
+-------
+A tiny MIT contract crate for third-party WASM plugins. It depends only on
+serde, serde_json and thiserror. The canonical contract is
+protocols/plugin-wit/current/plugin.wit.
+
+Core types
+----------
+PluginManifest { id, version, signer, capabilities, quota }
+CapabilityClaim { name, parameters: Vec<(String,String)>, sensitive }
+ResourceQuota { max_memory_bytes, max_fuel, max_output_bytes,
+  max_duration_ms, max_concurrent_requests }
+QueryRequest { sequence, text, limit }
+QueryItem { id, title, subtitle, score, effect }
+ExecutionRequest { request_id, capability, parameters, cancel_token }
+ExecutionEvent = Started(String) | Progress(u32,u32,String) | Output(String)
+  | Completed(bool) | Failed(String) | Cancelled
+EffectClass = Pure | Reversible | Compensable | Irreversible
+
+Admission
+---------
+Call validate_manifest(&manifest) before loading or publishing a plugin.
+Validation rejects empty or malformed IDs, invalid SemVer, duplicate capability
+or parameter names, and quotas above the SDK hard limits. A host must call it
+again at admission time. The public limits are MAX_MEMORY_BYTES (64 MiB),
+MAX_FUEL (50,000,000), MAX_OUTPUT_BYTES (256 KiB), MAX_DURATION_MS (120), and
+MAX_CONCURRENT_REQUESTS (32).
+
+Testing
+-------
+FakePluginHost::new validates the manifest, uses a deterministic millisecond
+clock, checks declared capabilities, accounts for fake fuel/output, and records
+ExecutionEvent values. Use advance_clock instead of sleeping. Keep query
+sequence IDs monotonic and return bounded output.
+
+Example
+-------
+let manifest = PluginManifest {
+    id: "acme.calendar".into(), version: "1.0.0".into(), signer: "acme".into(),
+    capabilities: vec![], quota: ResourceQuota::standard(),
+};
+validate_manifest(&manifest)?;
