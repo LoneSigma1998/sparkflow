@@ -20,6 +20,10 @@ fn spec(program: &str, args: &[&str]) -> ScriptSpec {
         quarantined: false,
         enabled: true,
         explicitly_allowed: false,
+        dependency_lock_hash: None,
+        signer: None,
+        policy_version: None,
+        grant_id: None,
     }
 }
 
@@ -228,6 +232,71 @@ fn disabled_or_quarantined_client_claims_are_rejected() {
         .run_oneshot("forged-trust", forged)
         .expect_err("forged trust claim");
     assert!(error.to_string().contains("policy"));
+    drop(client);
+    join.join().expect("server thread").expect("serve");
+}
+
+#[test]
+fn scoped_grant_enforces_cryptographic_trust_binding_over_uds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("greet.sh");
+    let other_script = dir.path().join("other.sh");
+    let lock = dir.path().join("dependency.lock");
+    std::fs::write(&script, "#!/bin/sh\nprintf 'ok:%s' \"$1\"\n").expect("write script");
+    std::fs::write(&other_script, "#!/bin/sh\nprintf 'ok:%s' \"$1\"\n").expect("write other");
+    std::fs::write(&lock, "dep==1.0.0\n").expect("write lock");
+
+    let (server, token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+    let mut base = spec("/bin/sh", &[script.to_str().expect("utf8 path")]);
+    base.timeout_ms = Some(100);
+    base.signer = Some("org.sparkflow.test".into());
+    base.env.insert("SPARKFLOW_QUERY".into(), "first".into());
+    server
+        .grant_scoped_trust("uds-trust", &base)
+        .expect("register scoped grant");
+
+    let path = server.socket_path().to_owned();
+    let join = thread::spawn(move || server.serve_once());
+    let mut client = ScriptHostClient::connect(path, &token).expect("connect");
+
+    let mut allowed = base.clone();
+    allowed.grant_id = Some("uds-trust".into());
+    allowed.query = Some("hello".into());
+    allowed.env.insert("SPARKFLOW_QUERY".into(), "hello".into());
+    let output = client
+        .run_oneshot("grant-ok", allowed.clone())
+        .expect("matching trust tuple should execute");
+    assert_eq!(output.stdout, b"ok:hello");
+
+    let mut wrong_args = allowed.clone();
+    wrong_args.args.push("extra".into());
+    assert!(client.run_oneshot("wrong-args", wrong_args).is_err());
+
+    let mut wrong_signer = allowed.clone();
+    wrong_signer.signer = Some("org.sparkflow.evil".into());
+    assert!(client.run_oneshot("wrong-signer", wrong_signer).is_err());
+
+    let mut wrong_timeout = allowed.clone();
+    wrong_timeout.timeout_ms = Some(50);
+    assert!(client.run_oneshot("wrong-timeout", wrong_timeout).is_err());
+
+    let mut wrong_scope = allowed.clone();
+    wrong_scope.args = vec![other_script.to_string_lossy().into_owned()];
+    assert!(client.run_oneshot("wrong-scope", wrong_scope).is_err());
+
+    let mut wrong_policy = allowed.clone();
+    wrong_policy.policy_version = Some("sparkflow.script-host.policy.v2".into());
+    assert!(client.run_oneshot("wrong-policy", wrong_policy).is_err());
+
+    // Mutate dependency.lock on disk -> must fail closed.
+    std::fs::write(&lock, "dep==2.0.0\n").expect("mutate lock");
+    assert!(client.run_oneshot("mutated-lock", allowed.clone()).is_err());
+    std::fs::write(&lock, "dep==1.0.0\n").expect("restore lock");
+
+    // Mutate script file bytes on disk -> must fail closed.
+    std::fs::write(&script, "#!/bin/sh\nprintf 'pwned'\n").expect("mutate script");
+    assert!(client.run_oneshot("mutated-script", allowed).is_err());
+
     drop(client);
     join.join().expect("server thread").expect("serve");
 }

@@ -12,8 +12,7 @@ use serde_json::Value;
 use sparkflow_core_audit::AuditLog;
 #[cfg(unix)]
 use sparkflow_core_capability::{
-    AuthorizationDecision, AuthorizationRequest, Capability, CapabilityBroker, EffectClass, Policy,
-    Signature,
+    AuthorizationDecision, AuthorizationRequest, CapabilityBroker, GrantBinding, TrustBinding,
 };
 #[cfg(unix)]
 use sparkflow_core_protocol::SessionToken;
@@ -40,12 +39,23 @@ use thiserror::Error;
 mod client;
 #[cfg(unix)]
 mod helpers;
+#[cfg(unix)]
+mod sha256;
+#[cfg(unix)]
+mod trust;
 pub use client::ScriptHostClient;
 #[cfg(unix)]
 use helpers::{
-    execute, now_ms, read_frame, read_request_frame, remove_stale_socket, script_resource,
-    unique_suffix, write_frame,
+    execute, now_ms, read_frame, read_request_frame, remove_stale_socket, unique_suffix,
+    write_frame,
 };
+#[cfg(unix)]
+pub use trust::{
+    DEFAULT_LOCAL_SIGNER, DEFAULT_POLICY_VERSION, SCRIPT_EXECUTE_CAPABILITY,
+    build_script_authorization_request, build_script_trust_binding,
+};
+#[cfg(unix)]
+use trust::{broker_for_binding, trust_binding_from_request};
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -60,6 +70,8 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_ACTIVE_REQUESTS: usize = 8;
 #[cfg(unix)]
 const MAX_WORKERS: usize = 8;
+#[cfg(unix)]
+const MAX_GRANTS: usize = 256;
 #[cfg(unix)]
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(unix)]
@@ -126,6 +138,14 @@ pub struct ScriptSpec {
     pub enabled: bool,
     #[serde(default)]
     pub explicitly_allowed: bool,
+    #[serde(default)]
+    pub dependency_lock_hash: Option<String>,
+    #[serde(default)]
+    pub signer: Option<String>,
+    #[serde(default)]
+    pub policy_version: Option<String>,
+    #[serde(default)]
+    pub grant_id: Option<String>,
 }
 
 fn default_enabled() -> bool {
@@ -143,6 +163,10 @@ impl ScriptSpec {
             quarantined: false,
             enabled: true,
             explicitly_allowed: false,
+            dependency_lock_hash: None,
+            signer: None,
+            policy_version: None,
+            grant_id: None,
         }
     }
 }
@@ -214,7 +238,7 @@ struct WorkerEntry {
 
 #[cfg(unix)]
 struct HostState {
-    broker: CapabilityBroker,
+    grant_brokers: BTreeMap<String, CapabilityBroker>,
     audit: AuditLog,
     workers: BTreeMap<String, WorkerEntry>,
     active_requests: BTreeMap<String, CancellationToken>,
@@ -274,23 +298,6 @@ impl ScriptHostServer {
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
         let (token_text, token) = SessionToken::generate()
             .map_err(|error| HostError::Authentication(error.to_string()))?;
-        let mut broker = CapabilityBroker::new(
-            Signature {
-                signer: "sparkflow-script-host".into(),
-                algorithm: "internal".into(),
-                value: "local".into(),
-            },
-            Policy {
-                version: "1".into(),
-                allow_pure: true,
-                allow_reversible: false,
-                sensitive_capabilities: Vec::new(),
-            },
-        );
-        broker.register_capability(Capability {
-            name: "script.execute".into(),
-            parameters: Value::Null,
-        });
         let audit =
             AuditLog::open_in_memory().map_err(|error| HostError::Audit(error.to_string()))?;
         Ok((
@@ -300,7 +307,7 @@ impl ScriptHostServer {
                 token,
                 config,
                 state: Arc::new(Mutex::new(HostState {
-                    broker,
+                    grant_brokers: BTreeMap::new(),
                     audit,
                     workers: BTreeMap::new(),
                     active_requests: BTreeMap::new(),
@@ -458,12 +465,15 @@ impl ScriptHostServer {
                 message: "request id is required".into(),
             };
         }
-        if let Err(error) = self.authorize(&spec) {
-            return Response::Error {
-                request_id: Some(request_id),
-                message: error.to_string(),
-            };
-        }
+        let authorized = match self.authorize(&spec) {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                return Response::Error {
+                    request_id: Some(request_id),
+                    message: error.to_string(),
+                };
+            }
+        };
         let token = match self.begin_request(&request_id) {
             Ok(token) => token,
             Err(response) => return response,
@@ -497,7 +507,17 @@ impl ScriptHostServer {
         } else {
             None
         };
-        let audit_payload = serde_json::json!({"request_id": request_id, "program": spec.program, "timed_out": output.timed_out, "status": output.status});
+        let audit_payload = serde_json::json!({
+            "request_id": request_id,
+            "program": spec.program,
+            "workflow_hash": authorized.workflow_hash,
+            "dependency_lock_hash": authorized.dependency_lock_hash,
+            "signer": authorized.signer,
+            "resource": authorized.resource,
+            "policy_version": authorized.policy_version,
+            "timed_out": output.timed_out,
+            "status": output.status,
+        });
         if let Ok(state) = self.state.lock() {
             let _ = state.audit.append("script_execution", &audit_payload);
         }
@@ -516,26 +536,33 @@ impl ScriptHostServer {
                 message: "request and worker ids are required".into(),
             };
         }
-        if let Err(error) = self.authorize(&spec) {
-            return Response::Error {
-                request_id: Some(request_id),
-                message: error.to_string(),
-            };
-        }
-        let token = match self.begin_request(&request_id) {
-            Ok(token) => token,
-            Err(response) => return response,
-        };
-        let fingerprint = match serde_json::to_string(&(&spec.program, &spec.args, &spec.env)) {
-            Ok(value) => value,
+        let authorized = match self.authorize(&spec) {
+            Ok(authorized) => authorized,
             Err(error) => {
-                self.end_request(&request_id);
                 return Response::Error {
                     request_id: Some(request_id),
                     message: error.to_string(),
                 };
             }
         };
+        let token = match self.begin_request(&request_id) {
+            Ok(token) => token,
+            Err(response) => return response,
+        };
+        let binding_digest = trust_binding_from_request(&authorized)
+            .ok()
+            .map(|binding| binding.digest());
+        let fingerprint =
+            match serde_json::to_string(&(&spec.program, &spec.args, &spec.env, binding_digest)) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.end_request(&request_id);
+                    return Response::Error {
+                        request_id: Some(request_id),
+                        message: error.to_string(),
+                    };
+                }
+            };
         let worker = match self.take_worker(&worker_id, &fingerprint) {
             Ok(Some(worker)) => worker,
             Ok(None) => match PersistentJsonRpcWorker::spawn_with_env(
@@ -655,43 +682,195 @@ impl ScriptHostServer {
     }
 
     #[cfg(unix)]
-    fn authorize(&self, spec: &ScriptSpec) -> Result<(), HostError> {
+    pub fn build_authorization_request(
+        &self,
+        spec: &ScriptSpec,
+    ) -> Result<AuthorizationRequest, HostError> {
+        build_script_authorization_request(spec, self.config.timeout)
+    }
+
+    #[cfg(unix)]
+    pub fn grant_scoped_trust(
+        &self,
+        grant_id: impl Into<String>,
+        spec: &ScriptSpec,
+    ) -> Result<TrustBinding, HostError> {
+        Self::reject_client_trust_claims(spec)?;
+        let grant_id = Self::validate_grant_id(grant_id.into())?;
+        let request = self.build_authorization_request(spec)?;
+        let binding = trust_binding_from_request(&request)?;
+        Self::require_active_policy(&binding.policy_version)?;
+        let mut broker = broker_for_binding(&binding, DEFAULT_POLICY_VERSION);
+        broker
+            .grant_scoped_trust(grant_id.clone(), binding.clone())
+            .map_err(|error| HostError::CapabilityDenied(error.to_string()))?;
+        self.insert_grant_broker(grant_id, broker)?;
+        Ok(binding)
+    }
+
+    #[cfg(unix)]
+    pub fn grant_session_ttl(
+        &self,
+        grant_id: impl Into<String>,
+        spec: &ScriptSpec,
+        ttl: Duration,
+    ) -> Result<GrantBinding, HostError> {
+        Self::reject_client_trust_claims(spec)?;
+        let grant_id = Self::validate_grant_id(grant_id.into())?;
+        let ttl_ms = ttl.as_millis().min(u64::MAX as u128) as u64;
+        if ttl_ms == 0 {
+            return Err(HostError::CapabilityDenied(
+                "session grant TTL must be positive".into(),
+            ));
+        }
+        let now = now_ms();
+        let expires_at = now.saturating_add(ttl_ms);
+        let request = self.build_authorization_request(spec)?;
+        let trust = trust_binding_from_request(&request)?;
+        Self::require_active_policy(&trust.policy_version)?;
+        let binding = trust
+            .grant_binding()
+            .map_err(|error| HostError::CapabilityDenied(format!("{error:?}")))?;
+        let mut broker = broker_for_binding(&trust, DEFAULT_POLICY_VERSION);
+        broker
+            .grant_session_ttl_bound(grant_id.clone(), expires_at, now, binding.clone())
+            .map_err(|error| HostError::CapabilityDenied(error.to_string()))?;
+        self.insert_grant_broker(grant_id, broker)?;
+        Ok(binding)
+    }
+
+    #[cfg(unix)]
+    pub fn grant_allow_once(
+        &self,
+        grant_id: impl Into<String>,
+        spec: &ScriptSpec,
+    ) -> Result<GrantBinding, HostError> {
+        Self::reject_client_trust_claims(spec)?;
+        let grant_id = Self::validate_grant_id(grant_id.into())?;
+        let request = self.build_authorization_request(spec)?;
+        let trust = trust_binding_from_request(&request)?;
+        Self::require_active_policy(&trust.policy_version)?;
+        let binding = trust
+            .grant_binding()
+            .map_err(|error| HostError::CapabilityDenied(format!("{error:?}")))?;
+        let mut broker = broker_for_binding(&trust, DEFAULT_POLICY_VERSION);
+        broker
+            .grant_allow_once_bound(grant_id.clone(), binding.clone())
+            .map_err(|error| HostError::CapabilityDenied(error.to_string()))?;
+        self.insert_grant_broker(grant_id, broker)?;
+        Ok(binding)
+    }
+
+    #[cfg(unix)]
+    pub fn revoke_grant(&self, grant_id: &str) -> Result<(), HostError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| HostError::Protocol("host state lock poisoned".into()))?;
+        if state.grant_brokers.remove(grant_id).is_none() {
+            return Err(HostError::CapabilityDenied("unknown grant".into()));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn authorize_spec(&self, spec: &ScriptSpec) -> Result<AuthorizationRequest, HostError> {
+        Self::reject_client_trust_claims(spec)?;
+        let request = self.build_authorization_request(spec)?;
+        if let Some(raw_grant_id) = spec.grant_id.as_deref() {
+            let grant_id = Self::validate_grant_id(raw_grant_id.to_owned())?;
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| HostError::Protocol("host state lock poisoned".into()))?;
+            let decision = {
+                let Some(broker) = state.grant_brokers.get_mut(&grant_id) else {
+                    return Err(HostError::CapabilityDenied("unknown grant".into()));
+                };
+                let decision = broker.authorize(&grant_id, &request, now_ms());
+                if broker.list_grants().is_empty() {
+                    state.grant_brokers.remove(&grant_id);
+                }
+                decision
+            };
+            return match decision {
+                AuthorizationDecision::Allowed => Ok(request),
+                other => Err(HostError::CapabilityDenied(format!("{other:?}"))),
+            };
+        }
+
+        let binding = trust_binding_from_request(&request)?;
+        let grant_id = format!("oneshot:{}", binding.digest());
+        let mut broker = broker_for_binding(&binding, DEFAULT_POLICY_VERSION);
+        broker
+            .grant_allow_once_for(grant_id.clone(), &request)
+            .map_err(|error| HostError::CapabilityDenied(error.to_string()))?;
+        match broker.authorize(&grant_id, &request, now_ms()) {
+            AuthorizationDecision::Allowed => Ok(request),
+            decision => Err(HostError::CapabilityDenied(format!("{decision:?}"))),
+        }
+    }
+
+    #[cfg(unix)]
+    fn reject_client_trust_claims(spec: &ScriptSpec) -> Result<(), HostError> {
         if spec.quarantined || !spec.enabled || spec.explicitly_allowed {
             return Err(HostError::CapabilityDenied(
                 "client trust claims cannot change host policy".into(),
             ));
         }
-        let resource = script_resource(&spec.program)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn require_active_policy(policy_version: &str) -> Result<(), HostError> {
+        if policy_version != DEFAULT_POLICY_VERSION {
+            return Err(HostError::CapabilityDenied(format!(
+                "policy_version `{policy_version}` does not match active host policy `{DEFAULT_POLICY_VERSION}`"
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn validate_grant_id(grant_id: String) -> Result<String, HostError> {
+        if grant_id.is_empty()
+            || grant_id != grant_id.trim()
+            || grant_id.chars().any(char::is_control)
+        {
+            return Err(HostError::CapabilityDenied(
+                "grant_id must be a non-empty trimmed identifier".into(),
+            ));
+        }
+        Ok(grant_id)
+    }
+
+    #[cfg(unix)]
+    fn insert_grant_broker(
+        &self,
+        grant_id: String,
+        broker: CapabilityBroker,
+    ) -> Result<(), HostError> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| HostError::Protocol("host state lock poisoned".into()))?;
-        let request = AuthorizationRequest {
-            capability: Capability {
-                name: "script.execute".into(),
-                parameters: Value::Null,
-            },
-            resource,
-            effect: EffectClass::Reversible,
-            sensitive: false,
-            batch: false,
-            cross_boundary_write: false,
-            workflow_hash: "script-host".into(),
-            dependency_lock_hash: "local".into(),
-            signer: "sparkflow-script-host".into(),
-            policy_version: "1".into(),
-        };
-        state
-            .broker
-            .grant_allow_once_for("internal-script", &request)
-            .map_err(|error| HostError::CapabilityDenied(error.to_string()))?;
-        match state
-            .broker
-            .authorize("internal-script", &request, now_ms())
-        {
-            AuthorizationDecision::Allowed => Ok(()),
-            decision => Err(HostError::CapabilityDenied(format!("{decision:?}"))),
+        if state.grant_brokers.contains_key(&grant_id) {
+            return Err(HostError::CapabilityDenied(
+                "grant id already exists".into(),
+            ));
         }
+        if state.grant_brokers.len() >= MAX_GRANTS {
+            return Err(HostError::CapabilityDenied(
+                "grant table limit reached".into(),
+            ));
+        }
+        state.grant_brokers.insert(grant_id, broker);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn authorize(&self, spec: &ScriptSpec) -> Result<AuthorizationRequest, HostError> {
+        self.authorize_spec(spec)
     }
 
     #[cfg(unix)]
