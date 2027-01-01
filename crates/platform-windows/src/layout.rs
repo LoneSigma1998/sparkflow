@@ -195,6 +195,8 @@ pub struct LayoutGeometry {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PlainSurfaceLayout;
 impl PlainSurfaceLayout {
+    pub const DEFAULT_PANEL_WIDTH: i32 = 760;
+    pub const DEFAULT_PANEL_HEIGHT: i32 = 460;
     pub const SEARCH_HEIGHT: i32 = 38;
     pub const SEARCH_ICON_SIZE: i32 = 18;
     pub const SEARCH_VIEWBOX_SIZE: i32 = 20;
@@ -332,6 +334,87 @@ impl PlainSurfaceLayout {
     }
 }
 
+/// Computes the physical pixel bounds for the Plain Surface launcher panel on
+/// the active monitor's work area (`MONITORINFO.rcWork`): horizontally centered
+/// and vertically positioned in the upper-middle third, scaled by `dpi_scale`,
+/// and strictly clamped inside `work_area` (including negative multi-monitor
+/// coordinates).
+#[must_use]
+pub fn compute_active_monitor_bounds(work_area: PixelRect, dpi_scale: DpiScale) -> PixelRect {
+    compute_active_monitor_bounds_for_size(
+        work_area,
+        dpi_scale,
+        PlainSurfaceLayout::DEFAULT_PANEL_WIDTH,
+        PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT,
+    )
+}
+
+/// Computes horizontally centered, upper-third physical bounds inside
+/// `work_area` for a custom logical panel size, guaranteed never to exceed
+/// `work_area`.
+#[must_use]
+pub fn compute_active_monitor_bounds_for_size(
+    work_area: PixelRect,
+    dpi_scale: DpiScale,
+    logical_width: i32,
+    logical_height: i32,
+) -> PixelRect {
+    if work_area.is_empty() || logical_width <= 0 || logical_height <= 0 {
+        return PixelRect::new(work_area.x, work_area.y, 0, 0);
+    }
+
+    let safe_dpi = if dpi_scale.numerator == 0 || dpi_scale.denominator == 0 {
+        DpiScale::standard_100()
+    } else {
+        dpi_scale
+    };
+
+    let desired_w = safe_dpi.logical_to_physical(logical_width).max(1);
+    let desired_h = safe_dpi.logical_to_physical(logical_height).max(1);
+    let panel_w = desired_w.min(work_area.width);
+    let panel_h = desired_h.min(work_area.height);
+
+    let work_x = i64::from(work_area.x);
+    let work_y = i64::from(work_area.y);
+    let work_w = i64::from(work_area.width);
+    let work_h = i64::from(work_area.height);
+    let pw = i64::from(panel_w);
+    let ph = i64::from(panel_h);
+
+    let raw_x = work_x + (work_w - pw) / 2;
+    let raw_y = work_y + (work_h - ph) / 3;
+
+    let max_x = work_x + work_w - pw;
+    let max_y = work_y + work_h - ph;
+
+    let clamped_x = raw_x.clamp(work_x, max_x) as i32;
+    let clamped_y = raw_y.clamp(work_y, max_y) as i32;
+
+    PixelRect::new(clamped_x, clamped_y, panel_w, panel_h)
+}
+
+/// Selects the monitor work area containing the cursor `(cursor_x, cursor_y)`
+/// in virtual-screen physical coordinates, falling back to the first monitor
+/// when the cursor lies outside all reported work areas.
+#[must_use]
+pub fn select_monitor_work_area(
+    cursor_x: i32,
+    cursor_y: i32,
+    monitors: &[PixelRect],
+) -> Option<PixelRect> {
+    monitors
+        .iter()
+        .copied()
+        .find(|rect| {
+            !rect.is_empty()
+                && cursor_x >= rect.x
+                && cursor_x < rect.right()
+                && cursor_y >= rect.y
+                && cursor_y < rect.bottom()
+        })
+        .or_else(|| monitors.iter().copied().find(|rect| !rect.is_empty()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +489,94 @@ mod tests {
             })
         );
         assert!(DpiScale::from_dpi(289).is_none());
+    }
+
+    #[test]
+    fn active_monitor_bounds_scales_at_100_150_200_dpi_and_stays_in_upper_third() {
+        for (percent, work_area) in [
+            (100_u32, PixelRect::new(0, 0, 1920, 1040)),
+            (150_u32, PixelRect::new(0, 0, 2560, 1400)),
+            (200_u32, PixelRect::new(0, 0, 3840, 2100)),
+        ] {
+            let dpi = DpiScale::from_percent(percent).expect("supported DPI");
+            let bounds = compute_active_monitor_bounds(work_area, dpi);
+            let expected_w = dpi.logical_to_physical(PlainSurfaceLayout::DEFAULT_PANEL_WIDTH);
+            let expected_h = dpi.logical_to_physical(PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT);
+
+            assert_eq!(bounds.width, expected_w);
+            assert_eq!(bounds.height, expected_h);
+            assert!(
+                work_area.contains(bounds),
+                "bounds {bounds:?} escaped work area {work_area:?} at {percent}%"
+            );
+
+            // Horizontally centered (within 1px for odd widths).
+            let left_margin = bounds.x - work_area.x;
+            let right_margin = work_area.right() - bounds.right();
+            assert!(left_margin.abs_diff(right_margin) <= 1);
+
+            // Vertically positioned in the upper-middle third (top margin ~ 1/3 of slack).
+            let top_margin = bounds.y - work_area.y;
+            let bottom_margin = work_area.bottom() - bounds.bottom();
+            assert!(top_margin < bottom_margin);
+            assert_eq!(top_margin, (work_area.height - bounds.height) / 3);
+        }
+    }
+
+    #[test]
+    fn active_monitor_bounds_supports_negative_left_and_top_secondary_monitors() {
+        // Secondary 1080p monitor positioned to the left of the primary monitor.
+        let left_monitor = PixelRect::new(-1920, 0, 1920, 1040);
+        for percent in [100_u32, 150, 200] {
+            let dpi = DpiScale::from_percent(percent).expect("dpi");
+            let bounds = compute_active_monitor_bounds(left_monitor, dpi);
+            assert!(
+                left_monitor.contains(bounds),
+                "negative monitor bounds {bounds:?} escaped {left_monitor:?} at {percent}%"
+            );
+            assert!(bounds.x < 0);
+            assert!(bounds.right() <= 0);
+            let left_margin = bounds.x - left_monitor.x;
+            let right_margin = left_monitor.right() - bounds.right();
+            assert!(left_margin.abs_diff(right_margin) <= 1);
+        }
+
+        // Secondary monitor stacked above and to the left (negative x and negative y).
+        let top_left = PixelRect::new(-2560, -1440, 2560, 1400);
+        let dpi_150 = DpiScale::from_percent(150).expect("150%");
+        let bounds = compute_active_monitor_bounds(top_left, dpi_150);
+        assert!(top_left.contains(bounds));
+        assert!(bounds.y < 0);
+        assert!(bounds.bottom() <= -40);
+    }
+
+    #[test]
+    fn active_monitor_bounds_clamps_on_small_displays_and_selects_cursor_monitor() {
+        // 200% DPI on a compact 1024x768 work area must never overflow screen bounds.
+        let small = PixelRect::new(-1024, 0, 1024, 720);
+        let dpi_200 = DpiScale::from_percent(200).expect("200%");
+        let bounds = compute_active_monitor_bounds(small, dpi_200);
+        assert!(small.contains(bounds));
+        assert_eq!(bounds.width, 1024);
+        assert_eq!(bounds.height, 720);
+        assert_eq!(bounds.x, -1024);
+        assert_eq!(bounds.y, 0);
+
+        // Empty work area fails safely without panic.
+        let empty = compute_active_monitor_bounds(PixelRect::new(0, 0, 0, 0), dpi_200);
+        assert!(empty.is_empty());
+
+        let monitors = [
+            PixelRect::new(0, 0, 2560, 1400),
+            PixelRect::new(-1920, 0, 1920, 1040),
+        ];
+        assert_eq!(
+            select_monitor_work_area(-500, 300, &monitors),
+            Some(monitors[1])
+        );
+        assert_eq!(
+            select_monitor_work_area(400, 300, &monitors),
+            Some(monitors[0])
+        );
     }
 }

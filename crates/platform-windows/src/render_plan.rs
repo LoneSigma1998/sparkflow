@@ -1,50 +1,21 @@
 //! Deterministic Direct2D/DirectWrite command planning from semantic UI state.
+//!
+//! Binds explicit high-contrast Plain Surface tokens (search placeholder,
+//! primary/secondary/destructive button foreground & background, selected rows)
+//! with WCAG AA contrast checks, bounded 7-row `ViewportWindow` scrolling,
+//! `Alt+1`–`Alt+9` row badges, and mode-local Windows keyboard hints.
+
+use crate::contrast::parse_token;
+pub use crate::contrast::{Color, ContrastCheck, SurfaceContrastTokens, WCAG_AA_NORMAL_TEXT_RATIO};
+use crate::keyboard::{WindowsKeyboardHint, windows_keyboard_hints};
 use crate::layout::{LayoutGeometry, PixelRect};
+use crate::viewport::{DEFAULT_MAX_VISIBLE_ROWS, ShortcutBadge, ViewportWindow};
 use serde::{Deserialize, Serialize};
 use sparkflow_ui_protocol::{
     ButtonKind, Component, FontWeight, SemanticNode, StatusState, ThemeTokens, UiStateSnapshot,
 };
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Color {
-    pub red: u8,
-    pub green: u8,
-    pub blue: u8,
-    pub alpha: u8,
-}
-impl Color {
-    pub const fn rgba(red: u8, green: u8, blue: u8, alpha: u8) -> Self {
-        Self {
-            red,
-            green,
-            blue,
-            alpha,
-        }
-    }
-    pub fn parse(token: &str) -> Option<Self> {
-        let b = token.as_bytes();
-        if b.first() != Some(&b'#') || !matches!(b.len(), 7 | 9) {
-            return None;
-        }
-        fn h(x: u8) -> Option<u8> {
-            match x {
-                b'0'..=b'9' => Some(x - b'0'),
-                b'a'..=b'f' => Some(x - b'a' + 10),
-                b'A'..=b'F' => Some(x - b'A' + 10),
-                _ => None,
-            }
-        }
-        let pair = |i: usize| Some(h(b[i])? * 16 + h(b[i + 1])?);
-        Some(Self::rgba(
-            pair(1)?,
-            pair(3)?,
-            pair(5)?,
-            if b.len() == 9 { pair(7)? } else { 255 },
-        ))
-    }
-}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DrawTextStyle {
@@ -53,6 +24,7 @@ pub struct DrawTextStyle {
     pub weight: FontWeight,
     pub family: String,
 }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum D2dDrawCommand {
@@ -87,12 +59,14 @@ pub enum D2dDrawCommand {
         rect: PixelRect,
     },
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeControlKind {
     Edit,
     RichEdit,
 }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeControlSync {
@@ -104,13 +78,19 @@ pub struct NativeControlSync {
     pub focused: bool,
     pub multiline: bool,
 }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderPlan {
     pub sequence: u64,
     pub commands: Vec<D2dDrawCommand>,
     pub native_controls: Vec<NativeControlSync>,
+    pub viewport: Option<ViewportWindow>,
+    pub shortcut_badges: Vec<ShortcutBadge>,
+    pub surface_tokens: SurfaceContrastTokens,
+    pub keyboard_hints: Vec<WindowsKeyboardHint>,
 }
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RenderPlanError {
     #[error("snapshot protocol version {0} is unsupported")]
@@ -122,39 +102,46 @@ pub enum RenderPlanError {
 struct Flow<'a> {
     layout: &'a LayoutGeometry,
     theme: &'a ThemeTokens,
-    text: Color,
-    muted: Color,
+    tokens: &'a SurfaceContrastTokens,
     accent: Color,
     border: Color,
     risk: Color,
+    previous_viewport_offset: usize,
+    viewport: Option<ViewportWindow>,
+    shortcut_badges: Vec<ShortcutBadge>,
     cursor_y: i32,
     button_x: Option<i32>,
 }
+
 impl<'a> Flow<'a> {
     fn new(
         layout: &'a LayoutGeometry,
         theme: &'a ThemeTokens,
-        text: Color,
-        muted: Color,
+        tokens: &'a SurfaceContrastTokens,
         accent: Color,
         border: Color,
         risk: Color,
+        previous_viewport_offset: usize,
     ) -> Self {
         Self {
             layout,
             theme,
-            text,
-            muted,
+            tokens,
             accent,
             border,
             risk,
+            previous_viewport_offset,
+            viewport: None,
+            shortcut_badges: Vec::new(),
             cursor_y: layout.right_content.y,
             button_x: None,
         }
     }
+
     fn scale(&self, n: i32) -> i32 {
         self.layout.dpi.logical_to_physical(n)
     }
+
     fn next(&mut self, logical_height: i32) -> PixelRect {
         self.flush_buttons();
         let height = self.scale(logical_height.max(1));
@@ -169,6 +156,7 @@ impl<'a> Flow<'a> {
         self.button_x = None;
         rect
     }
+
     fn button(&mut self) -> PixelRect {
         let gap = self.scale(8);
         let width = ((self.layout.right_content.width - gap) / 2).max(1);
@@ -183,12 +171,14 @@ impl<'a> Flow<'a> {
         }
         rect
     }
+
     fn flush_buttons(&mut self) {
         if self.button_x.is_some() {
             self.cursor_y = self.cursor_y.saturating_add(self.scale(36) + self.scale(8));
             self.button_x = None;
         }
     }
+
     fn style(&self, color: Color, size: u16, weight: FontWeight) -> DrawTextStyle {
         DrawTextStyle {
             color,
@@ -197,6 +187,7 @@ impl<'a> Flow<'a> {
             family: self.theme.typography.family.clone(),
         }
     }
+
     fn inner(rect: PixelRect, top: i32, height: i32) -> PixelRect {
         PixelRect::new(
             rect.x,
@@ -212,44 +203,49 @@ pub fn compile_render_plan(
     snapshot: &UiStateSnapshot,
     layout: &LayoutGeometry,
 ) -> Result<RenderPlan, RenderPlanError> {
+    compile_render_plan_with_viewport(snapshot, layout, 0)
+}
+
+pub fn compile_render_plan_with_viewport(
+    snapshot: &UiStateSnapshot,
+    layout: &LayoutGeometry,
+    previous_viewport_offset: usize,
+) -> Result<RenderPlan, RenderPlanError> {
     if snapshot.protocol_version != sparkflow_ui_protocol::UI_PROTOCOL_VERSION {
         return Err(RenderPlanError::UnsupportedProtocol(
             snapshot.protocol_version,
         ));
     }
     let theme = &snapshot.capabilities.theme;
-    let surface = color(&theme.colors.surface);
-    let subtle = color(&theme.colors.surface_subtle);
-    let text = color(&theme.colors.text);
-    let muted = color(&theme.colors.text_muted);
-    let accent = color(&theme.colors.accent);
-    let border = color(&theme.colors.border);
-    let risk = color(&theme.colors.risk);
+    let surface_tokens = SurfaceContrastTokens::from_theme(theme);
+    let accent = parse_token(&theme.colors.accent);
+    let border = parse_token(&theme.colors.border);
+    let risk = parse_token(&theme.colors.risk);
     let mut commands = vec![
         D2dDrawCommand::FillRect {
             rect: layout.window,
-            color: surface,
+            color: surface_tokens.surface,
             radius: theme.radii.window,
         },
         D2dDrawCommand::FillRect {
             rect: layout.left_column,
-            color: surface,
+            color: surface_tokens.surface,
             radius: theme.radii.card,
         },
         D2dDrawCommand::FillRect {
             rect: layout.right_column,
-            color: subtle,
+            color: surface_tokens.surface_subtle,
             radius: theme.radii.card,
         },
         D2dDrawCommand::FillRect {
             rect: layout.search.box_rect,
-            color: subtle,
+            color: surface_tokens.search_background,
             radius: theme.radii.control,
         },
         D2dDrawCommand::DrawIcon {
             rect: layout.search.icon_rect,
             name: "search".into(),
-            stroke: muted,
+            stroke: surface_tokens.search_placeholder,
             stroke_width: 1.8,
         },
         D2dDrawCommand::Clip {
@@ -257,7 +253,15 @@ pub fn compile_render_plan(
         },
     ];
     let mut controls = Vec::new();
-    let mut flow = Flow::new(layout, theme, text, muted, accent, border, risk);
+    let mut flow = Flow::new(
+        layout,
+        theme,
+        &surface_tokens,
+        accent,
+        border,
+        risk,
+        previous_viewport_offset,
+    );
     walk(
         &snapshot.root,
         snapshot,
@@ -266,15 +270,20 @@ pub fn compile_render_plan(
         &mut controls,
     );
     flow.flush_buttons();
+    let viewport = flow.viewport;
+    let shortcut_badges = flow.shortcut_badges;
+    let keyboard_hints = windows_keyboard_hints(snapshot.keyboard.mode);
     Ok(RenderPlan {
         sequence: snapshot.sequence,
         commands,
         native_controls: controls,
+        viewport,
+        shortcut_badges,
+        surface_tokens,
+        keyboard_hints,
     })
 }
-fn color(token: &sparkflow_ui_protocol::ColorToken) -> Color {
-    Color::parse(&token.value).unwrap_or(Color::rgba(0, 0, 0, 255))
-}
+
 fn walk(
     node: &SemanticNode,
     snapshot: &UiStateSnapshot,
@@ -285,11 +294,16 @@ fn walk(
     match &node.component {
         Component::SearchField(v) => {
             let focused = snapshot.keyboard.mode == sparkflow_ui_protocol::KeyboardMode::List;
+            let (display_text, display_color) = if v.query.is_empty() && !v.placeholder.is_empty() {
+                (v.placeholder.clone(), flow.tokens.search_placeholder)
+            } else {
+                (v.query.clone(), flow.tokens.search_text)
+            };
             commands.push(D2dDrawCommand::DrawText {
                 rect: flow.layout.search.text_rect,
-                text: v.query.clone(),
+                text: display_text,
                 style: flow.style(
-                    flow.text,
+                    display_color,
                     flow.theme.typography.body_size,
                     flow.theme.typography.body_weight,
                 ),
@@ -301,7 +315,7 @@ fn walk(
                     rect,
                     text: hint.clone(),
                     style: flow.style(
-                        flow.muted,
+                        flow.tokens.search_placeholder,
                         flow.theme.typography.caption_size,
                         FontWeight::Regular,
                     ),
@@ -318,29 +332,74 @@ fn walk(
             });
         }
         Component::List(v) => {
-            for (i, item) in v.items.iter().enumerate() {
-                if let Some(rect) = flow.layout.rows.get(i).copied() {
-                    let selected = i == v.selected_index;
+            let row_cap = if flow.layout.rows.is_empty() {
+                DEFAULT_MAX_VISIBLE_ROWS
+            } else {
+                DEFAULT_MAX_VISIBLE_ROWS.min(flow.layout.rows.len())
+            };
+            let viewport = ViewportWindow::compute(
+                v.items.len(),
+                v.selected_index,
+                flow.previous_viewport_offset,
+                row_cap,
+            );
+            let badges = viewport.shortcut_badges();
+            let badge_width = flow.scale(48);
+            for (slot_zero, item_index) in viewport.visible_range().enumerate() {
+                if let (Some(item), Some(rect)) = (
+                    v.items.get(item_index),
+                    flow.layout.rows.get(slot_zero).copied(),
+                ) {
+                    let selected = item_index == viewport.selected_index;
                     commands.push(D2dDrawCommand::FillRect {
                         rect,
                         color: if selected {
-                            flow.accent
+                            flow.tokens.selected_row_background
                         } else {
                             Color::rgba(0, 0, 0, 0)
                         },
                         radius: flow.theme.radii.control,
                     });
+                    let text_width = rect.width.saturating_sub(badge_width).max(0);
+                    let text_rect = PixelRect::new(rect.x, rect.y, text_width, rect.height);
                     commands.push(D2dDrawCommand::DrawText {
-                        rect,
+                        rect: text_rect,
                         text: item.clone(),
                         style: flow.style(
-                            if selected { flow.text } else { flow.muted },
+                            if selected {
+                                flow.tokens.selected_row_text
+                            } else {
+                                flow.tokens.text
+                            },
                             flow.theme.typography.body_size,
                             flow.theme.typography.body_weight,
                         ),
                     });
+                    if let Some(badge) = badges.get(slot_zero) {
+                        let badge_rect = PixelRect::new(
+                            rect.right().saturating_sub(badge_width).max(rect.x),
+                            rect.y,
+                            badge_width.min(rect.width),
+                            rect.height,
+                        );
+                        commands.push(D2dDrawCommand::DrawText {
+                            rect: badge_rect,
+                            text: badge.label.clone(),
+                            style: flow.style(
+                                if selected {
+                                    flow.tokens.selected_row_text
+                                } else {
+                                    flow.tokens.text_muted
+                                },
+                                flow.theme.typography.caption_size,
+                                FontWeight::Regular,
+                            ),
+                        });
+                    }
                 }
             }
+            flow.viewport = Some(viewport);
+            flow.shortcut_badges = badges;
         }
         Component::ListItem(v) => {
             let rect = flow.next(36);
@@ -348,7 +407,7 @@ fn walk(
                 rect: Flow::inner(rect, 0, flow.scale(20)),
                 text: v.title.clone(),
                 style: flow.style(
-                    flow.text,
+                    flow.tokens.text,
                     flow.theme.typography.body_size,
                     flow.theme.typography.body_weight,
                 ),
@@ -358,7 +417,7 @@ fn walk(
                     rect: Flow::inner(rect, flow.scale(20), flow.scale(16)),
                     text: sub.clone(),
                     style: flow.style(
-                        flow.muted,
+                        flow.tokens.text_muted,
                         flow.theme.typography.caption_size,
                         FontWeight::Regular,
                     ),
@@ -376,7 +435,7 @@ fn walk(
                 rect: Flow::inner(rect, flow.scale(8), flow.scale(24)),
                 text: v.title.clone(),
                 style: flow.style(
-                    flow.text,
+                    flow.tokens.text,
                     flow.theme.typography.heading_size,
                     flow.theme.typography.heading_weight,
                 ),
@@ -385,7 +444,7 @@ fn walk(
                 rect: Flow::inner(rect, flow.scale(36), flow.scale(32)),
                 text: v.summary.clone(),
                 style: flow.style(
-                    flow.muted,
+                    flow.tokens.text_muted,
                     flow.theme.typography.body_size,
                     flow.theme.typography.body_weight,
                 ),
@@ -402,7 +461,7 @@ fn walk(
                 rect: Flow::inner(rect, flow.scale(8), flow.scale(76)),
                 text: v.code.clone(),
                 style: flow.style(
-                    flow.text,
+                    flow.tokens.text,
                     flow.theme.typography.body_size,
                     FontWeight::Regular,
                 ),
@@ -419,10 +478,19 @@ fn walk(
         }
         Component::Button(v) => {
             let rect = flow.button();
-            let fill = match v.kind {
-                ButtonKind::Primary => flow.accent,
-                ButtonKind::Destructive => flow.risk,
-                ButtonKind::Secondary => flow.border,
+            let (fill, label_color) = match v.kind {
+                ButtonKind::Primary => (
+                    flow.tokens.primary_button_background,
+                    flow.tokens.primary_button_text,
+                ),
+                ButtonKind::Destructive => (
+                    flow.tokens.destructive_button_background,
+                    flow.tokens.destructive_button_text,
+                ),
+                ButtonKind::Secondary => (
+                    flow.tokens.secondary_button_background,
+                    flow.tokens.secondary_button_text,
+                ),
             };
             commands.push(D2dDrawCommand::FillRect {
                 rect,
@@ -433,7 +501,7 @@ fn walk(
                 rect,
                 text: v.label.clone(),
                 style: flow.style(
-                    flow.text,
+                    label_color,
                     flow.theme.typography.body_size,
                     flow.theme.typography.body_weight,
                 ),
@@ -443,14 +511,14 @@ fn walk(
             let rect = flow.next(28);
             commands.push(D2dDrawCommand::FillRect {
                 rect,
-                color: flow.risk,
+                color: flow.tokens.destructive_button_background,
                 radius: flow.theme.radii.control,
             });
             commands.push(D2dDrawCommand::DrawText {
                 rect,
                 text: v.text.clone(),
                 style: flow.style(
-                    Color::rgba(255, 255, 255, 255),
+                    flow.tokens.destructive_button_text,
                     flow.theme.typography.caption_size,
                     FontWeight::Semibold,
                 ),
@@ -465,7 +533,7 @@ fn walk(
                     color: if matches!(v.state, StatusState::Running | StatusState::Pending) {
                         flow.accent
                     } else {
-                        flow.muted
+                        flow.tokens.text_muted
                     },
                     radius: size as u16 / 2,
                 });
@@ -477,7 +545,7 @@ fn walk(
                 rect,
                 text: format!("{} {}", v.key, v.label),
                 style: flow.style(
-                    flow.muted,
+                    flow.tokens.text_muted,
                     flow.theme.typography.caption_size,
                     FontWeight::Regular,
                 ),
@@ -492,7 +560,7 @@ fn walk(
             ) {
                 flow.risk
             } else {
-                flow.text
+                flow.tokens.text
             };
             commands.push(D2dDrawCommand::DrawText {
                 rect,
@@ -510,7 +578,7 @@ fn walk(
                 rect,
                 text: format!("{} {}", v.value, v.unit.as_deref().unwrap_or_default()),
                 style: flow.style(
-                    flow.text,
+                    flow.tokens.text,
                     flow.theme.typography.heading_size,
                     flow.theme.typography.heading_weight,
                 ),
@@ -522,7 +590,7 @@ fn walk(
                 rect,
                 text: v.alt_text.clone(),
                 style: flow.style(
-                    flow.muted,
+                    flow.tokens.text_muted,
                     flow.theme.typography.caption_size,
                     FontWeight::Regular,
                 ),
@@ -532,14 +600,14 @@ fn walk(
             let rect = flow.next(28);
             commands.push(D2dDrawCommand::FillRect {
                 rect,
-                color: flow.accent,
+                color: flow.tokens.primary_button_background,
                 radius: flow.theme.radii.control,
             });
             commands.push(D2dDrawCommand::DrawText {
                 rect,
                 text: v.text.clone(),
                 style: flow.style(
-                    flow.text,
+                    flow.tokens.primary_button_text,
                     flow.theme.typography.caption_size,
                     FontWeight::Regular,
                 ),
@@ -551,7 +619,7 @@ fn walk(
                 rect,
                 text: v.title.clone(),
                 style: flow.style(
-                    flow.text,
+                    flow.tokens.text,
                     flow.theme.typography.heading_size,
                     flow.theme.typography.heading_weight,
                 ),
@@ -563,7 +631,7 @@ fn walk(
                 rect,
                 text: format!("{}: {}", v.label, v.value),
                 style: flow.style(
-                    flow.text,
+                    flow.tokens.text,
                     flow.theme.typography.body_size,
                     flow.theme.typography.body_weight,
                 ),
@@ -600,7 +668,7 @@ fn walk(
                     rect,
                     text: line.clone(),
                     style: flow.style(
-                        flow.text,
+                        flow.tokens.text,
                         flow.theme.typography.body_size,
                         flow.theme.typography.body_weight,
                     ),
@@ -617,7 +685,7 @@ fn walk(
                         if resource.sensitive {
                             flow.risk
                         } else {
-                            flow.text
+                            flow.tokens.text
                         },
                         flow.theme.typography.body_size,
                         flow.theme.typography.body_weight,
@@ -631,7 +699,7 @@ fn walk(
                 rect,
                 text: node.accessibility_label.clone(),
                 style: flow.style(
-                    flow.muted,
+                    flow.tokens.text_muted,
                     flow.theme.typography.body_size,
                     flow.theme.typography.body_weight,
                 ),
@@ -648,9 +716,10 @@ mod tests {
     use super::*;
     use crate::layout::{LayoutInput, PlainSurfaceLayout};
     use sparkflow_ui_protocol::{
-        Component, KeyboardMode, KeyboardState, PrimitiveCommon, SearchField, SemanticNode,
-        UiCapabilities, UiStateSnapshot,
+        Button, ColorToken, Component, KeyboardMode, KeyboardState, List, PrimitiveCommon,
+        SearchField, SemanticNode, UiCapabilities, UiStateSnapshot,
     };
+
     #[test]
     fn plan_uses_component_search_id_and_clip() {
         let root = SemanticNode::new(
@@ -679,5 +748,162 @@ mod tests {
                 .any(|command| matches!(command, D2dDrawCommand::Clip { .. }))
         );
         assert!(plan.native_controls.iter().any(|control| control.focused));
+        assert!(plan.surface_tokens.all_checks_passed());
+        assert!(!plan.keyboard_hints.is_empty());
+    }
+
+    #[test]
+    fn render_plan_scrolls_long_list_to_seven_rows_with_alt_badges() {
+        let items = (0..18).map(|i| format!("Workflow {i}")).collect::<Vec<_>>();
+        let list = SemanticNode::new(
+            "list",
+            "Results",
+            Component::List(List {
+                common: PrimitiveCommon::new("list", "Results"),
+                items,
+                selected_index: 11,
+                empty_label: "None".into(),
+            }),
+        );
+        let root = SemanticNode::new(
+            "query",
+            "Search",
+            Component::SearchField(SearchField {
+                common: PrimitiveCommon::new("query", "Search"),
+                placeholder: "搜索应用、文件、命令或工作流".into(),
+                query: String::new(),
+                shortcut: None,
+            }),
+        )
+        .with_children(vec![list]);
+        let snapshot = UiStateSnapshot {
+            protocol_version: 1,
+            sequence: 12,
+            keyboard: KeyboardState::new(KeyboardMode::List, 18, 11),
+            capabilities: UiCapabilities::default(),
+            root,
+            execution: None,
+        };
+        let layout = PlainSurfaceLayout::compute(LayoutInput {
+            row_count: 10,
+            ..LayoutInput::default()
+        })
+        .expect("layout");
+        let plan = compile_render_plan(&snapshot, &layout).expect("plan");
+        let viewport = plan.viewport.expect("viewport populated");
+        assert_eq!(viewport.visible_count, DEFAULT_MAX_VISIBLE_ROWS);
+        assert_eq!(viewport.visible_range(), 5..12);
+        assert_eq!(plan.shortcut_badges.len(), DEFAULT_MAX_VISIBLE_ROWS);
+        assert_eq!(plan.shortcut_badges[0].label, "Alt+1");
+        assert_eq!(plan.shortcut_badges[0].item_index, 5);
+        assert_eq!(plan.shortcut_badges[6].label, "Alt+7");
+        assert_eq!(plan.shortcut_badges[6].item_index, 11);
+        assert!(plan.shortcut_badges[6].selected);
+
+        // Placeholder is rendered with explicit high-contrast placeholder token when query is empty.
+        let placeholder_cmd = plan.commands.iter().find_map(|cmd| match cmd {
+            D2dDrawCommand::DrawText { text, style, .. }
+                if text == "搜索应用、文件、命令或工作流" =>
+            {
+                Some(style.color)
+            }
+            _ => None,
+        });
+        assert_eq!(
+            placeholder_cmd,
+            Some(plan.surface_tokens.search_placeholder)
+        );
+    }
+
+    #[test]
+    fn high_contrast_tokens_prevent_light_gray_on_white_under_dark_mode_bleed() {
+        let mut capabilities = UiCapabilities::default();
+        // Simulate dark-mode light-gray placeholder bleeding onto a light Plain Surface.
+        capabilities.theme.colors.surface = ColorToken::new("#FFFFFF");
+        capabilities.theme.colors.surface_subtle = ColorToken::new("#F5F7FA");
+        capabilities.theme.colors.text_muted = ColorToken::new("#D4D4D8");
+
+        let primary = SemanticNode::new(
+            "allow",
+            "Allow",
+            Component::Button(Button {
+                common: PrimitiveCommon::new("allow", "Allow"),
+                label: "Allow".into(),
+                action: "allow".into(),
+                kind: ButtonKind::Primary,
+                disabled: false,
+            }),
+        );
+        let secondary = SemanticNode::new(
+            "cancel",
+            "Cancel",
+            Component::Button(Button {
+                common: PrimitiveCommon::new("cancel", "Cancel"),
+                label: "Cancel".into(),
+                action: "cancel".into(),
+                kind: ButtonKind::Secondary,
+                disabled: false,
+            }),
+        );
+        let root = SemanticNode::new(
+            "query",
+            "Search",
+            Component::SearchField(SearchField {
+                common: PrimitiveCommon::new("query", "Search"),
+                placeholder: "Search".into(),
+                query: String::new(),
+                shortcut: None,
+            }),
+        )
+        .with_children(vec![primary, secondary]);
+
+        let snapshot = UiStateSnapshot {
+            protocol_version: 1,
+            sequence: 3,
+            keyboard: KeyboardState::permission_confirm(2),
+            capabilities,
+            root,
+            execution: None,
+        };
+        let layout = PlainSurfaceLayout::compute(LayoutInput::default()).expect("layout");
+        let plan = compile_render_plan(&snapshot, &layout).expect("plan");
+
+        assert!(plan.surface_tokens.all_checks_passed());
+        assert!(
+            plan.surface_tokens.minimum_contrast_ratio() >= WCAG_AA_NORMAL_TEXT_RATIO,
+            "minimum contrast dropped below WCAG AA: {}",
+            plan.surface_tokens.minimum_contrast_ratio()
+        );
+        let placeholder_check = plan
+            .surface_tokens
+            .check_for("search_placeholder_on_search_background")
+            .expect("placeholder contrast check");
+        assert!(placeholder_check.passed);
+        assert!(placeholder_check.ratio >= WCAG_AA_NORMAL_TEXT_RATIO);
+
+        let primary_text = plan.commands.iter().find_map(|cmd| match cmd {
+            D2dDrawCommand::DrawText { text, style, .. } if text == "Allow" => Some(style.color),
+            _ => None,
+        });
+        assert_eq!(primary_text, Some(plan.surface_tokens.primary_button_text));
+        assert!(
+            plan.surface_tokens
+                .primary_button_text
+                .meets_wcag_aa(plan.surface_tokens.primary_button_background)
+        );
+
+        let secondary_text = plan.commands.iter().find_map(|cmd| match cmd {
+            D2dDrawCommand::DrawText { text, style, .. } if text == "Cancel" => Some(style.color),
+            _ => None,
+        });
+        assert_eq!(
+            secondary_text,
+            Some(plan.surface_tokens.secondary_button_text)
+        );
+        assert!(
+            plan.surface_tokens
+                .secondary_button_text
+                .meets_wcag_aa(plan.surface_tokens.secondary_button_background)
+        );
     }
 }
