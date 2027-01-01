@@ -793,6 +793,121 @@ fn authenticated_uds_executes_real_wasm_and_reconnects() {
     assert_authenticated_roundtrip_and_trust(&path);
 }
 
+#[test]
+fn pure_zero_capability_invoke_executes_and_capability_bearing_pure_spoof_fails_closed() {
+    let state = test_state();
+    let wasm = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/plugins/wasm-unit-converter/plugin.wasm"),
+    )
+    .expect("starter wasm");
+    let lock_hash =
+        "sha256:e07ba5f257339dbf5b14532eee9540b139184b87cdead7b9a674110bea90d01e".to_owned();
+    let mut pure_manifest = test_manifest();
+    pure_manifest.id = "starter.wasm-unit-converter".to_owned();
+    pure_manifest.capabilities.clear();
+    let reg = dispatch_request(
+        HostRequest::Register {
+            plugin_id: pure_manifest.id.clone(),
+            wasm: wasm.clone(),
+            manifest: pure_manifest.clone(),
+            dependency_lock_hash: Some(lock_hash.clone()),
+            policy_version: Some("sparkflow.wasm-host.policy.v1".to_owned()),
+        },
+        &state,
+    );
+    assert!(matches!(reg, HostReply::Registered));
+
+    let invoke_ok = dispatch_request(
+        HostRequest::Invoke {
+            plugin_id: pure_manifest.id.clone(),
+            request: ExecutionRequest {
+                request_id: "pure-1".to_owned(),
+                capability: "pure.compute".to_owned(),
+                parameters: vec![("query".to_owned(), "100 km".to_owned())],
+                cancel_token: None,
+            },
+            grant_id: None,
+            effect: CoreEffectClass::Pure,
+            sensitive: false,
+            batch: false,
+            cross_boundary_write: false,
+            resource: Some("plugin://starter.wasm-unit-converter/pure.compute".to_owned()),
+            dependency_lock_hash: Some(lock_hash.clone()),
+            policy_version: Some("sparkflow.wasm-host.policy.v1".to_owned()),
+        },
+        &state,
+    );
+    match invoke_ok {
+        HostReply::Invoke { events } => {
+            assert!(
+                events.iter().any(|e| matches!(e, ExecutionEvent::Output(msg) if msg.contains("Pure WASM unit converter executed inside sandbox"))),
+                "expected sandbox execute output event, got {events:?}"
+            );
+        }
+        other => panic!("expected HostReply::Invoke, got {other:?}"),
+    }
+
+    // Mismatched dependency_lock_hash must still fail closed even for pure.compute.
+    let bad_lock = dispatch_request(
+        HostRequest::Invoke {
+            plugin_id: pure_manifest.id.clone(),
+            request: ExecutionRequest {
+                request_id: "pure-2".to_owned(),
+                capability: "pure.compute".to_owned(),
+                parameters: Vec::new(),
+                cancel_token: None,
+            },
+            grant_id: None,
+            effect: CoreEffectClass::Pure,
+            sensitive: false,
+            batch: false,
+            cross_boundary_write: false,
+            resource: None,
+            dependency_lock_hash: Some(format!("sha256:{}", "00".repeat(32))),
+            policy_version: Some("sparkflow.wasm-host.policy.v1".to_owned()),
+        },
+        &state,
+    );
+    assert!(matches!(bad_lock, HostReply::Error { message } if message.contains("mismatch")));
+
+    // Capability-bearing plugin MUST NOT spoof CoreEffectClass::Pure!
+    let mut cap_manifest = test_manifest();
+    cap_manifest.id = "cap.plugin".to_owned();
+    let reg2 = dispatch_request(
+        HostRequest::Register {
+            plugin_id: cap_manifest.id.clone(),
+            wasm,
+            manifest: cap_manifest.clone(),
+            dependency_lock_hash: None,
+            policy_version: None,
+        },
+        &state,
+    );
+    assert!(matches!(reg2, HostReply::Registered));
+    let spoof = dispatch_request(
+        HostRequest::Invoke {
+            plugin_id: cap_manifest.id,
+            request: ExecutionRequest {
+                request_id: "spoof-1".to_owned(),
+                capability: "pure.compute".to_owned(),
+                parameters: Vec::new(),
+                cancel_token: None,
+            },
+            grant_id: None,
+            effect: CoreEffectClass::Pure,
+            sensitive: false,
+            batch: false,
+            cross_boundary_write: false,
+            resource: None,
+            dependency_lock_hash: None,
+            policy_version: None,
+        },
+        &state,
+    );
+    assert!(matches!(spoof, HostReply::Error { message } if message.contains("pure effect")));
+}
+
 #[cfg(unix)]
 #[test]
 fn invalid_token_is_rejected_without_stopping_server() {

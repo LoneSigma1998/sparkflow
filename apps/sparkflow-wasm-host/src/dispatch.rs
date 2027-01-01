@@ -333,11 +333,18 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                         .collect(),
                 },
             );
-            for claim in &claims {
+            if claims.is_empty() {
                 broker.register_capability(Capability {
-                    name: claim.name.clone(),
-                    parameters: canonical_capability_parameters(&claim.parameters),
+                    name: "pure.compute".to_owned(),
+                    parameters: serde_json::json!({}),
                 });
+            } else {
+                for claim in &claims {
+                    broker.register_capability(Capability {
+                        name: claim.name.clone(),
+                        parameters: canonical_capability_parameters(&claim.parameters),
+                    });
+                }
             }
             state.brokers.insert(plugin_id, broker);
             HostReply::Registered
@@ -441,14 +448,29 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             let workflow_hash = plugin.workflow_hash.clone();
             let registered_lock_hash = plugin.dependency_lock_hash.clone();
             let registered_policy_version = plugin.policy_version.clone();
-            if matches!(effect, CoreEffectClass::Pure) {
-                return HostReply::Error {
-                    message: "pure effect is not accepted over the host wire".to_owned(),
-                };
-            }
-            let (capability, claim_sensitive) = match capability_from_request(&manifest, &request) {
-                Ok(value) => value,
-                Err(message) => return HostReply::Error { message },
+            let (capability, claim_sensitive) = if matches!(effect, CoreEffectClass::Pure) {
+                if !manifest.capabilities.is_empty()
+                    || request.capability != "pure.compute"
+                    || sensitive
+                    || batch
+                    || cross_boundary_write
+                {
+                    return HostReply::Error {
+                        message: "pure effect is only accepted for zero-capability pure.compute invocations".to_owned(),
+                    };
+                }
+                (
+                    Capability {
+                        name: "pure.compute".to_owned(),
+                        parameters: serde_json::json!({}),
+                    },
+                    false,
+                )
+            } else {
+                match capability_from_request(&manifest, &request) {
+                    Ok(value) => value,
+                    Err(message) => return HostReply::Error { message },
+                }
             };
             let resolved_resource =
                 match resolve_resource_scope(&plugin_id, &capability.name, resource.as_deref()) {
