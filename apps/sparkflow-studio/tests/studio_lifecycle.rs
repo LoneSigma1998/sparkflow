@@ -336,7 +336,7 @@ mod unix_lifecycle {
         fixture.finish();
     }
 
-    fn assert_pid_gone(pid: u32) {
+    pub(super) fn assert_pid_gone(pid: u32) {
         let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
         assert_eq!(result, -1, "studio child process still exists");
     }
@@ -585,4 +585,54 @@ fn real_control_plane_rejects_non_object_json_payloads() {
         reply.status_code >= 400,
         "non-object payload must fail closed"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_studio_binary_headless_smoke_succeeds_against_real_control_plane() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let socket_path = directory.path().join("private").join("control.sock");
+    let assets_dir = directory.path().join("dist");
+    std::fs::create_dir_all(&assets_dir).expect("assets dir");
+    std::fs::write(
+        assets_dir.join("index.html"),
+        "<!doctype html><title>Sparkflow Studio</title>",
+    )
+    .expect("index.html");
+    let launch_token = hex::decode(TEST_TOKEN).expect("test token hex");
+    let validator =
+        SessionToken::from_plaintext_with_expiry(&launch_token, u64::MAX).expect("launch token");
+    let server = ControlPlaneServer::with_service(
+        &socket_path,
+        validator,
+        Arc::new(ControlPlaneService::default()),
+    )
+    .expect("bind real control plane");
+    let server_thread = std::thread::spawn(move || server.serve_connections(1));
+
+    let mut child = Command::new(studio_binary())
+        .args([
+            "--socket",
+            socket_path.to_str().expect("socket utf8"),
+            "--token-env",
+            TOKEN_ENV,
+            "--assets-dir",
+            assets_dir.to_str().expect("assets utf8"),
+            "--headless-smoke",
+        ])
+        .env(TOKEN_ENV, TEST_TOKEN)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn studio binary");
+    let pid = child.id();
+    let output = unix_lifecycle::wait_for_exit(&mut child);
+    assert!(
+        output.status.success(),
+        "real control plane smoke failed: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    unix_lifecycle::assert_pid_gone(pid);
+    server_thread.join().expect("server thread").expect("serve");
 }
