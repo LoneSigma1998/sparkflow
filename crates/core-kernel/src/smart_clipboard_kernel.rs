@@ -6,8 +6,9 @@ use crate::{
     kernel::{KernelError, MutableState, SparkflowKernel},
     kernel_helpers::{parse_key, parse_quick_select_index},
     smart_clipboard::{
-        ClipboardCapture, ClipboardItemKind, SmartClipboardEntry, SmartClipboardFilterState,
-        SmartClipboardNotice, ingest_capture_into_vault, single_line_excerpt,
+        ClipboardCapture, ClipboardDateFilter, ClipboardItemKind, SmartClipboardEntry,
+        SmartClipboardFilterState, SmartClipboardNotice, ingest_capture_into_vault, now_unix_secs,
+        parse_iso_calendar_day, single_line_excerpt,
     },
     smart_clipboard_semantic::{SmartClipboardShortcut, parse_smart_clipboard_shortcut},
     snippets::SnippetStore,
@@ -211,6 +212,23 @@ impl SparkflowKernel {
             Key::Right | Key::Tab => Ok(self.open_popover_locked(mutable)),
             Key::ShiftEnter => self.execute_locked(mutable, sequence, "studio:open"),
             Key::Escape => {
+                // Two-stage progressive Esc: collapse open calendar / filter bar BEFORE
+                // clearing search query or closing the panel.
+                if mutable.smart_clipboard.calendar_visible
+                    || mutable.smart_clipboard.filter_bar_visible
+                {
+                    let closed_calendar = mutable.smart_clipboard.calendar_visible;
+                    mutable.smart_clipboard.calendar_visible = false;
+                    mutable.smart_clipboard.filter_bar_visible = false;
+                    mutable.smart_clipboard.notice = None;
+                    let (action_id, msg) = if closed_calendar {
+                        ("smart_clipboard:close_calendar", "已收起日期月历")
+                    } else {
+                        ("smart_clipboard:close_filter_bar", "已收起分类筛选栏")
+                    };
+                    mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, msg));
+                    return Ok(action_id.into());
+                }
                 let has_query = !mutable.reducer.state().search_query.is_empty()
                     || !mutable.smart_clipboard.keyword.is_empty();
                 if has_query {
@@ -292,14 +310,28 @@ impl SparkflowKernel {
             SmartClipboardShortcut::CycleDateFilter => {
                 mutable.smart_clipboard.date_filter =
                     mutable.smart_clipboard.date_filter.cycle_next();
+                mutable.smart_clipboard.calendar_visible =
+                    mutable.smart_clipboard.date_filter != ClipboardDateFilter::Off;
+                if mutable.smart_clipboard.calendar_visible {
+                    mutable.smart_clipboard.sync_calendar_to_active_date();
+                }
                 mutable.smart_clipboard.notice = None;
                 self.sync_smart_clipboard_list_locked(mutable, &snippets, 0);
                 mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, "已切换日期筛选"));
                 Ok("smart_clipboard:cycle_date".into())
             }
             SmartClipboardShortcut::StepDateDays(delta) => {
-                mutable.smart_clipboard.date_filter =
-                    mutable.smart_clipboard.date_filter.step_days(delta);
+                let now = if mutable.smart_clipboard.refreshed_at_secs > 0 {
+                    mutable.smart_clipboard.refreshed_at_secs
+                } else {
+                    now_unix_secs()
+                };
+                let tz = mutable.smart_clipboard.tz_offset_secs;
+                mutable.smart_clipboard.date_filter = mutable
+                    .smart_clipboard
+                    .date_filter
+                    .step_days_at(delta, now, tz);
+                mutable.smart_clipboard.sync_calendar_to_active_date();
                 mutable.smart_clipboard.notice = None;
                 self.sync_smart_clipboard_list_locked(mutable, &snippets, 0);
                 mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, "已步进日期范围"));
@@ -502,6 +534,121 @@ impl SparkflowKernel {
             format!("已删除剪贴板条目 {record_id}"),
         ));
         Ok(())
+    }
+
+    pub(crate) fn try_handle_smart_clipboard_action_locked(
+        &self,
+        mutable: &mut MutableState,
+        workflow_id: &str,
+    ) -> Result<Option<String>, KernelError> {
+        if !mutable.smart_clipboard.is_active() || !workflow_id.starts_with("sc:") {
+            return Ok(None);
+        }
+        let snippets = self
+            .snippets
+            .lock()
+            .map_err(|_| KernelError::Poisoned)?
+            .clone();
+        match workflow_id {
+            "sc:toggle:filter" => {
+                mutable.smart_clipboard.filter_bar_visible =
+                    !mutable.smart_clipboard.filter_bar_visible;
+                mutable.smart_clipboard.notice = None;
+                let msg = if mutable.smart_clipboard.filter_bar_visible {
+                    "已展开分类筛选栏"
+                } else {
+                    "已收起分类筛选栏"
+                };
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, msg));
+                Ok(Some("smart_clipboard:toggle_filter_bar".into()))
+            }
+            "sc:toggle:date" => {
+                mutable.smart_clipboard.calendar_visible =
+                    !mutable.smart_clipboard.calendar_visible;
+                if mutable.smart_clipboard.calendar_visible {
+                    mutable.smart_clipboard.ensure_calendar_initialized();
+                }
+                mutable.smart_clipboard.notice = None;
+                let msg = if mutable.smart_clipboard.calendar_visible {
+                    "已展开日期与月历筛选"
+                } else {
+                    "已收起日期与月历筛选"
+                };
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, msg));
+                Ok(Some("smart_clipboard:toggle_calendar".into()))
+            }
+            "sc:toggle:semantic" => {
+                mutable.smart_clipboard.semantic_enabled =
+                    !mutable.smart_clipboard.semantic_enabled;
+                mutable.smart_clipboard.notice = None;
+                self.sync_smart_clipboard_list_locked(mutable, &snippets, 0);
+                let msg = if mutable.smart_clipboard.is_semantic_active() {
+                    "已开启本地脱敏语义搜索"
+                } else {
+                    "已关闭本地语义搜索"
+                };
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, msg));
+                Ok(Some("smart_clipboard:toggle_semantic".into()))
+            }
+            "sc:cal:prev-month" => {
+                mutable.smart_clipboard.calendar_visible = true;
+                mutable.smart_clipboard.step_calendar_month(-1);
+                mutable.smart_clipboard.notice = None;
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, "已切换至上个月"));
+                Ok(Some("smart_clipboard:cal_prev_month".into()))
+            }
+            "sc:cal:next-month" => {
+                mutable.smart_clipboard.calendar_visible = true;
+                mutable.smart_clipboard.step_calendar_month(1);
+                mutable.smart_clipboard.notice = None;
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, "已切换至下个月"));
+                Ok(Some("smart_clipboard:cal_next_month".into()))
+            }
+            other => {
+                if let Some(preset) = other.strip_prefix("sc:date:preset:") {
+                    let filter = match preset {
+                        "today" => ClipboardDateFilter::Today,
+                        "last3d" => ClipboardDateFilter::Last3Days,
+                        "last7d" => ClipboardDateFilter::Last7Days,
+                        "month" => ClipboardDateFilter::ThisMonth,
+                        "all" => ClipboardDateFilter::Off,
+                        _ => {
+                            return Err(KernelError::Snapshot(format!(
+                                "unknown smart clipboard date preset: {preset}"
+                            )));
+                        }
+                    };
+                    mutable.smart_clipboard.date_filter = filter;
+                    mutable.smart_clipboard.sync_calendar_to_active_date();
+                    mutable.smart_clipboard.notice = None;
+                    self.sync_smart_clipboard_list_locked(mutable, &snippets, 0);
+                    mutable.last_outcome =
+                        Some(ExecutionOutcome::keep_open(false, "已应用日期预设筛选"));
+                    return Ok(Some(format!("smart_clipboard:date_preset:{preset}")));
+                }
+                if let Some(iso_day) = other.strip_prefix("sc:cal:day:") {
+                    let Some((year, month, day)) = parse_iso_calendar_day(iso_day) else {
+                        return Err(KernelError::Snapshot(format!(
+                            "invalid smart clipboard calendar date: {iso_day}"
+                        )));
+                    };
+                    mutable.smart_clipboard.date_filter =
+                        ClipboardDateFilter::CustomDay { year, month, day };
+                    mutable.smart_clipboard.calendar_year = year;
+                    mutable.smart_clipboard.calendar_month = month;
+                    mutable.smart_clipboard.notice = None;
+                    self.sync_smart_clipboard_list_locked(mutable, &snippets, 0);
+                    mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                        false,
+                        format!("已筛选日期：{year:04}-{month:02}-{day:02}"),
+                    ));
+                    return Ok(Some(format!(
+                        "smart_clipboard:cal_day:{year:04}-{month:02}-{day:02}"
+                    )));
+                }
+                Ok(None)
+            }
+        }
     }
 
     fn sync_smart_clipboard_list_locked(

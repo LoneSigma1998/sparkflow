@@ -99,10 +99,17 @@ pub enum ClipboardDateFilter {
     Off,
     Today,
     Yesterday,
+    Last3Days,
     Last7Days,
     ThisMonth,
     /// Local calendar day offset relative to today (`0` = today, `-1` = yesterday, `-2` = 2 days ago).
     DayOffset(i64),
+    /// Exact local calendar date selected from the on-demand Month Calendar.
+    CustomDay {
+        year: i32,
+        month: u32,
+        day: u32,
+    },
 }
 
 impl ClipboardDateFilter {
@@ -112,7 +119,9 @@ impl ClipboardDateFilter {
             Self::Today => Self::Yesterday,
             Self::Yesterday => Self::Last7Days,
             Self::Last7Days => Self::ThisMonth,
-            Self::ThisMonth | Self::DayOffset(_) => Self::Off,
+            Self::ThisMonth | Self::Last3Days | Self::DayOffset(_) | Self::CustomDay { .. } => {
+                Self::Off
+            }
         }
     }
 
@@ -127,17 +136,31 @@ impl ClipboardDateFilter {
             }
             Self::Today => delta,
             Self::Yesterday => -1 + delta,
-            Self::Last7Days | Self::ThisMonth => {
-                if delta < 0 {
-                    -1
-                } else {
-                    0
-                }
+            Self::Last3Days | Self::Last7Days | Self::ThisMonth | Self::CustomDay { .. } => {
+                if delta < 0 { -1 } else { 0 }
             }
             Self::DayOffset(current) => current.saturating_add(delta),
         };
         let clamped = if next > 0 { 0 } else { next };
         Self::DayOffset(clamped)
+    }
+
+    pub(crate) fn step_days_at(self, delta: i64, now_secs: u64, tz_offset_secs: i64) -> Self {
+        if let Self::CustomDay { year, month, day } = self {
+            let local_now = i64::try_from(now_secs)
+                .unwrap_or(i64::MAX / 2)
+                .saturating_add(tz_offset_secs);
+            let today_day = local_now.div_euclid(86_400);
+            let current = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
+            let next = current.saturating_add(delta).min(today_day);
+            let (ny, nm, nd) = civil_from_days(next);
+            return Self::CustomDay {
+                year: ny as i32,
+                month: nm as u32,
+                day: nd as u32,
+            };
+        }
+        self.step_days(delta)
     }
 
     /// Returns the half-open UTC timestamp range `[start, end)` corresponding to the
@@ -161,6 +184,10 @@ impl ClipboardDateFilter {
                 local_day_start_utc(today_day + delta, tz_offset_secs),
                 local_day_start_utc(today_day + delta + 1, tz_offset_secs),
             )),
+            Self::Last3Days => Some((
+                local_day_start_utc(today_day - 2, tz_offset_secs),
+                local_day_start_utc(today_day + 1, tz_offset_secs),
+            )),
             Self::Last7Days => Some((
                 local_day_start_utc(today_day - 6, tz_offset_secs),
                 local_day_start_utc(today_day + 1, tz_offset_secs),
@@ -176,6 +203,16 @@ impl ClipboardDateFilter {
                 Some((
                     local_day_start_utc(month_start, tz_offset_secs),
                     local_day_start_utc(next_month_start, tz_offset_secs),
+                ))
+            }
+            Self::CustomDay { year, month, day } => {
+                if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+                    return None;
+                }
+                let target_day = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
+                Some((
+                    local_day_start_utc(target_day, tz_offset_secs),
+                    local_day_start_utc(target_day + 1, tz_offset_secs),
                 ))
             }
         }
@@ -196,6 +233,7 @@ impl ClipboardDateFilter {
                 let (y, m, d) = civil_from_days(today_day - 1);
                 Some(format!("日期: 昨天 ({y:04}-{m:02}-{d:02})"))
             }
+            Self::Last3Days => Some("日期: 最近3天".into()),
             Self::Last7Days => Some("日期: 近7天".into()),
             Self::ThisMonth => {
                 let (y, m, _) = civil_from_days(today_day);
@@ -204,6 +242,9 @@ impl ClipboardDateFilter {
             Self::DayOffset(delta) => {
                 let (y, m, d) = civil_from_days(today_day + delta);
                 Some(format!("日期: {y:04}-{m:02}-{d:02}"))
+            }
+            Self::CustomDay { year, month, day } => {
+                Some(format!("日期: {year:04}-{month:02}-{day:02}"))
             }
         }
     }
@@ -225,6 +266,9 @@ pub struct ClipboardCapture {
 pub struct SmartClipboardFilterState {
     pub active: bool,
     pub filter_bar_visible: bool,
+    pub calendar_visible: bool,
+    pub calendar_year: i32,
+    pub calendar_month: u32,
     pub category: ClipboardItemKind,
     pub date_filter: ClipboardDateFilter,
     pub semantic_enabled: bool,
@@ -331,6 +375,9 @@ pub(crate) struct SmartClipboardSession {
     pub active: bool,
     pub triggered_by_hotkey: bool,
     pub filter_bar_visible: bool,
+    pub calendar_visible: bool,
+    pub calendar_year: i32,
+    pub calendar_month: u32,
     pub category: ClipboardItemKind,
     pub date_filter: ClipboardDateFilter,
     pub semantic_enabled: bool,
@@ -360,12 +407,122 @@ impl SmartClipboardSession {
         SmartClipboardFilterState {
             active: self.active,
             filter_bar_visible: self.filter_bar_visible,
+            calendar_visible: self.calendar_visible,
+            calendar_year: self.calendar_year,
+            calendar_month: self.calendar_month,
             category: self.category,
             date_filter: self.date_filter,
             semantic_enabled: self.semantic_enabled,
             semantic_query_prefix: self.semantic_query_prefix,
             keyword: self.keyword.clone(),
         }
+    }
+
+    pub fn local_today_ymd(&self) -> (i32, u32, u32) {
+        let now = if self.refreshed_at_secs > 0 {
+            self.refreshed_at_secs
+        } else {
+            now_unix_secs()
+        };
+        let local_now = i64::try_from(now)
+            .unwrap_or(i64::MAX / 2)
+            .saturating_add(self.tz_offset_secs);
+        let (y, m, d) = civil_from_days(local_now.div_euclid(86_400));
+        (y as i32, m as u32, d as u32)
+    }
+
+    pub fn selected_calendar_day(&self) -> Option<(i32, u32, u32)> {
+        let now = if self.refreshed_at_secs > 0 {
+            self.refreshed_at_secs
+        } else {
+            now_unix_secs()
+        };
+        let local_now = i64::try_from(now)
+            .unwrap_or(i64::MAX / 2)
+            .saturating_add(self.tz_offset_secs);
+        let today_day = local_now.div_euclid(86_400);
+        match self.date_filter {
+            ClipboardDateFilter::Today | ClipboardDateFilter::DayOffset(0) => {
+                let (y, m, d) = civil_from_days(today_day);
+                Some((y as i32, m as u32, d as u32))
+            }
+            ClipboardDateFilter::Yesterday | ClipboardDateFilter::DayOffset(-1) => {
+                let (y, m, d) = civil_from_days(today_day - 1);
+                Some((y as i32, m as u32, d as u32))
+            }
+            ClipboardDateFilter::DayOffset(delta) => {
+                let (y, m, d) = civil_from_days(today_day + delta);
+                Some((y as i32, m as u32, d as u32))
+            }
+            ClipboardDateFilter::CustomDay { year, month, day } => Some((year, month, day)),
+            ClipboardDateFilter::Off
+            | ClipboardDateFilter::Last3Days
+            | ClipboardDateFilter::Last7Days
+            | ClipboardDateFilter::ThisMonth => None,
+        }
+    }
+
+    pub fn ensure_calendar_initialized(&mut self) {
+        if self.calendar_year == 0 || !(1..=12).contains(&self.calendar_month) {
+            self.sync_calendar_to_active_date();
+        }
+    }
+
+    pub fn sync_calendar_to_active_date(&mut self) {
+        let (y, m, _) = self
+            .selected_calendar_day()
+            .unwrap_or_else(|| self.local_today_ymd());
+        self.calendar_year = y;
+        self.calendar_month = m;
+    }
+
+    pub fn step_calendar_month(&mut self, delta: i32) {
+        self.ensure_calendar_initialized();
+        let mut year = self.calendar_year;
+        let mut month = self.calendar_month as i32 + delta;
+        while month < 1 {
+            month += 12;
+            year -= 1;
+        }
+        while month > 12 {
+            month -= 12;
+            year += 1;
+        }
+        if year < 1970 {
+            self.calendar_year = 1970;
+            self.calendar_month = 1;
+        } else if year > 9999 {
+            self.calendar_year = 9999;
+            self.calendar_month = 12;
+        } else {
+            self.calendar_year = year;
+            self.calendar_month = month as u32;
+        }
+    }
+
+    pub fn days_with_entries_in_month(&self, year: i32, month: u32) -> HashSet<u32> {
+        let now = if self.refreshed_at_secs > 0 {
+            self.refreshed_at_secs
+        } else {
+            now_unix_secs()
+        };
+        let mut days = HashSet::new();
+        for entry in &self.cached_vault_entries {
+            if !entry.pinned && entry.expires_at > 0 && entry.expires_at <= now {
+                continue;
+            }
+            if entry.created_at == 0 {
+                continue;
+            }
+            let local_ts = i64::try_from(entry.created_at)
+                .unwrap_or(0)
+                .saturating_add(self.tz_offset_secs);
+            let (y, m, d) = civil_from_days(local_ts.div_euclid(86_400));
+            if y == i64::from(year) && m == i64::from(month) {
+                days.insert(d as u32);
+            }
+        }
+        days
     }
 
     pub fn enter_from_query(
@@ -396,6 +553,9 @@ impl SmartClipboardSession {
         self.active = false;
         self.triggered_by_hotkey = false;
         self.filter_bar_visible = false;
+        self.calendar_visible = false;
+        self.calendar_year = 0;
+        self.calendar_month = 0;
         self.category = ClipboardItemKind::All;
         self.date_filter = ClipboardDateFilter::Off;
         self.semantic_enabled = false;
@@ -441,6 +601,9 @@ impl SmartClipboardSession {
         self.semantic_enabled = false;
         self.semantic_query_prefix = false;
         self.filter_bar_visible = false;
+        self.calendar_visible = false;
+        self.calendar_year = 0;
+        self.calendar_month = 0;
         self.raw_query.clear();
         self.keyword.clear();
         self.triggered_by_hotkey = true;
@@ -900,6 +1063,46 @@ fn local_day_start_utc(day_index: i64, tz_offset_secs: i64) -> u64 {
         .saturating_mul(86_400)
         .saturating_sub(tz_offset_secs);
     u64::try_from(raw).unwrap_or(0)
+}
+
+pub(crate) fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+pub(crate) fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub(crate) fn parse_iso_calendar_day(raw: &str) -> Option<(i32, u32, u32)> {
+    let mut parts = raw.split('-');
+    let year_str = parts.next()?;
+    let month_str = parts.next()?;
+    let day_str = parts.next()?;
+    if parts.next().is_some() || year_str.len() != 4 || month_str.len() != 2 || day_str.len() != 2 {
+        return None;
+    }
+    let year: i32 = year_str.parse().ok()?;
+    let month: u32 = month_str.parse().ok()?;
+    let day: u32 = day_str.parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return None;
+    }
+    Some((year, month, day))
 }
 
 fn civil_from_days(days: i64) -> (i64, i64, i64) {

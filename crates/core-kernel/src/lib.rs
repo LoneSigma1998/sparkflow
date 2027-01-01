@@ -9,6 +9,7 @@ mod apps_and_system;
 mod calculator;
 mod clipboard;
 mod executor;
+mod executor_validation;
 mod external_workflow;
 mod files;
 mod kernel;
@@ -31,6 +32,8 @@ mod tests_audit_r3;
 mod tests_m6;
 #[cfg(test)]
 mod tests_smart_clipboard;
+#[cfg(test)]
+mod tests_smart_clipboard_ui;
 
 pub use apps_and_system::{
     AppEntry, AppScanner, CommandResult, EffectLevel, SystemCommand, app_search_items,

@@ -839,6 +839,9 @@ impl SparkflowKernel {
         return_selected_index: usize,
         display_title: Option<String>,
     ) -> Result<String, KernelError> {
+        if let Some(action) = self.try_handle_smart_clipboard_action_locked(mutable, workflow_id)? {
+            return Ok(action);
+        }
         if let Some(cmd) = find_system_command(workflow_id) {
             match cmd {
                 SystemCommand::OpenClipboardHistory => {

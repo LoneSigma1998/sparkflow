@@ -3,8 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     io::{ErrorKind, Read, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::{Component as PathComponent, Path, PathBuf},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -16,13 +15,14 @@ use std::{
 };
 use thiserror::Error;
 
-const MAX_PATH_BYTES: usize = 4_096;
-const MAX_URL_BYTES: usize = 4_096;
+pub use crate::executor_validation::{validate_https_url, validate_path};
+
 const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 const MAX_STDERR_BYTES: usize = 4_096;
 const STDERR_CHUNK_SIZE: usize = 512;
+const STDIN_CHUNK_SIZE: usize = 4_096;
 const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(50);
-const STDERR_POST_KILL_GRACE: Duration = Duration::from_millis(250);
+const STDERR_POST_KILL_GRACE: Duration = Duration::from_millis(150);
 const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -722,43 +722,113 @@ fn kill_command_process_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn spawn_stdin_writer(
+    mut stdin: std::process::ChildStdin,
+    payload: Vec<u8>,
+    deadline: Instant,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(mpsc::Receiver<std::io::Result<()>>, thread::JoinHandle<()>), std::io::Error> {
+    let (tx, rx) = mpsc::sync_channel::<std::io::Result<()>>(1);
+    let cancel_flag = Arc::clone(cancel);
+    let handle = thread::Builder::new()
+        .name("sf-cmd-stdin".into())
+        .spawn(move || {
+            let mut write_res = Ok(());
+            'chunks: for chunk in payload.chunks(STDIN_CHUNK_SIZE) {
+                let mut offset = 0;
+                while offset < chunk.len() {
+                    if cancel_flag.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        break 'chunks;
+                    }
+                    match stdin.write(&chunk[offset..]) {
+                        Ok(0) => {
+                            write_res = Err(std::io::Error::new(
+                                ErrorKind::WriteZero,
+                                "failed to write stdin payload chunk",
+                            ));
+                            break 'chunks;
+                        }
+                        Ok(n) => offset += n,
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            write_res = Err(err);
+                            break 'chunks;
+                        }
+                    }
+                }
+            }
+            drop(stdin);
+            let _ = tx.try_send(write_res);
+        })?;
+    Ok((rx, handle))
+}
+
+pub(crate) fn finish_stdin_writer(
+    cancel: &AtomicBool,
+    rx: mpsc::Receiver<std::io::Result<()>>,
+    handle: thread::JoinHandle<()>,
+    child_pid: u32,
+) -> Option<std::io::Error> {
+    cancel.store(true, Ordering::Release);
+    let result = match rx.recv_timeout(STDERR_DRAIN_GRACE) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            kill_process_tree_by_pid(child_pid);
+            match rx.recv_timeout(STDERR_POST_KILL_GRACE) {
+                Ok(res) => res,
+                Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !handle.is_finished() {
+                        kill_process_tree_by_pid(child_pid);
+                    }
+                    rx.recv_timeout(STDERR_POST_KILL_GRACE).unwrap_or(Ok(()))
+                }
+            }
+        }
+    };
+    let _ = handle.join();
+    match result {
+        Err(err) => Some(err),
+        Ok(()) => rx.try_recv().ok().and_then(Result::err),
+    }
+}
+
 pub(crate) fn finish_stderr_drainer(
     cancel: &AtomicBool,
     rx: mpsc::Receiver<String>,
     handle: thread::JoinHandle<()>,
     child_pid: u32,
 ) -> String {
-    match rx.recv_timeout(STDERR_DRAIN_GRACE) {
+    let text = match rx.recv_timeout(STDERR_DRAIN_GRACE) {
         Ok(text) => {
             cancel.store(true, Ordering::Release);
-            let _ = handle.join();
             text
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             cancel.store(true, Ordering::Release);
-            let _ = handle.join();
             String::new()
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             cancel.store(true, Ordering::Release);
             kill_process_tree_by_pid(child_pid);
             match rx.recv_timeout(STDERR_POST_KILL_GRACE) {
-                Ok(text) => {
-                    let _ = handle.join();
-                    text
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let _ = handle.join();
-                    String::new()
-                }
+                Ok(text) => text,
+                Err(mpsc::RecvTimeoutError::Disconnected) => String::new(),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if handle.is_finished() {
-                        let _ = handle.join();
+                    if !handle.is_finished() {
+                        kill_process_tree_by_pid(child_pid);
                     }
-                    String::new()
+                    rx.recv_timeout(STDERR_POST_KILL_GRACE).unwrap_or_default()
                 }
             }
         }
+    };
+    let _ = handle.join();
+    if text.is_empty() {
+        rx.try_recv().unwrap_or_default()
+    } else {
+        text
     }
 }
 
@@ -784,24 +854,41 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
     }
     match spec.launch_mode {
         LaunchMode::WaitWithTimeout(timeout) => {
+            let deadline = Instant::now() + timeout;
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
                 command.process_group(0);
             }
             command.stderr(Stdio::piped());
-            let mut child = if let Some(stdin_payload) = &spec.stdin {
+            if spec.stdin.is_some() {
                 command.stdin(Stdio::piped());
-                let mut child = command.spawn()?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(stdin_payload.as_bytes())?;
-                }
-                child
             } else {
                 command.stdin(Stdio::null());
-                command.spawn()?
-            };
+            }
+            let mut child = command.spawn()?;
             let child_pid = child.id();
+            let cancel_stdin = Arc::new(AtomicBool::new(false));
+            let stdin_writer = if let Some(stdin_payload) = &spec.stdin {
+                if let Some(stdin) = child.stdin.take() {
+                    match spawn_stdin_writer(
+                        stdin,
+                        stdin_payload.as_bytes().to_vec(),
+                        deadline,
+                        &cancel_stdin,
+                    ) {
+                        Ok(pair) => Some(pair),
+                        Err(err) => {
+                            kill_command_process_tree(&mut child);
+                            return Err(err.into());
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // Drain stderr concurrently with bounded chunks and cancellation so neither
             // a verbose child nor an escaped grandchild holding stderr can deadlock/hang.
             let cancel = Arc::new(AtomicBool::new(false));
@@ -821,20 +908,26 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                                         let remaining = MAX_STDERR_BYTES - buf.len();
                                         buf.extend_from_slice(&chunk[..n.min(remaining)]);
                                     }
+                                    if cancel_flag.load(Ordering::Acquire) {
+                                        break;
+                                    }
                                 }
                                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                                 Err(_) => break,
                             }
                         }
+                        drop(stderr);
                         let _ = tx.try_send(String::from_utf8_lossy(&buf).trim().to_owned());
                     })
                     .ok()?;
                 Some((rx, handle))
             });
-            let deadline = Instant::now() + timeout;
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => {
+                        let stdin_err = stdin_writer.and_then(|(rx, handle)| {
+                            finish_stdin_writer(&cancel_stdin, rx, handle, child_pid)
+                        });
                         let stderr_text = stderr_drainer
                             .map(|(rx, handle)| {
                                 finish_stderr_drainer(&cancel, rx, handle, child_pid)
@@ -843,7 +936,7 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                         if status.success() {
                             return Ok(());
                         }
-                        let detail = if stderr_text.is_empty() {
+                        let mut detail = if stderr_text.is_empty() {
                             format!("{} exited with status {}", spec.program, status)
                         } else {
                             format!(
@@ -851,12 +944,21 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                                 spec.program, status, stderr_text
                             )
                         };
+                        if let Some(err) = stdin_err
+                            && err.kind() != ErrorKind::BrokenPipe
+                        {
+                            detail.push_str(&format!(" (stdin write error: {err})"));
+                        }
                         return Err(ActionError::ExecutionFailed(detail));
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        cancel_stdin.store(true, Ordering::Release);
                         cancel.store(true, Ordering::Release);
                         kill_command_process_tree(&mut child);
+                        if let Some((rx, handle)) = stdin_writer {
+                            let _ = finish_stdin_writer(&cancel_stdin, rx, handle, child_pid);
+                        }
                         if let Some((rx, handle)) = stderr_drainer {
                             let _ = finish_stderr_drainer(&cancel, rx, handle, child_pid);
                         }
@@ -864,8 +966,12 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                     }
                 }
                 if Instant::now() >= deadline {
+                    cancel_stdin.store(true, Ordering::Release);
                     cancel.store(true, Ordering::Release);
                     kill_command_process_tree(&mut child);
+                    if let Some((rx, handle)) = stdin_writer {
+                        let _ = finish_stdin_writer(&cancel_stdin, rx, handle, child_pid);
+                    }
                     if let Some((rx, handle)) = stderr_drainer {
                         let _ = finish_stderr_drainer(&cancel, rx, handle, child_pid);
                     }
@@ -875,7 +981,8 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                         timeout.as_millis()
                     )));
                 }
-                thread::sleep(SYNC_POLL_INTERVAL);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(SYNC_POLL_INTERVAL.min(remaining));
             }
         }
         LaunchMode::Detached => {
@@ -921,152 +1028,6 @@ pub fn default_outcome(request: &ActionRequest) -> ExecutionOutcome {
             ExecutionOutcome::hidden(format!("已执行工作流 {workflow_id}"))
         }
     }
-}
-
-/// Validates that a URL uses strict `https://` and does not target loopback,
-/// private networks, link-local metadata endpoints, or credential-bearing authorities.
-pub fn validate_https_url(raw: &str) -> Result<String, ActionError> {
-    if raw.is_empty() || raw.len() > MAX_URL_BYTES {
-        return Err(ActionError::InvalidUrl("URL length out of bounds".into()));
-    }
-    if raw.bytes().any(|b| {
-        b <= 0x1f
-            || b == 0x7f
-            || b.is_ascii_whitespace()
-            || matches!(b, b'<' | b'>' | b'"' | b'`' | b'^' | b'|' | b'\\')
-    }) {
-        return Err(ActionError::InvalidUrl(
-            "URL contains forbidden control or shell characters".into(),
-        ));
-    }
-    let Some(rest) = raw.strip_prefix("https://") else {
-        return Err(ActionError::InvalidUrl(
-            "only https:// URLs are permitted".into(),
-        ));
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
-        return Err(ActionError::InvalidUrl(
-            "URL authority is empty or contains credentials".into(),
-        ));
-    }
-    let host = extract_host(authority)?;
-    if is_disallowed_host(host) {
-        return Err(ActionError::InvalidUrl(format!(
-            "URL host {host} is not allowed"
-        )));
-    }
-    Ok(raw.to_owned())
-}
-
-fn extract_host(authority: &str) -> Result<&str, ActionError> {
-    if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((addr, remainder)) = after_open.split_once(']') else {
-            return Err(ActionError::InvalidUrl("malformed IPv6 host".into()));
-        };
-        if !remainder.is_empty() && !remainder.starts_with(':') {
-            return Err(ActionError::InvalidUrl("malformed IPv6 port".into()));
-        }
-        return Ok(addr);
-    }
-    let host = authority
-        .split_once(':')
-        .map_or(authority, |(host, _)| host);
-    if host.is_empty() {
-        return Err(ActionError::InvalidUrl("empty host".into()));
-    }
-    Ok(host)
-}
-
-fn is_disallowed_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower.ends_with(".local")
-        || lower.ends_with(".internal")
-        || lower.ends_with(".home.arpa")
-        || lower.contains("..")
-        || lower.starts_with('.')
-        || lower.ends_with('.')
-    {
-        return true;
-    }
-    if let Ok(ip) = lower.parse::<IpAddr>() {
-        return is_private_or_special_ip(ip);
-    }
-    if !lower.contains('.') {
-        return true;
-    }
-    !lower
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-}
-
-fn is_private_or_special_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_private_or_special_v4(v4),
-        IpAddr::V6(v6) => is_private_or_special_v6(v6),
-    }
-}
-
-fn is_private_or_special_v4(v4: Ipv4Addr) -> bool {
-    let [a, b, _, _] = v4.octets();
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_unspecified()
-        || v4.is_broadcast()
-        || v4.is_multicast()
-        || (a == 100 && (64..=127).contains(&b))
-}
-
-fn is_private_or_special_v6(v6: Ipv6Addr) -> bool {
-    if let Some(v4) = v6.to_ipv4_mapped() {
-        return is_private_or_special_v4(v4);
-    }
-    let first = v6.segments()[0];
-    v6.is_loopback()
-        || v6.is_unspecified()
-        || v6.is_multicast()
-        || (first & 0xfe00) == 0xfc00
-        || (first & 0xffc0) == 0xfe80
-}
-
-pub fn validate_path(raw: &str, reject_windows_shell_meta: bool) -> Result<String, ActionError> {
-    if raw.is_empty() || raw.len() > MAX_PATH_BYTES {
-        return Err(ActionError::InvalidPath("path length out of bounds".into()));
-    }
-    if raw.starts_with('-') {
-        return Err(ActionError::InvalidPath(
-            "path must not start with '-'".into(),
-        ));
-    }
-    if raw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
-        return Err(ActionError::InvalidPath(
-            "path contains forbidden control characters".into(),
-        ));
-    }
-    if reject_windows_shell_meta
-        && raw.bytes().any(|b| {
-            matches!(
-                b,
-                b'&' | b'|' | b';' | b'<' | b'>' | b'^' | b'%' | b'"' | b'`'
-            )
-        })
-    {
-        return Err(ActionError::InvalidPath(
-            "path contains Windows shell metacharacters".into(),
-        ));
-    }
-    if Path::new(raw)
-        .components()
-        .any(|component| matches!(component, PathComponent::ParentDir))
-    {
-        return Err(ActionError::InvalidPath(
-            "path traversal ('..') is forbidden".into(),
-        ));
-    }
-    Ok(raw.to_owned())
 }
 
 fn resolve_terminal_dir(path: &str) -> String {
