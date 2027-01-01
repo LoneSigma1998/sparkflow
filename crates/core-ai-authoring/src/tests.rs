@@ -151,6 +151,48 @@ fn sanitizer_redacts_common_credentials_and_bounds_context() {
 }
 
 #[test]
+fn sanitizer_handles_structured_modern_tokens_without_redacting_telemetry() {
+    let sanitizer = PromptContextSanitizer::default();
+    let input = r#"api_key = "sk-proj-12345" {"token": "sk-ant-12345"} --api-key=sk_live_12345 github_pat_1234567890 AIza12345 ASIA1234567890123456 AKIA1234567890123456 xoxb-1234567890 eyJabc.def.ghi https://user:pass@example.test token_count=42 max_tokens=1024"#;
+    let result = sanitizer
+        .sanitize(input)
+        .expect("sanitize structured secrets");
+    for secret in [
+        "sk-proj-12345",
+        "sk-ant-12345",
+        "sk_live_12345",
+        "github_pat_1234567890",
+        "AIza12345",
+        "ASIA1234567890123456",
+        "AKIA1234567890123456",
+        "xoxb-1234567890",
+        "eyJabc.def.ghi",
+        "user:pass",
+    ] {
+        assert!(!result.text.contains(secret), "secret leaked: {secret}");
+    }
+    assert!(result.text.contains("token_count=42"));
+    assert!(result.text.contains("max_tokens=1024"));
+}
+
+#[test]
+fn deterministic_provider_sanitizes_description_and_context_before_serializing() {
+    let provider = DeterministicTemplateProvider::default();
+    let generated = provider
+        .generate(
+            "open sk-proj-12345",
+            "OPENAI_API_KEY=hidden github_pat_1234567890 token_count=42",
+        )
+        .expect("deterministic generation");
+    assert!(!generated.workflow_toml.contains("sk-proj-12345"));
+    assert!(!generated.workflow_toml.contains("hidden"));
+    assert!(!generated.workflow_toml.contains("github_pat_1234567890"));
+    assert!(generated.workflow_toml.contains("token_count=42"));
+    sparkflow_core_ir::parse_files(&generated.workflow_toml, &generated.layout_json)
+        .expect("sanitized output parses");
+}
+
+#[test]
 fn byok_ssrf_and_non_https_are_rejected() {
     let config = ProviderConfig::new(
         ProviderKind::OpenAiCompatible,
@@ -175,6 +217,21 @@ fn byok_ssrf_and_non_https_are_rejected() {
         config.validate(),
         Err(ProviderError::OllamaEndpoint)
     ));
+    for host in [
+        "https://0.1.2.3",
+        "https://100.64.0.1",
+        "https://service.internal",
+        "https://foo.localhost",
+        "https://2130706433",
+        "https://0177.0.0.1",
+        "https://0x7f.0.0.1",
+    ] {
+        let config = ProviderConfig::new(ProviderKind::OpenAiCompatible, host, "model");
+        assert!(
+            matches!(config.validate(), Err(ProviderError::PrivateEndpoint)),
+            "accepted {host}"
+        );
+    }
 }
 
 #[test]
@@ -203,6 +260,56 @@ fn platform_rewrite_revalidates_and_reports_change() {
         .expect("rewrite");
     assert!(result.workflow_toml.contains("start"));
     assert!(!result.changes.is_empty());
+}
+
+#[test]
+fn platform_rewrite_only_changes_structured_commands_and_keeps_text_comments() {
+    let workflow = format!(
+        "# keep this comment\n{}",
+        WORKFLOW
+            .replace(
+                "name = \"Authoring\"",
+                "name = \"Open workflow\" # preserve inline\ndescription = \"open /Users/alice\"",
+            )
+            .replace(
+                "kind = \"transform\"",
+                "kind = \"command\"\nconfig = { command = \"open -a Safari\", arguments = [\"open\", \"-a\", \"Safari\"] }",
+            )
+    );
+    let result = CrossPlatformRewriter::new()
+        .rewrite(
+            &workflow,
+            LAYOUT,
+            TargetPlatform::MacOs,
+            TargetPlatform::Windows,
+        )
+        .expect("AST rewrite");
+    assert!(result.workflow_toml.contains("# keep this comment"));
+    assert!(result.workflow_toml.contains("# preserve inline"));
+    assert!(result.workflow_toml.contains("name = \"Open workflow\""));
+    assert!(
+        result
+            .workflow_toml
+            .contains("description = \"open /Users/alice\"")
+    );
+    assert!(result.workflow_toml.contains("start -a Safari"));
+    assert!(result.workflow_toml.contains("arguments = ["));
+    assert!(result.workflow_toml.contains("    \"start\","));
+    assert!(result.workflow_toml.contains("    \"Safari\","));
+    sparkflow_core_ir::parse_files(&result.workflow_toml, LAYOUT).expect("rewritten parses");
+}
+
+#[test]
+fn invalid_resource_scope_is_rejected_during_type_check() {
+    let workflow = WORKFLOW.replace(
+        "kind = \"transform\"",
+        "kind = \"write_file\"\nresources = [{ kind = \"filesystem\", resource = \"/tmp/*\" }]",
+    );
+    let mut session = AuthoringSession::from_files(workflow, LAYOUT);
+    assert!(matches!(
+        session.type_check(),
+        Err(AuthoringError::InvalidResourceScope { .. })
+    ));
 }
 
 #[test]

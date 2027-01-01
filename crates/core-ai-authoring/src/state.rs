@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sparkflow_core_capability::ResourceScope as CapabilityResourceScope;
 use sparkflow_core_ir::{EffectLevel, ResourceScope, WorkflowDocument};
 use sparkflow_ui_protocol::{
     Component, SemanticNode, UiLimits, UiStateSnapshot, validate_snapshot,
@@ -92,6 +93,8 @@ pub enum AuthoringError {
     HashMismatch { expected: String, actual: String },
     #[error("node '{node_id}' has an undeclared side effect")]
     UndeclaredSideEffect { node_id: String },
+    #[error("node '{node_id}' has an invalid resource scope: {reason}")]
+    InvalidResourceScope { node_id: String, reason: String },
     #[error("installed workflow is not available")]
     NotInstalled,
 }
@@ -273,6 +276,9 @@ impl AuthoringSession {
         if let Err(error) = reject_undeclared_side_effects(&document) {
             return Err(self.fail(AuthoringStage::TypeCheck, error));
         }
+        if let Err(error) = validate_resource_scopes(&document) {
+            return Err(self.fail(AuthoringStage::TypeCheck, error));
+        }
         if let Err(error) = validate_optional_ui(self.ui_json.as_deref()) {
             return Err(self.fail(AuthoringStage::TypeCheck, error));
         }
@@ -320,6 +326,9 @@ impl AuthoringSession {
             ));
         };
         let document = self.document.as_ref().expect("checked above");
+        if let Err(error) = validate_resource_scopes(document) {
+            return Err(self.fail(AuthoringStage::PermissionReview, error));
+        }
         let diff = permission_diff(document, hash.clone());
         self.permission_review = Some(PermissionReview { diff: diff.clone() });
         self.state = AuthoringState::PermissionReview {
@@ -526,6 +535,29 @@ fn reject_undeclared_side_effects(document: &WorkflowDocument) -> Result<(), Aut
                 node_id: node.id.clone(),
             });
         }
+    }
+    Ok(())
+}
+
+fn validate_resource_scopes(document: &WorkflowDocument) -> Result<(), AuthoringError> {
+    for node in &document.workflow.nodes {
+        let mut resources = node
+            .resources
+            .iter()
+            .map(|resource| resource.resource.clone())
+            .collect::<Vec<_>>();
+        if let Some(scope) = &node.effect_scope {
+            resources.extend(scope.resources.iter().cloned());
+        }
+        if resources.is_empty() {
+            continue;
+        }
+        CapabilityResourceScope::exact(resources).map_err(|error| {
+            AuthoringError::InvalidResourceScope {
+                node_id: node.id.clone(),
+                reason: format!("{error:?}"),
+            }
+        })?;
     }
     Ok(())
 }

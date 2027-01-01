@@ -3,14 +3,15 @@
 
 mod provider;
 mod rewrite;
+mod sanitizer;
 mod state;
 
 pub use provider::{
     AiGeneration, AiProvider, DeterministicTemplateProvider, GeneratedWorkflow, OllamaProvider,
-    PromptContextSanitizer, ProviderConfig, ProviderError, ProviderKind, SanitizedPrompt,
-    ValidatedProvider, validate_provider_config,
+    ProviderConfig, ProviderError, ProviderKind, ValidatedProvider, validate_provider_config,
 };
 pub use rewrite::{CrossPlatformRewriter, RewriteResult, TargetPlatform};
+pub use sanitizer::{PromptContextSanitizer, SanitizedPrompt};
 pub use state::{
     AuthoringError, AuthoringSession, AuthoringStage, AuthoringState, AuthoringStateKind,
     InstalledWorkflowBundle, PermissionDiff, PermissionReview, SimulationReport, TypeCheckReport,
