@@ -529,9 +529,44 @@ mod tests {
         let backend = MockFocusBackend::successful(snapshot, BackendRestoreResult::Restored);
         let mut service =
             HelperControlPlane::with_hotkey_backend(backend, Box::new(MockOsHotkeyBackend::new()));
+        service.set_secure_input_detector(Box::new(SecureInputGuard::new(false)));
         let mut connection = accept_authenticated(&listener, &validator).expect("accept");
         serve_connection(&mut connection, &mut service).expect("serve");
         worker.join().expect("worker");
+    }
+
+    #[test]
+    fn snippet_feed_is_suppressed_when_secure_input_is_active() {
+        let mut service = HelperControlPlane::with_hotkey_backend(
+            MockFocusBackend::successful(FocusSnapshot::default(), BackendRestoreResult::Restored),
+            Box::new(CountingBackend {
+                registers: Arc::new(Mutex::new(Vec::new())),
+                unregisters: Arc::new(Mutex::new(Vec::new())),
+                fail_register: false,
+            }),
+        );
+        service.set_secure_input_detector(Box::new(SecureInputGuard::new(true)));
+        service
+            .dispatch(
+                "snippet.register",
+                br#"{"trigger":":hi","template":"Hello "}"#,
+            )
+            .expect("register snippet");
+        for key in [":", "h", "i"] {
+            let reply = service
+                .dispatch("snippet.feed", format!(r#"{{"key":"{key}"}}"#).as_bytes())
+                .expect("feed key");
+            let payload: Value = serde_json::from_slice(&reply).expect("decode reply");
+            assert_eq!(payload["expanded"], Value::Null);
+            assert_eq!(payload["buffer"], "");
+        }
+        let state: Value = serde_json::from_slice(
+            &service
+                .dispatch("snippet.state", b"{}")
+                .expect("snippet state"),
+        )
+        .expect("decode state");
+        assert_eq!(state["secure_input"], Value::Bool(true));
     }
 
     #[test]
