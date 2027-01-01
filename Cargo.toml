@@ -52,3 +52,20 @@ subtle = "2.6"
 thiserror = "2.0"
 getrandom = "0.3"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
+
+# Optimize Wasmtime/Cranelift in dev builds so debug-profile `sparkflow-wasm-host`
+# JIT compilation stays well within Sparkflow's strict 120ms warm-path budget.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+
+[profile.dev.package.regalloc2]
+opt-level = 2
+
+[profile.dev.package.wasmtime]
+opt-level = 2
+
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 2
