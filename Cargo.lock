@@ -1787,6 +1787,7 @@ dependencies = [
  "arc-swap",
  "serde",
  "serde_json",
+ "sparkflow-core-control-plane",
  "sparkflow-core-kernel",
  "sparkflow-core-protocol",
  "sparkflow-core-search",
