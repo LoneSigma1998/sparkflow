@@ -12,6 +12,7 @@ const UI_PROTOCOL_FORBIDDEN = [
   'objc2', 'windows',
 ];
 const BAR_HOT_PATH_FORBIDDEN = [...UI_PROTOCOL_FORBIDDEN, 'sparkflow-studio'];
+const CORE_KERNEL_SQLITE_FORBIDDEN = ['rusqlite', 'libsqlite3-sys'];
 
 function rel(root, path) {
   return relative(root, path).split(sep).join('/');
@@ -61,6 +62,13 @@ export function validateMetadata(metadata, { root = ROOT } = {}) {
         if (dep.path?.startsWith('crates/platform-') || startsWithAny(dep.name, ['platform'])) add('core-no-platform-dependency', pkg, dep.name, 'core crates cannot depend on platform crates');
         if (isUiOrPlatformDependency(dep)) add('core-no-ui-platform-dependency', pkg, dep.name, 'core crates cannot depend on UI or platform libraries');
         if (isExternalPlugin(dep.name, dep.path)) add('core-no-external-plugin', pkg, dep.name, 'core crates cannot depend on concrete plugins');
+      }
+    }
+    if (path === 'crates/core-kernel' || pkg.name === 'sparkflow-core-kernel') {
+      for (const dep of names) {
+        if (isForbiddenName(dep, CORE_KERNEL_SQLITE_FORBIDDEN)) {
+          add('core-kernel-no-sqlite', pkg, dep, 'core-kernel must use DatabaseSet instead of opening SQLite directly');
+        }
       }
     }
     if (path === 'crates/ui-protocol' || pkg.name === 'ui-protocol' || pkg.name === 'sparkflow-ui-protocol') {

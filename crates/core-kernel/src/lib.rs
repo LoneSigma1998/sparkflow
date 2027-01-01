@@ -10,6 +10,7 @@ mod calculator;
 mod clipboard;
 mod files;
 mod kernel;
+mod kernel_helpers;
 mod snippets;
 mod ui;
 mod universal_actions;
@@ -41,7 +42,7 @@ mod tests {
     use super::*;
     use sparkflow_core_index::ClipboardSourceFlags;
     use sparkflow_ui_protocol::{UiIntent, UiIntentKind, validate_snapshot};
-    use std::{fs, time::Duration};
+    use std::{fs, thread, time::Duration};
     use tempfile::tempdir;
 
     #[test]
@@ -65,7 +66,7 @@ mod tests {
         assert!(matches!(event, KernelEvent::Accepted { .. }));
         assert!(matches!(
             kernel.dispatch(UiIntent::new(1, UiIntentKind::Dismiss)),
-            Ok(KernelEvent::Stale { .. })
+            Err(KernelError::StaleIntent { .. })
         ));
         validate_snapshot(
             &kernel.snapshot(),
@@ -175,5 +176,205 @@ mod tests {
             .audit_log()
             .verify_chain()
             .expect("permission audit verifies");
+    }
+
+    #[test]
+    fn selection_intents_preserve_results_and_validate_every_snapshot() {
+        let directory = tempdir().expect("fixture directory");
+        let kernel = SparkflowKernel::open(KernelConfig::new(directory.path())).expect("opens");
+        let limits = sparkflow_ui_protocol::UiLimits::default();
+        kernel
+            .dispatch(UiIntent::new(
+                1,
+                UiIntentKind::SearchChanged {
+                    query: String::new(),
+                },
+            ))
+            .expect("search");
+        for (sequence, intent) in [
+            (2, UiIntentKind::KeyPress { key: "Down".into() }),
+            (3, UiIntentKind::KeyPress { key: "Down".into() }),
+            (4, UiIntentKind::Select { index: 1 }),
+            (5, UiIntentKind::KeyPress { key: "Up".into() }),
+        ] {
+            kernel
+                .dispatch(UiIntent::new(sequence, intent))
+                .expect("selection intent");
+            let snapshot = kernel.snapshot();
+            validate_snapshot(&snapshot, &limits).expect("snapshot remains valid");
+            let list = snapshot
+                .root
+                .children
+                .iter()
+                .find(|node| node.id == "results")
+                .expect("results list remains present");
+            let sparkflow_ui_protocol::Component::List(list) = &list.component else {
+                panic!("results is a list")
+            };
+            assert!(list.items.len() >= 3);
+        }
+        assert_eq!(kernel.snapshot().keyboard.selected_index, 0);
+    }
+
+    #[test]
+    fn keyboard_confirmation_and_grant_reuse_are_audited() {
+        let directory = tempdir().expect("fixture directory");
+        let kernel = SparkflowKernel::open(KernelConfig::new(directory.path())).expect("opens");
+        let limits = sparkflow_ui_protocol::UiLimits::default();
+        kernel
+            .dispatch(UiIntent::new(
+                1,
+                UiIntentKind::Execute {
+                    workflow_id: "system.empty_trash".into(),
+                },
+            ))
+            .expect("confirmation required");
+        kernel
+            .dispatch(UiIntent::new(
+                2,
+                UiIntentKind::KeyPress { key: "Tab".into() },
+            ))
+            .expect("tab focuses session ttl");
+        validate_snapshot(&kernel.snapshot(), &limits).expect("tab snapshot validates");
+        assert_eq!(kernel.snapshot().keyboard.decision_index, 1);
+        kernel
+            .dispatch(UiIntent::new(
+                3,
+                UiIntentKind::KeyPress {
+                    key: "Enter".into(),
+                },
+            ))
+            .expect("session ttl confirmation");
+        validate_snapshot(&kernel.snapshot(), &limits).expect("list snapshot validates");
+        let second = kernel
+            .dispatch(UiIntent::new(
+                4,
+                UiIntentKind::Execute {
+                    workflow_id: "system.empty_trash".into(),
+                },
+            ))
+            .expect("session ttl reuses grant");
+        assert!(
+            matches!(second, KernelEvent::Accepted { action, .. } if action.starts_with("execute:"))
+        );
+        let records = kernel
+            .audit_log()
+            .query(&sparkflow_core_audit::AuditQuery::with_event_type(
+                "kernel.execute",
+            ))
+            .expect("audit query");
+        assert_eq!(records.len(), 2);
+        kernel
+            .audit_log()
+            .verify_chain()
+            .expect("audit chain remains valid");
+    }
+
+    #[test]
+    fn permission_decision_without_pending_and_replay_fail_closed() {
+        let directory = tempdir().expect("fixture directory");
+        let kernel = SparkflowKernel::open(KernelConfig::new(directory.path())).expect("opens");
+        assert!(matches!(
+            kernel.dispatch(UiIntent::new(
+                1,
+                UiIntentKind::PermissionDecision { allowed: true },
+            )),
+            Err(KernelError::Snapshot(message)) if message.contains("no pending")
+        ));
+        kernel
+            .dispatch(UiIntent::new(
+                2,
+                UiIntentKind::Execute {
+                    workflow_id: "system.empty_trash".into(),
+                },
+            ))
+            .expect("confirmation required");
+        kernel
+            .confirm_pending(3, PermissionChoice::AllowOnce)
+            .expect("first confirmation");
+        assert!(matches!(
+            kernel.confirm_pending(3, PermissionChoice::AllowOnce),
+            Err(KernelError::StaleIntent { .. })
+        ));
+    }
+
+    #[test]
+    fn app_discovery_updates_the_sequence_zero_first_snapshot() {
+        let directory = tempdir().expect("fixture directory");
+        let app_root = directory.path().join("Applications");
+        let app_path = app_root.join("Fixture.app");
+        fs::create_dir_all(app_path.join("Contents")).expect("app fixture");
+        let mut config = KernelConfig::new(directory.path());
+        config.app_roots = vec![app_root];
+        let kernel = SparkflowKernel::open(config).expect("opens");
+        let app_id = format!("app:{}", app_path.display());
+        for _ in 0..50 {
+            let snapshot = kernel.snapshot();
+            if serde_json::to_string(&*snapshot)
+                .map(|value| value.contains(&app_id))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let serialized = serde_json::to_string(&*kernel.snapshot()).expect("snapshot serializes");
+        assert!(
+            serialized.contains(&app_id),
+            "background app discovery should publish sequence-zero items"
+        );
+        assert_eq!(kernel.snapshot().sequence, 0);
+    }
+
+    #[test]
+    fn file_buffer_and_clipboard_blob_limits_fail_closed() {
+        let directory = tempdir().expect("fixture directory");
+        let mut config = KernelConfig::new(directory.path());
+        config.max_clipboard_entries = 1;
+        let kernel = SparkflowKernel::open(config).expect("opens");
+        let oversized = directory.path().join("oversized.txt");
+        fs::write(&oversized, vec![b'x'; 1_048_577]).expect("large fixture");
+        assert!(
+            kernel
+                .files()
+                .open_buffer(std::slice::from_ref(&oversized), Duration::from_secs(60))
+                .is_err()
+        );
+        let first = kernel
+            .clipboard()
+            .capture_media(
+                "Finder",
+                "image/png",
+                b"original-one",
+                Some(b"thumb-one"),
+                None,
+                ClipboardSourceFlags::default(),
+            )
+            .expect("first media");
+        let ClipboardOutcome::Stored(first) = first else {
+            panic!("first media should be stored")
+        };
+        kernel
+            .clipboard()
+            .capture_media(
+                "Finder",
+                "image/png",
+                b"original-two",
+                Some(b"thumb-two"),
+                None,
+                ClipboardSourceFlags::default(),
+            )
+            .expect("second media");
+        assert!(kernel.clipboard().paste_plain_text(&first.id).is_err());
+        assert!(
+            kernel
+                .blob_store()
+                .get(&sparkflow_core_index::BlobRef {
+                    id: format!("{}-thumb", first.id),
+                    kind: sparkflow_core_index::BlobKind::Thumbnail,
+                    expires_at: Some(first.expires_at),
+                })
+                .is_err()
+        );
     }
 }

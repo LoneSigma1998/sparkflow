@@ -56,3 +56,9 @@ test('blocks expanded hot-path and ui-protocol dependency sets', () => {
   assert.equal(rules.filter((rule) => rule === 'ui-protocol-pure').length, 3);
   assert.equal(rules.filter((rule) => rule === 'bar-hot-path-pure').length, 6);
 });
+
+test('blocks direct SQLite dependencies in core-kernel', () => {
+  const value = metadata(pkg('sparkflow-core-kernel', 'crates/core-kernel', ['rusqlite', 'libsqlite3-sys']));
+  const rules = validateMetadata(value, { root }).map((item) => item.rule);
+  assert.deepEqual(rules, ['core-kernel-no-sqlite', 'core-kernel-no-sqlite']);
+});

@@ -1,10 +1,9 @@
 //! Append-only clipboard history with early sensitive-data filtering.
 
-use rusqlite::OptionalExtension;
 use sparkflow_core_audit::AuditLog;
 use sparkflow_core_index::{
     BlobKind, BlobStore, ClipboardDecision, ClipboardEntry, ClipboardFilter, ClipboardSourceFlags,
-    DatabaseKind, DatabaseSet,
+    DatabaseKind, DatabaseSet, WriteParameter, escape_like_pattern,
 };
 use std::{
     collections::HashSet,
@@ -149,11 +148,7 @@ impl ClipboardVault {
                 entry.privacy.expires_at.saturating_sub(entry.created_at),
             )),
         )?;
-        let connection = rusqlite::Connection::open(self.db.database_path(DatabaseKind::Clipboard))
-            .map_err(|error| {
-                ClipboardError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-            })?;
-        connection.execute("INSERT INTO clipboard_entries(source_app,content_type,blob_ref,byte_len,created_at,expires_at,sensitive,sync_allowed) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", rusqlite::params![entry.source_app, entry.content_type, blob.id, i64::try_from(entry.byte_len).unwrap_or(i64::MAX), i64::try_from(entry.created_at).unwrap_or(i64::MAX), i64::try_from(entry.privacy.expires_at).unwrap_or(i64::MAX), 0_i64, 0_i64]).map_err(|error| ClipboardError::Database(sparkflow_core_index::DatabaseError::Sql(error)))?;
+        self.db.execute_write(DatabaseKind::Clipboard, "INSERT INTO clipboard_entries(source_app,content_type,blob_ref,byte_len,created_at,expires_at,sensitive,sync_allowed,pinned) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", [WriteParameter::Text(entry.source_app.clone()), WriteParameter::Text(entry.content_type.clone()), WriteParameter::Text(blob.id.clone()), WriteParameter::Integer(i64::try_from(entry.byte_len).unwrap_or(i64::MAX)), WriteParameter::Integer(i64::try_from(entry.created_at).unwrap_or(i64::MAX)), WriteParameter::Integer(i64::try_from(entry.privacy.expires_at).unwrap_or(i64::MAX)), WriteParameter::Integer(0), WriteParameter::Integer(0), WriteParameter::Integer(0)])?;
         self.audit.append_clipboard(&serde_json::json!({"source_app": entry.source_app, "content_type": entry.content_type, "byte_len": entry.byte_len, "blob_ref": blob.id}))?;
         self.prune()?;
         Ok(ClipboardOutcome::Stored(ClipboardRecord {
@@ -172,33 +167,20 @@ impl ClipboardVault {
         query: &str,
         limit: usize,
     ) -> Result<Vec<ClipboardRecord>, ClipboardError> {
-        let connection = rusqlite::Connection::open(self.db.database_path(DatabaseKind::Clipboard))
-            .map_err(|error| {
-                ClipboardError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-            })?;
-        let mut statement = if query.trim().is_empty() {
-            connection.prepare("SELECT id,source_app,content_type,blob_ref,byte_len,created_at,expires_at,sensitive FROM clipboard_entries WHERE expires_at > ?1 ORDER BY created_at DESC LIMIT ?2")
-        } else {
-            connection.prepare("SELECT id,source_app,content_type,blob_ref,byte_len,created_at,expires_at,sensitive FROM clipboard_entries WHERE expires_at > ?1 AND (source_app LIKE ?2 OR content_type LIKE ?2) ORDER BY created_at DESC LIMIT ?3")
-        }.map_err(|error| ClipboardError::Database(sparkflow_core_index::DatabaseError::Sql(error)))?;
         let now = i64::try_from(now_seconds()).unwrap_or(i64::MAX);
         let max = i64::try_from(limit.max(1).min(self.max_entries)).unwrap_or(i64::MAX);
-        let pattern = format!("%{}%", query.trim());
         let rows = if query.trim().is_empty() {
-            statement.query_map(rusqlite::params![now, max], clipboard_row)
+            self.db.query_params(DatabaseKind::Clipboard, "SELECT id,source_app,content_type,blob_ref,byte_len,created_at,expires_at,sensitive,pinned FROM clipboard_entries WHERE (expires_at > ?1 OR pinned != 0) ORDER BY pinned DESC,created_at DESC LIMIT ?2", [WriteParameter::Integer(now), WriteParameter::Integer(max)])?
         } else {
-            statement.query_map(rusqlite::params![now, pattern, max], clipboard_row)
-        }
-        .map_err(|error| ClipboardError::Database(sparkflow_core_index::DatabaseError::Sql(error)))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| {
-            ClipboardError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-        })?;
+            let pattern = format!("%{}%", escape_like_pattern(query.trim()));
+            self.db.query_params(DatabaseKind::Clipboard, "SELECT id,source_app,content_type,blob_ref,byte_len,created_at,expires_at,sensitive,pinned FROM clipboard_entries WHERE (expires_at > ?1 OR pinned != 0) AND (source_app LIKE ?2 ESCAPE '\\' OR content_type LIKE ?2 ESCAPE '\\') ORDER BY pinned DESC,created_at DESC LIMIT ?3", [WriteParameter::Integer(now), WriteParameter::Text(pattern), WriteParameter::Integer(max)])?
+        };
         let pinned = self.pinned.lock().map_err(|_| ClipboardError::Poisoned)?;
         Ok(rows
             .into_iter()
-            .map(|mut record: ClipboardRecord| {
-                record.pinned = pinned.contains(&record.id);
+            .filter_map(|row| clipboard_record_from_row(&row))
+            .map(|mut record| {
+                record.pinned = record.pinned || pinned.contains(&record.id);
                 record
             })
             .collect())
@@ -206,6 +188,11 @@ impl ClipboardVault {
     pub fn pin(&self, id: &str) -> Result<(), ClipboardError> {
         let mut pinned = self.pinned.lock().map_err(|_| ClipboardError::Poisoned)?;
         pinned.insert(id.to_owned());
+        self.db.execute_write(
+            DatabaseKind::Clipboard,
+            "UPDATE clipboard_entries SET pinned = 1 WHERE blob_ref = ?1",
+            [WriteParameter::Text(id.to_owned())],
+        )?;
         Ok(())
     }
     pub fn paste_plain_text(&self, id: &str) -> Result<String, ClipboardError> {
@@ -216,18 +203,16 @@ impl ClipboardVault {
     pub fn destroy(&self, id: &str) -> Result<(), ClipboardError> {
         let reference = self.reference(id)?;
         self.blobs.destroy(&reference)?;
-        let connection = rusqlite::Connection::open(self.db.database_path(DatabaseKind::Clipboard))
-            .map_err(|error| {
-                ClipboardError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-            })?;
-        connection
-            .execute(
-                "DELETE FROM clipboard_entries WHERE blob_ref = ?1",
-                rusqlite::params![id],
-            )
-            .map_err(|error| {
-                ClipboardError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-            })?;
+        let _ = self.blobs.destroy(&sparkflow_core_index::BlobRef {
+            id: format!("{id}-thumb"),
+            kind: BlobKind::Thumbnail,
+            expires_at: reference.expires_at,
+        });
+        self.db.execute_write(
+            DatabaseKind::Clipboard,
+            "DELETE FROM clipboard_entries WHERE blob_ref = ?1",
+            [WriteParameter::Text(id.to_owned())],
+        )?;
         self.audit
             .append_clipboard(&serde_json::json!({"blob_ref": id, "destroyed": true}))?;
         if let Ok(mut pinned) = self.pinned.lock() {
@@ -236,43 +221,69 @@ impl ClipboardVault {
         Ok(())
     }
     fn reference(&self, id: &str) -> Result<sparkflow_core_index::BlobRef, ClipboardError> {
-        let connection = rusqlite::Connection::open(self.db.database_path(DatabaseKind::Clipboard))
-            .map_err(|error| {
-                ClipboardError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-            })?;
-        let expires_at: Option<u64> = connection
-            .query_row(
-                "SELECT expires_at FROM clipboard_entries WHERE blob_ref = ?1 LIMIT 1",
-                rusqlite::params![id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(|error| {
-                ClipboardError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-            })?
-            .and_then(|value| u64::try_from(value).ok());
+        let rows = self.db.query_params(
+            DatabaseKind::Clipboard,
+            "SELECT expires_at,pinned FROM clipboard_entries WHERE blob_ref = ?1 LIMIT 1",
+            [WriteParameter::Text(id.to_owned())],
+        )?;
+        let expires_at = rows
+            .first()
+            .and_then(|row| row.first())
+            .and_then(|value| value.parse().ok());
         if expires_at.is_none() {
             return Err(ClipboardError::NotFound);
         }
+        let pinned = rows
+            .first()
+            .and_then(|row| row.get(1))
+            .is_some_and(|value| value != "0");
         Ok(sparkflow_core_index::BlobRef {
             id: id.to_owned(),
             kind: BlobKind::Original,
-            expires_at,
+            expires_at: if pinned { None } else { expires_at },
         })
     }
     fn prune(&self) -> Result<(), ClipboardError> {
-        let connection = rusqlite::Connection::open(self.db.database_path(DatabaseKind::Clipboard))
-            .map_err(|error| {
-                ClipboardError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-            })?;
-        connection
-            .execute(
-                "DELETE FROM clipboard_entries WHERE expires_at <= ?1",
-                rusqlite::params![i64::try_from(now_seconds()).unwrap_or(i64::MAX)],
-            )
-            .map_err(|error| {
-                ClipboardError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-            })?;
+        let rows = self.db.query_params(DatabaseKind::Clipboard, "SELECT blob_ref,expires_at,pinned FROM clipboard_entries ORDER BY pinned DESC,created_at DESC,id DESC", std::iter::empty::<WriteParameter>())?;
+        let pinned_count = rows
+            .iter()
+            .filter(|row| row.get(2).is_some_and(|value| value != "0"))
+            .count();
+        let available = self.max_entries.saturating_sub(pinned_count);
+        let now = now_seconds();
+        let mut kept = 0_usize;
+        for row in rows {
+            let Some(id) = row.first().cloned() else {
+                continue;
+            };
+            let pinned = row.get(2).is_some_and(|value| value != "0");
+            let expires_at = row
+                .get(1)
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            if pinned {
+                continue;
+            }
+            if expires_at > now && kept < available {
+                kept = kept.saturating_add(1);
+                continue;
+            }
+            let _ = self.blobs.destroy(&sparkflow_core_index::BlobRef {
+                id: id.clone(),
+                kind: BlobKind::Original,
+                expires_at: Some(expires_at),
+            });
+            let _ = self.blobs.destroy(&sparkflow_core_index::BlobRef {
+                id: format!("{id}-thumb"),
+                kind: BlobKind::Thumbnail,
+                expires_at: Some(expires_at),
+            });
+            self.db.execute_write(
+                DatabaseKind::Clipboard,
+                "DELETE FROM clipboard_entries WHERE blob_ref = ?1",
+                [WriteParameter::Text(id)],
+            )?;
+        }
         Ok(())
     }
 }
@@ -285,16 +296,19 @@ fn digest_id(bytes: &[u8], sequence: u64) -> String {
     id
 }
 
-fn clipboard_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardRecord> {
-    Ok(ClipboardRecord {
-        id: row.get(3)?,
-        source_app: row.get(1)?,
-        content_type: row.get(2)?,
-        byte_len: row.get::<_, i64>(4)?.try_into().unwrap_or(0),
-        created_at: row.get::<_, i64>(5)?.try_into().unwrap_or(0),
-        expires_at: row.get::<_, i64>(6)?.try_into().unwrap_or(0),
-        pinned: false,
-        sensitive: row.get::<_, i64>(7)? != 0,
+fn clipboard_record_from_row(row: &[String]) -> Option<ClipboardRecord> {
+    if row.len() < 9 {
+        return None;
+    }
+    Some(ClipboardRecord {
+        id: row[3].clone(),
+        source_app: row[1].clone(),
+        content_type: row[2].clone(),
+        byte_len: row[4].parse().unwrap_or(0),
+        created_at: row[5].parse().unwrap_or(0),
+        expires_at: row[6].parse().unwrap_or(0),
+        pinned: row[8] != "0",
+        sensitive: row[7] != "0",
     })
 }
 fn now_seconds() -> u64 {

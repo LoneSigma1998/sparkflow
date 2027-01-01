@@ -1,5 +1,6 @@
 //! Semantic UI snapshot builders for the hot-path kernel.
 
+use sparkflow_core_capability::AuthorizationRequest;
 use sparkflow_ui_protocol::{
     ActionCard, Button, ButtonKind, CodeBlock, Component, KeyboardState, List, PrimitiveCommon,
     Resource, ResourceList, RiskBadge, RiskLevel, SemanticNode, ThemeTokens, UiCapabilities,
@@ -10,15 +11,22 @@ pub(crate) fn confirmation_snapshot(
     sequence: u64,
     keyboard: KeyboardState,
     theme: &ThemeTokens,
+    request: Option<&AuthorizationRequest>,
 ) -> UiStateSnapshot {
     let common = |id: &str, label: &str| PrimitiveCommon::new(id, label);
+    let title = request
+        .map(|value| value.capability.name.clone())
+        .unwrap_or_else(|| "确认高风险动作".into());
+    let resource = request
+        .map(|value| value.resource.clone())
+        .unwrap_or_else(|| "builtin:m1".into());
     let card = SemanticNode::new(
         "permission-card",
         "需要确认的高风险动作",
         Component::ActionCard(ActionCard {
             common: common("permission-card", "需要确认的高风险动作"),
-            title: "确认高风险动作".into(),
-            summary: "该动作不可逆，将记录到审计日志".into(),
+            title: title.clone(),
+            summary: format!("动作 {resource} 需要明确授权，并将记录到审计日志"),
             risk: RiskLevel::Critical,
         }),
     );
@@ -44,8 +52,10 @@ pub(crate) fn confirmation_snapshot(
                     action: format!("permission:{label}"),
                     kind: if label == "Reject" {
                         ButtonKind::Destructive
-                    } else {
+                    } else if index == keyboard.decision_index {
                         ButtonKind::Primary
+                    } else {
+                        ButtonKind::Secondary
                     },
                     disabled: false,
                 }),
@@ -58,7 +68,7 @@ pub(crate) fn confirmation_snapshot(
         Component::CodeBlock(CodeBlock {
             common: common("command", "待执行动作"),
             language: "text".into(),
-            code: "system command pending confirmation".into(),
+            code: resource.clone(),
             line_numbers: false,
         }),
     );
@@ -68,9 +78,9 @@ pub(crate) fn confirmation_snapshot(
         Component::ResourceList(ResourceList {
             common: common("resources", "影响资源"),
             resources: vec![Resource {
-                name: "系统命令".into(),
+                name: title,
                 kind: "system_command".into(),
-                scope: "builtin:m1".into(),
+                scope: resource,
                 sensitive: false,
             }],
         }),

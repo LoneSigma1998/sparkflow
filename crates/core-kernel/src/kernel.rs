@@ -2,6 +2,9 @@
 //! and sends intents.  SQLite, filesystem discovery, and clipboard persistence
 //! stay behind bounded worker or database APIs.
 
+use crate::kernel_helpers::{
+    authorization_request, parse_key, permission_choice, snapshot_for, unix_seconds,
+};
 use crate::{
     apps_and_system::{AppScanner, app_search_items, default_app_roots, system_search_items},
     calculator::Calculator,
@@ -15,21 +18,22 @@ use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use sparkflow_core_audit::AuditLog;
 use sparkflow_core_capability::{
-    AuthorizationDecision, AuthorizationRequest, Capability, CapabilityBroker, EffectClass, Policy,
+    AuthorizationDecision, AuthorizationRequest, Capability, CapabilityBroker, Policy,
     ResourceScope, Signature, TrustBinding,
 };
 use sparkflow_core_index::{BlobStore, DatabaseSet};
 use sparkflow_core_search::{SearchEngine, SearchItem};
 use sparkflow_ui_protocol::{
-    ChipTone, Component, IntentSequencer, Key, KeyboardMode, KeyboardReducer, KeyboardState, List,
-    ListItem, Metric, Notice, NoticeTone, PrimitiveCommon, SemanticNode, ThemeTokens,
-    UiCapabilities, UiIntent, UiIntentKind, UiLimits, UiStateSnapshot, validate_snapshot,
+    ChipTone, Component, IntentSequencer, KeyboardMode, KeyboardReducer, KeyboardState, Notice,
+    NoticeTone, PrimitiveCommon, SemanticNode, ThemeTokens, UiIntent, UiIntentKind, UiLimits,
+    UiStateSnapshot, validate_snapshot,
 };
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use thiserror::Error;
 
@@ -101,6 +105,8 @@ pub enum KernelError {
     Snapshot(String),
     #[error("kernel state lock poisoned")]
     Poisoned,
+    #[error("stale intent sequence {sequence}, latest {latest}")]
+    StaleIntent { sequence: u64, latest: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,12 +127,14 @@ struct MutableState {
     sequencer: IntentSequencer,
     reducer: KeyboardReducer,
     pending: Option<AuthorizationRequest>,
+    current_items: Vec<SearchItem>,
+    active_grants: HashMap<String, String>,
 }
 
 pub struct SparkflowKernel {
     config: KernelConfig,
-    state: ArcSwap<UiStateSnapshot>,
-    mutable: Mutex<MutableState>,
+    state: Arc<ArcSwap<UiStateSnapshot>>,
+    mutable: Arc<Mutex<MutableState>>,
     pub(crate) database: Arc<DatabaseSet>,
     pub(crate) audit: Arc<AuditLog>,
     pub(crate) blobs: Arc<BlobStore>,
@@ -163,7 +171,8 @@ impl SparkflowKernel {
             config.data_dir.join("blobs"),
             config.blob_key,
         )?);
-        let search = Arc::new(SearchEngine::new(system_search_items(), 256));
+        let initial_items = system_search_items();
+        let search = Arc::new(SearchEngine::new(initial_items.clone(), 256));
         let files = Arc::new(FileManager::new(
             Arc::clone(&database),
             64,
@@ -193,23 +202,29 @@ impl SparkflowKernel {
             name: "system.command".into(),
             parameters: serde_json::json!({}),
         });
+        capabilities.register_capability(Capability {
+            name: "workflow.execute".into(),
+            parameters: serde_json::json!({}),
+        });
         let theme = if config.dark_mode {
             crate::ui::dark_theme()
         } else {
             ThemeTokens::default()
         };
         let keyboard = KeyboardState::new(KeyboardMode::List, 1, 0);
-        let initial = snapshot_for(0, keyboard.clone(), &theme, "", &[]);
+        let initial = snapshot_for(0, keyboard.clone(), &theme, "", &initial_items);
         validate_snapshot(&initial, &UiLimits::default())
             .map_err(|error| KernelError::Snapshot(error.to_string()))?;
         let kernel = Self {
             config: config.clone(),
-            state: ArcSwap::from_pointee(initial),
-            mutable: Mutex::new(MutableState {
+            state: Arc::new(ArcSwap::from_pointee(initial)),
+            mutable: Arc::new(Mutex::new(MutableState {
                 sequencer: IntentSequencer::new(),
                 reducer: KeyboardReducer::new(keyboard),
                 pending: None,
-            }),
+                current_items: initial_items,
+                active_grants: HashMap::new(),
+            })),
             database,
             audit,
             blobs,
@@ -229,12 +244,35 @@ impl SparkflowKernel {
             max_entries: config.app_max_entries,
         };
         let search_for_scan = Arc::clone(&search);
+        let state_for_scan = Arc::clone(&kernel.state);
+        let mutable_for_scan = Arc::clone(&kernel.mutable);
+        let theme_for_scan = kernel.theme.clone();
         let _ = thread::Builder::new()
             .name("sparkflow-app-discovery".into())
             .spawn(move || {
                 let mut items = system_search_items();
                 items.extend(app_search_items(&scanner.scan()));
-                search_for_scan.publish(items);
+                search_for_scan.publish(items.clone());
+                if let Ok(mut mutable) = mutable_for_scan.lock()
+                    && mutable.sequencer.latest_sequence() == 0
+                {
+                    mutable.current_items = items.clone();
+                    mutable.reducer = KeyboardReducer::new(KeyboardState::new(
+                        KeyboardMode::List,
+                        items.len().max(1),
+                        0,
+                    ));
+                    let snapshot = snapshot_for(
+                        0,
+                        mutable.reducer.state().clone(),
+                        &theme_for_scan,
+                        "",
+                        &mutable.current_items,
+                    );
+                    if validate_snapshot(&snapshot, &UiLimits::default()).is_ok() {
+                        state_for_scan.store(Arc::new(snapshot));
+                    }
+                }
             });
         if !config.file_roots.is_empty() {
             let files = Arc::clone(&files);
@@ -334,23 +372,34 @@ impl SparkflowKernel {
             .files
             .open_buffer(paths, self.config.file_buffer_ttl)
             .map_err(KernelError::File)?;
+        let mut mutable = self.mutable.lock().map_err(|_| KernelError::Poisoned)?;
+        let sequence = mutable.sequencer.latest_sequence().saturating_add(1);
+        let _ = mutable
+            .sequencer
+            .accept(&UiIntent::new(sequence, UiIntentKind::Dismiss));
         let mut snapshot = (*self.snapshot()).clone();
         for path in buffer.paths.iter() {
             let label = path.to_string_lossy().into_owned();
+            let id = format!("buffer-{}", label);
+            if snapshot.root.children.iter().any(|child| child.id == id) {
+                continue;
+            }
             snapshot.root.children.push(SemanticNode::new(
-                format!("buffer-{}", label),
+                id.clone(),
                 "只读文件缓冲区",
                 Component::Chip(sparkflow_ui_protocol::Chip {
-                    common: PrimitiveCommon::new(format!("buffer-{}", label), "只读文件缓冲区"),
+                    common: PrimitiveCommon::new(id, "只读文件缓冲区"),
                     text: label,
                     tone: ChipTone::Accent,
                     removable: false,
                 }),
             ));
         }
+        snapshot.sequence = sequence;
         validate_snapshot(&snapshot, &UiLimits::default())
             .map_err(|error| KernelError::Snapshot(error.to_string()))?;
         self.state.store(Arc::new(snapshot));
+        drop(mutable);
         Ok(buffer)
     }
 
@@ -358,13 +407,18 @@ impl SparkflowKernel {
         &self,
         status: crate::universal_actions::FocusStatus,
     ) -> Result<KernelEvent, KernelError> {
-        let mutable = self.mutable.lock().map_err(|_| KernelError::Poisoned)?;
+        let mut mutable = self.mutable.lock().map_err(|_| KernelError::Poisoned)?;
+        let sequence = mutable.sequencer.latest_sequence().saturating_add(1);
+        let _ = mutable
+            .sequencer
+            .accept(&UiIntent::new(sequence, UiIntentKind::Dismiss));
+        let query = mutable.reducer.state().search_query.clone();
         let mut next = snapshot_for(
-            self.snapshot().sequence,
+            sequence,
             mutable.reducer.state().clone(),
             &self.theme,
-            "",
-            &[],
+            &query,
+            &mutable.current_items,
         );
         if let Some(body) = crate::universal_actions::focus_notice(status) {
             next.root.children.push(SemanticNode::new(
@@ -378,25 +432,41 @@ impl SparkflowKernel {
                 }),
             ));
         }
-        drop(mutable);
-        self.publish(next, self.snapshot().sequence, "focus_status".into())
+        self.publish(next, sequence, "focus_status".into())
     }
 
     pub fn dispatch(&self, intent: UiIntent) -> Result<KernelEvent, KernelError> {
         let mut mutable = self.mutable.lock().map_err(|_| KernelError::Poisoned)?;
+        let latest = mutable.sequencer.latest_sequence();
         if !mutable.sequencer.accept(&intent) {
-            return Ok(KernelEvent::Stale {
+            return Err(KernelError::StaleIntent {
                 sequence: intent.sequence,
+                latest,
             });
         }
-        let previous = self.state.load_full();
-        let action: String;
-        match &intent.kind {
+        let sequence = intent.sequence;
+        let action = match &intent.kind {
             UiIntentKind::SearchChanged { query } => {
-                mutable.reducer =
-                    KeyboardReducer::new(mutable.reducer.state().clone().with_search_query(query));
-                action = "search_changed".into();
                 let mut results = self.search.query(query, 24).results;
+                if let Some(candidates) = self.search.cached_file_candidates("recent") {
+                    let query_lower = query.trim().to_ascii_lowercase();
+                    let mut seen = results
+                        .iter()
+                        .map(|result| result.item.id.clone())
+                        .collect::<std::collections::HashSet<_>>();
+                    for item in candidates.iter() {
+                        let matches = query_lower.is_empty()
+                            || item.title.to_ascii_lowercase().contains(&query_lower)
+                            || item.content.to_ascii_lowercase().contains(&query_lower);
+                        if matches && seen.insert(item.id.clone()) && results.len() < 24 {
+                            results.push(sparkflow_core_search::SearchResult {
+                                item: item.clone(),
+                                score: 0.0,
+                                source: sparkflow_core_search::ResultSource::Core,
+                            });
+                        }
+                    }
+                }
                 if results.is_empty()
                     && let Ok(web) = self.web_search.lock()
                 {
@@ -410,170 +480,182 @@ impl SparkflowKernel {
                             }),
                     );
                 }
-                let mut next_keyboard = mutable.reducer.state().clone();
-                next_keyboard.item_count = results.len().max(1);
-                next_keyboard.selected_index = next_keyboard
-                    .selected_index
-                    .min(next_keyboard.item_count - 1);
-                mutable.reducer = KeyboardReducer::new(next_keyboard);
-                let next = snapshot_for(
-                    intent.sequence,
-                    mutable.reducer.state().clone(),
-                    &self.theme,
-                    query,
-                    &results
-                        .iter()
-                        .map(|row| row.item.clone())
-                        .collect::<Vec<_>>(),
+                mutable.current_items = results.into_iter().map(|row| row.item).collect();
+                mutable.reducer = KeyboardReducer::new(
+                    KeyboardState::new(KeyboardMode::List, mutable.current_items.len().max(1), 0)
+                        .with_search_query(query),
                 );
-                return self.publish(next, intent.sequence, action);
+                "search_changed".to_owned()
             }
             UiIntentKind::KeyPress { key } => {
-                let key = parse_key(key);
-                let keyboard_action = mutable.reducer.dispatch(key);
-                action = format!("{keyboard_action:?}");
-            }
-            UiIntentKind::PermissionDecision { allowed } => {
-                action = if *allowed { "allow_once" } else { "reject" }.into();
-                if let Some(request) = mutable.pending.take()
-                    && *allowed
-                {
-                    let binding = request.grant_binding().map_err(|error| {
-                        KernelError::Snapshot(format!("invalid grant: {error:?}"))
-                    })?;
-                    let mut broker = self
-                        .capabilities
-                        .lock()
-                        .map_err(|_| KernelError::Poisoned)?;
-                    broker
-                        .grant_allow_once_bound(format!("intent-{}", intent.sequence), binding)
-                        .map_err(|error| KernelError::Snapshot(error.to_string()))?;
-                    let decision = broker.authorize(
-                        &format!("intent-{}", intent.sequence),
-                        &request,
-                        unix_seconds(),
-                    );
-                    if !matches!(decision, AuthorizationDecision::Allowed) {
-                        return Err(KernelError::Snapshot(
-                            "capability authorization failed".into(),
-                        ));
+                let keyboard_action = mutable.reducer.dispatch(parse_key(key));
+                match keyboard_action {
+                    sparkflow_ui_protocol::KeyboardAction::Execute => {
+                        let id = mutable
+                            .current_items
+                            .get(mutable.reducer.state().selected_index)
+                            .map(|item| item.id.clone())
+                            .unwrap_or_default();
+                        self.execute_locked(&mut mutable, sequence, &id)?
                     }
+                    sparkflow_ui_protocol::KeyboardAction::Confirm { decision_index } => self
+                        .complete_permission_locked(
+                            &mut mutable,
+                            sequence,
+                            permission_choice(decision_index),
+                        )?,
+                    sparkflow_ui_protocol::KeyboardAction::Reject { .. } => self
+                        .complete_permission_locked(
+                            &mut mutable,
+                            sequence,
+                            PermissionChoice::Reject,
+                        )?,
+                    _ => format!("{keyboard_action:?}"),
                 }
-                self.audit.append_value(
-                    "capability.decision",
-                    serde_json::json!({ "allowed": allowed }),
-                )?;
-                mutable.reducer = KeyboardReducer::new(KeyboardState::new(
-                    KeyboardMode::List,
-                    previous.keyboard.item_count,
-                    previous.keyboard.selected_index,
-                ));
             }
+            UiIntentKind::PermissionDecision { allowed } => self.complete_permission_locked(
+                &mut mutable,
+                sequence,
+                if *allowed {
+                    PermissionChoice::AllowOnce
+                } else {
+                    PermissionChoice::Reject
+                },
+            )?,
             UiIntentKind::Execute { workflow_id } => {
-                action = format!("execute:{workflow_id}");
-                if workflow_id.contains("empty_trash") || workflow_id.contains("quit_application") {
-                    mutable.reducer = KeyboardReducer::new(KeyboardState::permission_confirm(4));
-                    mutable.pending = Some(AuthorizationRequest {
-                        capability: Capability {
-                            name: "system.command".into(),
-                            parameters: serde_json::json!({}),
-                        },
-                        resource: workflow_id.clone(),
-                        effect: EffectClass::Irreversible,
-                        sensitive: false,
-                        batch: false,
-                        cross_boundary_write: false,
-                        workflow_hash: "builtin:m1".into(),
-                        dependency_lock_hash: "builtin:m1".into(),
-                        signer: "sparkflow-core".into(),
-                        policy_version: "1".into(),
-                    });
-                }
-                self.audit.append_value(
-                    "kernel.execute",
-                    serde_json::json!({ "workflow_id": workflow_id }),
-                )?;
+                self.execute_locked(&mut mutable, sequence, workflow_id)?
             }
             UiIntentKind::Select { index } => {
                 let mut keyboard = mutable.reducer.state().clone();
                 keyboard.selected_index = (*index).min(keyboard.item_count.saturating_sub(1));
                 mutable.reducer = KeyboardReducer::new(keyboard);
-                action = "select".into();
+                "select".into()
             }
             UiIntentKind::Dismiss => {
-                mutable.reducer =
-                    KeyboardReducer::new(KeyboardState::new(KeyboardMode::List, 1, 0));
-                action = "dismiss".into();
+                mutable.pending = None;
+                mutable.reducer = KeyboardReducer::new(KeyboardState::new(
+                    KeyboardMode::List,
+                    mutable.current_items.len().max(1),
+                    0,
+                ));
+                "dismiss".into()
             }
-            UiIntentKind::OpenPopover { .. } => {
-                action = "open_popover".into();
-            }
-            UiIntentKind::OpenStudio { .. } => {
-                action = "open_studio".into();
-            }
+            UiIntentKind::OpenPopover { .. } => "open_popover".into(),
+            UiIntentKind::OpenStudio { .. } => "open_studio".into(),
             UiIntentKind::CancelExecution { execution_id } => {
                 self.audit.append_value(
                     "kernel.cancel",
                     serde_json::json!({ "execution_id": execution_id }),
                 )?;
-                action = "cancel".into();
+                "cancel".into()
             }
-        }
-        let next = if matches!(intent.kind, UiIntentKind::Execute { .. })
+        };
+        let query = mutable.reducer.state().search_query.clone();
+        let next = if mutable.pending.is_some()
             && mutable.reducer.state().mode == KeyboardMode::PermissionConfirm
         {
             crate::ui::confirmation_snapshot(
-                intent.sequence,
+                sequence,
                 mutable.reducer.state().clone(),
                 &self.theme,
+                mutable.pending.as_ref(),
             )
         } else {
-            let query = mutable.reducer.state().search_query.clone();
             snapshot_for(
-                intent.sequence,
+                sequence,
                 mutable.reducer.state().clone(),
                 &self.theme,
                 &query,
-                &[],
+                &mutable.current_items,
             )
         };
-        self.publish(next, intent.sequence, action)
+        self.publish(next, sequence, action)
     }
 
-    /// Completes the four-button confirmation flow exposed in the right panel.
-    pub fn confirm_pending(
+    fn execute_locked(
         &self,
+        mutable: &mut MutableState,
+        _sequence: u64,
+        workflow_id: &str,
+    ) -> Result<String, KernelError> {
+        let request = authorization_request(workflow_id);
+        let grant_id = mutable
+            .active_grants
+            .get(workflow_id)
+            .cloned()
+            .unwrap_or_else(|| format!("active:{workflow_id}"));
+        let decision = self
+            .capabilities
+            .lock()
+            .map_err(|_| KernelError::Poisoned)?
+            .authorize(&grant_id, &request, unix_seconds());
+        match decision {
+            AuthorizationDecision::Allowed => {
+                self.audit.append_value(
+                    "kernel.execute",
+                    serde_json::json!({ "workflow_id": workflow_id }),
+                )?;
+                Ok(format!("execute:{workflow_id}"))
+            }
+            AuthorizationDecision::RequiresConfirmation { .. } => {
+                let query = mutable.reducer.state().search_query.clone();
+                mutable.pending = Some(request);
+                mutable.reducer = KeyboardReducer::new(
+                    KeyboardState::permission_confirm(4).with_search_query(query),
+                );
+                Ok(format!("confirm:{workflow_id}"))
+            }
+            AuthorizationDecision::Denied(reason) => Err(KernelError::Snapshot(format!(
+                "capability denied: {reason:?}"
+            ))),
+        }
+    }
+
+    fn complete_permission_locked(
+        &self,
+        mutable: &mut MutableState,
         sequence: u64,
         choice: PermissionChoice,
-    ) -> Result<KernelEvent, KernelError> {
-        let mut mutable = self.mutable.lock().map_err(|_| KernelError::Poisoned)?;
+    ) -> Result<String, KernelError> {
         let Some(request) = mutable.pending.take() else {
             return Err(KernelError::Snapshot(
                 "no pending permission request".into(),
             ));
         };
         let action = request.resource.clone();
-        if !matches!(choice, PermissionChoice::Reject) {
+        if matches!(choice, PermissionChoice::Reject) {
+            let _broker_decision = self
+                .capabilities
+                .lock()
+                .map_err(|_| KernelError::Poisoned)?
+                .authorize(
+                    &format!("rejected:{sequence}:{}", request.resource),
+                    &request,
+                    unix_seconds(),
+                );
+            self.audit.append_value(
+                "capability.rejected",
+                serde_json::json!({ "action": action }),
+            )?;
+        } else {
             let binding = request
                 .grant_binding()
                 .map_err(|error| KernelError::Snapshot(format!("invalid grant: {error:?}")))?;
-            let grant_id = format!("confirm-{sequence}");
+            let grant_id = format!("confirm-{sequence}-{}", request.resource);
             let mut broker = self
                 .capabilities
                 .lock()
                 .map_err(|_| KernelError::Poisoned)?;
             match choice {
-                PermissionChoice::AllowOnce => broker
-                    .grant_allow_once_bound(grant_id.clone(), binding)
-                    .map_err(|error| KernelError::Snapshot(error.to_string()))?,
-                PermissionChoice::SessionTtl => broker
-                    .grant_session_ttl_bound(
-                        grant_id.clone(),
-                        unix_seconds().saturating_add(900),
-                        unix_seconds(),
-                        binding,
-                    )
-                    .map_err(|error| KernelError::Snapshot(error.to_string()))?,
+                PermissionChoice::AllowOnce => {
+                    broker.grant_allow_once_bound(grant_id.clone(), binding)
+                }
+                PermissionChoice::SessionTtl => broker.grant_session_ttl_bound(
+                    grant_id.clone(),
+                    unix_seconds().saturating_add(900),
+                    unix_seconds(),
+                    binding,
+                ),
                 PermissionChoice::ScopedTrust => {
                     let trust = TrustBinding {
                         workflow_hash: request.workflow_hash.clone(),
@@ -585,12 +667,11 @@ impl SparkflowKernel {
                         )?,
                         policy_version: request.policy_version.clone(),
                     };
-                    broker
-                        .grant_scoped_trust(grant_id.clone(), trust)
-                        .map_err(|error| KernelError::Snapshot(error.to_string()))?;
+                    broker.grant_scoped_trust(grant_id.clone(), trust)
                 }
-                PermissionChoice::Reject => {}
+                PermissionChoice::Reject => Ok(()),
             }
+            .map_err(|error| KernelError::Snapshot(error.to_string()))?;
             if !matches!(
                 broker.authorize(&grant_id, &request, unix_seconds()),
                 AuthorizationDecision::Allowed
@@ -599,25 +680,52 @@ impl SparkflowKernel {
                     "capability authorization failed".into(),
                 ));
             }
+            if !matches!(choice, PermissionChoice::AllowOnce) {
+                mutable
+                    .active_grants
+                    .insert(request.resource.clone(), grant_id);
+            }
+            self.audit.append_value(
+                "capability.allowed",
+                serde_json::json!({ "action": action, "choice": format!("{choice:?}") }),
+            )?;
+            self.audit.append_value(
+                "kernel.execute",
+                serde_json::json!({ "workflow_id": request.resource }),
+            )?;
         }
-        self.audit.append_value(
-            if matches!(choice, PermissionChoice::Reject) {
-                "capability.rejected"
-            } else {
-                "capability.allowed"
-            },
-            serde_json::json!({ "action": action, "choice": format!("{choice:?}") }),
-        )?;
-        mutable.reducer = KeyboardReducer::new(KeyboardState::new(KeyboardMode::List, 1, 0));
+        let query = mutable.reducer.state().search_query.clone();
+        mutable.reducer = KeyboardReducer::new(
+            KeyboardState::new(KeyboardMode::List, mutable.current_items.len().max(1), 0)
+                .with_search_query(query),
+        );
+        Ok(format!("permission:{choice:?}"))
+    }
+
+    /// Completes the four-button confirmation flow exposed in the right panel.
+    pub fn confirm_pending(
+        &self,
+        sequence: u64,
+        choice: PermissionChoice,
+    ) -> Result<KernelEvent, KernelError> {
+        let mut mutable = self.mutable.lock().map_err(|_| KernelError::Poisoned)?;
+        let latest = mutable.sequencer.latest_sequence();
+        if sequence <= latest {
+            return Err(KernelError::StaleIntent { sequence, latest });
+        }
+        let _ = mutable
+            .sequencer
+            .accept(&UiIntent::new(sequence, UiIntentKind::Dismiss));
+        let action = self.complete_permission_locked(&mut mutable, sequence, choice)?;
+        let query = mutable.reducer.state().search_query.clone();
         let next = snapshot_for(
             sequence,
             mutable.reducer.state().clone(),
             &self.theme,
-            "",
-            &[],
+            &query,
+            &mutable.current_items,
         );
-        drop(mutable);
-        self.publish(next, sequence, "permission_decision".into())
+        self.publish(next, sequence, action)
     }
 
     fn publish(
@@ -631,104 +739,4 @@ impl SparkflowKernel {
         self.state.store(Arc::new(snapshot));
         Ok(KernelEvent::Accepted { sequence, action })
     }
-}
-
-fn parse_key(value: &str) -> Key {
-    match value.to_ascii_lowercase().as_str() {
-        "up" | "arrowup" => Key::Up,
-        "down" | "arrowdown" => Key::Down,
-        "enter" => Key::Enter,
-        "right" | "arrowright" => Key::Right,
-        "escape" | "esc" => Key::Escape,
-        "tab" => Key::Tab,
-        "shiftenter" | "shift+enter" => Key::ShiftEnter,
-        other => Key::Other(other.to_owned()),
-    }
-}
-
-fn snapshot_for(
-    sequence: u64,
-    keyboard: KeyboardState,
-    theme: &ThemeTokens,
-    query: &str,
-    items: &[SearchItem],
-) -> UiStateSnapshot {
-    let rows = items
-        .iter()
-        .map(|item| {
-            SemanticNode::new(
-                item.id.clone(),
-                item.title.clone(),
-                Component::ListItem(ListItem {
-                    common: PrimitiveCommon::new(item.id.clone(), item.title.clone()),
-                    title: item.title.clone(),
-                    subtitle: Some(item.content.clone()),
-                    status: Some(item.source.clone()),
-                }),
-            )
-        })
-        .collect::<Vec<_>>();
-    let list = SemanticNode::new(
-        "results",
-        "搜索结果",
-        Component::List(List {
-            common: PrimitiveCommon::new("results", "搜索结果"),
-            items: items.iter().map(|item| item.title.clone()).collect(),
-            selected_index: keyboard.selected_index,
-            empty_label: "没有结果".into(),
-        }),
-    )
-    .with_children(rows);
-    let search = SemanticNode::new(
-        "query",
-        "搜索输入",
-        Component::SearchField(sparkflow_ui_protocol::SearchField {
-            common: PrimitiveCommon::new("query", "搜索输入"),
-            placeholder: "搜索应用、文件或动作".into(),
-            query: query.into(),
-            shortcut: Some("⌘K".into()),
-        }),
-    );
-    let mut children = vec![search, list];
-    if let Ok(result) = Calculator.evaluate(query) {
-        children.push(SemanticNode::new(
-            "metric",
-            "计算结果",
-            Component::Metric(Metric {
-                common: PrimitiveCommon::new("metric", "计算结果"),
-                label: "结果".into(),
-                value: result.display,
-                unit: result.unit,
-                trend: None,
-            }),
-        ));
-    }
-    UiStateSnapshot {
-        protocol_version: sparkflow_ui_protocol::UI_PROTOCOL_VERSION,
-        sequence,
-        keyboard: keyboard.clone(),
-        capabilities: UiCapabilities {
-            theme: theme.clone(),
-            ..UiCapabilities::default()
-        },
-        root: SemanticNode::new(
-            "root",
-            "Sparkflow",
-            Component::List(List {
-                common: PrimitiveCommon::new("root", "Sparkflow"),
-                items: vec!["Sparkflow".into()],
-                selected_index: 0,
-                empty_label: "".into(),
-            }),
-        )
-        .with_children(children),
-        execution: None,
-    }
-}
-
-fn unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }

@@ -45,6 +45,11 @@ impl Calculator {
         if input.is_empty() {
             return Err(CalculatorError::Empty);
         }
+        if input.len() > 1024 {
+            return Err(CalculatorError::InvalidExpression(
+                "expression exceeds 1024 bytes".into(),
+            ));
+        }
         if let Some(result) = self.convert(input)? {
             return Ok(result);
         }
@@ -74,16 +79,23 @@ impl Calculator {
             return Ok(None);
         };
         let target = right.trim();
-        let mut parts = left.split_whitespace().collect::<Vec<_>>();
+        let mut parts = left
+            .split_whitespace()
+            .map(ToOwned::to_owned)
+            .collect::<Vec<String>>();
         if parts.len() < 2 {
-            return Err(CalculatorError::InvalidConversion);
+            if let Some((number, unit)) = split_attached_unit(left.trim()) {
+                parts = vec![number.to_owned(), unit.to_owned()];
+            } else {
+                return Err(CalculatorError::InvalidConversion);
+            }
         }
         let Some(unit) = parts.pop() else {
             return Err(CalculatorError::InvalidConversion);
         };
         let number = parts.join(" ");
         let value = Parser::new(&number).parse()?;
-        let converted = convert_value(value, unit, target)?;
+        let converted = convert_value(value, &unit, target)?;
         finite(converted)?;
         Ok(Some(CalculationResult {
             expression: input.trim().to_owned(),
@@ -112,14 +124,37 @@ fn finite(value: f64) -> Result<(), CalculatorError> {
 }
 
 fn format_number(value: f64) -> String {
-    if value.fract().abs() < f64::EPSILON {
+    if value == 0.0 {
+        "0".into()
+    } else if value.fract().abs() < f64::EPSILON {
         format!("{value:.0}")
     } else {
-        format!("{value:.8}")
+        let fixed = format!("{value:.12}")
             .trim_end_matches('0')
             .trim_end_matches('.')
-            .to_owned()
+            .to_owned();
+        if fixed == "0" || fixed == "-0" {
+            format!("{value:.12e}")
+                .replace("e+", "e")
+                .replace("e-0", "e-")
+        } else {
+            fixed
+        }
     }
+}
+
+fn split_attached_unit(value: &str) -> Option<(String, String)> {
+    let lower = value.to_ascii_lowercase();
+    [
+        "rem", "km", "mi", "kg", "lb", "px", "gb", "mb", "kb", "c", "f",
+    ]
+    .iter()
+    .find_map(|unit| {
+        lower
+            .strip_suffix(unit)
+            .map(|number| (number.to_owned(), (*unit).to_owned()))
+    })
+    .filter(|(number, _)| !number.is_empty())
 }
 
 /// Convenience function for callers that do not need to retain an engine.
@@ -172,12 +207,14 @@ fn is_unit(value: &str) -> bool {
 struct Parser<'a> {
     input: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
             input: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
     fn parse(mut self) -> Result<f64, CalculatorError> {
@@ -191,18 +228,23 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
     fn expr(&mut self) -> Result<f64, CalculatorError> {
-        let mut value = self.term()?;
-        loop {
-            self.ws();
-            if self.take(b'+') {
-                value += self.term()?;
-            } else if self.take(b'-') {
-                value -= self.term()?;
-            } else {
-                break;
+        self.enter_depth()?;
+        let result = (|| {
+            let mut value = self.term()?;
+            loop {
+                self.ws();
+                if self.take(b'+') {
+                    value += self.term()?;
+                } else if self.take(b'-') {
+                    value -= self.term()?;
+                } else {
+                    break;
+                }
             }
-        }
-        Ok(value)
+            Ok(value)
+        })();
+        self.leave_depth();
+        result
     }
     fn term(&mut self) -> Result<f64, CalculatorError> {
         let mut value = self.power()?;
@@ -229,23 +271,33 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
     fn power(&mut self) -> Result<f64, CalculatorError> {
-        let left = self.unary()?;
-        self.ws();
-        if self.take(b'^') {
-            Ok(left.powf(self.power()?))
-        } else {
-            Ok(left)
-        }
+        self.enter_depth()?;
+        let result = (|| {
+            let left = self.unary()?;
+            self.ws();
+            if self.take(b'^') {
+                Ok(left.powf(self.power()?))
+            } else {
+                Ok(left)
+            }
+        })();
+        self.leave_depth();
+        result
     }
     fn unary(&mut self) -> Result<f64, CalculatorError> {
-        self.ws();
-        if self.take(b'+') {
-            self.unary()
-        } else if self.take(b'-') {
-            Ok(-self.unary()?)
-        } else {
-            self.primary()
-        }
+        self.enter_depth()?;
+        let result = (|| {
+            self.ws();
+            if self.take(b'+') {
+                self.unary()
+            } else if self.take(b'-') {
+                Ok(-self.unary()?)
+            } else {
+                self.primary()
+            }
+        })();
+        self.leave_depth();
+        result
     }
     fn primary(&mut self) -> Result<f64, CalculatorError> {
         self.ws();
@@ -317,7 +369,8 @@ impl<'a> Parser<'a> {
         if start == self.pos {
             return Err(CalculatorError::InvalidExpression("expected number".into()));
         }
-        let mut text = String::from_utf8_lossy(&self.input[start..self.pos]).replace(',', "");
+        let raw = String::from_utf8_lossy(&self.input[start..self.pos]);
+        let mut text = normalize_number(&raw)?;
         if text == "." {
             return Err(CalculatorError::InvalidExpression(text));
         }
@@ -337,7 +390,9 @@ impl<'a> Parser<'a> {
                 && (self.input[next].is_ascii_digit()
                     || self.input[next].is_ascii_alphabetic()
                     || self.input[next] == b'('
-                    || self.input[next] == b'_');
+                    || self.input[next] == b'_'
+                    || self.input[next] == b'+'
+                    || self.input[next] == b'-');
             // `%` followed by a factor is modulo.  Otherwise it is the
             // postfix percentage marker used in natural-language input.
             if !starts_factor && self.take(b'%') {
@@ -367,6 +422,56 @@ impl<'a> Parser<'a> {
         } else {
             false
         }
+    }
+
+    fn enter_depth(&mut self) -> Result<(), CalculatorError> {
+        self.depth = self.depth.saturating_add(1);
+        if self.depth > 64 {
+            self.depth = self.depth.saturating_sub(1);
+            Err(CalculatorError::InvalidExpression(
+                "max nesting depth exceeded".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+}
+
+fn normalize_number(raw: &str) -> Result<String, CalculatorError> {
+    let Some((whole, fraction)) = raw.split_once('.') else {
+        validate_grouped_integer(raw)?;
+        return Ok(raw.replace(',', ""));
+    };
+    if fraction.contains(',') {
+        return Err(CalculatorError::InvalidExpression(
+            "invalid thousands separator".into(),
+        ));
+    }
+    validate_grouped_integer(whole)?;
+    Ok(format!("{}.{}", whole.replace(',', ""), fraction))
+}
+
+fn validate_grouped_integer(value: &str) -> Result<(), CalculatorError> {
+    if !value.contains(',') {
+        return Ok(());
+    }
+    let groups = value.split(',').collect::<Vec<_>>();
+    let valid = groups.first().is_some_and(|group| {
+        !group.is_empty() && group.len() <= 3 && group.bytes().all(|byte| byte.is_ascii_digit())
+    }) && groups
+        .iter()
+        .skip(1)
+        .all(|group| group.len() == 3 && group.bytes().all(|byte| byte.is_ascii_digit()));
+    if valid {
+        Ok(())
+    } else {
+        Err(CalculatorError::InvalidExpression(
+            "invalid thousands separator".into(),
+        ))
     }
 }
 
@@ -404,6 +509,27 @@ mod tests {
         assert_eq!(value("1 rem to px"), 16.0);
         assert_eq!(value("1 gb to mb"), 1024.0);
         assert_eq!(value("10 % 3"), 1.0);
+        assert_eq!(value("100px to rem"), 6.25);
+        assert_eq!(value("32F to C"), 0.0);
+        assert_eq!(value("10 % -3"), 1.0);
+        assert_eq!(
+            Calculator.evaluate("-0.0").expect("negative zero").display,
+            "0"
+        );
+        assert_eq!(
+            Calculator
+                .evaluate("0.000000001")
+                .expect("small value")
+                .display,
+            "0.000000001"
+        );
+        assert_ne!(
+            Calculator
+                .evaluate("0.0000000000001")
+                .expect("very small value")
+                .display,
+            "0"
+        );
     }
 
     #[test]
@@ -414,5 +540,9 @@ mod tests {
         ));
         assert!(Calculator.evaluate("sqrt(").is_err());
         assert!(Calculator.evaluate("1 nope to km").is_err());
+        assert!(Calculator.evaluate("1,00").is_err());
+        assert!(Calculator.evaluate(&"(".repeat(20_000)).is_err());
+        assert!(Calculator.evaluate(&"-".repeat(20_000)).is_err());
+        assert!(Calculator.evaluate(&("2^".repeat(2_000) + "2")).is_err());
     }
 }
