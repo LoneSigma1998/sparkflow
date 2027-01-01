@@ -1068,6 +1068,8 @@ export async function runDogfoodE2E(rawOptions = {}, { platform = process.platfo
     XDG_CACHE_HOME: path.join(workDir, 'xdg-cache'),
     PYTHONDONTWRITEBYTECODE: '1',
     PYTHONNOUSERSITE: '1',
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8',
   };
   for (const dir of [isolatedEnv.SPARKFLOW_DATA_DIR, isolatedEnv.XDG_DATA_HOME, isolatedEnv.XDG_CONFIG_HOME, isolatedEnv.XDG_CACHE_HOME]) {
     fs.mkdirSync(dir, { recursive: true });

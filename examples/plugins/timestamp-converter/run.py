@@ -109,6 +109,8 @@ def build_item(uid, title, subtitle, value, fmt_name, source, unix_sec, unix_ms,
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     raw_query = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else ""
     try:
         dt_utc, source = parse_input(raw_query)

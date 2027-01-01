@@ -324,7 +324,12 @@ pub(crate) fn render_plan_to_png_bytes(
     let mut rgba = vec![0u8; pixel_count.saturating_mul(4)];
     unsafe {
         let src = std::slice::from_raw_parts(bits_ptr.cast::<u8>(), rgba.len());
-        for (dst_px, src_px) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        for (dst_px, src_px) in rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0)
+        {
             // Win32 32bpp DIB is BGRA in memory; convert to opaque RGBA for PNG.
             dst_px[0] = src_px[2];
             dst_px[1] = src_px[1];

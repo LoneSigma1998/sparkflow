@@ -926,6 +926,8 @@ def handle_color(payload):
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     raw_query = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else ""
     stripped = raw_query.strip()
     if not stripped:
