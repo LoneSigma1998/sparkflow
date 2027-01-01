@@ -11,7 +11,8 @@ mod transport;
 mod unix;
 
 pub use service::{
-    AiAuthoringService, ControlPlaneService, OfflineAiAuthoringService, ServiceError,
+    AiAuthoringService, ControlPlaneService, CoreAiAuthoringService, MAX_CONCURRENT_EXECUTIONS,
+    MAX_DRAFTS, ServiceError,
 };
 pub use transport::{
     ControlPlaneClient, ControlPlaneConfig, ControlPlaneError, ControlPlaneServer,
@@ -24,7 +25,6 @@ pub const CRATE_NAME: &str = "sparkflow-core-control-plane";
 mod tests {
     use super::*;
     use prost::Message;
-    use serde_json::json;
     use std::io::Cursor;
 
     #[test]
@@ -123,13 +123,266 @@ mod tests {
         hello.peer_id = "still typed".into();
     }
 
+    #[test]
+    fn stateful_ai_requires_ordered_stages_and_explicit_approval_on_every_platform() {
+        let service = ControlPlaneService::default();
+        let call = |method: &str, payload: serde_json::Value| {
+            service
+                .call(&sparkflow_core_protocol::ControlPlaneRpcEnvelope {
+                    request_id: method.into(),
+                    version: Some(sparkflow_core_protocol::ProtocolVersion {
+                        major: 1,
+                        minor: 0,
+                        revision: String::new(),
+                    }),
+                    session_id: vec![1; 32],
+                    session_token: vec![1; 32],
+                    method: method.into(),
+                    payload: serde_json::to_vec(&payload).expect("payload"),
+                    limit: None,
+                })
+                .expect("reply")
+        };
+        assert_eq!(
+            call(
+                "ai.install",
+                serde_json::json!({"draft_id":"missing","approved_by_user":true})
+            )
+            .status_code,
+            400
+        );
+        let draft = call(
+            "ai.draft",
+            serde_json::json!({"prompt":"create a simple workflow"}),
+        );
+        assert_eq!(draft.status_code, 200);
+        let id = serde_json::from_slice::<serde_json::Value>(&draft.payload).expect("draft body")["draft_id"].as_str().expect("draft id").to_owned();
+        assert_eq!(
+            call(
+                "ai.install",
+                serde_json::json!({"draft_id":id,"approved_by_user":true,"stage":"Simulated"})
+            )
+            .status_code,
+            400
+        );
+        assert_eq!(
+            call(
+                "ai.install",
+                serde_json::json!({"draft_id":id,"approved_by_user":false})
+            )
+            .status_code,
+            400
+        );
+        assert_eq!(
+            call("ai.typecheck", serde_json::json!({"draft_id":id})).status_code,
+            200
+        );
+        assert_eq!(
+            call("ai.permission_diff", serde_json::json!({"draft_id":id})).status_code,
+            200
+        );
+        assert_eq!(
+            call("ai.simulate", serde_json::json!({"draft_id":id})).status_code,
+            200
+        );
+        assert_eq!(
+            call(
+                "ai.install",
+                serde_json::json!({"draft_id":id,"approved_by_user":true})
+            )
+            .status_code,
+            200
+        );
+        let workflows = call("workflow.list", serde_json::json!({}));
+        assert!(serde_json::from_slice::<serde_json::Value>(&workflows.payload).expect("workflows")["workflows"].as_array().is_some_and(|items| !items.is_empty()));
+    }
+
+    #[test]
+    fn audit_kill_switch_and_theme_validation_are_fail_closed_on_every_platform() {
+        let service = ControlPlaneService::default();
+        let envelope = |method: &str, payload: serde_json::Value| {
+            sparkflow_core_protocol::ControlPlaneRpcEnvelope {
+                request_id: method.into(),
+                version: Some(sparkflow_core_protocol::ProtocolVersion {
+                    major: 1,
+                    minor: 0,
+                    revision: String::new(),
+                }),
+                session_id: vec![1; 32],
+                session_token: vec![1; 32],
+                method: method.into(),
+                payload: serde_json::to_vec(&payload).expect("json"),
+                limit: None,
+            }
+        };
+        assert_eq!(
+            service
+                .call(&envelope(
+                    "capability.kill_switch",
+                    serde_json::json!({"reason":"test"})
+                ))
+                .expect("kill switch")
+                .status_code,
+            200
+        );
+        assert_eq!(
+            service
+                .call(&envelope("audit.verify_chain", serde_json::json!({})))
+                .expect("verify")
+                .status_code,
+            200
+        );
+        assert_eq!(
+            service
+                .call(&envelope(
+                    "theme.set_tokens",
+                    serde_json::json!({"tokens":{"colors":{"surface":{"value":"red"}}}})
+                ))
+                .expect("theme")
+                .status_code,
+            400
+        );
+        assert!(service.audit().verify_chain().is_ok());
+    }
+
+    #[test]
+    fn service_workflow_and_studio_rpc_contracts_run_cross_platform() {
+        let service = ControlPlaneService::default();
+        let call = |method: &str, payload: serde_json::Value| {
+            service
+                .call(&sparkflow_core_protocol::ControlPlaneRpcEnvelope {
+                    request_id: method.into(),
+                    version: Some(sparkflow_core_protocol::ProtocolVersion {
+                        major: 1,
+                        minor: 0,
+                        revision: String::new(),
+                    }),
+                    session_id: vec![2; 32],
+                    session_token: vec![2; 32],
+                    method: method.into(),
+                    payload: serde_json::to_vec(&payload).expect("payload"),
+                    limit: None,
+                })
+                .expect("reply")
+        };
+        let workflow_toml = "schema_version = 1\nid = 'wf.contract'\nname = 'Contract'\n\n[[nodes]]\nid = 'start'\nkind = 'start'\n\n[[nodes]]\nid = 'end'\nkind = 'end'\n\n[[edges]]\nfrom = 'start'\nto = 'end'\n";
+        let layout_json = "{\"schema_version\":1,\"workflow_id\":\"wf.contract\",\"nodes\":[{\"id\":\"start\",\"x\":0,\"y\":0},{\"id\":\"end\",\"x\":100,\"y\":0}]}";
+        let save = call(
+            "workflow.save",
+            serde_json::json!({"id":"wf.contract","workflow_toml":workflow_toml,"layout_json":layout_json}),
+        );
+        assert_eq!(save.status_code, 200);
+        let saved: serde_json::Value = serde_json::from_slice(&save.payload).expect("save body");
+        assert!(saved["valid"].as_bool().is_some_and(|valid| valid));
+        assert_eq!(
+            call("workflow.list", serde_json::json!({"query":"contract"})).status_code,
+            200
+        );
+        assert_eq!(
+            call("workflow.get", serde_json::json!({"id":"wf.contract"})).status_code,
+            200
+        );
+        assert_eq!(
+            call(
+                "workflow.validate",
+                serde_json::json!({"workflow_toml":workflow_toml,"layout_json":layout_json})
+            )
+            .status_code,
+            200
+        );
+        assert_eq!(
+            call(
+                "workflow.simulate",
+                serde_json::json!({"id":"wf.contract","inputs":{}})
+            )
+            .status_code,
+            200
+        );
+        let execute = call(
+            "workflow.execute",
+            serde_json::json!({"id":"wf.contract","dry_run":true}),
+        );
+        assert_eq!(execute.status_code, 200);
+        assert!(serde_json::from_slice::<serde_json::Value>(&execute.payload).expect("execute body")["events"].as_array().is_some());
+        let mismatch = call(
+            "workflow.execute",
+            serde_json::json!({"id":"wf.contract","canonical_workflow_hash":"wrong"}),
+        );
+        assert_eq!(mismatch.status_code, 409);
+        assert_eq!(mismatch.error_code, "hash_mismatch");
+        assert_eq!(
+            call(
+                "workflow.cancel",
+                serde_json::json!({"execution_id":"missing"})
+            )
+            .status_code,
+            404
+        );
+        assert_eq!(
+            call("capability.list_grants", serde_json::json!({})).status_code,
+            200
+        );
+        assert_eq!(
+            call(
+                "capability.revoke",
+                serde_json::json!({"grant_id":"missing"})
+            )
+            .status_code,
+            500
+        );
+        assert_eq!(
+            call("audit.query", serde_json::json!({"limit":10})).status_code,
+            200
+        );
+        assert_eq!(
+            call("audit.verify_chain", serde_json::json!({})).status_code,
+            200
+        );
+        assert_eq!(
+            call("audit.export_jsonl", serde_json::json!({"limit":10})).status_code,
+            200
+        );
+        let tokens = call("theme.get_tokens", serde_json::json!({}));
+        assert_eq!(tokens.status_code, 200);
+        let theme: serde_json::Value = serde_json::from_slice(&tokens.payload).expect("theme body");
+        assert_eq!(
+            call(
+                "theme.set_tokens",
+                serde_json::json!({"mode":theme["mode"],"tokens":theme["tokens"]})
+            )
+            .status_code,
+            200
+        );
+        assert_eq!(
+            call("hotkey.list_leases", serde_json::json!({})).status_code,
+            200
+        );
+        assert_eq!(
+            call(
+                "hotkey.check_conflicts",
+                serde_json::json!({"scope":"global","hotkey":"Ctrl+K"})
+            )
+            .status_code,
+            200
+        );
+        assert_eq!(
+            call(
+                "capability.kill_switch",
+                serde_json::json!({"reason":"test"})
+            )
+            .status_code,
+            200
+        );
+        assert_eq!(call("studio.close", serde_json::json!({})).status_code, 200);
+    }
+
     #[cfg(unix)]
     mod unix_tests {
         use super::*;
+        use serde_json::json;
         use sparkflow_core_protocol::SessionToken;
         use std::os::unix::fs::MetadataExt;
         use std::path::PathBuf;
-        use std::sync::Arc;
         use std::time::Duration;
         use tempfile::TempDir;
 
@@ -203,7 +456,11 @@ mod tests {
                     dry_run: true,
                 })
                 .expect("execute stream");
-            assert_eq!(execute_events.len(), 1);
+            assert!(execute_events.len() >= 2);
+            assert!(matches!(
+                execute_events.last().and_then(|event| event.event.as_ref()),
+                Some(sparkflow_core_protocol::execution_event::Event::Completed(completed)) if completed.success
+            ));
             drop(client);
             let mut reconnected =
                 ControlPlaneClient::connect(&path, first_session).expect("session rotation");
@@ -234,27 +491,6 @@ mod tests {
         }
 
         #[test]
-        fn offline_ai_requires_ordered_stages_and_preserves_files() {
-            let ai = OfflineAiAuthoringService;
-            let base = workflow_payload();
-            assert!(ai.typecheck(&base).is_err());
-            let draft = ai.draft(&base).expect("draft");
-            let typecheck = ai.typecheck(&draft).expect("typecheck");
-            let permissions = ai.permission_diff(&typecheck).expect("permission review");
-            let simulated = ai.simulate(&permissions).expect("simulation");
-            assert_eq!(
-                simulated.get("stage").and_then(serde_json::Value::as_str),
-                Some("Simulated")
-            );
-            assert!(simulated.get("workflow_toml").is_some());
-            let installed = ai.install(&simulated).expect("install");
-            assert_eq!(
-                installed.get("stage").and_then(serde_json::Value::as_str),
-                Some("LocalInstall")
-            );
-        }
-
-        #[test]
         fn expired_launch_token_is_rejected() {
             let temp = tempfile::tempdir().expect("tempdir");
             let path = socket_path(&temp);
@@ -267,38 +503,6 @@ mod tests {
             wait_for_socket(&thread_path);
             assert!(ControlPlaneClient::connect(&path, token_bytes).is_err());
             join.join().expect("server thread").expect("server result");
-        }
-
-        #[test]
-        fn audit_kill_switch_and_theme_validation_are_fail_closed() {
-            let service = Arc::new(ControlPlaneService::default());
-            let mut envelope = sparkflow_core_protocol::ControlPlaneRpcEnvelope {
-                request_id: "1".into(),
-                version: Some(sparkflow_core_protocol::ProtocolVersion {
-                    major: 1,
-                    minor: 0,
-                    revision: String::new(),
-                }),
-                session_id: vec![],
-                session_token: vec![1; 32],
-                method: "capability.kill_switch".into(),
-                payload: serde_json::to_vec(&json!({"reason":"test"})).expect("json"),
-                limit: None,
-            };
-            let reply = service.call(&envelope).expect("kill switch reply");
-            assert_eq!(reply.status_code, 200);
-            envelope.request_id = "2".into();
-            envelope.method = "audit.verify_chain".into();
-            envelope.payload = b"{}".to_vec();
-            assert_eq!(service.call(&envelope).expect("verify").status_code, 200);
-            envelope.request_id = "3".into();
-            envelope.method = "theme.set_tokens".into();
-            envelope.payload = br#"{"tokens":{"colors":{"surface":{"value":"red"}}}}"#.to_vec();
-            assert_eq!(
-                service.call(&envelope).expect("theme reply").status_code,
-                400
-            );
-            assert!(service.audit().verify_chain().is_ok());
         }
     }
 }
