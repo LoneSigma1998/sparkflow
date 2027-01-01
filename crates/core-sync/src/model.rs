@@ -1,3 +1,4 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,20 +40,27 @@ impl SyncObjectKind {
         matches!(self, Self::ClipboardEntry)
     }
 }
-impl From<String> for SyncObjectKind {
-    fn from(value: String) -> Self {
-        Self::from(value.as_str())
+impl TryFrom<String> for SyncObjectKind {
+    type Error = SyncError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
     }
 }
-impl From<&str> for SyncObjectKind {
-    fn from(value: &str) -> Self {
+impl TryFrom<&str> for SyncObjectKind {
+    type Error = SyncError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value {
-            "workflow_layout" => Self::WorkflowLayout,
-            "snippet" => Self::Snippet,
-            "ui_theme" => Self::UiTheme,
-            "settings" => Self::Settings,
-            "clipboard" | "clipboard_entry" => Self::ClipboardEntry,
-            _ => Self::Workflow,
+            "workflow" => Ok(Self::Workflow),
+            "workflow_layout" => Ok(Self::WorkflowLayout),
+            "snippet" => Ok(Self::Snippet),
+            "ui_theme" => Ok(Self::UiTheme),
+            "settings" => Ok(Self::Settings),
+            "clipboard" | "clipboard_entry" => Ok(Self::ClipboardEntry),
+            _ => Err(SyncError::InvalidObject(format!(
+                "unknown sync object kind: {value}"
+            ))),
         }
     }
 }
@@ -197,7 +205,7 @@ impl SyncObject {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "EncryptedBlobWire")]
 pub struct EncryptedBlob {
     pub schema_version: u32,
     pub object_id: String,
@@ -209,6 +217,89 @@ pub struct EncryptedBlob {
     pub nonce_b64: String,
     pub ciphertext_b64: String,
     pub aad_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptedBlobWire {
+    schema_version: u32,
+    object_id: String,
+    object_type: SyncObjectKind,
+    format: ObjectFormat,
+    version_vector: VersionVector,
+    key_id: String,
+    algorithm: String,
+    nonce_b64: String,
+    ciphertext_b64: String,
+    aad_sha256: String,
+}
+
+impl TryFrom<EncryptedBlobWire> for EncryptedBlob {
+    type Error = String;
+
+    fn try_from(value: EncryptedBlobWire) -> Result<Self, Self::Error> {
+        if value.schema_version != SCHEMA_VERSION {
+            return Err("unsupported encrypted blob schema version".into());
+        }
+        if !valid_object_id(&value.object_id) || !valid_identifier(&value.key_id) {
+            return Err("invalid encrypted blob identifier".into());
+        }
+        if value.algorithm != "xchacha20poly1305" {
+            return Err("unsupported encrypted blob algorithm".into());
+        }
+        if value.version_vector.0.is_empty() || value.version_vector.0.len() > 64 {
+            return Err("invalid encrypted blob version vector".into());
+        }
+        if value.nonce_b64.len() != 32
+            || STANDARD
+                .decode(&value.nonce_b64)
+                .map_or(true, |nonce| nonce.len() != 24)
+        {
+            return Err("encrypted blob nonce must be 24-byte standard base64".into());
+        }
+        if value.ciphertext_b64.is_empty()
+            || value.ciphertext_b64.len() > 5_592_408
+            || STANDARD.decode(&value.ciphertext_b64).is_err()
+        {
+            return Err("invalid encrypted blob ciphertext".into());
+        }
+        if value.aad_sha256.len() != 64
+            || !value
+                .aad_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err("invalid encrypted blob AAD hash".into());
+        }
+        Ok(Self {
+            schema_version: value.schema_version,
+            object_id: value.object_id,
+            object_type: value.object_type,
+            format: value.format,
+            version_vector: value.version_vector,
+            key_id: value.key_id,
+            algorithm: value.algorithm,
+            nonce_b64: value.nonce_b64,
+            ciphertext_b64: value.ciphertext_b64,
+            aad_sha256: value.aad_sha256,
+        })
+    }
+}
+
+fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'~'))
+}
+fn valid_object_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && !value.chars().any(char::is_control)
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains("..")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -259,17 +350,47 @@ pub(crate) fn contains_secret(value: &str) -> bool {
         "xoxp-",
         "xoxr-",
         "xoxs-",
-        "eyj",
         "basic ",
         "--api-key=",
         "--api-key ",
     ]
     .iter()
     .any(|prefix| lower.contains(prefix))
+        || contains_jwt_prefix(value)
         || (lower.contains("://") && lower.contains('@') && lower.contains(':'))
         || value.contains("SQLite format 3\0")
         || value.as_bytes().starts_with(b"SQLite format 3\0")
         || (value.starts_with("ASIA") && value.len() >= 20)
+}
+
+fn contains_jwt_prefix(value: &str) -> bool {
+    value.match_indices("eyJ").any(|(offset, _)| {
+        let candidate = &value[offset..];
+        let mut segments = candidate.splitn(3, '.');
+        let Some(header) = segments.next() else {
+            return false;
+        };
+        let Some(payload) = segments.next() else {
+            return false;
+        };
+        let Some(signature) = segments.next() else {
+            return false;
+        };
+        let signature = signature
+            .split(|character: char| {
+                !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+            })
+            .next()
+            .unwrap_or_default();
+        header.len() >= 11
+            && payload.len() >= 8
+            && !signature.is_empty()
+            && [header, payload, signature].iter().all(|segment| {
+                segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            })
+    })
 }
 fn contains_secret_value(value: &Value) -> bool {
     match value {

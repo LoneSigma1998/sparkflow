@@ -3,10 +3,7 @@ use crate::model::{
     SyncObjectKind, VersionVector,
 };
 use argon2::{Algorithm, Argon2, Params, Version};
-use base64::{
-    Engine as _,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chacha20poly1305::{
     Key, XChaCha20Poly1305, XNonce,
     aead::{Aead, KeyInit, Payload},
@@ -15,9 +12,11 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 
 const RECOVERY_SALT_LEN: usize = 16;
+const ENVELOPE_SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const CLIPBOARD_CONTEXT: &[u8] = b"sparkflow/clipboard-subkey/v1";
 const DEVICE_CONTEXT: &[u8] = b"sparkflow/device-key-envelope/v1";
+const SYNC_KEY_ID_CONTEXT: &[u8] = b"sparkflow/sync-key-id/v1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecoveryKey {
@@ -59,6 +58,30 @@ fn random_nonce() -> Result<[u8; NONCE_LEN], SyncError> {
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| SyncError::Encryption)?;
     Ok(nonce)
+}
+fn random_envelope_salt() -> Result<[u8; ENVELOPE_SALT_LEN], SyncError> {
+    let mut salt = [0u8; ENVELOPE_SALT_LEN];
+    getrandom::fill(&mut salt).map_err(|_| SyncError::Encryption)?;
+    Ok(salt)
+}
+fn derive_sync_key_id(device_key: &[u8; 32]) -> String {
+    let derived = hkdf_subkey(device_key, SYNC_KEY_ID_CONTEXT)
+        .expect("HKDF-SHA256 must support a 32-byte output");
+    derived[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+fn hkdf_subkey_with_salt(
+    master: &[u8; 32],
+    salt: &[u8],
+    context: &[u8],
+) -> Result<[u8; 32], SyncError> {
+    let hk = Hkdf::<Sha256>::new(Some(salt), master);
+    let mut out = [0u8; 32];
+    hk.expand(context, &mut out)
+        .map_err(|_| SyncError::Encryption)?;
+    Ok(out)
 }
 fn length_field(out: &mut Vec<u8>, value: &[u8]) {
     out.extend_from_slice(&(value.len() as u32).to_be_bytes());
@@ -114,7 +137,7 @@ impl SyncEngine {
     pub fn new(device_id: impl Into<String>, device_key: [u8; 32]) -> Self {
         let device_id = device_id.into();
         Self {
-            key_id: device_id.clone(),
+            key_id: derive_sync_key_id(&device_key),
             device_id,
             device_key,
             clipboard_enabled: false,
@@ -184,7 +207,7 @@ impl SyncEngine {
             version_vector: object.version_vector.clone(),
             key_id: self.key_id.clone(),
             algorithm: algorithm.into(),
-            nonce_b64: URL_SAFE_NO_PAD.encode(nonce),
+            nonce_b64: STANDARD.encode(nonce),
             ciphertext_b64: STANDARD.encode(ciphertext),
             aad_sha256: aad_hash(&aad),
         })
@@ -196,7 +219,7 @@ impl SyncEngine {
         {
             return Err(SyncError::Decryption);
         }
-        let nonce = URL_SAFE_NO_PAD
+        let nonce = STANDARD
             .decode(&blob.nonce_b64)
             .map_err(|_| SyncError::Decryption)?;
         if nonce.len() != NONCE_LEN {
@@ -247,8 +270,9 @@ impl DeviceKeyEnvelope {
         wrapping_key: &[u8; 32],
     ) -> Result<Self, SyncError> {
         let id = device_id.into();
+        let salt = random_envelope_salt()?;
         let nonce = random_nonce()?;
-        let wrap = hkdf_subkey(wrapping_key, DEVICE_CONTEXT)?;
+        let wrap = hkdf_subkey_with_salt(wrapping_key, &salt, DEVICE_CONTEXT)?;
         let cipher = XChaCha20Poly1305::new(Key::from_slice(&wrap));
         let wrapped = cipher
             .encrypt(
@@ -262,8 +286,8 @@ impl DeviceKeyEnvelope {
         Ok(Self {
             device_id: id,
             key_id: "device-key".into(),
-            salt_b64: String::new(),
-            nonce_b64: URL_SAFE_NO_PAD.encode(nonce),
+            salt_b64: STANDARD.encode(salt),
+            nonce_b64: STANDARD.encode(nonce),
             wrapped_key_b64: STANDARD.encode(wrapped),
         })
     }
@@ -275,7 +299,13 @@ impl DeviceKeyEnvelope {
         Self::seal(device_id, device_key, wrapping_key)
     }
     pub fn open(&self, wrapping_key: &[u8; 32]) -> Result<[u8; 32], SyncError> {
-        let nonce = URL_SAFE_NO_PAD
+        let salt = STANDARD
+            .decode(&self.salt_b64)
+            .map_err(|_| SyncError::Decryption)?;
+        if salt.len() != ENVELOPE_SALT_LEN {
+            return Err(SyncError::Decryption);
+        }
+        let nonce = STANDARD
             .decode(&self.nonce_b64)
             .map_err(|_| SyncError::Decryption)?;
         if nonce.len() != NONCE_LEN {
@@ -284,7 +314,7 @@ impl DeviceKeyEnvelope {
         let wrapped = STANDARD
             .decode(&self.wrapped_key_b64)
             .map_err(|_| SyncError::Decryption)?;
-        let wrap = hkdf_subkey(wrapping_key, DEVICE_CONTEXT)?;
+        let wrap = hkdf_subkey_with_salt(wrapping_key, &salt, DEVICE_CONTEXT)?;
         let cipher = XChaCha20Poly1305::new(Key::from_slice(&wrap));
         let plain = cipher
             .decrypt(
