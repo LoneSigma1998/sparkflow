@@ -5,35 +5,87 @@ on:
   pull_request:
     paths:
       - "tools/**"
+      - "scripts/packaging/**"
+      - ".github/workflows/release-dry-run.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "scripts/packaging/**"
       - ".github/workflows/release-dry-run.yml"
 
 permissions:
   contents: read
 
+env:
+  RELEASE_VERSION: "0.1.0"
+
 jobs:
-  package-layout:
+  packaging-unit-tests:
+    name: Packaging unit tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - name: Verify packaging scripts
+        shell: bash
+        run: node --test scripts/packaging/verify-release-layout.test.mjs
+
+  package:
+    name: Package (${{ matrix.os }})
+    needs: packaging-unit-tests
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-latest
+          - windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build without credentials
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release applications and package signer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked \
+            -p sparkflow-bar \
+            -p sparkflow-helper \
+            -p sparkflow-wasm-host \
+            -p sparkflow-script-host \
+            -p sparkflow-studio \
+            -p sparkflow-package-signer
+      - name: Build macOS application layout
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           rm -rf dist-release
-          mkdir -p dist-release/bin dist-release/resources
-          cargo build --release --locked -p sparkflow-fixture-generator
-          cp target/release/sparkflow-fixture-generator dist-release/bin/
-          cp -R tools dist-release/resources/tools
-          test -n "$(find dist-release/bin -maxdepth 1 -type f -print -quit)"
-          test -d dist-release/resources/tools
-      - name: Verify install layout skeleton
+          bash scripts/packaging/macos/package-app.sh \
+            --bin-dir target/release \
+            --out-dir dist-release \
+            --version "$RELEASE_VERSION" \
+            --signer target/release/sparkflow-package-signer \
+            --dry-run
+      - name: Build Windows installer layout
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path dist-release) { Remove-Item -Recurse -Force dist-release }
+          pwsh -NoProfile -File scripts/packaging/windows/package-installer.ps1 `
+            -BinDir target/release `
+            -OutDir dist-release `
+            -Version $env:RELEASE_VERSION `
+            -DryRun
+      - name: Verify release layout and checksums
         shell: bash
         run: |
           set -euo pipefail
-          test -n "$(find dist-release/bin -maxdepth 1 -type f -print -quit)"
-          test -d dist-release/resources
-          find dist-release -type f -print | sort
+          node scripts/packaging/verify-release-layout.mjs dist-release

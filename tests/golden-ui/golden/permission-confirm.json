@@ -1,0 +1,550 @@
+{
+  "capabilities": {
+    "max_depth": 32,
+    "max_image_pixels": 20000000,
+    "max_nodes": 1024,
+    "max_stream_events": 4096,
+    "max_text_bytes": 262144,
+    "protocol_version": 1,
+    "supported_components": [
+      "search_field",
+      "list",
+      "list_item",
+      "status_dot",
+      "action_card",
+      "code_block",
+      "resource_list",
+      "risk_badge",
+      "button",
+      "keyboard_hint",
+      "metric",
+      "media_preview",
+      "chip",
+      "form",
+      "field",
+      "progress",
+      "stream",
+      "notice"
+    ],
+    "supports_permission_confirmation": true,
+    "supports_streaming": true,
+    "theme": {
+      "colors": {
+        "accent": {
+          "value": "#2563EB"
+        },
+        "border": {
+          "value": "#E2E8F0"
+        },
+        "risk": {
+          "value": "#DC2626"
+        },
+        "success": {
+          "value": "#15803D"
+        },
+        "surface": {
+          "value": "#FAFBFC"
+        },
+        "surface_subtle": {
+          "value": "#F4F6F8"
+        },
+        "text": {
+          "value": "#0F172A"
+        },
+        "text_muted": {
+          "value": "#64748B"
+        }
+      },
+      "density": "comfortable",
+      "radii": {
+        "card": 10,
+        "control": 10,
+        "window": 16
+      },
+      "spacing": {
+        "large": 16,
+        "medium": 12,
+        "small": 8,
+        "x_large": 24,
+        "x_small": 4
+      },
+      "typography": {
+        "body_size": 14,
+        "body_weight": "regular",
+        "caption_size": 12,
+        "family": "system-ui",
+        "heading_size": 16,
+        "heading_weight": "semibold"
+      }
+    }
+  },
+  "execution": null,
+  "keyboard": {
+    "decision_count": 4,
+    "decision_index": 0,
+    "field_count": 1,
+    "field_index": 0,
+    "hint": {
+      "entries": [
+        {
+          "key": "Tab",
+          "label": "切换决策"
+        },
+        {
+          "key": "Enter",
+          "label": "确认当前决策"
+        },
+        {
+          "key": "Esc",
+          "label": "拒绝"
+        }
+      ],
+      "mode": "permission_confirm"
+    },
+    "item_count": 1,
+    "mode": "permission_confirm",
+    "search_query": "",
+    "selected_index": 3
+  },
+  "protocol_version": 1,
+  "root": {
+    "accessibility_label": "工作流列表",
+    "children": [
+      {
+        "accessibility_label": "搜索工作流",
+        "children": [],
+        "component": {
+          "type": "search_field",
+          "value": {
+            "common": {
+              "accessibility_label": "搜索工作流",
+              "id": "search"
+            },
+            "placeholder": "搜索工作流",
+            "query": "",
+            "shortcut": "⌘K"
+          }
+        },
+        "id": "search"
+      },
+      {
+        "accessibility_label": "每日工作流，最近使用",
+        "children": [],
+        "component": {
+          "type": "list_item",
+          "value": {
+            "common": {
+              "accessibility_label": "每日工作流，最近使用",
+              "id": "list-item-daily"
+            },
+            "status": "unread",
+            "subtitle": "整理收件箱并打开日报",
+            "title": "每日工作流"
+          }
+        },
+        "id": "list-item-daily"
+      },
+      {
+        "accessibility_label": "计算器结果",
+        "children": [],
+        "component": {
+          "type": "list_item",
+          "value": {
+            "common": {
+              "accessibility_label": "计算器结果",
+              "id": "list-item-calculator"
+            },
+            "status": null,
+            "subtitle": "128 × 24 = 3,072",
+            "title": "计算器 · 128 × 24"
+          }
+        },
+        "id": "list-item-calculator"
+      },
+      {
+        "accessibility_label": "剪贴板工作流",
+        "children": [],
+        "component": {
+          "type": "list_item",
+          "value": {
+            "common": {
+              "accessibility_label": "剪贴板工作流",
+              "id": "list-item-clipboard"
+            },
+            "status": null,
+            "subtitle": "File Buffer · 2 项",
+            "title": "整理剪贴板"
+          }
+        },
+        "id": "list-item-clipboard"
+      },
+      {
+        "accessibility_label": "待确认的高危命令",
+        "children": [],
+        "component": {
+          "type": "list_item",
+          "value": {
+            "common": {
+              "accessibility_label": "待确认的高危命令",
+              "id": "list-item-danger"
+            },
+            "status": "pending",
+            "subtitle": "需要确认 · 不可逆操作",
+            "title": "待确认的高危命令"
+          }
+        },
+        "id": "list-item-danger"
+      },
+      {
+        "accessibility_label": "每日工作流正在执行",
+        "children": [],
+        "component": {
+          "type": "status_dot",
+          "value": {
+            "common": {
+              "accessibility_label": "每日工作流正在执行",
+              "id": "status-running"
+            },
+            "state": "pending"
+          }
+        },
+        "id": "status-running"
+      },
+      {
+        "accessibility_label": "待确认的高危命令",
+        "children": [],
+        "component": {
+          "type": "action_card",
+          "value": {
+            "common": {
+              "accessibility_label": "待确认的高危命令",
+              "id": "action-card"
+            },
+            "risk": "high",
+            "summary": "将移除 ~/Library/Caches/Sparkflow 中的 42 个文件",
+            "title": "删除临时构建产物"
+          }
+        },
+        "id": "action-card"
+      },
+      {
+        "accessibility_label": "将执行的终端命令",
+        "children": [],
+        "component": {
+          "type": "code_block",
+          "value": {
+            "code": "find ~/Library/Caches/Sparkflow -type f -delete",
+            "common": {
+              "accessibility_label": "将执行的终端命令",
+              "id": "code-block"
+            },
+            "language": "shell",
+            "line_numbers": false
+          }
+        },
+        "id": "code-block"
+      },
+      {
+        "accessibility_label": "受影响的文件资源",
+        "children": [],
+        "component": {
+          "type": "resource_list",
+          "value": {
+            "common": {
+              "accessibility_label": "受影响的文件资源",
+              "id": "resource-list"
+            },
+            "resources": [
+              {
+                "kind": "directory",
+                "name": "~/Library/Caches/Sparkflow",
+                "scope": "本机",
+                "sensitive": false
+              },
+              {
+                "kind": "clipboard",
+                "name": "clipboard://selection",
+                "scope": "当前会话",
+                "sensitive": true
+              }
+            ]
+          }
+        },
+        "id": "resource-list"
+      },
+      {
+        "accessibility_label": "高风险，需要确认",
+        "children": [],
+        "component": {
+          "type": "risk_badge",
+          "value": {
+            "common": {
+              "accessibility_label": "高风险，需要确认",
+              "id": "risk-badge"
+            },
+            "level": "high",
+            "text": "需要确认"
+          }
+        },
+        "id": "risk-badge"
+      },
+      {
+        "accessibility_label": "确认执行删除操作",
+        "children": [],
+        "component": {
+          "type": "button",
+          "value": {
+            "action": "permission_confirm",
+            "common": {
+              "accessibility_label": "确认执行删除操作",
+              "id": "confirm-button"
+            },
+            "disabled": false,
+            "kind": "destructive",
+            "label": "确认执行"
+          }
+        },
+        "id": "confirm-button"
+      },
+      {
+        "accessibility_label": "本次会话授权",
+        "children": [],
+        "component": {
+          "type": "button",
+          "value": {
+            "action": "permission_session",
+            "common": {
+              "accessibility_label": "本次会话授权",
+              "id": "decision-session"
+            },
+            "disabled": false,
+            "kind": "secondary",
+            "label": "本次会话"
+          }
+        },
+        "id": "decision-session"
+      },
+      {
+        "accessibility_label": "限定范围授权",
+        "children": [],
+        "component": {
+          "type": "button",
+          "value": {
+            "action": "permission_scoped",
+            "common": {
+              "accessibility_label": "限定范围授权",
+              "id": "decision-scoped"
+            },
+            "disabled": false,
+            "kind": "secondary",
+            "label": "限定范围"
+          }
+        },
+        "id": "decision-scoped"
+      },
+      {
+        "accessibility_label": "拒绝高风险动作",
+        "children": [],
+        "component": {
+          "type": "button",
+          "value": {
+            "action": "permission_reject",
+            "common": {
+              "accessibility_label": "拒绝高风险动作",
+              "id": "decision-reject"
+            },
+            "disabled": false,
+            "kind": "destructive",
+            "label": "拒绝"
+          }
+        },
+        "id": "decision-reject"
+      },
+      {
+        "accessibility_label": "键盘操作提示",
+        "children": [],
+        "component": {
+          "type": "keyboard_hint",
+          "value": {
+            "common": {
+              "accessibility_label": "键盘操作提示",
+              "id": "keyboard-hint"
+            },
+            "key": "Tab",
+            "label": "切换决策"
+          }
+        },
+        "id": "keyboard-hint"
+      },
+      {
+        "accessibility_label": "计算器结果",
+        "children": [],
+        "component": {
+          "type": "metric",
+          "value": {
+            "common": {
+              "accessibility_label": "计算器结果",
+              "id": "metric"
+            },
+            "label": "待处理文件",
+            "trend": null,
+            "unit": "files",
+            "value": "42"
+          }
+        },
+        "id": "metric"
+      },
+      {
+        "accessibility_label": "文件预览缩略图",
+        "children": [],
+        "component": {
+          "type": "media_preview",
+          "value": {
+            "alt_text": "PNG 文件缩略图",
+            "common": {
+              "accessibility_label": "文件预览缩略图",
+              "id": "media-preview"
+            },
+            "height": 96,
+            "mime_type": "image/png",
+            "source": "asset:preview-placeholder",
+            "width": 160
+          }
+        },
+        "id": "media-preview"
+      },
+      {
+        "accessibility_label": "File Buffer 标签",
+        "children": [],
+        "component": {
+          "type": "chip",
+          "value": {
+            "common": {
+              "accessibility_label": "File Buffer 标签",
+              "id": "file-chip"
+            },
+            "removable": true,
+            "text": "File Buffer · 2 项",
+            "tone": "accent"
+          }
+        },
+        "id": "file-chip"
+      },
+      {
+        "accessibility_label": "工作流参数表单",
+        "children": [],
+        "component": {
+          "type": "form",
+          "value": {
+            "common": {
+              "accessibility_label": "工作流参数表单",
+              "id": "settings-form"
+            },
+            "field_ids": [
+              "path-field",
+              "mode-field"
+            ],
+            "submit_label": "保存设置",
+            "title": "清理范围"
+          }
+        },
+        "id": "settings-form"
+      },
+      {
+        "accessibility_label": "清理路径",
+        "children": [],
+        "component": {
+          "type": "field",
+          "value": {
+            "common": {
+              "accessibility_label": "清理路径",
+              "id": "path-field"
+            },
+            "error": null,
+            "input_type": "path",
+            "label": "路径",
+            "name": "path",
+            "options": [],
+            "required": true,
+            "value": "~/Library/Caches/Sparkflow"
+          }
+        },
+        "id": "path-field"
+      },
+      {
+        "accessibility_label": "清理进度",
+        "children": [],
+        "component": {
+          "type": "progress",
+          "value": {
+            "cancel_action": "cancel_cleanup",
+            "common": {
+              "accessibility_label": "清理进度",
+              "id": "progress"
+            },
+            "indeterminate": false,
+            "label": "正在检查文件",
+            "value": 0.6499999761581421
+          }
+        },
+        "id": "progress"
+      },
+      {
+        "accessibility_label": "命令输出",
+        "children": [],
+        "component": {
+          "type": "stream",
+          "value": {
+            "common": {
+              "accessibility_label": "命令输出",
+              "id": "stream"
+            },
+            "done": false,
+            "label": "终端输出",
+            "lines": [
+              "Scanning Sparkflow cache…",
+              "42 files match the cleanup policy"
+            ]
+          }
+        },
+        "id": "stream"
+      },
+      {
+        "accessibility_label": "确认说明",
+        "children": [],
+        "component": {
+          "type": "notice",
+          "value": {
+            "body": "此操作会删除本机缓存文件，不会影响工作流配置。",
+            "common": {
+              "accessibility_label": "确认说明",
+              "id": "notice"
+            },
+            "title": "请确认后继续",
+            "tone": "warning"
+          }
+        },
+        "id": "notice"
+      }
+    ],
+    "component": {
+      "type": "list",
+      "value": {
+        "common": {
+          "accessibility_label": "工作流列表",
+          "id": "workflow-list"
+        },
+        "empty_label": "没有匹配的工作流",
+        "items": [
+          "每日工作流",
+          "计算器 · 128 × 24",
+          "整理剪贴板",
+          "待确认的高危命令"
+        ],
+        "selected_index": 3
+      }
+    },
+    "id": "workflow-list"
+  },
+  "sequence": 0
+}
