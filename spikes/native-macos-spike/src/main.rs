@@ -5,15 +5,8 @@
 //! flags and accessibility labels can be inspected on a real macOS desktop.
 
 use std::env;
+use std::process::Command;
 use std::time::Instant;
-
-#[derive(Clone, Debug)]
-struct Candidate {
-    name: String,
-    path: String,
-    kind: &'static str,
-    frecency: u32,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum KeyboardMode {
@@ -39,16 +32,10 @@ const SEED: u64 = sparkflow_fixture_generator::DEFAULT_SEED;
 const COUNT: usize = sparkflow_fixture_generator::FIXTURE_COUNT;
 const QUERY_COUNT: usize = 1_000;
 
+type Candidate = sparkflow_fixture_generator::Candidate;
+
 fn fixtures() -> Vec<Candidate> {
     sparkflow_fixture_generator::generate_fixtures()
-        .into_iter()
-        .map(|candidate| Candidate {
-            name: candidate.title,
-            path: candidate.path,
-            kind: Box::leak(candidate.kind.into_boxed_str()),
-            frecency: candidate.frecency.round() as u32,
-        })
-        .collect()
 }
 
 fn fuzzy_match(candidate: &Candidate, needle: &str) -> bool {
@@ -56,7 +43,7 @@ fn fuzzy_match(candidate: &Candidate, needle: &str) -> bool {
         return true;
     }
     let needle = needle.to_lowercase();
-    candidate.name.to_lowercase().contains(&needle)
+    candidate.title.to_lowercase().contains(&needle)
         || candidate.path.to_lowercase().contains(&needle)
         || candidate.kind.contains(&needle)
 }
@@ -88,7 +75,7 @@ fn benchmark(candidates: &[Candidate]) {
             .iter()
             .filter(|candidate| fuzzy_match(candidate, query))
             .collect::<Vec<_>>();
-        matches.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.frecency));
+        matches.sort_unstable_by(|left, right| right.frecency.total_cmp(&left.frecency));
         total_matches += matches.len();
         samples.push(start.elapsed().as_nanos());
     }
@@ -105,6 +92,82 @@ fn benchmark(candidates: &[Candidate]) {
         p50 as f64 / 1_000.0,
         p95 as f64 / 1_000.0,
         p99 as f64 / 1_000.0
+    );
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MemorySample {
+    phys_footprint_bytes: Option<u64>,
+    resident_size_bytes: Option<u64>,
+    rss_kb: Option<u64>,
+}
+
+#[cfg(target_os = "macos")]
+fn phys_footprint_sample() -> Option<(u64, u64)> {
+    use mach2::kern_return::KERN_SUCCESS;
+    use mach2::task;
+    use mach2::task_info::{task_vm_info, TASK_VM_INFO};
+    use mach2::traps::mach_task_self;
+    use mach2::vm_types::natural_t;
+    use std::mem::size_of;
+    use std::ptr::{addr_of, read_unaligned};
+
+    let mut info = task_vm_info::default();
+    let mut count = (size_of::<task_vm_info>() / size_of::<natural_t>()) as u32;
+    let result = unsafe {
+        task::task_info(
+            mach_task_self(),
+            TASK_VM_INFO,
+            (&mut info as *mut task_vm_info).cast(),
+            &mut count,
+        )
+    };
+    if result != KERN_SUCCESS {
+        return None;
+    }
+    let phys_footprint = unsafe { read_unaligned(addr_of!(info.phys_footprint)) };
+    let resident_size = unsafe { read_unaligned(addr_of!(info.resident_size)) };
+    Some((phys_footprint, resident_size))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn phys_footprint_sample() -> Option<(u64, u64)> {
+    None
+}
+
+fn rss_sample_kb() -> Option<u64> {
+    let pid = std::process::id().to_string();
+    let output = Command::new("/bin/ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+fn memory_sample() -> MemorySample {
+    let (phys_footprint_bytes, resident_size_bytes) = phys_footprint_sample()
+        .map_or((None, None), |(phys, resident)| {
+            (Some(phys), Some(resident))
+        });
+    MemorySample {
+        phys_footprint_bytes,
+        resident_size_bytes,
+        rss_kb: rss_sample_kb(),
+    }
+}
+
+fn print_memory_sample(context: &str) {
+    let sample = memory_sample();
+    eprintln!(
+        "memory_sample context={context} phys_footprint_bytes={:?} resident_size_bytes={:?} rss_kb={:?}",
+        sample.phys_footprint_bytes, sample.resident_size_bytes, sample.rss_kb
     );
 }
 
@@ -125,7 +188,7 @@ mod appkit {
             .fold(super::KeyboardMode::List, |mode, key| mode.handle(key));
         eprintln!("native checkpoint: app shared");
         let app = NSApplication::sharedApplication(mtm);
-        app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         eprintln!("native checkpoint: activation policy");
         eprintln!("native checkpoint: panel init");
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
@@ -141,20 +204,17 @@ mod appkit {
         panel.setFloatingPanel(true);
         panel.setLevel(NSFloatingWindowLevel as NSWindowLevel);
         eprintln!("native checkpoint: level ready");
-        let requested_collection_behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::MoveToActiveSpace;
-        // AppKit 27 accepts each flag separately but raises an Objective-C
-        // exception for the combined bitmask. The explicit probe switch keeps
-        // that attempted API call reproducible while the default shell applies
-        // the safe full-screen flag and remains runnable.
-        if std::env::args().any(|arg| arg == "--probe-combined-collection") {
-            panel.setCollectionBehavior(requested_collection_behavior);
-        } else {
-            panel.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces);
-        }
+        // MoveToActiveSpace is mutually exclusive with CanJoinAllSpaces. The
+        // full-screen auxiliary and transient flags keep a launcher panel on
+        // every Space without moving it into the active Space.
+        let collection_behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Transient
+            | NSWindowCollectionBehavior::IgnoresCycle;
+        panel.setCollectionBehavior(collection_behavior);
         eprintln!(
-            "native checkpoint: collection behavior ready requested_bits={}",
-            requested_collection_behavior.bits()
+            "native checkpoint: collection behavior ready bits={}",
+            collection_behavior.bits()
         );
 
         eprintln!("native checkpoint: panel flags");
@@ -199,6 +259,8 @@ mod appkit {
         content.addSubview(&list_label);
 
         eprintln!("native checkpoint: list label ready");
+        // UI mode deliberately renders only the visible viewport rows. The
+        // benchmark owns the 50k fixture separately and never crosses here.
         let row = NSTextField::labelWithString(ns_string!("🚀 启动器工作流 #00000"), mtm);
         row.setFrame(NSRect::new(
             NSPoint::new(24.0, 390.0),
@@ -207,6 +269,34 @@ mod appkit {
         row.setFont(Some(&NSFont::systemFontOfSize(14.0)));
         row.setAccessibilityLabel(Some(ns_string!("Selected workflow: launcher workflow")));
         content.addSubview(&row);
+
+        let row_two =
+            NSTextField::labelWithString(ns_string!("Build release workflow #00001"), mtm);
+        row_two.setFrame(NSRect::new(
+            NSPoint::new(24.0, 352.0),
+            NSSize::new(380.0, 32.0),
+        ));
+        row_two.setFont(Some(&NSFont::systemFontOfSize(14.0)));
+        row_two.setAccessibilityLabel(Some(ns_string!("Workflow result: build release workflow")));
+        content.addSubview(&row_two);
+
+        let row_three = NSTextField::labelWithString(ns_string!("日本語メモ検索 #00002"), mtm);
+        row_three.setFrame(NSRect::new(
+            NSPoint::new(24.0, 314.0),
+            NSSize::new(380.0, 32.0),
+        ));
+        row_three.setFont(Some(&NSFont::systemFontOfSize(14.0)));
+        row_three.setAccessibilityLabel(Some(ns_string!("Workflow result: Japanese notes search")));
+        content.addSubview(&row_three);
+
+        let row_four = NSTextField::labelWithString(ns_string!("한국어 문서 검색 #00003"), mtm);
+        row_four.setFrame(NSRect::new(
+            NSPoint::new(24.0, 276.0),
+            NSSize::new(380.0, 32.0),
+        ));
+        row_four.setFont(Some(&NSFont::systemFontOfSize(14.0)));
+        row_four.setAccessibilityLabel(Some(ns_string!("Workflow result: Korean document search")));
+        content.addSubview(&row_four);
 
         eprintln!("native checkpoint: row ready");
         let card = NSTextField::labelWithString(
@@ -228,9 +318,13 @@ mod appkit {
         eprintln!("native checkpoint: centered");
         panel.makeKeyAndOrderFront(None);
         eprintln!("native checkpoint: shown");
-        app.activate();
-        eprintln!("native_panel style=Borderless|NonactivatingPanel collection=CanJoinAllSpaces applied; requested=CanJoinAllSpaces|MoveToActiveSpace level=NSFloatingWindowLevel search_height=38 accessibility=explicit_labels keyboard_state_machine=list|popover|permission-confirm trace_final={keyboard_trace:?}");
-        eprintln!("native checkpoint: activate");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        super::print_memory_sample("ui_ready_500ms");
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            super::print_memory_sample("ui_ready_2s");
+        });
+        eprintln!("native_panel style=Borderless|NonactivatingPanel activation=Accessory collection=CanJoinAllSpaces|FullScreenAuxiliary|Transient|IgnoresCycle level=NSFloatingWindowLevel search_height=38 accessibility=explicit_labels keyboard_state_machine=list|popover|permission-confirm trace_final={keyboard_trace:?}");
         app.run();
     }
 }
@@ -243,13 +337,13 @@ mod appkit {
 }
 
 fn main() {
-    let candidates = fixtures();
     if env::args().any(|arg| arg == "--bench") {
+        let candidates = fixtures();
         benchmark(&candidates);
         return;
     }
     if env::args().any(|arg| arg == "--metadata") {
-        println!("{{\"component\":\"native-macos-spike\",\"seed\":{},\"count\":{},\"ui\":\"AppKit NSPanel + NSTextField\",\"panel_style\":\"NonactivatingPanel\",\"collection_behavior_requested\":\"CanJoinAllSpaces|MoveToActiveSpace\",\"collection_behavior_applied\":\"CanJoinAllSpaces\",\"voiceover\":\"native accessibilityLabel\",\"ime\":\"NSTextField native input client\"}}", SEED, COUNT);
+        println!("{{\"component\":\"native-macos-spike\",\"seed\":{},\"count\":{},\"ui\":\"AppKit NSPanel + NSTextField\",\"panel_style\":\"NonactivatingPanel\",\"activation_policy\":\"Accessory\",\"collection_behavior\":\"CanJoinAllSpaces|FullScreenAuxiliary|Transient|IgnoresCycle\",\"voiceover\":\"native accessibilityLabel\",\"ime\":\"NSTextField native input client\"}}", SEED, COUNT);
         return;
     }
     appkit::run();
@@ -264,7 +358,7 @@ mod tests {
         let first = fixtures();
         let second = fixtures();
         assert_eq!(first.len(), COUNT);
-        assert_eq!(first[0].name, second[0].name);
+        assert_eq!(first[0].title, second[0].title);
         assert_eq!(first[12345].path, second[12345].path);
         assert_eq!(first[49999].frecency, second[49999].frecency);
     }
@@ -272,12 +366,12 @@ mod tests {
     #[test]
     fn fixture_has_all_script_lanes_and_deep_paths() {
         let values = fixtures();
-        assert!(values.iter().any(|v| v.name.contains('日')));
+        assert!(values.iter().any(|v| v.title.contains('日')));
         assert!(values.iter().any(|v| v.path.contains("workflow")));
-        assert!(values.iter().any(|v| v.name.contains('ワ')));
+        assert!(values.iter().any(|v| v.title.contains('ワ')));
         assert!(values
             .iter()
-            .any(|v| v.name.contains('한') || v.path.contains("프로젝트")));
+            .any(|v| v.title.contains('한') || v.path.contains("프로젝트")));
         assert!(values.iter().any(|v| v.kind == "application"));
         assert!(values.iter().any(|v| v.path.matches('/').count() >= 6));
     }
@@ -285,7 +379,7 @@ mod tests {
     #[test]
     fn fuzzy_filter_matches_names_and_paths() {
         let values = fixtures();
-        assert!(values.iter().any(|v| fuzzy_match(v, "ワークフロー")));
+        assert!(values.iter().any(|v| fuzzy_match(v, "翻訳")));
         assert!(values.iter().any(|v| fuzzy_match(v, "candidate-49999")));
         assert!(!values.iter().any(|v| fuzzy_match(v, "definitely-no-match")));
     }

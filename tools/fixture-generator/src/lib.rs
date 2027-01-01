@@ -241,9 +241,11 @@ mod tests {
                 FIXTURE_COUNT / 5
             );
         }
-        assert!(records
-            .iter()
-            .any(|item| item.title.chars().any(|ch| ch as u32 >= 0x1F000)));
+        assert!(
+            records
+                .iter()
+                .any(|item| item.title.chars().any(|ch| ch as u32 >= 0x1F000))
+        );
         assert!(records.iter().any(|item| item.path_depth >= 10));
         assert!(records.iter().all(|item| item.path_depth >= 3));
         assert!(records.iter().all(|item| item.frecency.is_finite()));

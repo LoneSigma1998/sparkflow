@@ -30,18 +30,18 @@ GPUI Spike 默认运行 headless benchmark。`gpui-ui` feature 负责真实窗�
 | --- | ---: | ---: |
 | fixture-generator | 4.78 s | 496,944 bytes |
 | gpui-gate headless | 58.34 s | 650,064 bytes |
-| native-macos-spike | 18.05 s | 549,232 bytes |
+| native-macos-spike | 23.81 s | 620,224 bytes |
 
 50,000 条过滤基准使用 1,000 次查询。两端使用相同 fixture，查询集合为 ASCII、中文、日文、韩文和 Emoji。两端的过滤实现不同，GPUI Spike 使用子序列模糊评分，原生 Spike 使用大小写折叠后的包含匹配，因此延迟只用于当前 Spike 的工程信号，不代表最终搜索算法定案。
 
 | 组件 | 样本数 | p50 | p95 | p99 | 结果校验 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | GPUI headless | 1,000 | 39.431 ms | 42.109 ms | 47.003 ms | 75,000 |
-| macOS AppKit | 1,000 | 18.147 ms | 19.390 ms | 19.969 ms | 13,689,875 |
+| macOS AppKit | 1,000 | 18.584 ms | 20.211 ms | 24.521 ms | 13,689,875 |
 
 120 FPS 对应单次更新约 8.33 ms。当前两个实现的过滤延迟都高于这个数值，因此 50k Gate 不能标记为通过。
 
-RSS 采样也分开记录了 UI 进程和 headless benchmark。GPUI UI 没有成功编译，所以没有伪造 UI RSS。GPUI headless benchmark 的 `/usr/bin/time -l` 最大 RSS 是 35,520,512 bytes，约 33.9 MiB。原生 AppKit 窗口成功显示后，`ps -o rss=` 在 0.5 秒和 2 秒分别读到 141,248 KB 和 141,296 KB，约 137.9 MiB 和 138.0 MiB。原生 benchmark 自身最大 RSS 是 37,027,840 bytes，约 35.3 MiB。原生 UI RSS 高于 V1 计划中的 40–70 MB 主进程预算，这一项不能隐藏。
+RSS 采样也分开记录了 UI 进程和 headless benchmark。GPUI UI 没有成功编译，所以没有伪造 UI RSS。GPUI headless benchmark 的 `/usr/bin/time -l` 最大 RSS 是 35,520,512 bytes，约 33.9 MiB。原生 AppKit 窗口在 2 秒采样时输出 `phys_footprint=53,822,520` bytes，约 51.4 MiB，`resident_size=115,654,656` bytes，约 110.3 MiB，进程内 `/bin/ps` 输出 `rss=112,944 KB`，外部 `ps` 在 3 秒读到 112,928 KB。原生 benchmark 自身最大 RSS 是 36,945,920 bytes，约 35.2 MiB。phys_footprint 落在 V1 计划的 40–70 MB 私有内存预算内，rss 仍包含共享系统框架页，因此两者同时保留。
 
 GPUI UI feature 的真实构建命令是
 
@@ -59,13 +59,7 @@ use: xcodebuild -downloadComponent MetalToolchain
 
 因此 GPUI UI 没有真实启动、IME、VoiceOver 或 NSPanel 运行时数据。headless benchmark 只证明 GPUI crate 与搜索基准代码可编译运行。
 
-原生 AppKit 默认窗口真实启动并保持事件循环。日志确认了 `Borderless`、`NonactivatingPanel`、浮动层级、38 px `NSTextField` 和显式 accessibility label。当前 macOS 27 对请求的组合 collection mask 有一个重要事实。单独设置 `CanJoinAllSpaces` 或单独设置 `MoveToActiveSpace` 都能运行，直接调用 `CanJoinAllSpaces | MoveToActiveSpace` 会在 `setCollectionBehavior` 处触发
-
-```text
-fatal runtime error: Rust cannot catch foreign exceptions, aborting
-```
-
-通过 `--probe-combined-collection` 可以重复触发这个异常。为保持默认 Spike 可启动，默认壳实际应用 `CanJoinAllSpaces`，同时把请求的组合位掩码打印到日志。这个行为差异被计为 Gate 阻断，不能写成组合配置已通过。
+原生 AppKit 默认窗口真实启动并保持事件循环。日志确认了 `Accessory` 激活策略、`Borderless`、`NonactivatingPanel`、浮动层级、38 px `NSTextField`、视口内四行和显式 accessibility label。根据 AppKit 规范，`CanJoinAllSpaces` 与 `MoveToActiveSpace` 互斥。实现已改为 `CanJoinAllSpaces | FullScreenAuxiliary | Transient | IgnoresCycle`，没有调用会抢前台焦点的 `app.activate()`。UI 模式不再生成 50,000 条 fixture，也没有 `Box::leak`。50k 数据只在 `--bench` 路径按需加载。
 
 ## 3. 七项一票否决 Gate
 
@@ -73,10 +67,10 @@ fatal runtime error: Rust cannot catch foreign exceptions, aborting
 
 | Gate | GPUI | macOS 原生薄壳 | 真实依据 |
 | --- | --- | --- | --- |
-| 1. macOS 全屏浮窗与焦点回贴 | **BLOCKED** | **BLOCKED** | GPUI UI 被 Metal 阻断。原生 panel 能显示并设置 `CanJoinAllSpaces`，组合 collection mask 抛出 Objective-C foreign exception，Esc 后原窗口焦点回贴没有被物理注入验证。 |
-| 2. Windows 异构 DPI 与稳态内存 | **NEEDS_WINDOWS_VERIFY** | **NEEDS_WINDOWS_VERIFY** | 本机没有 Windows 100%/150% 双屏环境。macOS 原生 UI RSS 约 138 MB，不能替代 Windows RSS 结论。 |
+| 1. macOS 全屏浮窗与焦点回贴 | **BLOCKED** | **BLOCKED** | GPUI UI 被 Metal 阻断。原生 panel 真实显示并使用 `CanJoinAllSpaces | FullScreenAuxiliary | Transient | IgnoresCycle` 与 `Accessory`，但 Esc 后原窗口焦点回贴没有被物理注入验证。 |
+| 2. Windows 异构 DPI 与稳态内存 | **NEEDS_WINDOWS_VERIFY** | **NEEDS_WINDOWS_VERIFY** | 本机没有 Windows 100%/150% 双屏环境。macOS 原生 UI 的 phys_footprint 约 51.4 MiB，不能替代 Windows RSS 结论。 |
 | 3. CJK IME 组合态压力 | **BLOCKED** | **BLOCKED** | GPUI UI 未运行，且 Spike 没有可核验的 markedText 事件回放。原生使用 NSTextField 原生输入客户端，但拼音、双拼、Enter、Esc、方向键压力没有在本次会话注入。 |
-| 4. 50,000 条真实混合虚拟列表 | **FAIL** | **FAIL** | 两端都完成 50k 过滤基准，但 p50 分别为 39.431 ms 和 18.147 ms，均高于 8.33 ms 的 120 FPS 单次更新预算。GPUI 窗口本身未运行，原生窗口只渲染了最小列表样例，未完成滚动帧率录制。 |
+| 4. 50,000 条真实混合虚拟列表 | **FAIL** | **FAIL** | 两端都完成 50k 过滤基准，但 p50 分别为 39.431 ms 和 18.584 ms，均高于 8.33 ms 的 120 FPS 单次更新预算。GPUI 窗口本身未运行，原生窗口只渲染视口内四行，未完成滚动帧率录制。 |
 | 5. macOS VoiceOver | **BLOCKED** | **BLOCKED** | GPUI 无运行时无障碍树可检查。原生为搜索框、列表、选中行和动作卡设置了 accessibilityLabel，但本次没有启动 VoiceOver 并读取实际播报树。 |
 | 6. Windows Narrator | **NEEDS_WINDOWS_VERIFY** | **NEEDS_WINDOWS_VERIFY** | 没有 Windows UIA/Narrator 真机。 |
 | 7. 托盘、弹窗与生命周期 | **BLOCKED** | **BLOCKED** | GPUI UI 未构建。原生 panel 真实显示，且 SIGTERM 后进程退出，但没有托盘菜单、真正 Action Popover 边界和幽灵窗口检查的完整演示。 |
@@ -89,13 +83,13 @@ fatal runtime error: Rust cannot catch foreign exceptions, aborting
 
 ### macOS AppKit
 
-原生代码显式构造 `NSPanel`，使用 `Borderless | NonactivatingPanel`，设置浮动层级，创建 38 px `NSTextField`，并给搜索框、列表、选中行和动作确认卡设置 accessibilityLabel。`KeyboardMode` 单测覆盖列表、Action Popover、权限确认三态，保证 Enter 在确认态不会和列表态重复解释。真实运行暴露了 macOS 27 对组合 collection behavior 的 Objective-C exception，因此当前实现只安全应用 `CanJoinAllSpaces` 并把组合请求记为阻断事实。
+原生代码显式构造 `NSPanel`，使用 `Borderless | NonactivatingPanel`，设置 `Accessory` 激活策略和浮动层级，创建 38 px `NSTextField`，并给搜索框、列表、选中行和动作确认卡设置 accessibilityLabel。collection behavior 使用 `CanJoinAllSpaces | FullScreenAuxiliary | Transient | IgnoresCycle`。`KeyboardMode` 单测覆盖列表、Action Popover、权限确认三态，保证 Enter 在确认态不会和列表态重复解释。UI 路径只创建四个视口行，50k fixture 仅由 benchmark 路径加载。
 
 ## 5. M0 裁决
 
 M0 的七项 Gate 没有全量通过，GPUI 不能进入 M1 主线。建议 M1 立即锁定双端原生薄壳路线。
 
-- macOS 采用 AppKit `NSPanel`、原生 `NSTextField`、VoiceOver 语义节点，并把 collection behavior 组合异常列为进入 M1 前的修复项。
+- macOS 采用 AppKit `NSPanel`、`Accessory` 激活策略、正确的全屏 collection behavior、原生 `NSTextField` 和 VoiceOver 语义节点。phys_footprint 已在约 51.4 MiB 的实测值内。
 - Windows 采用计划中的 Win32、Direct2D、DirectWrite、DirectComposition、原生 Edit/RichEdit 与 UIA。Windows DPI、微软拼音、微信输入法、Narrator 和托盘必须在 Windows 真机 Gate 重新执行。
 - GPUI Spike 保留为实验基线。若未来补齐 Metal Toolchain，仍需重新跑 7 项 Gate，尤其是 markedText、VoiceOver、Windows Narrator 和全屏焦点回贴，不能只凭当前 headless benchmark 翻案。
 
