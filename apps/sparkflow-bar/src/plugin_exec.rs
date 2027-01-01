@@ -599,14 +599,14 @@ fn sanitized_env(plugin_id: &str, query_arg: &str) -> BTreeMap<String, String> {
     #[cfg(windows)]
     {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-        return BTreeMap::from([
+        BTreeMap::from([
             ("PATH".into(), format!(r"{root}\System32;{root}")),
             ("SystemRoot".into(), root.clone()),
             ("COMSPEC".into(), format!(r"{root}\System32\cmd.exe")),
             ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()),
             ("SPARKFLOW_PLUGIN_ID".into(), plugin_id.to_owned()),
             ("SPARKFLOW_QUERY".into(), query_arg.to_owned()),
-        ]);
+        ])
     }
     #[cfg(not(windows))]
     {
@@ -847,6 +847,7 @@ fn query_wasm_session(
     })
 }
 
+#[cfg(unix)]
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct WasmQueryItemWire {

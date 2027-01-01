@@ -111,7 +111,7 @@ pub struct QueryResponse {
 pub const PLUGIN_TIMEOUT: Duration = Duration::from_millis(120);
 const DEFAULT_PLUGIN_WORKERS: usize = 4;
 const PLUGIN_QUEUE_CAPACITY: usize = 64;
-const MAX_FUZZY_CANDIDATES: usize = 1024;
+const MAX_FUZZY_CANDIDATES: usize = 256;
 
 /// Per-thread scratch for ranking. Buffers grow only when a thread first sees
 /// a larger snapshot or query, then are reused with zero hot-loop allocations.
@@ -668,23 +668,14 @@ fn rank_core_with_scratch(
                         .all(|token| is_ascii_subsequence(token.as_bytes(), text))
                 }
             } else {
-                let text_bytes = texts[index].as_bytes();
-                if scratch
-                    .query_lower
-                    .split_whitespace()
-                    .all(|token| find_bytes(text_bytes, token.as_bytes()).is_some())
-                {
-                    true
-                } else {
-                    if !unicode_tokens_ready {
-                        scratch.populate_unicode_tokens();
-                        unicode_tokens_ready = true;
-                    }
-                    let utf32 = &snapshot.utf32_texts[index];
-                    scratch.query_token_spans.iter().all(|&(start, end)| {
-                        is_subsequence(&scratch.query_token_chars[start..end], utf32)
-                    })
+                if !unicode_tokens_ready {
+                    scratch.populate_unicode_tokens();
+                    unicode_tokens_ready = true;
                 }
+                let utf32 = &snapshot.utf32_texts[index];
+                scratch.query_token_spans.iter().all(|&(start, end)| {
+                    is_subsequence(&scratch.query_token_chars[start..end], utf32)
+                })
             };
             if !subsequence_match {
                 continue;
@@ -694,19 +685,20 @@ fn rank_core_with_scratch(
         }
         scratch.fuzzy_candidates.truncate(fuzzy_count);
 
-        if scratch.fuzzy_candidates.len() > MAX_FUZZY_CANDIDATES {
+        let fuzzy_cap = MAX_FUZZY_CANDIDATES.max(limit.saturating_mul(16));
+        if scratch.fuzzy_candidates.len() > fuzzy_cap {
             // Broad fuzzy queries can match nearly every deep path. Keep the
             // expensive Unicode scorer bounded by the highest-frecency rows
             // after all cheap token and bitmap filters have run.
             scratch
                 .fuzzy_candidates
-                .select_nth_unstable_by(MAX_FUZZY_CANDIDATES, |left, right| {
+                .select_nth_unstable_by(fuzzy_cap, |left, right| {
                     effective_frecency(*right)
                         .partial_cmp(&effective_frecency(*left))
                         .unwrap_or(Ordering::Equal)
                         .then_with(|| items[*left].id.cmp(&items[*right].id))
                 });
-            scratch.fuzzy_candidates.truncate(MAX_FUZZY_CANDIDATES);
+            scratch.fuzzy_candidates.truncate(fuzzy_cap);
         }
 
         for candidate_position in 0..scratch.fuzzy_candidates.len() {
