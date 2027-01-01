@@ -1,0 +1,31 @@
+import {useMemo, useState} from 'react';
+import {Icon} from '../components/icons';
+import './views.css';
+
+type Stage = 'Draft' | 'TypeCheck' | 'Permission Review' | 'Dry-Run Simulated' | 'Local Install';
+type Provider = 'OpenAI (BYOK)' | 'Anthropic (BYOK)' | 'Gemini (BYOK)' | 'Ollama (local)';
+interface AiBridgeLike {ai?: {draft?: (input: {prompt: string; provider: string; platform: string}) => Promise<unknown>; typecheck?: () => Promise<unknown>; permission_diff?: () => Promise<unknown>; simulate?: () => Promise<unknown>; install?: () => Promise<unknown>; rewrite_platform?: (platform: string) => Promise<unknown>}}
+const stages: Stage[] = ['Draft', 'TypeCheck', 'Permission Review', 'Dry-Run Simulated', 'Local Install'];
+const permissions = [
+  {capability: 'filesystem.write', scope: '~/Documents/Sparkflow/**', sideEffect: 'reversible', confirmation: 'Required before install'},
+  {capability: 'clipboard.read', scope: 'Current selection only', sideEffect: 'pure', confirmation: 'Not required'},
+  {capability: 'notification.send', scope: 'Sparkflow Studio', sideEffect: 'compensable', confirmation: 'Session grant'},
+];
+
+export function AiAuthoringView({bridge}: {bridge?: AiBridgeLike}) {
+  const [prompt, setPrompt] = useState('Create a workflow that formats the selected text and saves a dated copy in my workspace.');
+  const [provider, setProvider] = useState<Provider>('Ollama (local)');
+  const [platform, setPlatform] = useState<'macOS' | 'Windows'>('macOS');
+  const [stage, setStage] = useState(-1);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState('Describe the desired workflow to begin.');
+  const [rewritten, setRewritten] = useState(false);
+  const current = stage < 0 ? 0 : stage + 1;
+  const stageAction = useMemo(() => ['Generate a typed draft', 'Run typecheck', 'Review permission diff', 'Run zero-side-effect simulation', 'Install locally'][Math.min(current, 4)], [current]);
+  const advance = async () => { if (busy || stage >= 4) return; setBusy(true); try { const index = stage + 1; if (index === 0) await bridge?.ai?.draft?.({prompt, provider, platform}); else if (index === 1) await bridge?.ai?.typecheck?.(); else if (index === 2) await bridge?.ai?.permission_diff?.(); else if (index === 3) await bridge?.ai?.simulate?.(); else await bridge?.ai?.install?.(); setStage(index); setStatus(`${stages[index]} complete. ${index < 4 ? 'Continue when the result is reviewed.' : 'Workflow installed in the local catalog.'}`); } catch { setStatus('Step failed closed. No side effects were performed.'); } finally { setBusy(false); } };
+  const rewrite = async (target: 'macOS' | 'Windows') => { setPlatform(target); if (!bridge?.ai?.rewrite_platform) { setRewritten(true); return; } try { await bridge.ai.rewrite_platform(target); setRewritten(true); } catch { setStatus('Create and typecheck a draft before rewriting platforms.'); } };
+  return <section className="view-stack ai-view"><div className="view-heading"><div><div className="sf-kicker">AI Authoring</div><h1>Custom workflow workshop</h1><p className="sf-muted">Generate a workflow through an explicit safety state machine.</p></div><span className="sf-badge accent"><Icon name="spark" size={14}/>Local-first authoring</span></div>
+    <div className="ai-grid"><div className="ai-main sf-card"><div className="field-row"><label><span className="sf-label">Provider</span><select className="sf-select" value={provider} onChange={event => setProvider(event.target.value as Provider)}><option>OpenAI (BYOK)</option><option>Anthropic (BYOK)</option><option>Gemini (BYOK)</option><option>Ollama (local)</option></select></label><label><span className="sf-label">Target platform</span><select className="sf-select" value={platform} onChange={event => setPlatform(event.target.value as 'macOS' | 'Windows')}><option>macOS</option><option>Windows</option></select></label></div><label><span className="sf-label">Workflow intent</span><textarea className="sf-textarea prompt-input" value={prompt} onChange={event => setPrompt(event.target.value)} /></label><div className="stage-stepper">{stages.map((name, index) => <div className={`stage-step ${index <= stage ? 'complete' : ''} ${index === current && stage < 4 ? 'current' : ''}`} key={name}><span className="stage-index">{index < stage ? <Icon name="check" size={13}/> : index + 1}</span><span>{name}</span>{index < stages.length - 1 && <span className="stage-line"/>}</div>)}</div><div className="stage-footer"><span className="sf-muted">{status}</span><button className="sf-button primary" disabled={busy || stage >= 4} onClick={() => void advance()}>{busy ? 'Working…' : stageAction}<Icon name="chevron" size={14}/></button></div></div>
+      <aside className="ai-side"><div className="sf-card permission-card"><div className="card-heading"><div><div className="sf-kicker">Permission diff</div><h2>Review before install</h2></div><span className="sf-badge">{permissions.length} changes</span></div>{permissions.map(item => <div className="permission-item" key={item.capability}><div className="permission-name"><Icon name="shield" size={15}/><strong>{item.capability}</strong></div><div className="permission-scope">{item.scope}</div><div className="permission-meta"><span className={`sf-badge ${item.sideEffect === 'pure' ? 'success' : 'accent'}`}>{item.sideEffect}</span><span className="sf-muted">{item.confirmation}</span></div></div>)}</div><div className="sf-card rewrite-card"><div className="card-heading"><div><div className="sf-kicker">Platform rewrite</div><h2>Portable command map</h2></div><Icon name="refresh" size={16}/></div><div className="platform-compare"><div><span className="platform-name">macOS</span><code>open -a TextEdit</code><code>~/Documents</code></div><span className="compare-arrow">→</span><div><span className="platform-name">Windows</span><code>start notepad.exe</code><code>%USERPROFILE%\Documents</code></div></div><div className="rewrite-actions"><button className={`sf-button ${platform === 'macOS' && rewritten ? 'primary' : ''}`} onClick={() => void rewrite('macOS')}>Use macOS</button><button className={`sf-button ${platform === 'Windows' && rewritten ? 'primary' : ''}`} onClick={() => void rewrite('Windows')}>Use Windows</button></div></div></aside></div>
+  </section>;
+}
