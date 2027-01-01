@@ -11,7 +11,7 @@ mod session;
 mod transport;
 #[cfg(unix)]
 mod unix;
-mod windows_pipe;
+pub mod windows_pipe;
 
 pub use service::{
     AiAuthoringService, ControlPlaneService, CoreAiAuthoringService, MAX_CONCURRENT_EXECUTIONS,
@@ -434,6 +434,39 @@ mod tests {
                     Err(ControlPlaneError::UnsafeSocketPath)
                 ),
                 "pipe name must be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_pipe_name_validation_accepts_wasm_and_studio_and_rejects_traversal_or_remote() {
+        use std::path::Path;
+
+        for valid in [
+            r"\\.\pipe\sparkflow-wasm-host-1234",
+            r"\\.\pipe\sparkflow-wasm-1234-0",
+            r"\\.\pipe\sparkflow-studio-1234-1",
+        ] {
+            let validated = crate::windows_pipe::validate_windows_pipe_name(Path::new(valid))
+                .expect("valid wasm/studio pipe name");
+            assert_eq!(validated, valid);
+            assert!(validated.starts_with(crate::windows_pipe::WINDOWS_PIPE_PREFIX));
+        }
+
+        for invalid in [
+            r"\\.\pipe\sparkflow-wasm-..\escape",
+            r"\\.\pipe\sparkflow-wasm-../escape",
+            r"\\.\pipe\sparkflow-wasm-host..1",
+            r"\\remote-host\pipe\sparkflow-wasm-host-1234",
+            r"\\127.0.0.1\pipe\sparkflow-wasm-host-1234",
+            r"\\?\pipe\sparkflow-wasm-host-1234",
+        ] {
+            assert!(
+                matches!(
+                    crate::windows_pipe::validate_windows_pipe_name(Path::new(invalid)),
+                    Err(ControlPlaneError::UnsafeSocketPath)
+                ),
+                "traversal/remote pipe must be rejected: {invalid:?}"
             );
         }
     }
