@@ -9,6 +9,7 @@ pub mod keyboard;
 pub mod launcher;
 pub mod layout;
 pub mod os_services;
+pub mod preview;
 pub mod render_plan;
 pub mod uia;
 pub mod viewport;
@@ -190,8 +191,9 @@ mod win32_shell {
 }
 
 pub use keyboard::{
-    KeyModifiers, SearchInputCursor, WindowsKeyCommand, WindowsKeyContext, WindowsKeyboardHint,
-    map_windows_key, vk, windows_keyboard_hints,
+    DateStepDirection, ExecutionModifier, KeyModifiers, SearchInputCursor, WindowsKeyCommand,
+    WindowsKeyContext, WindowsKeyboardHint, map_windows_key, vk, windows_keyboard_hints,
+    windows_smart_clipboard_hints,
 };
 pub use launcher::{
     IconEntry, IconFallbackKind, IconPathCache, LaunchError, LaunchMethod, LaunchTarget,
@@ -210,11 +212,16 @@ pub use os_services::{
     UsnReadOnlyHelper,
 };
 pub use render_plan::{
-    Color, ContrastCheck, D2dDrawCommand, DrawTextStyle, NativeControlKind, NativeControlSync,
-    RenderPlan, RenderPlanError, SurfaceContrastTokens, WCAG_AA_NORMAL_TEXT_RATIO,
-    compile_render_plan, compile_render_plan_with_viewport,
+    ChipPlan, Color, ContrastCheck, D2dDrawCommand, DrawTextStyle, MediaPreviewPlan,
+    MediaPreviewRejection, MediaPreviewStatus, NativeControlKind, NativeControlSync,
+    OBSIDIAN_DARK_ACCENT, OBSIDIAN_DARK_SURFACE, OBSIDIAN_DARK_SURFACE_SUBTLE, OBSIDIAN_DARK_TEXT,
+    OBSIDIAN_DARK_TEXT_MUTED, RenderPlan, RenderPlanError, RenderPlanOptions, ResolvedTheme,
+    SurfaceContrastTokens, ThemeMode, ValidatedMediaSource, WCAG_AA_NORMAL_TEXT_RATIO,
+    compile_render_plan, compile_render_plan_with_options, compile_render_plan_with_theme,
+    compile_render_plan_with_viewport, fit_media_rect, is_chip_active,
+    light_plain_surface_theme_tokens, obsidian_dark_theme_tokens, validate_media_preview_source,
 };
-pub use uia::{UiaControlType, UiaNode, UiaTree, build_uia_tree};
+pub use uia::{UiaControlType, UiaNode, UiaToggleState, UiaTree, build_uia_tree};
 pub use viewport::{
     DEFAULT_MAX_VISIBLE_ROWS, MAX_QUICK_SELECT_SLOTS, ShortcutBadge, ViewportWindow,
 };
@@ -255,6 +262,33 @@ mod stub_tests {
         assert_eq!(
             shell.dispatch_key(vk::ESCAPE, KeyModifiers::none(), ctx),
             WindowsKeyCommand::HideAndRestoreFocus
+        );
+
+        let cb_ctx = WindowsKeyContext::smart_clipboard(false, SearchInputCursor::empty());
+        shell.ime.start();
+        for (key, mods) in [
+            (vk::KEY_F, KeyModifiers::ctrl()),
+            (vk::KEY_P, KeyModifiers::ctrl()),
+            (vk::KEY_V, KeyModifiers::ctrl_shift()),
+            (vk::DELETE, KeyModifiers::none()),
+            (vk::LEFT, KeyModifiers::alt()),
+            (vk::RETURN, KeyModifiers::ctrl()),
+        ] {
+            assert_eq!(
+                shell.dispatch_key(key, mods, cb_ctx),
+                WindowsKeyCommand::PassThroughToEdit
+            );
+        }
+        shell.ime.end();
+        assert_eq!(
+            shell.dispatch_key(vk::KEY_P, KeyModifiers::ctrl(), cb_ctx),
+            WindowsKeyCommand::ToggleQuickLook
+        );
+        assert_eq!(
+            shell.dispatch_key(vk::RETURN, KeyModifiers::alt(), cb_ctx),
+            WindowsKeyCommand::ExecuteWithModifier {
+                modifier: ExecutionModifier::Alt
+            }
         );
     }
 }
