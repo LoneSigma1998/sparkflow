@@ -7,4 +7,4 @@ pub use blob::{BlobError, BlobKind, BlobRef, BlobStore};
 pub use clipboard::{
     ClipboardDecision, ClipboardEntry, ClipboardFilter, ClipboardPrivacy, ClipboardSourceFlags,
 };
-pub use database::{migrate_database, DatabaseError, DatabaseKind, DatabaseSet, SCHEMA_VERSION};
+pub use database::{DatabaseError, DatabaseKind, DatabaseSet, SCHEMA_VERSION, migrate_database};

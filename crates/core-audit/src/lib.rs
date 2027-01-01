@@ -1,24 +1,33 @@
 //! Append-only, tamper-evident audit storage.
 //!
-//! The log stores a redacted canonical JSON payload and a SHA-256 hash chain in
-//! the dedicated `audit.sqlite` database. Secrets are filtered before the SQL
-//! transaction starts, so a failed append never leaves an unredacted value.
+//! Every row is part of a SHA-256 chain. The row id is included in the hash,
+//! ids must remain contiguous, and a protected `(last_id, head_hash)` anchor is
+//! updated in the same SQLite transaction as each append. Deployments can plug
+//! a Keychain/DPAPI-backed [`SealHook`] into the anchor for external sealing.
 
+use hmac::{Hmac, Mac};
 use regex::Regex;
-use rusqlite::{params, Connection, OptionalExtension};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 
-const SCHEMA_VERSION: i64 = 1;
+type HmacSha256 = Hmac<Sha256>;
+
+const SCHEMA_VERSION: i64 = 2;
 const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const REDACTED: &str = "[REDACTED]";
+const META_SCHEMA_VERSION: &str = "schema_version";
+const META_CURRENT_SEGMENT: &str = "current_segment";
+const META_ANCHOR_LAST_ID: &str = "anchor_last_id";
+const META_ANCHOR_HEAD_HASH: &str = "anchor_head_hash";
+const META_ANCHOR_SEAL: &str = "anchor_seal";
 
 #[derive(Debug, Error)]
 pub enum AuditError {
@@ -28,6 +37,10 @@ pub enum AuditError {
     Serialization(#[from] serde_json::Error),
     #[error("audit chain integrity failure at row {row}: {reason}")]
     Integrity { row: i64, reason: String },
+    #[error("audit anchor is invalid: {0}")]
+    AnchorMismatch(String),
+    #[error("audit anchor seal rejected: {0}")]
+    SealRejected(String),
     #[error("audit log mutex poisoned")]
     LockPoisoned,
     #[error("invalid segment size {0}")]
@@ -64,6 +77,81 @@ impl AuditQuery {
     }
 }
 
+/// A sealing extension point for platform-backed metadata protection.
+///
+/// Production adapters can use a Keychain or DPAPI HMAC key. The seal is kept
+/// in SQLite for portability, while [`SealHook::verify`] makes changing both
+/// the anchor and the rows fail closed without the external key.
+pub trait SealHook: Send + Sync {
+    fn seal(&self, last_id: i64, head_hash: &str) -> Result<Vec<u8>, String>;
+    fn verify(&self, last_id: i64, head_hash: &str, seal: &[u8]) -> Result<(), String>;
+}
+
+#[derive(Debug, Default)]
+pub struct NoopSealHook;
+
+impl SealHook for NoopSealHook {
+    fn seal(&self, _last_id: i64, _head_hash: &str) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+
+    fn verify(&self, _last_id: i64, _head_hash: &str, seal: &[u8]) -> Result<(), String> {
+        if seal.is_empty() {
+            Ok(())
+        } else {
+            Err("non-empty seal requires a configured SealHook".to_owned())
+        }
+    }
+}
+
+/// HMAC-SHA256 implementation suitable for a key supplied by Keychain/DPAPI.
+#[derive(Clone)]
+pub struct HmacSealHook {
+    key: Vec<u8>,
+}
+
+impl HmacSealHook {
+    pub fn new(key: impl AsRef<[u8]>) -> Result<Self, String> {
+        if key.as_ref().is_empty() {
+            return Err("seal key must not be empty".to_owned());
+        }
+        Ok(Self {
+            key: key.as_ref().to_vec(),
+        })
+    }
+
+    fn message(last_id: i64, head_hash: &str) -> Vec<u8> {
+        let mut message = b"sparkflow.audit.anchor.v1\0".to_vec();
+        message.extend_from_slice(&last_id.to_be_bytes());
+        message.extend_from_slice(head_hash.as_bytes());
+        message
+    }
+}
+
+impl std::fmt::Debug for HmacSealHook {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HmacSealHook")
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl SealHook for HmacSealHook {
+    fn seal(&self, last_id: i64, head_hash: &str) -> Result<Vec<u8>, String> {
+        let mut mac = HmacSha256::new_from_slice(&self.key).map_err(|error| error.to_string())?;
+        mac.update(&Self::message(last_id, head_hash));
+        Ok(mac.finalize().into_bytes().to_vec())
+    }
+
+    fn verify(&self, last_id: i64, head_hash: &str, seal: &[u8]) -> Result<(), String> {
+        let mut mac = HmacSha256::new_from_slice(&self.key).map_err(|error| error.to_string())?;
+        mac.update(&Self::message(last_id, head_hash));
+        mac.verify_slice(seal)
+            .map_err(|_| "anchor HMAC mismatch".to_owned())
+    }
+}
+
 /// A deterministic, recursively applied redactor used before persistence.
 #[derive(Debug, Clone)]
 pub struct Redactor {
@@ -74,59 +162,94 @@ pub struct Redactor {
 impl Default for Redactor {
     fn default() -> Self {
         Self {
-            sensitive_key: Regex::new(
-                r"(?i)(password|passwd|passphrase|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|clipboard(?:[_-]?(?:text|content|raw))?)",
-            ).expect("static sensitive key regex"),
-            sensitive_value: Regex::new(
-                r"(?x)(?i)(?:sk-[a-z0-9]{16,}|gh[pousr]_[a-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._~+/=-]{12,}|-----BEGIN(?: [A-Z]+)? PRIVATE KEY-----)",
-            ).expect("static sensitive value regex"),
+            // Deliberately use whole-key matching. In particular `token_count`
+            // is telemetry, not a credential and must remain numeric.
+            sensitive_key: Regex::new(r"(?i)^(?:(?:[a-z0-9]+[_-])*(?:password|passwd|passphrase|secret|api[_-]?key|authorization|cookie|private[_-]?key|recovery[_-]?key|credential|mnemonic)(?:[_-][a-z0-9]+)*|clipboard(?:[_-]?(?:text|content|raw))?|token|(?:access|auth|bearer|refresh|session)[_-]?token)$").expect("static sensitive key regex"),
+            // These patterns match only the secret substring, preserving safe
+            // surrounding text in log messages and command lines.
+            sensitive_value: Regex::new(r"(?ix)(?:sk-(?:proj|ant)?-[a-z0-9_-]{8,}|sk_live_[a-z0-9_-]{8,}|github_pat_[a-z0-9_-]{20,}|gh[pousr]_[a-z0-9_-]{20,}|xox[baprs]-[a-z0-9-]{10,}|AIza[0-9a-z_-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}|(?:Bearer|Basic)\s+[a-z0-9._~+/=-]{12,}|https?://[^\s/@:]+:[^\s/@]+@|--api-key(?:=|\s+)[^\s]+|-----BEGIN(?: [A-Z]+)? PRIVATE KEY-----)").expect("static sensitive value regex"),
         }
     }
 }
 
 impl Redactor {
     pub fn redact(&self, value: &Value) -> Value {
-        self.redact_value(value, None)
+        self.redact_value(value, None, false)
     }
 
     pub fn redact_serializable<T: Serialize>(&self, value: &T) -> Result<Value, serde_json::Error> {
         Ok(self.redact(&serde_json::to_value(value)?))
     }
 
-    fn redact_value(&self, value: &Value, key: Option<&str>) -> Value {
-        if key.is_some_and(|name| self.sensitive_key.is_match(name)) {
+    /// Overlay clipboard policy on normal secret redaction. Raw clipboard
+    /// fields are always replaced, even when a caller used a non-sensitive key.
+    pub fn redact_clipboard(&self, value: &Value) -> Value {
+        self.redact_value(value, None, true)
+    }
+
+    pub fn redact_clipboard_serializable<T: Serialize>(
+        &self,
+        value: &T,
+    ) -> Result<Value, serde_json::Error> {
+        Ok(self.redact_clipboard(&serde_json::to_value(value)?))
+    }
+
+    fn redact_value(&self, value: &Value, key: Option<&str>, clipboard_overlay: bool) -> Value {
+        if key.is_some_and(|name| self.sensitive_key.is_match(name))
+            || (clipboard_overlay && key.is_some_and(is_clipboard_raw_key))
+        {
             return Value::String(REDACTED.to_owned());
         }
         match value {
             Value::Object(object) => {
                 let mut result = Map::with_capacity(object.len());
                 for (name, child) in object {
-                    result.insert(name.clone(), self.redact_value(child, Some(name)));
+                    result.insert(
+                        name.clone(),
+                        self.redact_value(child, Some(name), clipboard_overlay),
+                    );
                 }
                 Value::Object(result)
             }
             Value::Array(items) => Value::Array(
                 items
                     .iter()
-                    .map(|item| self.redact_value(item, None))
+                    .map(|item| self.redact_value(item, None, clipboard_overlay))
                     .collect(),
             ),
-            Value::String(text) if self.sensitive_value.is_match(text) => {
-                Value::String(REDACTED.to_owned())
-            }
+            Value::String(text) => Value::String(self.redact_text(text)),
             _ => value.clone(),
         }
     }
+
+    fn redact_text(&self, text: &str) -> String {
+        self.sensitive_value
+            .replace_all(text, REDACTED)
+            .into_owned()
+    }
+}
+
+fn is_clipboard_raw_key(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("clipboard")
+        || matches!(
+            name.as_str(),
+            "text" | "content" | "raw" | "value" | "data" | "bytes"
+        )
+}
+
+#[derive(Debug, Clone)]
+struct Anchor {
+    last_id: i64,
+    head_hash: String,
+    seal: Vec<u8>,
 }
 
 /// Thread-safe audit log backed by one SQLite connection.
-///
-/// Writes are serialized by the mutex and each append uses a short SQLite
-/// transaction. Readers use the same connection but never hold the lock while
-/// returning data to the caller.
 pub struct AuditLog {
     connection: Mutex<Connection>,
     redactor: Redactor,
+    seal_hook: Arc<dyn SealHook>,
 }
 
 impl std::fmt::Debug for AuditLog {
@@ -137,37 +260,59 @@ impl std::fmt::Debug for AuditLog {
 
 impl AuditLog {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AuditError> {
-        let connection = Connection::open(path)?;
-        initialize(&connection)?;
-        Ok(Self {
-            connection: Mutex::new(connection),
-            redactor: Redactor::default(),
-        })
+        Self::open_with(path, Arc::new(NoopSealHook))
     }
 
     pub fn open_in_memory() -> Result<Self, AuditError> {
-        let connection = Connection::open_in_memory()?;
-        initialize(&connection)?;
-        Ok(Self {
-            connection: Mutex::new(connection),
-            redactor: Redactor::default(),
-        })
+        Self::open_with(":memory:", Arc::new(NoopSealHook))
     }
 
     pub fn with_redactor(path: impl AsRef<Path>, redactor: Redactor) -> Result<Self, AuditError> {
-        let connection = Connection::open(path)?;
-        initialize(&connection)?;
+        Self::open_with_redactor(path, redactor, Arc::new(NoopSealHook))
+    }
+
+    pub fn with_seal_hook(
+        path: impl AsRef<Path>,
+        seal_hook: Arc<dyn SealHook>,
+    ) -> Result<Self, AuditError> {
+        Self::open_with_redactor(path, Redactor::default(), seal_hook)
+    }
+
+    pub fn with_hmac_seal(
+        path: impl AsRef<Path>,
+        key: impl AsRef<[u8]>,
+    ) -> Result<Self, AuditError> {
+        let hook = HmacSealHook::new(key).map_err(AuditError::SealRejected)?;
+        Self::with_seal_hook(path, Arc::new(hook))
+    }
+
+    fn open_with(path: impl AsRef<Path>, seal_hook: Arc<dyn SealHook>) -> Result<Self, AuditError> {
+        Self::open_with_redactor(path, Redactor::default(), seal_hook)
+    }
+
+    fn open_with_redactor(
+        path: impl AsRef<Path>,
+        redactor: Redactor,
+        seal_hook: Arc<dyn SealHook>,
+    ) -> Result<Self, AuditError> {
+        let connection = if path.as_ref() == Path::new(":memory:") {
+            Connection::open_in_memory()?
+        } else {
+            Connection::open(path)?
+        };
+        initialize(&connection, seal_hook.as_ref())?;
         Ok(Self {
             connection: Mutex::new(connection),
             redactor,
+            seal_hook,
         })
     }
 
     pub fn schema_version(&self) -> Result<i64, AuditError> {
         let connection = self.lock()?;
         let value: String = connection.query_row(
-            "SELECT value FROM audit_meta WHERE key = 'schema_version'",
-            [],
+            "SELECT value FROM audit_meta WHERE key = ?1",
+            params![META_SCHEMA_VERSION],
             |row| row.get(0),
         )?;
         Ok(value.parse().unwrap_or_default())
@@ -178,8 +323,12 @@ impl AuditLog {
         event_type: impl AsRef<str>,
         payload: &T,
     ) -> Result<AuditRecord, AuditError> {
-        let payload = self.redactor.redact_serializable(payload)?;
-        self.append_value_at(event_type.as_ref(), payload, now_ms())
+        self.append_value_at(
+            event_type.as_ref(),
+            self.redactor.redact_serializable(payload)?,
+            now_ms(),
+            None,
+        )
     }
 
     pub fn append_value(
@@ -191,28 +340,34 @@ impl AuditLog {
             event_type.as_ref(),
             self.redactor.redact(&payload),
             now_ms(),
+            None,
         )
     }
 
-    /// Append clipboard metadata without ever persisting clipboard text or bytes.
-    /// Fields carrying the raw value are replaced before the row reaches SQLite.
     pub fn append_clipboard(&self, metadata: &Value) -> Result<AuditRecord, AuditError> {
         self.append_value_at(
             "clipboard.metadata",
-            redact_clipboard_metadata(metadata),
+            self.redactor.redact_clipboard(metadata),
             now_ms(),
+            None,
         )
     }
 
-    /// Rotate before appending when the current segment has reached its limit.
     pub fn append_with_rotation<T: Serialize>(
         &self,
         max_entries: usize,
         event_type: impl AsRef<str>,
         payload: &T,
     ) -> Result<AuditRecord, AuditError> {
-        self.rotate_if_needed(max_entries)?;
-        self.append(event_type, payload)
+        if max_entries == 0 {
+            return Err(AuditError::InvalidSegmentSize(max_entries));
+        }
+        self.append_value_at(
+            event_type.as_ref(),
+            self.redactor.redact_serializable(payload)?,
+            now_ms(),
+            Some(max_entries),
+        )
     }
 
     pub fn append_at<T: Serialize>(
@@ -221,8 +376,12 @@ impl AuditLog {
         payload: &T,
         timestamp_ms: i64,
     ) -> Result<AuditRecord, AuditError> {
-        let payload = self.redactor.redact_serializable(payload)?;
-        self.append_value_at(event_type.as_ref(), payload, timestamp_ms)
+        self.append_value_at(
+            event_type.as_ref(),
+            self.redactor.redact_serializable(payload)?,
+            timestamp_ms,
+            None,
+        )
     }
 
     fn append_value_at(
@@ -230,36 +389,58 @@ impl AuditLog {
         event_type: &str,
         payload: Value,
         timestamp_ms: i64,
+        max_entries: Option<usize>,
     ) -> Result<AuditRecord, AuditError> {
         let connection = self.lock()?;
         let transaction = connection.unchecked_transaction()?;
-        let segment: i64 = transaction.query_row(
-            "SELECT CAST(value AS INTEGER) FROM audit_meta WHERE key = 'current_segment'",
+        let mut anchor = read_anchor(&transaction)?;
+        verify_anchor(&transaction, &anchor, self.seal_hook.as_ref())?;
+        let mut segment = read_current_segment(&transaction)?;
+        if let Some(max_entries) = max_entries {
+            let count = count_segment(&transaction, segment)?;
+            if count >= max_entries {
+                segment = segment
+                    .checked_add(1)
+                    .ok_or(AuditError::InvalidSegmentSize(max_entries))?;
+                transaction.execute(
+                    "UPDATE audit_meta SET value = ?1 WHERE key = ?2",
+                    params![segment.to_string(), META_CURRENT_SEGMENT],
+                )?;
+            }
+        }
+        let id: i64 = transaction.query_row(
+            "SELECT COALESCE(MAX(id), 0) + 1 FROM audit_entries",
             [],
             |row| row.get(0),
         )?;
-        let prev_hash: String = transaction
-            .query_row(
-                "SELECT entry_hash FROM audit_entries ORDER BY id DESC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| ZERO_HASH.to_owned());
+        let prev_hash = if anchor.last_id == 0 {
+            ZERO_HASH.to_owned()
+        } else {
+            anchor.head_hash.clone()
+        };
         let event_type = sanitize_event_type(event_type);
+        let payload = if event_type.to_ascii_lowercase().contains("clipboard") {
+            self.redactor.redact_clipboard(&payload)
+        } else {
+            self.redactor.redact(&payload)
+        };
         let payload_json = canonical_json(&payload)?;
         let entry_hash = hash_entry(
+            id,
             &prev_hash,
             segment,
             timestamp_ms,
             &event_type,
             &payload_json,
         );
-        transaction.execute(
-            "INSERT INTO audit_entries(segment, timestamp_ms, event_type, payload, prev_hash, entry_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![segment, timestamp_ms, event_type, payload_json, prev_hash, entry_hash],
-        )?;
-        let id = transaction.last_insert_rowid();
+        transaction.execute("INSERT INTO audit_entries(id, segment, timestamp_ms, event_type, payload, prev_hash, entry_hash) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![id, segment, timestamp_ms, event_type, payload_json, prev_hash, entry_hash])?;
+        anchor.last_id = id;
+        anchor.head_hash = entry_hash.clone();
+        anchor.seal = self
+            .seal_hook
+            .seal(id, &entry_hash)
+            .map_err(AuditError::SealRejected)?;
+        write_anchor(&transaction, &anchor)?;
         transaction.commit()?;
         Ok(AuditRecord {
             id,
@@ -272,65 +453,62 @@ impl AuditLog {
         })
     }
 
-    /// Rotate to a new segment. Existing entries remain immutable.
     pub fn rotate_segment(&self) -> Result<i64, AuditError> {
         let connection = self.lock()?;
         let transaction = connection.unchecked_transaction()?;
-        let current: i64 = transaction.query_row(
-            "SELECT CAST(value AS INTEGER) FROM audit_meta WHERE key = 'current_segment'",
-            [],
-            |row| row.get(0),
-        )?;
+        let anchor = read_anchor(&transaction)?;
+        verify_anchor(&transaction, &anchor, self.seal_hook.as_ref())?;
+        let current = read_current_segment(&transaction)?;
         let next = current
             .checked_add(1)
             .ok_or(AuditError::InvalidSegmentSize(0))?;
         transaction.execute(
-            "UPDATE audit_meta SET value = ?1 WHERE key = 'current_segment'",
-            params![next.to_string()],
+            "UPDATE audit_meta SET value = ?1 WHERE key = ?2",
+            params![next.to_string(), META_CURRENT_SEGMENT],
         )?;
         transaction.commit()?;
         Ok(next)
     }
 
-    /// Rotate before appending when the current segment has reached `max_entries`.
     pub fn rotate_if_needed(&self, max_entries: usize) -> Result<bool, AuditError> {
         if max_entries == 0 {
             return Err(AuditError::InvalidSegmentSize(max_entries));
         }
         let connection = self.lock()?;
-        let current: i64 = connection.query_row(
-            "SELECT CAST(value AS INTEGER) FROM audit_meta WHERE key = 'current_segment'",
-            [],
-            |row| row.get(0),
-        )?;
-        let count: usize = connection
-            .query_row(
-                "SELECT COUNT(*) FROM audit_entries WHERE segment = ?1",
-                params![current],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|n| n as usize)?;
-        drop(connection);
-        if count >= max_entries {
-            self.rotate_segment()?;
-            Ok(true)
-        } else {
-            Ok(false)
+        let transaction = connection.unchecked_transaction()?;
+        let anchor = read_anchor(&transaction)?;
+        verify_anchor(&transaction, &anchor, self.seal_hook.as_ref())?;
+        let current = read_current_segment(&transaction)?;
+        let count = count_segment(&transaction, current)?;
+        if count < max_entries {
+            transaction.commit()?;
+            return Ok(false);
         }
+        let next = current
+            .checked_add(1)
+            .ok_or(AuditError::InvalidSegmentSize(max_entries))?;
+        transaction.execute(
+            "UPDATE audit_meta SET value = ?1 WHERE key = ?2",
+            params![next.to_string(), META_CURRENT_SEGMENT],
+        )?;
+        transaction.commit()?;
+        Ok(true)
     }
 
     pub fn current_segment(&self) -> Result<i64, AuditError> {
         let connection = self.lock()?;
         Ok(connection.query_row(
-            "SELECT CAST(value AS INTEGER) FROM audit_meta WHERE key = 'current_segment'",
-            [],
+            "SELECT CAST(value AS INTEGER) FROM audit_meta WHERE key = ?1",
+            params![META_CURRENT_SEGMENT],
             |row| row.get(0),
         )?)
     }
 
     pub fn query(&self, query: &AuditQuery) -> Result<Vec<AuditRecord>, AuditError> {
         let connection = self.lock()?;
-        let mut sql = String::from("SELECT id, segment, timestamp_ms, event_type, payload, prev_hash, entry_hash FROM audit_entries WHERE 1=1");
+        let mut sql = String::from(
+            "SELECT id, segment, timestamp_ms, event_type, payload, prev_hash, entry_hash FROM audit_entries WHERE 1=1",
+        );
         let mut values: Vec<String> = Vec::new();
         if let Some(event_type) = &query.event_type {
             sql.push_str(" AND event_type = ?");
@@ -354,8 +532,7 @@ impl AuditLog {
             values.push(limit.to_string());
         }
         let mut statement = connection.prepare(&sql)?;
-        let params = rusqlite::params_from_iter(values.iter());
-        let rows = statement.query_map(params, |row| {
+        let rows = statement.query_map(rusqlite::params_from_iter(values.iter()), |row| {
             let payload: String = row.get(4)?;
             Ok(AuditRecord {
                 id: row.get(0)?,
@@ -377,31 +554,64 @@ impl AuditLog {
     }
 
     pub fn verify_chain(&self) -> Result<(), AuditError> {
-        let records = self.query(&AuditQuery::default())?;
+        let connection = self.lock()?;
+        let transaction = connection.unchecked_transaction()?;
+        let anchor = read_anchor(&transaction)?;
+        verify_anchor(&transaction, &anchor, self.seal_hook.as_ref())?;
+        let mut statement = transaction.prepare("SELECT id, segment, timestamp_ms, event_type, payload, prev_hash, entry_hash FROM audit_entries ORDER BY id ASC")?;
+        let mut rows = statement.query([])?;
+        let mut expected_id = 1_i64;
         let mut previous = ZERO_HASH.to_owned();
-        for record in records {
-            if record.prev_hash != previous {
+        let mut last_id = 0_i64;
+        let mut last_hash = ZERO_HASH.to_owned();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if id != expected_id {
                 return Err(AuditError::Integrity {
-                    row: record.id,
-                    reason: format!("prev_hash {} does not match {}", record.prev_hash, previous),
+                    row: id,
+                    reason: format!("non-contiguous id, expected {expected_id}"),
                 });
             }
-            let canonical = canonical_json(&record.payload)?;
-            let expected = hash_entry(
-                &record.prev_hash,
-                record.segment,
-                record.timestamp_ms,
-                &record.event_type,
-                &canonical,
-            );
-            if expected != record.entry_hash {
+            let segment: i64 = row.get(1)?;
+            let timestamp_ms: i64 = row.get(2)?;
+            let event_type: String = row.get(3)?;
+            let payload_json: String = row.get(4)?;
+            let payload: Value = serde_json::from_str(&payload_json)?;
+            let prev_hash: String = row.get(5)?;
+            let entry_hash: String = row.get(6)?;
+            if prev_hash != previous {
                 return Err(AuditError::Integrity {
-                    row: record.id,
+                    row: id,
+                    reason: "prev_hash does not match previous entry".to_owned(),
+                });
+            }
+            let expected = hash_entry(
+                id,
+                &prev_hash,
+                segment,
+                timestamp_ms,
+                &event_type,
+                &canonical_json(&payload)?,
+            );
+            if expected != entry_hash {
+                return Err(AuditError::Integrity {
+                    row: id,
                     reason: "entry_hash does not match row contents".to_owned(),
                 });
             }
-            previous = record.entry_hash;
+            previous = entry_hash.clone();
+            last_id = id;
+            last_hash = entry_hash;
+            expected_id += 1;
         }
+        if anchor.last_id != last_id || anchor.head_hash != last_hash {
+            return Err(AuditError::AnchorMismatch(
+                "anchor does not match verified chain head".to_owned(),
+            ));
+        }
+        drop(rows);
+        drop(statement);
+        transaction.commit()?;
         Ok(())
     }
 
@@ -410,13 +620,12 @@ impl AuditLog {
     }
 
     pub fn export_json_lines(&self, query: &AuditQuery) -> Result<String, AuditError> {
-        let records = self.query(query)?;
-        records
+        Ok(self
+            .query(query)?
             .iter()
             .map(serde_json::to_string)
-            .collect::<Result<Vec<_>, _>>()
-            .map(|lines| lines.join("\n"))
-            .map_err(AuditError::Serialization)
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n"))
     }
 
     pub fn redact<T: Serialize>(&self, value: &T) -> Result<Value, AuditError> {
@@ -428,31 +637,29 @@ impl AuditLog {
     }
 }
 
-fn initialize(connection: &Connection) -> Result<(), AuditError> {
+fn initialize(connection: &Connection, seal_hook: &dyn SealHook) -> Result<(), AuditError> {
+    let user_version: i64 =
+        connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if user_version > SCHEMA_VERSION {
+        return Err(AuditError::Integrity {
+            row: 0,
+            reason: format!("future SQLite user_version {user_version}"),
+        });
+    }
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "NORMAL")?;
-    connection.pragma_update(None, "cache_size", -8_192_i64)?;
-    connection.execute_batch(
-        "BEGIN;
-         CREATE TABLE IF NOT EXISTS audit_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-         CREATE TABLE IF NOT EXISTS audit_entries (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             segment INTEGER NOT NULL,
-             timestamp_ms INTEGER NOT NULL,
-             event_type TEXT NOT NULL,
-             payload TEXT NOT NULL,
-             prev_hash TEXT NOT NULL,
-             entry_hash TEXT NOT NULL UNIQUE
-         );
-         CREATE INDEX IF NOT EXISTS idx_audit_entries_type ON audit_entries(event_type);
-         CREATE INDEX IF NOT EXISTS idx_audit_entries_segment ON audit_entries(segment, id);
-         INSERT OR IGNORE INTO audit_meta(key, value) VALUES ('schema_version', '1');
-         INSERT OR IGNORE INTO audit_meta(key, value) VALUES ('current_segment', '0');
-         COMMIT;",
-    )?;
+    connection.pragma_update(None, "cache_size", -512_i64)?;
+    connection.execute_batch("BEGIN;
+        CREATE TABLE IF NOT EXISTS audit_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS audit_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, segment INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL, event_type TEXT NOT NULL, payload TEXT NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL UNIQUE);
+        CREATE INDEX IF NOT EXISTS idx_audit_entries_type ON audit_entries(event_type);
+        CREATE INDEX IF NOT EXISTS idx_audit_entries_segment ON audit_entries(segment, id);
+        INSERT OR IGNORE INTO audit_meta(key, value) VALUES ('schema_version', '1');
+        INSERT OR IGNORE INTO audit_meta(key, value) VALUES ('current_segment', '0');
+        COMMIT;")?;
     let version: i64 = connection.query_row(
-        "SELECT CAST(value AS INTEGER) FROM audit_meta WHERE key = 'schema_version'",
-        [],
+        "SELECT CAST(value AS INTEGER) FROM audit_meta WHERE key = ?1",
+        params![META_SCHEMA_VERSION],
         |row| row.get(0),
     )?;
     if version > SCHEMA_VERSION {
@@ -461,52 +668,206 @@ fn initialize(connection: &Connection) -> Result<(), AuditError> {
             reason: format!("future schema version {version}"),
         });
     }
+    if version < SCHEMA_VERSION {
+        migrate_to_v2(connection, seal_hook)?;
+    } else {
+        // A v2 database must retain its anchor. Never silently recreate it.
+        let anchor_exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_meta WHERE key = ?1)",
+            params![META_ANCHOR_LAST_ID],
+            |row| row.get(0),
+        )?;
+        if !anchor_exists {
+            return Err(AuditError::AnchorMismatch(
+                "missing anchor metadata".to_owned(),
+            ));
+        }
+        let transaction = connection.unchecked_transaction()?;
+        // Keep open side-effect free. `append` and `verify_chain` perform the
+        // fail-closed anchor and SealHook check immediately before use.
+        let _ = read_anchor(&transaction)?;
+        transaction.commit()?;
+    }
+    // Keep SQLite's native schema marker in lockstep with audit_meta. The
+    // audit crate owns both markers so DatabaseSet and AuditLog agree on the
+    // same format before either starts writing rows.
+    connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
 
-fn sanitize_event_type(event_type: &str) -> String {
-    if Redactor::default().sensitive_value.is_match(event_type) {
-        REDACTED.to_owned()
-    } else {
-        event_type
-            .chars()
-            .filter(|character| !character.is_control())
-            .collect()
+fn migrate_to_v2(connection: &Connection, seal_hook: &dyn SealHook) -> Result<(), AuditError> {
+    let transaction = connection.unchecked_transaction()?;
+    let mut statement = transaction.prepare(
+        "SELECT id, segment, timestamp_ms, event_type, payload FROM audit_entries ORDER BY id ASC",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let mut previous = ZERO_HASH.to_owned();
+    let redactor = Redactor::default();
+    for (id, segment, timestamp_ms, event_type, payload_json) in rows {
+        let payload: Value = redactor.redact(&serde_json::from_str(&payload_json)?);
+        let canonical = canonical_json(&payload)?;
+        let hash = hash_entry(
+            id,
+            &previous,
+            segment,
+            timestamp_ms,
+            &event_type,
+            &canonical,
+        );
+        transaction.execute(
+            "UPDATE audit_entries SET payload = ?1, prev_hash = ?2, entry_hash = ?3 WHERE id = ?4",
+            params![canonical, previous, hash, id],
+        )?;
+        previous = hash;
+    }
+    let last_id: i64 = transaction.query_row(
+        "SELECT COALESCE(MAX(id), 0) FROM audit_entries",
+        [],
+        |row| row.get(0),
+    )?;
+    let seal = seal_hook
+        .seal(last_id, &previous)
+        .map_err(AuditError::SealRejected)?;
+    transaction.execute(
+        "INSERT OR REPLACE INTO audit_meta(key, value) VALUES (?1, ?2)",
+        params![META_ANCHOR_LAST_ID, last_id.to_string()],
+    )?;
+    transaction.execute(
+        "INSERT OR REPLACE INTO audit_meta(key, value) VALUES (?1, ?2)",
+        params![META_ANCHOR_HEAD_HASH, previous],
+    )?;
+    transaction.execute(
+        "INSERT OR REPLACE INTO audit_meta(key, value) VALUES (?1, ?2)",
+        params![META_ANCHOR_SEAL, to_hex(&seal)],
+    )?;
+    transaction.execute(
+        "UPDATE audit_meta SET value = ?1 WHERE key = ?2",
+        params![SCHEMA_VERSION.to_string(), META_SCHEMA_VERSION],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn read_anchor(transaction: &Transaction<'_>) -> Result<Anchor, AuditError> {
+    let last_id: i64 = transaction
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM audit_meta WHERE key = ?1",
+            params![META_ANCHOR_LAST_ID],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuditError::AnchorMismatch("missing anchor_last_id".to_owned()))?;
+    let head_hash: String = transaction
+        .query_row(
+            "SELECT value FROM audit_meta WHERE key = ?1",
+            params![META_ANCHOR_HEAD_HASH],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuditError::AnchorMismatch("missing anchor_head_hash".to_owned()))?;
+    let seal_hex: String = transaction
+        .query_row(
+            "SELECT value FROM audit_meta WHERE key = ?1",
+            params![META_ANCHOR_SEAL],
+            |row| row.get(0),
+        )
+        .map_err(|_| AuditError::AnchorMismatch("missing anchor_seal".to_owned()))?;
+    let seal = from_hex(&seal_hex)
+        .ok_or_else(|| AuditError::AnchorMismatch("invalid anchor seal encoding".to_owned()))?;
+    Ok(Anchor {
+        last_id,
+        head_hash,
+        seal,
+    })
+}
+
+fn write_anchor(transaction: &Transaction<'_>, anchor: &Anchor) -> Result<(), AuditError> {
+    transaction.execute(
+        "UPDATE audit_meta SET value = ?1 WHERE key = ?2",
+        params![anchor.last_id.to_string(), META_ANCHOR_LAST_ID],
+    )?;
+    transaction.execute(
+        "UPDATE audit_meta SET value = ?1 WHERE key = ?2",
+        params![anchor.head_hash, META_ANCHOR_HEAD_HASH],
+    )?;
+    transaction.execute(
+        "UPDATE audit_meta SET value = ?1 WHERE key = ?2",
+        params![to_hex(&anchor.seal), META_ANCHOR_SEAL],
+    )?;
+    Ok(())
+}
+
+fn verify_anchor(
+    transaction: &Transaction<'_>,
+    anchor: &Anchor,
+    seal_hook: &dyn SealHook,
+) -> Result<(), AuditError> {
+    seal_hook
+        .verify(anchor.last_id, &anchor.head_hash, &anchor.seal)
+        .map_err(AuditError::SealRejected)?;
+    let (row_count, max_id): (i64, i64) = transaction.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM audit_entries",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if row_count != anchor.last_id || max_id != anchor.last_id {
+        return Err(AuditError::AnchorMismatch(
+            "anchor does not match contiguous row ids".to_owned(),
+        ));
+    }
+    let tail: Option<(i64, String)> = transaction
+        .query_row(
+            "SELECT id, entry_hash FROM audit_entries ORDER BY id DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match (anchor.last_id, &anchor.head_hash, tail) {
+        (0, hash, None) if hash == ZERO_HASH => Ok(()),
+        (last_id, hash, Some((tail_id, tail_hash))) if last_id == tail_id && hash == &tail_hash => {
+            Ok(())
+        }
+        _ => Err(AuditError::AnchorMismatch(
+            "anchor does not match table tail".to_owned(),
+        )),
     }
 }
 
-fn redact_clipboard_metadata(value: &Value) -> Value {
-    fn visit(value: &Value, key: Option<&str>) -> Value {
-        if key.is_some_and(|name| {
-            let name = name.to_ascii_lowercase();
-            name.contains("clipboard")
-                || matches!(
-                    name.as_str(),
-                    "text" | "content" | "raw" | "value" | "data" | "bytes"
-                )
-        }) {
-            return Value::String(REDACTED.to_owned());
-        }
-        match value {
-            Value::Object(object) => {
-                let mut result = Map::with_capacity(object.len());
-                for (name, child) in object {
-                    result.insert(name.clone(), visit(child, Some(name)));
-                }
-                Value::Object(result)
-            }
-            Value::Array(items) => {
-                Value::Array(items.iter().map(|item| visit(item, None)).collect())
-            }
-            _ => value.clone(),
-        }
-    }
-    visit(value, None)
+fn read_current_segment(transaction: &Transaction<'_>) -> Result<i64, AuditError> {
+    Ok(transaction.query_row(
+        "SELECT CAST(value AS INTEGER) FROM audit_meta WHERE key = ?1",
+        params![META_CURRENT_SEGMENT],
+        |row| row.get(0),
+    )?)
+}
+
+fn count_segment(transaction: &Transaction<'_>, segment: i64) -> Result<usize, AuditError> {
+    Ok(transaction.query_row(
+        "SELECT COUNT(*) FROM audit_entries WHERE segment = ?1",
+        params![segment],
+        |row| row.get::<_, i64>(0),
+    )? as usize)
+}
+
+fn sanitize_event_type(event_type: &str) -> String {
+    let redactor = Redactor::default();
+    let value = redactor.redact_text(event_type);
+    value
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect()
 }
 
 fn canonical_json(value: &Value) -> Result<String, serde_json::Error> {
-    // serde_json preserves insertion order, so recursively sort object keys for
-    // deterministic hashes independent of caller map construction order.
     fn sort(value: &Value) -> Value {
         match value {
             Value::Object(map) => {
@@ -526,6 +887,7 @@ fn canonical_json(value: &Value) -> Result<String, serde_json::Error> {
 }
 
 fn hash_entry(
+    id: i64,
     prev_hash: &str,
     segment: i64,
     timestamp_ms: i64,
@@ -533,7 +895,8 @@ fn hash_entry(
     payload: &str,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"sparkflow.audit.v1\0");
+    hasher.update(b"sparkflow.audit.v2\0");
+    hasher.update(id.to_be_bytes());
     hasher.update(prev_hash.as_bytes());
     hasher.update(b"\0");
     hasher.update(segment.to_be_bytes());
@@ -544,6 +907,20 @@ fn hash_entry(
     format!("{:x}", hasher.finalize())
 }
 
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn from_hex(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).ok())
+        .collect()
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -552,7 +929,6 @@ fn now_ms() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 
-/// Deserialize an exported JSON array back into records.
 pub fn import_export<T: DeserializeOwned>(json: &str) -> Result<T, AuditError> {
     Ok(serde_json::from_str(json)?)
 }
@@ -572,12 +948,13 @@ mod tests {
         let second = log
             .append_at("workflow.finished", &serde_json::json!({"ok": true}), 20)
             .unwrap();
+        assert_eq!(second.id, first.id + 1);
         assert_eq!(second.prev_hash, first.entry_hash);
         assert!(log.verify_chain().is_ok());
     }
 
     #[test]
-    fn tampering_is_detected() {
+    fn tampering_tail_deletion_is_detected_and_append_is_blocked() {
         let directory = tempdir().unwrap();
         let path = directory.path().join("audit.sqlite");
         let log = AuditLog::open(&path).unwrap();
@@ -586,74 +963,137 @@ mod tests {
         drop(log);
         let connection = Connection::open(&path).unwrap();
         connection
-            .execute(
-                "UPDATE audit_entries SET payload = '{\"value\":2}' WHERE id = 1",
-                [],
-            )
+            .execute("DELETE FROM audit_entries WHERE id = 1", [])
             .unwrap();
         drop(connection);
         let log = AuditLog::open(&path).unwrap();
         assert!(matches!(
             log.verify_chain(),
-            Err(AuditError::Integrity { .. })
+            Err(AuditError::AnchorMismatch(_))
+        ));
+        assert!(matches!(
+            log.append_at("blocked", &serde_json::json!({}), 2),
+            Err(AuditError::AnchorMismatch(_))
         ));
     }
 
     #[test]
-    fn redacts_secret_keys_and_api_key_values() {
+    fn non_contiguous_ids_are_detected() {
+        let log = AuditLog::open_in_memory().unwrap();
+        log.append_at("a", &serde_json::json!({}), 1).unwrap();
+        log.append_at("b", &serde_json::json!({}), 2).unwrap();
+        let connection = log.connection.lock().unwrap();
+        connection
+            .execute("UPDATE audit_entries SET id = 9 WHERE id = 2", [])
+            .unwrap();
+        drop(connection);
+        assert!(matches!(
+            log.verify_chain(),
+            Err(AuditError::Integrity { .. }) | Err(AuditError::AnchorMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn middle_deletion_blocks_append_even_when_tail_is_present() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("audit.sqlite");
+        let log = AuditLog::open(&path).unwrap();
+        log.append_at("a", &serde_json::json!({}), 1).unwrap();
+        log.append_at("b", &serde_json::json!({}), 2).unwrap();
+        drop(log);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute("DELETE FROM audit_entries WHERE id = 1", [])
+            .unwrap();
+        drop(connection);
+        let log = AuditLog::open(&path).unwrap();
+        assert!(matches!(
+            log.append_at("blocked", &serde_json::json!({}), 3),
+            Err(AuditError::AnchorMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn redacts_modern_tokens_by_substring_without_token_count() {
+        let log = AuditLog::open_in_memory().unwrap();
+        let record = log
+            .append_value(
+                "event",
+                serde_json::json!({
+                    "message": "prefix sk-proj-abcdEFGH_1234 suffix --api-key=sk_live_abcdefghi Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ== ASIA1234567890ABCDEF https://user:pass@example.test",
+                    "token_count": 42,
+                    "token": "xoxb-1234567890-secret",
+                    "client_secret": "do-not-store",
+                    "accessToken": "another-secret",
+                    "recovery_key": "do-not-store",
+                    "credential": "do-not-store",
+                    "mnemonic": "do-not-store",
+                }),
+            )
+            .unwrap();
+        assert_eq!(record.payload["token_count"], 42);
+        assert_eq!(record.payload["token"], REDACTED);
+        assert_eq!(record.payload["client_secret"], REDACTED);
+        assert_eq!(record.payload["accessToken"], REDACTED);
+        assert_eq!(record.payload["recovery_key"], REDACTED);
+        assert_eq!(record.payload["credential"], REDACTED);
+        assert_eq!(record.payload["mnemonic"], REDACTED);
+        assert!(
+            !record.payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("sk-proj")
+        );
+        assert!(
+            record.payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("prefix")
+        );
+        let message = record.payload["message"].as_str().unwrap();
+        assert!(!message.contains("Basic "));
+        assert!(!message.contains("ASIA1234"));
+        assert!(!message.contains("user:pass@"));
+    }
+
+    #[test]
+    fn clipboard_overlay_never_persists_raw_content() {
         let log = AuditLog::open_in_memory().unwrap();
         let record = log
             .append_value(
                 "clipboard.copy",
-                serde_json::json!({
-                    "password": "hunter2",
-                    "nested": {"api_key": "sk-12345678901234567890"},
-                    "message": "safe",
-                }),
+                serde_json::json!({"source_app": "Notes", "text": "private", "byte_length": 7}),
             )
-            .unwrap();
-        assert_eq!(record.payload["password"], REDACTED);
-        assert_eq!(record.payload["nested"]["api_key"], REDACTED);
-        assert_eq!(record.payload["message"], "safe");
-        assert!(!log
-            .export_json(&AuditQuery::default())
-            .unwrap()
-            .contains("hunter2"));
-    }
-
-    #[test]
-    fn clipboard_append_never_persists_raw_content() {
-        let log = AuditLog::open_in_memory().unwrap();
-        let record = log
-            .append_clipboard(&serde_json::json!({
-                "source_app": "Notes",
-                "mime_type": "text/plain",
-                "text": "private clipboard text",
-                "byte_length": 22,
-            }))
             .unwrap();
         assert_eq!(record.payload["text"], REDACTED);
         assert_eq!(record.payload["source_app"], "Notes");
-        assert!(!log
-            .export_json(&AuditQuery::default())
-            .unwrap()
-            .contains("private clipboard text"));
     }
 
     #[test]
-    fn rotation_and_structured_query_work() {
+    fn hmac_seal_rejects_default_open_and_accepts_matching_key() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("audit.sqlite");
+        let log = AuditLog::with_hmac_seal(&path, b"test-key").unwrap();
+        log.append_at("test", &serde_json::json!({}), 1).unwrap();
+        drop(log);
+        let wrong_hook = AuditLog::open(&path).unwrap();
+        assert!(matches!(
+            wrong_hook.verify_chain(),
+            Err(AuditError::SealRejected(_))
+        ));
+        let log = AuditLog::with_hmac_seal(&path, b"test-key").unwrap();
+        assert!(log.verify_chain().is_ok());
+    }
+
+    #[test]
+    fn rotation_count_and_insert_share_one_serialized_path() {
         let log = AuditLog::open_in_memory().unwrap();
-        log.append_at("a", &serde_json::json!({}), 1).unwrap();
-        assert_eq!(log.rotate_segment().unwrap(), 1);
-        log.append_at("b", &serde_json::json!({}), 2).unwrap();
-        let rows = log
-            .query(&AuditQuery {
-                segment: Some(1),
-                ..AuditQuery::default()
-            })
+        log.append_with_rotation(1, "a", &serde_json::json!({}))
             .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].event_type, "b");
+        let second = log
+            .append_with_rotation(1, "b", &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(second.segment, 1);
         assert!(log.verify_chain().is_ok());
     }
 
