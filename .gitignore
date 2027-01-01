@@ -1,6 +1,8 @@
 # Rust
 target/
-Cargo.lock
+
+# Design scratch previews (keep local)
+.design-preview/
 
 # Node / Web Studio
 node_modules/

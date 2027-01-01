@@ -18,20 +18,27 @@
 ## 2. 技术路线：渐进混合架构（热/冷路径分离）
 
 ### 2.1 总体分层
-- **热路径（永驻后台，目标总内存 40–70MB，热键唤起 <30ms）**：
-  - `sparkflow-core`（Rust）：微内核、Workflow DAG 引擎、索引与排序、Capability Broker、MCP/LLM 客户端、E2EE 同步引擎。
-  - `sparkflow-bar`（薄 UI 壳）：**只认声明式 `ui.json` 协议**，不写业务逻辑；Phase 1 优先用 **GPUI + `gpui-kit`** 实现单套 Rust 跨 macOS（Metal）/ Windows（DX11）像素级一致渲染（保障付费商店“一次定制、双端一致售卖”），并严格隔离 GPUI 类型，保留未来可替换 macOS AppKit / Windows WinUI 3 原生壳的能力。
-- **冷路径（按需拉起，关窗即销毁释放为 0MB）**：
-  - `sparkflow-studio`（React + XYFlow + Monaco，跑在按需销毁的 Tauri/WebView 子进程）：承载 Workflow 可视化拖拽画布、AI 对话式定制与预览、扩展商店浏览/购买/发布后台与复杂设置页。
+- **热路径（永驻后台，`sparkflow-bar` 含 Core 稳态 RSS 目标 40–70MB，热键唤起首帧 p50 <30ms / p95 <60ms，不额外拉起子进程）**：
+  - `sparkflow-core`（Rust 库，与主面板同进程零 IPC 链接）：微内核、Workflow DAG 引擎、索引与排序、Capability Broker、MCP/LLM 客户端、E2EE 对象级同步引擎；UI 仅通过 RCU 无锁交换读取不可变 `Arc<RenderSnapshot>`。
+  - `sparkflow-bar`（薄 UI 壳）：**只认声明式 `ui.json` 协议（10 核心 + 8 扩展 = 18 语义原语）**，不写业务逻辑；**生产兜底基线为双端原生薄壳**（macOS AppKit `NSPanel` + `NSTextField`；Windows `windows-rs` + Win32 + Direct2D/DirectWrite + DirectComposition + 原生 Edit/RichEdit，不依赖 WinUI 3 / Windows App SDK）；GPUI + `gpui-kit` 作为 2 天 Gate 候选路线，仅在全量 7 项 Gate 通过后进入主线。
+- **温路径（独立隔离进程，独立 RSS 配额与崩溃域）**：
+  - `sparkflow-wasm-host`（WASM Component + WIT 池化宿主，未启用占 0MB，启用上限 32–64MB，macOS Seatbelt / Windows Job Object 隔离）；
+  - `sparkflow-helper`（独立签名特权进程，承载全局热键、Snippet 展开、跨应用选区与焦点快照，崩溃不带崩主面板）；
+  - `sparkflow-script-host`（Stdio JSON-RPC 与 Alfred Script Filter 兼容层）与双向 MCP 网关。
+- **冷路径（按需拉起，关窗销毁进程使应用自身 RSS 归零，OS 缓存不计入）**：
+  - `sparkflow-studio`（React + XYFlow + Monaco，跑在按需销毁的 WebView 子进程，通过 UDS / Named Pipe + 版本化 Protobuf + 一次性 Session Token 与 Core 通信）：承载 Workflow 可视化拖拽画布、AI 对话式定制与预览、扩展商店浏览/购买/发布后台与复杂设置页。
 - **后期移动端（薄伴侣，不照搬桌面 Launcher）**：
   - 通过 **Mozilla UniFFI** 复用 Rust Core（IR 解析、笔记/Snippets 索引、E2EE 同步、纯解释型 Wasm/QuickJS 逻辑），移动端 UI 用原生 SwiftUI / Jetpack Compose 接入 iOS App Intents / Action Button / Share Sheet 与 Android Sharesheet / Quick Settings，支持安全配对远程触发桌面 Workflow。
 
-### 2.2 GPUI 2 天生死验证 PoC（动工前必过 4 关）
-1. **macOS 全屏浮窗**：全屏 App 上按全局快捷键，无边框毛玻璃浮窗不切桌面空间瞬间弹出，按 `Esc` 焦点无损回贴。
-2. **Windows 异构 DPI + 内存**：100%/150% 双屏下透明圆角窗动态改高无闪烁、无白边，常驻内存压在 60MB 内。
+### 2.2 GPUI 2 天生死验证 Gate（7 项一票否决）
+1. **macOS 全屏浮窗与焦点回贴**：全屏 App 上按全局快捷键，无边框浮窗不切桌面空间瞬间弹出，按 `Esc` 焦点无损回贴。
+2. **Windows 异构 DPI + 稳态内存**：100%/150% 双屏下透明圆角窗动态改高无闪烁、无白边裁切，稳态 RSS 压在 60MB 内。
 3. **CJK IME 压力**：macOS 原生拼音 / Windows 微软拼音与微信输入法组合态按 `Enter`/`Esc`/方向键零吞键。
-4. **虚拟列表性能**：50,000 条记录实时模糊过滤滚动稳 120FPS。
-*(若任意一项卡死且无解，立即切回“Rust Core + 先单挑 macOS AppKit 薄壳”路线，核心协议零改动。)*
+4. **虚拟列表性能**：50,000 条中英日韩混合真实记录实时模糊过滤滚动稳 120FPS。
+5. **macOS VoiceOver 无障碍**：可正确读出搜索框、选中项、风险等级与主决策按钮。
+6. **Windows Narrator 无障碍**：可完整走通搜索、选择、确认与取消闭环。
+7. **托盘、弹窗与生命周期**：系统托盘菜单正常、Action Popover 不裁切、关闭面板无幽灵窗残留。
+*(任意一项失败且无低成本解法，立即锁定原生薄壳基线推进，核心协议零改动。)*
 
 ---
 
@@ -48,11 +55,11 @@
 | **S3** | 控制面应用 | 按需拉起的 Web Studio、扩展商店、AI Workflow 生成器、权限审查与发布工具（通过受限管理 API 与内核通信，不是普通插件） |
 
 ### 3.2 执行方式（与逻辑角色正交）
-1. **静态编译内置**（0ms 冷启动，用于基础 H1 与默认 E2）
-2. **签名原生辅助进程**（独立于主进程，崩溃不影响启动器，承载 Accessibility / UI Automation）
-3. **WASM Component 沙箱（WIT）**（商店插件默认运行时，能力安全默认拒绝；商业插件可编译为 WASM + License 校验钩子，同时保持权限清单 100% 透明强制执行）
-4. **进程外脚本（Stdio / JSON-RPC）**（兼容 Alfred 脚本与任意 Python/Node/Bash/CLI）
-5. **双向 MCP**（Client 调用外部 MCP Server；Server 将本地 Workflow 暴露给外部 Agent，同样过 Capability Broker）
+1. **静态编译内置**（不额外拉起进程的热路径直达，用于基础 H1 与默认 E2）
+2. **签名原生辅助进程**（`sparkflow-helper`，独立于主进程，崩溃不影响启动器，承载 Accessibility / UI Automation）
+3. **独立 WASM Component 宿主（`sparkflow-wasm-host` + WIT）**（商店插件默认运行时，OS 级沙箱 + fuel/内存/超时/句柄硬限；高风险插件独占 Host；商业插件支持 License 校验钩子且权限清单 100% 透明强制执行）
+4. **进程外脚本（`sparkflow-script-host` Stdio / JSON-RPC）**（兼容 Alfred Script Filter 与任意 Python/Node/Bash/CLI，`.alfredworkflow` 须先经隔离区静态扫描）
+5. **双向 MCP**（Client 调用外部 MCP Server；Server 将显式发布的本地 Workflow 暴露给外部 Agent，强制工具白名单、出站策略与 Capability Broker 审计）
 
 ---
 
@@ -81,5 +88,5 @@ AI 不得自动注册全局热键、开启全盘文件权限、读取 Keychain �
 
 ## 5. 跨平台 OS 底层差异策略（共同接口 + 能力矩阵）
 
-- **macOS**：`MDQuery`/`NSMetadataQuery` 对接 Spotlight + `FSEvents` 内存高频索引；`NSPanel`（`nonactivatingPanel` + `canJoinAllSpaces`）；`NSPasteboard.changeCount` 轻量轮询并过滤敏感密码类型；`Carbon RegisterEventHotKey` / `CGEventTap`。
-- **Windows**：三轨文件搜索（默认非特权 `ReadDirectoryChangesW` + Tantivy/SQLite；插件式直连 Everything SDK；可选只读 LocalSystem USN Helper Service）；`AddClipboardFormatListener` 事件驱动；`WS_EX_NOACTIVATE` + UI Automation；热键触发瞬间快照前一个活跃窗口句柄与选中内容/文件路径，动作完成后精准回贴焦点。
+- **macOS**：`MDQuery`/`NSMetadataQuery` 对接 Spotlight + `FSEvents` 内存高频索引；`NSPanel`（`nonactivatingPanel` + `canJoinAllSpaces`）；`NSPasteboard.changeCount` 轻量轮询配合多层隐私防护（UTI 过滤 + 自定义规则 + TTL + 不同步 + 手动销毁，不承诺 100% 绝对识别密码）；`Carbon RegisterEventHotKey` / `CGEventTap`。
+- **Windows**：三轨文件搜索（默认非特权 `ReadDirectoryChangesW` + `files.sqlite` FTS5；插件式直连 Everything SDK；可选只读 LocalSystem USN Helper Service）；`AddClipboardFormatListener` 事件驱动 + 多层隐私防护；`WS_EX_NOACTIVATE` + Win32/Direct2D/DirectComposition + UI Automation；热键触发瞬间快照前一个活跃窗口句柄与选中内容/文件路径，动作完成后按 4 级状态（`restored / best_effort / unsupported / permission_denied`）如实回贴与报告。
