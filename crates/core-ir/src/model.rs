@@ -45,9 +45,21 @@ pub struct CompensationAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompensationPlan {
+    #[serde(default)]
+    pub workflow_node: Option<String>,
+    #[serde(default)]
+    pub guarantee: Option<CompensationGuarantee>,
+    #[serde(default)]
     pub actions: Vec<CompensationAction>,
     #[serde(default = "default_compensation_timeout")]
     pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompensationGuarantee {
+    BestEffort,
+    Verified,
 }
 
 const fn default_compensation_timeout() -> u64 {
@@ -94,9 +106,14 @@ pub struct Trigger {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
+    Input,
     Start,
     End,
     Transform,
+    Action,
+    Output,
+    Approval,
+    Compensation,
     Command,
     Script,
     Wasm,
@@ -116,10 +133,17 @@ pub enum NodeKind {
 impl NodeKind {
     pub const fn implied_effect(self) -> EffectLevel {
         match self {
-            Self::Start | Self::End | Self::Transform | Self::Condition | Self::Merge => {
-                EffectLevel::Pure
+            Self::Input
+            | Self::Start
+            | Self::End
+            | Self::Transform
+            | Self::Output
+            | Self::Condition
+            | Self::Merge => EffectLevel::Pure,
+            Self::Action | Self::Command | Self::Script | Self::Wasm | Self::Approval => {
+                EffectLevel::Reversible
             }
-            Self::Command | Self::Script | Self::Wasm => EffectLevel::Reversible,
+            Self::Compensation => EffectLevel::Compensable,
             Self::WriteFile => EffectLevel::Reversible,
             Self::Delete
             | Self::Http
@@ -149,7 +173,30 @@ pub struct Node {
     #[serde(default)]
     pub compensation: Option<CompensationPlan>,
     #[serde(default)]
+    #[serde(rename = "config", alias = "parameters")]
     pub parameters: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    pub effect_scope: Option<EffectScopeDeclaration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EffectScopeDeclaration {
+    pub resources: Vec<String>,
+    pub boundary: EffectBoundary,
+    #[serde(default)]
+    pub sensitive_data: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectBoundary {
+    Local,
+    Filesystem,
+    Network,
+    ExternalProcess,
+    Publication,
+    Payment,
 }
 
 impl Node {
@@ -182,6 +229,8 @@ pub struct Edge {
     #[serde(rename = "to", alias = "target")]
     pub to: String,
     #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
     pub condition: Option<String>,
 }
 
@@ -194,6 +243,10 @@ pub struct Workflow {
     pub id: String,
     pub name: String,
     #[serde(default)]
+    pub signer: Option<String>,
+    #[serde(default)]
+    pub dependencies_lock_hash: Option<String>,
+    #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub triggers: Vec<Trigger>,
@@ -202,6 +255,21 @@ pub struct Workflow {
     pub edges: Vec<Edge>,
     #[serde(default)]
     pub capabilities: Vec<CapabilityRequirement>,
+    #[serde(default)]
+    pub entrypoints: Vec<String>,
+    #[serde(default)]
+    pub policy_version: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<WorkflowMetadata>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowMetadata {
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub author: Option<String>,
 }
 
 /// A node's canvas placement. It has no execution semantics.

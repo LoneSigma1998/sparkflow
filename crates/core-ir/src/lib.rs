@@ -11,9 +11,10 @@ mod validation;
 
 pub use error::IrError;
 pub use model::{
-    CapabilityRequirement, CompensationAction, CompensationPlan, Edge, EffectLevel, EffectScope,
-    Layout, LayoutGroup, LayoutNode, Node, NodeKind, ResourceScope, Trigger, Workflow,
-    WorkflowDocument,
+    CapabilityRequirement, CompensationAction, CompensationGuarantee, CompensationPlan, Edge,
+    EffectBoundary, EffectLevel, EffectScope, EffectScopeDeclaration, Layout, LayoutGroup,
+    LayoutNode, Node, NodeKind, ResourceScope, Trigger, Workflow, WorkflowDocument,
+    WorkflowMetadata,
 };
 /// Compatibility aliases for callers that use the side-effect terminology.
 pub type SideEffect = EffectLevel;
