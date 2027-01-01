@@ -47,6 +47,7 @@ impl Default for CapabilityAuthorization {
             batch: false,
             cross_boundary_write: false,
             resource: None,
+            expected_workflow_hash: None,
             dependency_lock_hash: None,
             policy_version: None,
         }
