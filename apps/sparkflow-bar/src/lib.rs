@@ -7,6 +7,7 @@
 //! screenshot tests without starting Core or touching any storage.
 
 mod demo;
+pub mod plugins;
 mod runtime;
 
 // Keep the trusted hot-path kernel linked in this binary. The platform shell receives
