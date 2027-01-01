@@ -127,8 +127,8 @@ impl Win32Shell {
         let result = unsafe {
             DwmSetWindowAttribute(
                 hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&preference as *const _).cast(),
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                std::ptr::from_ref(&preference).cast(),
                 std::mem::size_of_val(&preference) as u32,
             )
         };

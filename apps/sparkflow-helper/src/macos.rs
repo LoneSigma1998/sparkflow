@@ -271,9 +271,9 @@ impl OsHotkeyBackend for CarbonHotkeyBackend {
         let Some(reference) = self.registered.get(hotkey).copied() else {
             return Ok(());
         };
-        let reference = reference as *mut std::ffi::c_void;
         #[cfg(target_os = "macos")]
         unsafe {
+            let reference = reference as *mut std::ffi::c_void;
             let status = UnregisterEventHotKey(reference);
             if status != 0 {
                 return Err(HotkeyError::Backend(format!(
@@ -281,6 +281,8 @@ impl OsHotkeyBackend for CarbonHotkeyBackend {
                 )));
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = reference;
         self.registered.remove(hotkey);
         Ok(())
     }

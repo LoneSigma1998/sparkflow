@@ -4,6 +4,7 @@
 //! workspace lease may intentionally shadow a global lease for that workspace,
 //! while two leases at the same scope always conflict.
 
+#[cfg(target_os = "macos")]
 use crate::focus_and_selection::AccessibilityPermission;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;

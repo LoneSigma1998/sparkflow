@@ -47,10 +47,10 @@ impl TryFrom<String> for SyncObjectKind {
         Self::try_from(value.as_str())
     }
 }
-impl TryFrom<&str> for SyncObjectKind {
-    type Error = SyncError;
+impl std::str::FromStr for SyncObjectKind {
+    type Err = SyncError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "workflow" => Ok(Self::Workflow),
             "workflow_layout" => Ok(Self::WorkflowLayout),
@@ -62,6 +62,13 @@ impl TryFrom<&str> for SyncObjectKind {
                 "unknown sync object kind: {value}"
             ))),
         }
+    }
+}
+impl TryFrom<&str> for SyncObjectKind {
+    type Error = SyncError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
