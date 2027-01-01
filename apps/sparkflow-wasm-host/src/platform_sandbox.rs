@@ -51,21 +51,42 @@ fn apply_macos(socket: &Path) -> io::Result<Option<ExitStatus>> {
         return Ok(None);
     }
 
-    let executable = std::env::current_exe()?;
+    let executable = std::fs::canonicalize(std::env::current_exe()?)?;
     let executable_dir = executable.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "host executable has no parent")
     })?;
-    let socket_parent = socket
+    let requested_parent = socket
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "host socket has no parent"))?;
-    let profile = SeatbeltProfile::new(
+    std::fs::create_dir_all(requested_parent)?;
+    let socket_parent = std::fs::canonicalize(requested_parent)?;
+    let metadata = std::fs::symlink_metadata(&socket_parent)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "host socket parent is not a directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(&socket_parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let file_name = socket.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "host socket has no file name")
+    })?;
+    let canonical_socket = socket_parent.join(file_name);
+    let profile = SeatbeltProfile::for_executable(
         [
             executable_dir.to_path_buf(),
             "/usr/lib".into(),
             "/System/Library".into(),
             "/usr/bin".into(),
         ],
-        socket.to_path_buf(),
+        canonical_socket.clone(),
+        executable.clone(),
     )
     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     // The socket directory is private and explicit.  It needs write access so
@@ -73,10 +94,10 @@ fn apply_macos(socket: &Path) -> io::Result<Option<ExitStatus>> {
     // read-only.
     let mut rendered = profile.render();
     rendered.push_str("(allow file-read* (subpath \"");
-    rendered.push_str(&escape_profile_path(socket_parent));
+    rendered.push_str(&escape_profile_path(&socket_parent));
     rendered.push_str("\"))\n");
     rendered.push_str("(allow file-write* (subpath \"");
-    rendered.push_str(&escape_profile_path(socket_parent));
+    rendered.push_str(&escape_profile_path(&socket_parent));
     rendered.push_str("\"))\n");
 
     let mut command = Command::new("/usr/bin/sandbox-exec");
@@ -85,7 +106,8 @@ fn apply_macos(socket: &Path) -> io::Result<Option<ExitStatus>> {
         .arg(rendered)
         .arg(executable)
         .args(std::env::args_os().skip(1))
-        .env(SANDBOXED_ENV, "1");
+        .env(SANDBOXED_ENV, "1")
+        .env("SPARKFLOW_WASM_HOST_SOCKET", canonical_socket);
     command.status().map(Some)
 }
 

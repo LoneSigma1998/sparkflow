@@ -6,34 +6,39 @@
 //! traffic.
 
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use sparkflow_core_audit::AuditLog;
-use sparkflow_core_capability::{CapabilityBroker, EffectClass as CoreEffectClass};
+#[cfg(unix)]
+use sparkflow_core_capability::CapabilityBroker;
+use sparkflow_core_capability::EffectClass as CoreEffectClass;
 use sparkflow_core_protocol::SessionToken;
 use sparkflow_plugin_sdk::{
     ExecutionEvent, ExecutionRequest, PluginManifest, QueryItem, QueryRequest,
 };
-use sparkflow_wasm_runtime::{EngineConfig, PoolConfig, WasmEngine, WorkerPool};
+use sparkflow_wasm_runtime::WasmEngine;
+#[cfg(unix)]
+use sparkflow_wasm_runtime::{EngineConfig, PoolConfig, WorkerPool};
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, atomic::AtomicUsize};
 use std::time::Duration;
 
 mod helpers;
 mod transport;
+#[cfg(unix)]
 use helpers::{SessionCredential, generate_session, unix_now_ms};
 use std::thread;
 use thiserror::Error;
-#[cfg(unix)]
 use transport::UnixStreamCompat;
 #[cfg(unix)]
 use transport::bind_listener;
-use transport::{
-    decode_token, prepare_socket_parent, read_frame, read_json_frame, write_frame, write_json_frame,
-};
+use transport::{decode_token, prepare_socket_parent, read_frame, write_frame};
+#[cfg(unix)]
+use transport::{read_json_frame, write_json_frame};
 
 /// The query deadline required by the warm-path contract.
 pub const QUERY_TIMEOUT: Duration = Duration::from_millis(120);
@@ -41,10 +46,15 @@ pub const QUERY_TIMEOUT: Duration = Duration::from_millis(120);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// A frame is checked before allocation. This also bounds a malicious probe.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(unix)]
 const MAX_AUTH_FAILURES_PER_CONNECTION: usize = 4;
+#[cfg(unix)]
 const MAX_CONNECTIONS: usize = 32;
+#[cfg(unix)]
 const MAX_PLUGINS: usize = 128;
+#[cfg(unix)]
 const MAX_AUDIT_ENTRIES: usize = 4096;
+#[cfg(unix)]
 const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
@@ -77,12 +87,14 @@ pub enum HostError {
     Runtime(String),
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Handshake {
     Hello { token: Vec<u8>, session_id: Vec<u8> },
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum HandshakeReply {
@@ -142,6 +154,7 @@ pub struct CapabilityAuthorization {
     pub cross_boundary_write: bool,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 struct HostState {
     pool: WorkerPool,
@@ -154,11 +167,16 @@ struct HostState {
     audit_entries: usize,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 struct RegisteredPlugin {
     wasm: Vec<u8>,
     manifest: PluginManifest,
 }
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+struct HostState;
 
 #[derive(Clone, Debug)]
 pub struct WasmHostServer {
@@ -214,25 +232,34 @@ impl WasmHostServer {
     ) -> Result<Self, HostError> {
         let path = path.into();
         prepare_socket_parent(&path)?;
+        #[cfg(not(unix))]
+        let _ = engine;
+        #[cfg(unix)]
         let audit =
             AuditLog::open_in_memory().map_err(|error| HostError::Runtime(error.to_string()))?;
+        #[cfg(unix)]
         let engine_config = engine.config().clone();
+        #[cfg(unix)]
         let pool = WorkerPool::new(engine_config.clone(), PoolConfig::default())
             .map_err(|error| HostError::Runtime(error.to_string()))?;
+        #[cfg(unix)]
+        let state = HostState {
+            pool,
+            engine_config,
+            plugins: HashMap::new(),
+            latest_query: HashMap::new(),
+            brokers: HashMap::new(),
+            audit,
+            session: None,
+            audit_entries: 0,
+        };
+        #[cfg(not(unix))]
+        let state = HostState;
         Ok(Self {
             path,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             token: Arc::new(token),
-            state: Arc::new(Mutex::new(HostState {
-                pool,
-                engine_config,
-                plugins: HashMap::new(),
-                latest_query: HashMap::new(),
-                brokers: HashMap::new(),
-                audit,
-                session: None,
-                audit_entries: 0,
-            })),
+            state: Arc::new(Mutex::new(state)),
         })
     }
 
@@ -495,6 +522,7 @@ impl WasmHostClient {
         #[cfg(not(unix))]
         {
             let _ = initial;
+            let _ = UnixStreamCompat::NamedPipeUnsupported;
             Err(HostError::UnsupportedPlatform)
         }
     }
@@ -643,6 +671,14 @@ fn handle_connection(
                 break;
             }
             Err(HostError::TruncatedFrame) => break,
+            Err(HostError::Io(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         };
         let request: HostRequest = serde_json::from_slice(&bytes)?;
@@ -657,7 +693,9 @@ fn handle_connection(
     Ok(())
 }
 
+#[cfg(unix)]
 mod dispatch;
+#[cfg(unix)]
 use dispatch::dispatch_request;
 
 #[cfg(test)]

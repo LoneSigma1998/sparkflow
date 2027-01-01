@@ -1,4 +1,5 @@
 use super::HostError;
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -50,6 +51,7 @@ impl Write for UnixStreamCompat {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn write_json_frame<W: Write>(
     stream: &mut W,
     value: &impl Serialize,
@@ -59,6 +61,7 @@ pub(crate) fn write_json_frame<W: Write>(
     write_frame(stream, &payload, max)
 }
 
+#[cfg(unix)]
 pub(crate) fn read_json_frame<R: Read, T: for<'de> Deserialize<'de>>(
     stream: &mut R,
     max: usize,

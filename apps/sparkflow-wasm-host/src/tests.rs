@@ -1,8 +1,10 @@
 use super::*;
+#[cfg(unix)]
 use sparkflow_plugin_sdk::{CapabilityClaim, ExecutionRequest, PluginManifest, ResourceQuota};
 use std::io::Cursor;
 use std::time::Duration;
 
+#[cfg(unix)]
 fn tiny_plugin() -> Vec<u8> {
     wat::parse_str(
         r#"(module
@@ -22,6 +24,7 @@ fn tiny_plugin() -> Vec<u8> {
     .expect("test WAT must be valid")
 }
 
+#[cfg(unix)]
 fn test_manifest() -> PluginManifest {
     PluginManifest {
         id: "demo".to_owned(),
@@ -80,6 +83,7 @@ fn token_decoder_is_strict() {
     assert!(decode_token(&"ab".repeat(32)).is_ok());
 }
 
+#[cfg(unix)]
 #[test]
 fn session_credentials_expire_and_reject_forged_tokens() {
     let (token, credential) = helpers::generate_session(0).expect("entropy");
