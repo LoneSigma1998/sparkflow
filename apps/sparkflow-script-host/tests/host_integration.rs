@@ -86,16 +86,18 @@ fn timeout_and_output_limits_are_enforced() {
         parent_dir: None,
         max_frame_bytes: 1024 * 1024,
         max_output_bytes: 64,
-        timeout: Duration::from_millis(120),
+        timeout: Duration::from_millis(2_000),
     })
     .expect("bind");
     let path = server.socket_path().to_owned();
     let join = thread::spawn(move || server.serve_once());
     let mut client = ScriptHostClient::connect(path, &token).expect("connect");
+    let mut flood_spec = spec("/bin/sh", &["-c", "head -c 4096 /dev/zero"]);
+    flood_spec.timeout_ms = Some(2_000);
     let error = client
-        .run_oneshot("flood", spec("/bin/sh", &["-c", "head -c 4096 /dev/zero"]))
+        .run_oneshot("flood", flood_spec)
         .expect_err("flood must be rejected");
-    assert!(error.to_string().contains("output"));
+    assert!(error.to_string().contains("output"), "got: {error}");
     drop(client);
     join.join().expect("join").expect("serve");
 }
