@@ -38,6 +38,11 @@ pub fn parse_files(workflow_input: &str, layout_input: &str) -> Result<WorkflowD
         .iter()
         .map(|group| group.id.as_str())
         .collect();
+    if layout.groups.iter().any(|group| group.id.trim().is_empty()) {
+        return Err(IrError::InvalidLayout(
+            "layout group id must be non-empty".into(),
+        ));
+    }
     if group_ids.len() != layout.groups.len() {
         return Err(IrError::InvalidLayout("duplicate layout group id".into()));
     }
