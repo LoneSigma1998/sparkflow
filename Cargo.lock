@@ -1703,6 +1703,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkflow-core-ai-authoring"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sparkflow-core-capability",
+ "sparkflow-core-ir",
+ "sparkflow-core-workflow",
+ "sparkflow-ui-protocol",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "sparkflow-core-audit"
 version = "0.1.0"
 dependencies = [
@@ -1724,6 +1740,29 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "sparkflow-core-control-plane"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "hex",
+ "libc",
+ "prost",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sparkflow-core-ai-authoring",
+ "sparkflow-core-audit",
+ "sparkflow-core-capability",
+ "sparkflow-core-ir",
+ "sparkflow-core-protocol",
+ "sparkflow-core-workflow",
+ "sparkflow-ui-protocol",
+ "subtle",
+ "tempfile",
  "thiserror",
 ]
 
@@ -1930,6 +1969,21 @@ dependencies = [
  "tempfile",
  "thiserror",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "sparkflow-studio"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sparkflow-core-ai-authoring",
+ "sparkflow-core-control-plane",
+ "sparkflow-core-protocol",
+ "sparkflow-ui-protocol",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
