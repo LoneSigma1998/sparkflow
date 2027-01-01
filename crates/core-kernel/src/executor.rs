@@ -29,6 +29,8 @@ pub struct ExecutionOutcome {
     pub executed: bool,
     pub should_hide_panel: bool,
     pub open_studio: bool,
+    #[serde(default)]
+    pub paste_to_frontmost: bool,
     pub message: String,
 }
 
@@ -38,6 +40,17 @@ impl ExecutionOutcome {
             executed: true,
             should_hide_panel: true,
             open_studio: false,
+            paste_to_frontmost: false,
+            message: message.into(),
+        }
+    }
+
+    pub fn hidden_and_paste(message: impl Into<String>) -> Self {
+        Self {
+            executed: true,
+            should_hide_panel: true,
+            open_studio: false,
+            paste_to_frontmost: true,
             message: message.into(),
         }
     }
@@ -47,6 +60,7 @@ impl ExecutionOutcome {
             executed,
             should_hide_panel: false,
             open_studio: false,
+            paste_to_frontmost: false,
             message: message.into(),
         }
     }
@@ -56,6 +70,7 @@ impl ExecutionOutcome {
             executed: true,
             should_hide_panel: true,
             open_studio: true,
+            paste_to_frontmost: false,
             message: "正在打开 Sparkflow Studio".into(),
         }
     }
@@ -84,6 +99,7 @@ pub enum ActionError {
 pub enum ActionKind {
     OpenApp { path: String },
     OpenFile { path: String },
+    QuickLook { path: String },
     RevealFile { path: String },
     OpenTerminal { dir: String },
     TrashFile { path: String },
@@ -276,6 +292,30 @@ pub fn build_command_spec_for_platform(
                 TargetPlatform::MacOs => CommandSpec {
                     program: "open".into(),
                     args: vec![clean],
+                    stdin: None,
+                    env: Vec::new(),
+                },
+                TargetPlatform::Windows => CommandSpec {
+                    program: "cmd".into(),
+                    args: vec!["/C".into(), "start".into(), String::new(), clean],
+                    stdin: None,
+                    env: Vec::new(),
+                },
+                TargetPlatform::Linux => CommandSpec {
+                    program: "xdg-open".into(),
+                    args: vec![clean],
+                    stdin: None,
+                    env: Vec::new(),
+                },
+            };
+            Ok(Some(spec))
+        }
+        ActionKind::QuickLook { path } => {
+            let clean = validate_path(path, platform == TargetPlatform::Windows)?;
+            let spec = match platform {
+                TargetPlatform::MacOs => CommandSpec {
+                    program: "qlmanage".into(),
+                    args: vec!["-p".into(), clean],
                     stdin: None,
                     env: Vec::new(),
                 },
@@ -618,6 +658,9 @@ pub fn default_outcome(request: &ActionRequest) -> ExecutionOutcome {
     match &request.kind {
         ActionKind::OpenApp { path } => ExecutionOutcome::hidden(format!("已启动应用 {path}")),
         ActionKind::OpenFile { path } => ExecutionOutcome::hidden(format!("已打开 {path}")),
+        ActionKind::QuickLook { path } => {
+            ExecutionOutcome::keep_open(true, format!("正在 QuickLook 预览 {path}"))
+        }
         ActionKind::RevealFile { path } => {
             ExecutionOutcome::hidden(format!("已在文件管理器中显示 {path}"))
         }

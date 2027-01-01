@@ -84,6 +84,38 @@ impl ClipboardVault {
         self.capture(source_app, "text/plain", text.as_bytes(), Some(text), flags)
     }
 
+    pub fn capture_text_at(
+        &self,
+        source_app: &str,
+        text: &str,
+        flags: ClipboardSourceFlags,
+        now: SystemTime,
+    ) -> Result<ClipboardOutcome, ClipboardError> {
+        self.capture_at(
+            source_app,
+            "text/plain",
+            text.as_bytes(),
+            Some(text),
+            flags,
+            now,
+        )
+    }
+
+    pub fn record_dropped_audit(
+        &self,
+        source_app: &str,
+        content_type: &str,
+        reason: &str,
+    ) -> Result<(), ClipboardError> {
+        self.audit.append_clipboard(&serde_json::json!({
+            "source_app": source_app,
+            "content_type": content_type,
+            "dropped": true,
+            "reason": reason
+        }))?;
+        Ok(())
+    }
+
     pub fn capture_media(
         &self,
         source_app: &str,
@@ -122,6 +154,25 @@ impl ClipboardVault {
         text: Option<&str>,
         flags: ClipboardSourceFlags,
     ) -> Result<ClipboardOutcome, ClipboardError> {
+        self.capture_at(
+            source_app,
+            content_type,
+            bytes,
+            text,
+            flags,
+            SystemTime::now(),
+        )
+    }
+
+    pub fn capture_at(
+        &self,
+        source_app: &str,
+        content_type: &str,
+        bytes: &[u8],
+        text: Option<&str>,
+        flags: ClipboardSourceFlags,
+        now: SystemTime,
+    ) -> Result<ClipboardOutcome, ClipboardError> {
         let decision = self.filter.assess(
             source_app,
             content_type,
@@ -129,7 +180,7 @@ impl ClipboardVault {
             bytes.len(),
             flags,
             None,
-            SystemTime::now(),
+            now,
         );
         let ClipboardDecision::Store(entry) = decision else {
             let reason = match decision {
@@ -208,6 +259,19 @@ impl ClipboardVault {
                     break;
                 }
             }
+        }
+        Ok(results)
+    }
+
+    pub fn list_recent_with_preview(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(ClipboardRecord, Option<String>)>, ClipboardError> {
+        let records = self.search("", limit.max(1).min(self.max_entries))?;
+        let mut results = Vec::with_capacity(records.len());
+        for record in records {
+            let text = self.paste_plain_text(&record.id).ok();
+            results.push((record, text));
         }
         Ok(results)
     }
