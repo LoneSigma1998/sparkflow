@@ -1,7 +1,14 @@
 #![cfg(unix)]
 
+use serde_json::{Value, json};
 use sparkflow_script_host::{HostConfig, ScriptHostClient, ScriptHostServer, ScriptSpec};
-use std::{collections::BTreeMap, thread, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io::{Read, Write},
+    os::unix::net::UnixStream,
+    thread,
+    time::Duration,
+};
 
 fn spec(program: &str, args: &[&str]) -> ScriptSpec {
     ScriptSpec {
@@ -14,6 +21,22 @@ fn spec(program: &str, args: &[&str]) -> ScriptSpec {
         enabled: true,
         explicitly_allowed: false,
     }
+}
+
+fn write_json_frame(stream: &mut UnixStream, value: &Value) {
+    let bytes = serde_json::to_vec(value).expect("serialize frame");
+    stream
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .expect("frame length");
+    stream.write_all(&bytes).expect("frame body");
+}
+
+fn read_json_frame(stream: &mut UnixStream) -> Value {
+    let mut length = [0_u8; 4];
+    stream.read_exact(&mut length).expect("response length");
+    let mut body = vec![0_u8; u32::from_be_bytes(length) as usize];
+    stream.read_exact(&mut body).expect("response body");
+    serde_json::from_slice(&body).expect("response json")
 }
 
 #[test]
@@ -75,6 +98,76 @@ fn timeout_and_output_limits_are_enforced() {
     assert!(error.to_string().contains("output"));
     drop(client);
     join.join().expect("join").expect("serve");
+}
+
+#[test]
+fn idle_authenticated_connection_survives_read_timeout() {
+    let (server, token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+    let path = server.socket_path().to_owned();
+    let join = thread::spawn(move || server.serve_once());
+    let mut client = ScriptHostClient::connect(path, &token).expect("connect");
+    thread::sleep(Duration::from_millis(2_100));
+    client.ping().expect("idle connection remains usable");
+    drop(client);
+    join.join().expect("join").expect("serve");
+}
+
+#[test]
+fn active_request_slots_bound_concurrent_dispatch() {
+    let config = HostConfig {
+        timeout: Duration::from_secs(1),
+        ..HostConfig::default()
+    };
+    let (server, token) = ScriptHostServer::bind(config).expect("bind");
+    let path = server.socket_path().to_owned();
+    let join = thread::spawn(move || server.serve_once());
+    let mut stream = UnixStream::connect(path).expect("connect");
+    write_json_frame(&mut stream, &json!({"Handshake": {"token": token}}));
+    let handshake = read_json_frame(&mut stream);
+    assert_eq!(handshake["Handshake"]["accepted"], true);
+    for index in 0..9 {
+        let request = json!({
+            "RunOneshot": {
+                "request_id": format!("bounded-{index}"),
+                "spec": spec("/bin/sh", &["-c", "sleep 0.2; printf ok"]),
+            }
+        });
+        write_json_frame(&mut stream, &request);
+    }
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
+    let responses: Vec<Value> = (0..9).map(|_| read_json_frame(&mut stream)).collect();
+    let overloaded = responses
+        .iter()
+        .filter(|response| {
+            response
+                .get("Error")
+                .is_some_and(|error| error["message"] == "active request limit reached")
+        })
+        .count();
+    assert_eq!(
+        overloaded, 1,
+        "exactly one request should be rejected at the cap"
+    );
+    drop(stream);
+    join.join().expect("join").expect("serve");
+}
+
+#[test]
+fn active_socket_cannot_be_replaced() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let config = HostConfig {
+        parent_dir: Some(directory.path().to_owned()),
+        ..HostConfig::default()
+    };
+    let (server, _token) = ScriptHostServer::bind(config.clone()).expect("first bind");
+    let error = match ScriptHostServer::bind(config) {
+        Ok(_) => panic!("active socket must be retained"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("active script host"));
+    drop(server);
 }
 
 #[test]

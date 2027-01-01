@@ -17,6 +17,11 @@ pub struct WindowsJobObject {
     handle: HANDLE,
 }
 
+// SAFETY: An owned Win32 Job Object handle is process-wide and safe to send or
+// share across threads. The handle is closed exactly once by Drop.
+unsafe impl Send for WindowsJobObject {}
+unsafe impl Sync for WindowsJobObject {}
+
 impl WindowsJobObject {
     pub fn attach(child: &Child) -> io::Result<Self> {
         // SAFETY: null name and attributes request an unnamed private job.

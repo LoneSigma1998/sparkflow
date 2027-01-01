@@ -6,31 +6,45 @@
 //! complete child tree in its own process group and kills that group on timeout.
 
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use serde_json::Value;
+#[cfg(unix)]
 use sparkflow_core_audit::AuditLog;
+#[cfg(unix)]
 use sparkflow_core_capability::{
     AuthorizationDecision, AuthorizationRequest, Capability, CapabilityBroker, EffectClass, Policy,
     Signature,
 };
+#[cfg(unix)]
 use sparkflow_core_protocol::SessionToken;
+#[cfg(unix)]
 use sparkflow_script_runtime::{
     AlfredLimits, AlfredResponse, CancellationToken, FrameMode, PersistentJsonRpcWorker,
     ProcessSpec, RunnerConfig, ScriptProcessRunner, parse_alfred_filter,
 };
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 mod client;
+#[cfg(unix)]
 mod helpers;
 pub use client::ScriptHostClient;
+#[cfg(unix)]
 use helpers::{
-    execute, now_ms, read_frame, remove_stale_socket, script_resource, unique_suffix, write_frame,
+    execute, now_ms, read_frame, read_request_frame, remove_stale_socket, script_resource,
+    unique_suffix, write_frame,
 };
 
 #[cfg(unix)]
@@ -42,9 +56,13 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const QUERY_TIMEOUT: Duration = Duration::from_millis(120);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const MAX_ACTIVE_REQUESTS: usize = 8;
+#[cfg(unix)]
 const MAX_WORKERS: usize = 8;
+#[cfg(unix)]
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(unix)]
 static HOST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
@@ -138,6 +156,7 @@ pub struct ScriptOutput {
     pub timed_out: bool,
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Request {
@@ -163,6 +182,7 @@ enum Request {
     },
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Response {
@@ -185,12 +205,14 @@ enum Response {
     },
 }
 
+#[cfg(unix)]
 struct WorkerEntry {
     worker: PersistentJsonRpcWorker,
     fingerprint: String,
     last_used: Instant,
 }
 
+#[cfg(unix)]
 struct HostState {
     broker: CapabilityBroker,
     audit: AuditLog,
@@ -202,9 +224,14 @@ pub struct ScriptHostServer {
     #[cfg(unix)]
     listener: UnixListener,
     socket_path: PathBuf,
+    #[cfg(unix)]
     token: SessionToken,
+    #[cfg(unix)]
     config: HostConfig,
+    #[cfg(unix)]
     state: Arc<Mutex<HostState>>,
+    #[cfg(unix)]
+    active_slots: AtomicU64,
 }
 
 impl ScriptHostServer {
@@ -278,6 +305,7 @@ impl ScriptHostServer {
                     workers: BTreeMap::new(),
                     active_requests: BTreeMap::new(),
                 })),
+                active_slots: AtomicU64::new(0),
             },
             token_text,
         ))
@@ -340,22 +368,29 @@ impl ScriptHostServer {
         stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let writer = Arc::new(Mutex::new(stream.try_clone()?));
         std::thread::scope(|scope| -> Result<(), HostError> {
-            loop {
-                let request = match read_frame::<Request>(&mut stream, self.config.max_frame_bytes)
-                {
-                    Ok(request) => request,
-                    Err(HostError::Io(error))
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        break;
-                    }
-                    Err(error) => return Err(error),
-                };
+            while let Some(request) = read_request_frame(&mut stream, self.config.max_frame_bytes)?
+            {
                 if let Request::Cancel { request_id } = request {
                     let _ = self.cancel(request_id);
+                    continue;
+                }
+                if !self.try_acquire_slot() {
+                    let request_id = match &request {
+                        Request::RunOneshot { request_id, .. }
+                        | Request::QueryAlfredFilter { request_id, .. }
+                        | Request::QueryPersistentWorker { request_id, .. } => {
+                            Some(request_id.clone())
+                        }
+                        Request::Ping | Request::Handshake { .. } | Request::Cancel { .. } => None,
+                    };
+                    let response = Response::Error {
+                        request_id,
+                        message: "active request limit reached".into(),
+                    };
+                    let mut output = writer
+                        .lock()
+                        .map_err(|_| HostError::Protocol("response writer lock poisoned".into()))?;
+                    write_frame(&mut *output, self.config.max_frame_bytes, &response)?;
                     continue;
                 }
                 let writer = Arc::clone(&writer);
@@ -365,6 +400,7 @@ impl ScriptHostServer {
                     if let Ok(mut output) = writer.lock() {
                         let _ = write_frame(&mut *output, max_frame, &response);
                     }
+                    self.release_slot();
                 });
             }
             Ok(())
@@ -373,6 +409,29 @@ impl ScriptHostServer {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn try_acquire_slot(&self) -> bool {
+        loop {
+            let current = self.active_slots.load(Ordering::Acquire);
+            if current >= MAX_ACTIVE_REQUESTS as u64 {
+                return false;
+            }
+            if self
+                .active_slots
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn release_slot(&self) {
+        self.active_slots.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[cfg(unix)]
     fn dispatch(&self, request: Request) -> Response {
         match request {
             Request::Ping => Response::Pong,
@@ -391,6 +450,7 @@ impl ScriptHostServer {
         }
     }
 
+    #[cfg(unix)]
     fn run(&self, request_id: String, spec: ScriptSpec, alfred: bool) -> Response {
         if request_id.trim().is_empty() {
             return Response::Error {
@@ -448,6 +508,7 @@ impl ScriptHostServer {
         }
     }
 
+    #[cfg(unix)]
     fn run_persistent(&self, request_id: String, worker_id: String, spec: ScriptSpec) -> Response {
         if request_id.trim().is_empty() || worker_id.trim().is_empty() {
             return Response::Error {
@@ -546,6 +607,7 @@ impl ScriptHostServer {
         }
     }
 
+    #[cfg(unix)]
     fn take_worker(
         &self,
         worker_id: &str,
@@ -568,6 +630,7 @@ impl ScriptHostServer {
         }))
     }
 
+    #[cfg(unix)]
     fn return_worker(
         &self,
         worker_id: String,
@@ -591,6 +654,7 @@ impl ScriptHostServer {
         }
     }
 
+    #[cfg(unix)]
     fn authorize(&self, spec: &ScriptSpec) -> Result<(), HostError> {
         if spec.quarantined || !spec.enabled || spec.explicitly_allowed {
             return Err(HostError::CapabilityDenied(
@@ -630,6 +694,7 @@ impl ScriptHostServer {
         }
     }
 
+    #[cfg(unix)]
     fn begin_request(&self, request_id: &str) -> Result<CancellationToken, Response> {
         let mut state = self.state.lock().map_err(|_| Response::Error {
             request_id: Some(request_id.to_owned()),
@@ -650,12 +715,14 @@ impl ScriptHostServer {
         Ok(token)
     }
 
+    #[cfg(unix)]
     fn end_request(&self, request_id: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.active_requests.remove(request_id);
         }
     }
 
+    #[cfg(unix)]
     fn cancel(&self, request_id: String) -> Response {
         let found = self
             .state
@@ -673,6 +740,7 @@ impl ScriptHostServer {
         }
     }
 
+    #[cfg(unix)]
     fn cancel_all(&self) {
         if let Ok(state) = self.state.lock() {
             for token in state.active_requests.values() {
