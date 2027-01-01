@@ -1,8 +1,6 @@
 //! DAG execution, capability gates, idempotency, cancellation and tracing.
 
-use crate::compensation::{
-    CompensationActionRunner, CompensationEngine, CompensationError, CompensationResult,
-};
+use crate::compensation::{CompensationEngine, CompensationError, CompensationResult};
 use crate::plan::{PlanError, WorkflowPlan, evaluate_condition, interpolate_value, workflow_hash};
 use crate::scope::{EffectScope, ScopeError};
 use crate::simulator::resources;
@@ -143,6 +141,8 @@ pub enum ExecutorError {
     Trace(#[from] TraceError),
     #[error("compensation failed: {0}")]
     Compensation(#[from] CompensationError),
+    #[error("invalid executor configuration")]
+    InvalidConfig,
     #[error("executor mutex poisoned")]
     LockPoisoned,
     #[error("node {node_id} output exceeds {limit} bytes")]
@@ -226,9 +226,7 @@ where
         audit: Arc<AuditLog>,
         config: ExecutorConfig,
     ) -> Result<Self, ExecutorError> {
-        if config.max_concurrency == 0 || config.max_trace_events == 0 {
-            return Err(ExecutorError::InvalidExecutionId);
-        }
+        validate_config(&config)?;
         let plan = WorkflowPlan::compile(&workflow)?;
         let workflow_hash = workflow_hash(&workflow)?;
         Ok(Self {
@@ -249,6 +247,7 @@ where
         audit: Arc<AuditLog>,
         config: ExecutorConfig,
     ) -> Result<Self, ExecutorError> {
+        validate_config(&config)?;
         let workflow_hash = workflow_hash(&plan.workflow)?;
         Ok(Self {
             plan,
@@ -303,7 +302,7 @@ where
             "workflow execution started",
         ))?;
 
-        for layer in &self.plan.layers {
+        for (layer_index, layer) in self.plan.layers.iter().enumerate() {
             if scope.is_cancelled() {
                 completed_compensations =
                     self.compensate(&mut compensation, &variables, &scope, &trace)?;
@@ -359,6 +358,10 @@ where
                         event.capability = Some(request.capability.clone());
                         event.resource = Some(request.resource.clone());
                         let _ = trace.emit(event)?;
+                        if layer_index > 0 && !compensation.is_empty() {
+                            let _ =
+                                self.compensate(&mut compensation, &variables, &scope, &trace)?;
+                        }
                         scope.finish()?;
                         return Ok(ExecutionOutcome::PendingConfirmation {
                             request,
@@ -376,6 +379,10 @@ where
                         event.capability = Some(request.capability.clone());
                         event.resource = Some(request.resource.clone());
                         let _ = trace.emit(event)?;
+                        if layer_index > 0 && !compensation.is_empty() {
+                            let _ =
+                                self.compensate(&mut compensation, &variables, &scope, &trace)?;
+                        }
                         scope.finish()?;
                         return Ok(ExecutionOutcome::PermissionDenied {
                             request,
@@ -464,7 +471,7 @@ where
                 let idempotency_key = parameters
                     .get("idempotency_key")
                     .and_then(Value::as_str)
-                    .map(|key| format!("{}:{}", self.workflow_hash, key));
+                    .map(|key| format!("{}:{}:{}", self.workflow_hash, node.id, key));
                 let mut start_event = ExecutionEvent::new(
                     "",
                     ExecutionEventKind::Started,
@@ -501,78 +508,102 @@ where
             for (node, context, key) in pending {
                 let runner = Arc::clone(&self.runner);
                 let node_id = node.id.clone();
-                handles.push(thread::spawn(move || {
-                    let result = runner.run(&node, &context);
-                    (node_id, result, key)
-                }));
+                handles.push((
+                    node_id.clone(),
+                    thread::spawn(move || {
+                        let result = runner.run(&node, &context);
+                        (node_id, result, key)
+                    }),
+                ));
             }
-            for handle in handles {
-                let joined = handle
-                    .join()
-                    .map_err(|_| ExecutorError::ThreadPanic("node runner panicked".to_owned()))?;
+            let mut first_error = None;
+            for (handle_node_id, handle) in handles {
+                let joined = match handle.join() {
+                    Ok(joined) => joined,
+                    Err(_) => {
+                        scope.cancellation_token().cancel();
+                        if first_error.is_none() {
+                            first_error = Some(ExecutorError::ThreadPanic(format!(
+                                "node thread panicked: {handle_node_id}"
+                            )));
+                        }
+                        continue;
+                    }
+                };
                 let (node_id, output, idempotency_key) = joined;
-                let output = match output {
-                    Ok(output) => output,
+                match output {
+                    Ok(output) => {
+                        let bytes =
+                            serde_json::to_vec(&output).map_or(usize::MAX, |data| data.len());
+                        if bytes > self.config.max_output_bytes {
+                            scope.cancellation_token().cancel();
+                            if first_error.is_none() {
+                                first_error = Some(ExecutorError::OutputTooLarge {
+                                    node_id,
+                                    limit: self.config.max_output_bytes,
+                                });
+                            }
+                        } else {
+                            self.record_successful_compensation(&node_id, compensation);
+                            results.push((node_id, output, bytes, idempotency_key));
+                        }
+                    }
                     Err(error) => {
+                        scope.cancellation_token().cancel();
+                        let error_text = error.to_string();
                         let mut event = ExecutionEvent::new(
                             "",
                             ExecutionEventKind::Failed,
                             Some(node_id.clone()),
-                            error.to_string(),
+                            error_text.clone(),
                         );
                         event.effect = self.plan.node(&node_id).map(Node::effective_effect);
-                        let _ = trace.emit(event)?;
-                        scope.cancellation_token().cancel();
-                        return Err(ExecutorError::NodeFailed {
-                            node_id,
-                            error: error.to_string(),
-                        });
+                        if let Err(trace_error) = trace.emit(event)
+                            && first_error.is_none()
+                        {
+                            first_error = Some(ExecutorError::Trace(trace_error));
+                        }
+                        if first_error.is_none() {
+                            first_error = Some(ExecutorError::NodeFailed {
+                                node_id,
+                                error: error_text,
+                            });
+                        }
                     }
-                };
-                let bytes = serde_json::to_vec(&output).map_or(usize::MAX, |data| data.len());
-                if bytes > self.config.max_output_bytes {
-                    scope.cancellation_token().cancel();
-                    return Err(ExecutorError::OutputTooLarge {
-                        node_id,
-                        limit: self.config.max_output_bytes,
-                    });
                 }
-                self.record_successful_compensation(&node_id, compensation);
-                results.push((node_id, output, bytes, idempotency_key));
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
         }
         Ok(results)
     }
 
-    fn authorize_node(&self, node: &Node) -> Result<GateDecision, ExecutorError> {
+    pub(crate) fn authorize_node(&self, node: &Node) -> Result<GateDecision, ExecutorError> {
         let effect = node.effective_effect();
         let requirements = if node.capabilities.is_empty() {
             self.plan.workflow.capabilities.clone()
         } else {
             node.capabilities.clone()
         };
+        if requirements.is_empty() && is_pure_control_node(node.kind) {
+            return Ok(GateDecision::Allowed);
+        }
         let requirements = if requirements.is_empty() {
-            vec![sparkflow_core_ir::CapabilityRequirement {
-                name: format!("workflow.node.{:?}", node.kind).to_ascii_lowercase(),
-                parameters: std::collections::BTreeMap::new(),
-            }]
+            return Ok(GateDecision::Denied(PendingConfirmation {
+                node_id: node.id.clone(),
+                capability: format!("workflow.node.{:?}", node.kind).to_ascii_lowercase(),
+                resource: resources(node)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| format!("node:{}", node.id)),
+                effect,
+                reason: "missing capability declaration".to_owned(),
+            }));
         } else {
             requirements
         };
         let resources = resources(node);
-        let mut broker = self
-            .broker
-            .lock()
-            .map_err(|_| ExecutorError::LockPoisoned)?;
-        if node.capabilities.is_empty() && self.plan.workflow.capabilities.is_empty() {
-            broker.register_capability(Capability {
-                name: requirements[0].name.clone(),
-                parameters: Value::Object(Map::new()),
-            });
-        }
-        let signer = broker.signature().signer.clone();
-        let policy_version = broker.policy().version.clone();
-        drop(broker);
         for (capability_index, requirement) in requirements.iter().enumerate() {
             let parameters = requirement
                 .parameters
@@ -607,14 +638,14 @@ where
                         .workflow
                         .dependencies_lock_hash
                         .clone()
-                        .unwrap_or_else(|| "none".to_owned()),
-                    signer: self.plan.workflow.signer.clone().unwrap_or(signer.clone()),
+                        .unwrap_or_default(),
+                    signer: self.plan.workflow.signer.clone().unwrap_or_default(),
                     policy_version: self
                         .plan
                         .workflow
                         .policy_version
                         .clone()
-                        .unwrap_or(policy_version.clone()),
+                        .unwrap_or_default(),
                 };
                 let grant_id = format!(
                     "{}:{}:{}:{}:{}",
@@ -663,8 +694,8 @@ where
         trace: &Trace,
     ) -> Result<Vec<CompensationResult>, ExecutorError> {
         let compensation_scope = EffectScope::with_id(format!("{}-compensation", scope.id()));
-        let runner = CompensationRunner {
-            runner: Arc::clone(&self.runner),
+        let runner = crate::compensation::ExecutorCompensationRunner {
+            executor: self,
             plan: self.plan.clone(),
             variables: variables.clone(),
             scope: compensation_scope.clone(),
@@ -685,50 +716,50 @@ where
             compensation.record(node.id.clone(), plan);
         }
     }
-}
 
-#[derive(Debug)]
-struct CompensationRunner<R> {
-    runner: Arc<R>,
-    plan: WorkflowPlan,
-    variables: BTreeMap<String, Value>,
-    scope: EffectScope,
-}
-
-impl<R> CompensationActionRunner for CompensationRunner<R>
-where
-    R: NodeRunner + 'static,
-{
-    fn run_compensation(
+    pub(crate) fn run_compensation_node(
         &self,
-        action: &sparkflow_core_ir::CompensationAction,
-    ) -> Result<Value, String> {
-        let Some(node) = self.plan.node(&action.node) else {
-            return Err(format!("unknown compensation node '{}'", action.node));
-        };
-        let parameters = action
-            .parameters
-            .iter()
-            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
-            .collect();
-        let context = NodeContext {
-            execution_id: self.scope.id().to_owned(),
-            node_id: node.id.clone(),
-            variables: self.variables.clone(),
-            parameters,
-            scope: self.scope.clone(),
-        };
-        self.runner
-            .run(node, &context)
-            .map_err(|error| error.to_string())
+        node: &Node,
+        context: &NodeContext,
+    ) -> Result<Value, NodeError> {
+        self.runner.run(node, context)
+    }
+
+    pub(crate) fn max_output_bytes(&self) -> usize {
+        self.config.max_output_bytes
     }
 }
 
 #[derive(Debug)]
-enum GateDecision {
+pub(crate) enum GateDecision {
     Allowed,
     Pending(PendingConfirmation),
     Denied(PendingConfirmation),
+}
+
+fn validate_config(config: &ExecutorConfig) -> Result<(), ExecutorError> {
+    if config.max_concurrency == 0
+        || config.max_trace_events == 0
+        || config.max_output_bytes == 0
+        || config.grant_id_prefix.trim().is_empty()
+    {
+        Err(ExecutorError::InvalidConfig)
+    } else {
+        Ok(())
+    }
+}
+
+fn is_pure_control_node(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Start
+            | NodeKind::End
+            | NodeKind::Input
+            | NodeKind::Output
+            | NodeKind::Condition
+            | NodeKind::Merge
+            | NodeKind::Transform
+    )
 }
 
 fn effect_class(level: EffectLevel) -> EffectClass {

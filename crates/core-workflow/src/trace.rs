@@ -104,6 +104,8 @@ impl ExecutionEvent {
 pub enum TraceError {
     #[error("trace mutex poisoned")]
     LockPoisoned,
+    #[error("trace event limit exceeded: {limit}")]
+    EventLimitExceeded { limit: usize },
     #[error("audit append failed: {0}")]
     Audit(#[from] sparkflow_core_audit::AuditError),
 }
@@ -140,7 +142,7 @@ impl Trace {
         max_events: usize,
     ) -> Result<Self, TraceError> {
         if max_events == 0 {
-            return Err(TraceError::LockPoisoned);
+            return Err(TraceError::EventLimitExceeded { limit: max_events });
         }
         Ok(Self {
             execution_id: execution_id.into(),
@@ -156,7 +158,9 @@ impl Trace {
     pub fn emit(&self, mut event: ExecutionEvent) -> Result<ExecutionEvent, TraceError> {
         let mut state = self.state.lock().map_err(|_| TraceError::LockPoisoned)?;
         if state.events.len() >= self.max_events {
-            return Err(TraceError::LockPoisoned);
+            return Err(TraceError::EventLimitExceeded {
+                limit: self.max_events,
+            });
         }
         event.execution_id = self.execution_id.clone();
         event.sequence = state.next_sequence;

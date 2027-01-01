@@ -1,6 +1,11 @@
 //! Best-effort, strict-LIFO compensation for completed effectful nodes.
 
 use crate::trace::{ExecutionEvent, ExecutionEventKind, Trace, TraceError};
+use crate::{
+    executor::{GateDecision, NodeContext, NodeRunner, WorkflowExecutor},
+    plan::{WorkflowPlan, interpolate_value},
+    scope::EffectScope,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparkflow_core_ir::{CompensationAction, CompensationPlan};
@@ -33,6 +38,100 @@ pub enum CompensationError {
 
 pub trait CompensationActionRunner: Send + Sync {
     fn run_compensation(&self, action: &CompensationAction) -> Result<Value, String>;
+
+    fn run_compensation_with_timeout(
+        &self,
+        action: &CompensationAction,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let started = std::time::Instant::now();
+        let result = self.run_compensation(action);
+        if started.elapsed().as_millis() > u128::from(timeout_ms) {
+            Err(format!("compensation exceeded timeout of {timeout_ms}ms"))
+        } else {
+            result
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ExecutorCompensationRunner<'a, R> {
+    pub(crate) executor: &'a WorkflowExecutor<R>,
+    pub(crate) plan: WorkflowPlan,
+    pub(crate) variables: std::collections::BTreeMap<String, Value>,
+    pub(crate) scope: EffectScope,
+}
+
+impl<'a, R> CompensationActionRunner for ExecutorCompensationRunner<'a, R>
+where
+    R: NodeRunner + 'static,
+{
+    fn run_compensation(&self, action: &CompensationAction) -> Result<Value, String> {
+        self.run_compensation_with_timeout(action, u64::MAX)
+    }
+
+    fn run_compensation_with_timeout(
+        &self,
+        action: &CompensationAction,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let started = std::time::Instant::now();
+        let Some(node) = self.plan.node(&action.node) else {
+            return Err(format!("unknown compensation node '{}'", action.node));
+        };
+        match self
+            .executor
+            .authorize_node(node)
+            .map_err(|error| error.to_string())?
+        {
+            GateDecision::Allowed => {}
+            GateDecision::Pending(request) => {
+                return Err(format!(
+                    "compensation requires confirmation for node '{}' capability '{}' resource '{}'",
+                    request.node_id, request.capability, request.resource
+                ));
+            }
+            GateDecision::Denied(request) => {
+                return Err(format!(
+                    "compensation denied for node '{}' capability '{}' resource '{}'",
+                    request.node_id, request.capability, request.resource
+                ));
+            }
+        }
+        let parameters = action
+            .parameters
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.clone(),
+                    interpolate_value(Value::String(value.clone()), &self.variables),
+                )
+            })
+            .collect();
+        let context = NodeContext {
+            execution_id: self.scope.id().to_owned(),
+            node_id: node.id.clone(),
+            variables: self.variables.clone(),
+            parameters,
+            scope: self.scope.clone(),
+        };
+        let output = self
+            .executor
+            .run_compensation_node(node, &context)
+            .map_err(|error| error.to_string())?;
+        if started.elapsed().as_millis() > u128::from(timeout_ms) {
+            self.scope.cancellation_token().cancel();
+            return Err(format!("compensation exceeded timeout of {timeout_ms}ms"));
+        }
+        let bytes = serde_json::to_vec(&output).map_or(usize::MAX, |data| data.len());
+        if bytes > self.executor.max_output_bytes() {
+            return Err(format!(
+                "compensation output exceeds {} bytes",
+                self.executor.max_output_bytes()
+            ));
+        }
+        Ok(output)
+    }
 }
 
 impl<F> CompensationActionRunner for F
@@ -110,7 +209,9 @@ impl CompensationEngine {
             }
             for action in actions {
                 let action_name = action.node.clone();
-                let result = match runner.run_compensation(&action) {
+                let result = match runner
+                    .run_compensation_with_timeout(&action, completed.plan.timeout_ms)
+                {
                     Ok(output) => CompensationResult {
                         node_id: completed.node_id.clone(),
                         action: action_name,

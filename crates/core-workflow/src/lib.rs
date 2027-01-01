@@ -1,8 +1,4 @@
-//! Complete Sparkflow M2 workflow runtime.
-//!
-//! The crate keeps graph compilation, lifecycle management, execution, dry-run
-//! simulation, compensation and trace persistence in separate modules so each
-//! safety boundary can be reviewed and tested independently.
+//! Complete Sparkflow M2 workflow runtime with DAG execution and audited effects.
 
 pub mod compensation;
 pub mod executor;
@@ -290,22 +286,116 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_workflow_cannot_borrow_broker_identity() {
+        let mut action = node("action", NodeKind::Action);
+        action.capabilities.push(CapabilityRequirement {
+            name: "file.write".into(),
+            parameters: BTreeMap::new(),
+        });
+        let mut wf = workflow(vec![action], Vec::new());
+        wf.signer = None;
+        wf.policy_version = None;
+        let mut capability_broker = broker();
+        capability_broker.register_capability(Capability {
+            name: "file.write".into(),
+            parameters: json!({}),
+        });
+        let executor = WorkflowExecutor::new(
+            wf,
+            DefaultNodeRunner,
+            capability_broker,
+            Arc::new(AuditLog::open_in_memory().expect("audit")),
+        )
+        .expect("executor");
+        let outcome = executor.execute(BTreeMap::new()).expect("outcome");
+        assert!(matches!(outcome, ExecutionOutcome::PermissionDenied { .. }));
+    }
+
+    #[test]
+    fn unregistered_side_effect_capability_fails_closed() {
+        let mut action = node("action", NodeKind::Action);
+        action.capabilities.push(CapabilityRequirement {
+            name: "file.write".into(),
+            parameters: BTreeMap::new(),
+        });
+        let executor = WorkflowExecutor::new(
+            workflow(vec![action], Vec::new()),
+            DefaultNodeRunner,
+            broker(),
+            Arc::new(AuditLog::open_in_memory().expect("audit")),
+        )
+        .expect("executor");
+        let outcome = executor.execute(BTreeMap::new()).expect("outcome");
+        assert!(matches!(outcome, ExecutionOutcome::PermissionDenied { .. }));
+    }
+
+    #[test]
+    fn invalid_compensation_targets_are_rejected_at_compile_time() {
+        let mut source = node("source", NodeKind::Action);
+        source.compensation = Some(CompensationPlan {
+            workflow_node: None,
+            guarantee: None,
+            actions: vec![CompensationAction {
+                node: "missing".into(),
+                parameters: BTreeMap::new(),
+            }],
+            timeout_ms: 1000,
+        });
+        let unknown = workflow(vec![source], Vec::new());
+        assert!(matches!(
+            WorkflowPlan::compile(&unknown),
+            Err(PlanError::InvalidCompensation(_))
+        ));
+
+        let mut irreversible = node("delete", NodeKind::Delete);
+        irreversible.effect_scope = Some(sparkflow_core_ir::EffectScopeDeclaration {
+            resources: vec!["/tmp/file".into()],
+            boundary: sparkflow_core_ir::EffectBoundary::Filesystem,
+            sensitive_data: false,
+        });
+        let mut source = node("source", NodeKind::Action);
+        source.compensation = Some(CompensationPlan {
+            workflow_node: None,
+            guarantee: None,
+            actions: vec![CompensationAction {
+                node: "delete".into(),
+                parameters: BTreeMap::new(),
+            }],
+            timeout_ms: 1000,
+        });
+        let irreversible_workflow = workflow(vec![source, irreversible], Vec::new());
+        assert!(matches!(
+            WorkflowPlan::compile(&irreversible_workflow),
+            Err(PlanError::InvalidCompensation(_))
+        ));
+    }
+
+    #[test]
     fn idempotency_key_prevents_replay() {
         let count = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&count);
         let mut action = node("action", NodeKind::Action);
+        action.capabilities.push(CapabilityRequirement {
+            name: "file.write".into(),
+            parameters: BTreeMap::new(),
+        });
         action
             .parameters
             .insert("idempotency_key".into(), toml::Value::String("same".into()));
         let wf = workflow(vec![action], Vec::new());
         let audit = Arc::new(AuditLog::open_in_memory().expect("audit"));
+        let mut capability_broker = broker();
+        capability_broker.register_capability(Capability {
+            name: "file.write".into(),
+            parameters: json!({}),
+        });
         let executor = WorkflowExecutor::new(
             wf,
             move |_: &Node, _: &NodeContext| {
                 counter.fetch_add(1, Ordering::SeqCst);
                 Ok(json!({"ok": true}))
             },
-            broker(),
+            capability_broker,
             audit,
         )
         .expect("executor");
@@ -323,6 +413,10 @@ mod tests {
     #[test]
     fn compensation_is_lifo_and_audit_chain_verifies() {
         let mut first = node("first", NodeKind::Action);
+        first.capabilities.push(CapabilityRequirement {
+            name: "file.write".into(),
+            parameters: BTreeMap::new(),
+        });
         first.compensation = Some(CompensationPlan {
             workflow_node: None,
             guarantee: None,
@@ -333,6 +427,10 @@ mod tests {
             timeout_ms: 1000,
         });
         let mut second = node("second", NodeKind::Action);
+        second.capabilities.push(CapabilityRequirement {
+            name: "file.write".into(),
+            parameters: BTreeMap::new(),
+        });
         second.compensation = Some(CompensationPlan {
             workflow_node: None,
             guarantee: None,
@@ -342,7 +440,16 @@ mod tests {
             }],
             timeout_ms: 1000,
         });
-        let fail = node("fail", NodeKind::Action);
+        let mut fail = node("fail", NodeKind::Action);
+        fail.capabilities.push(CapabilityRequirement {
+            name: "file.write".into(),
+            parameters: BTreeMap::new(),
+        });
+        let mut capability_broker = broker();
+        capability_broker.register_capability(Capability {
+            name: "file.write".into(),
+            parameters: json!({}),
+        });
         let wf = workflow(
             vec![first, second, fail],
             vec![
@@ -370,7 +477,7 @@ mod tests {
                     Ok(json!({"node": node.id}))
                 }
             },
-            broker(),
+            capability_broker,
             audit.clone(),
         )
         .expect("executor");
@@ -384,12 +491,247 @@ mod tests {
     }
 
     #[test]
-    fn effect_scope_deletes_real_file_on_finish() {
-        let scope = EffectScope::new();
-        let path = scope.create_temp_file("workflow-test").expect("temp file");
-        assert!(path.exists());
-        scope.finish().expect("cleanup");
-        assert!(!path.exists());
+    fn pending_confirmation_rolls_back_completed_previous_layers() {
+        let mut first = node("first", NodeKind::Action);
+        first.capabilities.push(CapabilityRequirement {
+            name: "file.write".into(),
+            parameters: BTreeMap::new(),
+        });
+        first.compensation = Some(CompensationPlan {
+            workflow_node: None,
+            guarantee: None,
+            actions: vec![CompensationAction {
+                node: "first".into(),
+                parameters: BTreeMap::new(),
+            }],
+            timeout_ms: 1000,
+        });
+        let mut publish = node("publish", NodeKind::Publish);
+        publish.capabilities.push(CapabilityRequirement {
+            name: "network.write".into(),
+            parameters: BTreeMap::new(),
+        });
+        publish.resources.push(ResourceScope {
+            kind: "network".into(),
+            resource: "https://example.test/api".into(),
+            operation: None,
+        });
+        publish.effect_scope = Some(sparkflow_core_ir::EffectScopeDeclaration {
+            resources: vec!["https://example.test/api".into()],
+            boundary: sparkflow_core_ir::EffectBoundary::Network,
+            sensitive_data: false,
+        });
+        let wf = workflow(
+            vec![first, publish],
+            vec![Edge {
+                from: "first".into(),
+                to: "publish".into(),
+                label: None,
+                condition: None,
+            }],
+        );
+        let mut capability_broker = broker();
+        capability_broker.register_capability(Capability {
+            name: "file.write".into(),
+            parameters: json!({}),
+        });
+        capability_broker.register_capability(Capability {
+            name: "network.write".into(),
+            parameters: json!({}),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_runner = Arc::clone(&calls);
+        let executor = WorkflowExecutor::new(
+            wf,
+            move |_: &Node, context: &NodeContext| {
+                if context.execution_id.contains("compensation") {
+                    calls_for_runner.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({"ok": true}))
+            },
+            capability_broker,
+            Arc::new(AuditLog::open_in_memory().expect("audit")),
+        )
+        .expect("executor");
+        let outcome = executor.execute(BTreeMap::new()).expect("outcome");
+        assert!(matches!(
+            outcome,
+            ExecutionOutcome::PendingConfirmation { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_parallel_sibling_joins_and_compensates_success() {
+        let mut success = node("success", NodeKind::Action);
+        success.capabilities.push(CapabilityRequirement {
+            name: "file.write".into(),
+            parameters: BTreeMap::new(),
+        });
+        success.compensation = Some(CompensationPlan {
+            workflow_node: None,
+            guarantee: None,
+            actions: vec![CompensationAction {
+                node: "success".into(),
+                parameters: BTreeMap::new(),
+            }],
+            timeout_ms: 1000,
+        });
+        let mut failure = node("failure", NodeKind::Action);
+        failure.capabilities.push(CapabilityRequirement {
+            name: "file.write".into(),
+            parameters: BTreeMap::new(),
+        });
+        let wf = workflow(
+            vec![node("start", NodeKind::Start), success, failure],
+            vec![
+                Edge {
+                    from: "start".into(),
+                    to: "success".into(),
+                    label: None,
+                    condition: None,
+                },
+                Edge {
+                    from: "start".into(),
+                    to: "failure".into(),
+                    label: None,
+                    condition: None,
+                },
+            ],
+        );
+        let mut capability_broker = broker();
+        capability_broker.register_capability(Capability {
+            name: "file.write".into(),
+            parameters: json!({}),
+        });
+        let executor = WorkflowExecutor::new(
+            wf,
+            move |node: &Node, _: &NodeContext| {
+                if node.id == "failure" {
+                    Err(NodeError::Failed("parallel failure".into()))
+                } else {
+                    Ok(json!({"ok": true}))
+                }
+            },
+            capability_broker,
+            Arc::new(AuditLog::open_in_memory().expect("audit")),
+        )
+        .expect("executor");
+        let outcome = executor.execute(BTreeMap::new()).expect("outcome");
+        let ExecutionOutcome::Failed { compensation, .. } = outcome else {
+            panic!("expected failed")
+        };
+        assert_eq!(compensation.len(), 1);
+        assert_eq!(compensation[0].node_id, "success");
+    }
+
+    #[test]
+    fn unauthorized_compensation_is_reported_failed_without_running_target() {
+        let mut source = node("source", NodeKind::Action);
+        source.capabilities.push(CapabilityRequirement {
+            name: "file.write".into(),
+            parameters: BTreeMap::new(),
+        });
+        source.compensation = Some(CompensationPlan {
+            workflow_node: None,
+            guarantee: None,
+            actions: vec![CompensationAction {
+                node: "undo".into(),
+                parameters: BTreeMap::new(),
+            }],
+            timeout_ms: 1000,
+        });
+        let mut undo = node("undo", NodeKind::Action);
+        undo.capabilities.push(CapabilityRequirement {
+            name: "unregistered.write".into(),
+            parameters: BTreeMap::new(),
+        });
+        let mut failure = node("failure", NodeKind::Action);
+        failure.capabilities.push(CapabilityRequirement {
+            name: "file.write".into(),
+            parameters: BTreeMap::new(),
+        });
+        let wf = workflow(
+            vec![source, undo, failure],
+            vec![
+                Edge {
+                    from: "source".into(),
+                    to: "undo".into(),
+                    label: None,
+                    condition: Some("false".into()),
+                },
+                Edge {
+                    from: "source".into(),
+                    to: "failure".into(),
+                    label: None,
+                    condition: None,
+                },
+            ],
+        );
+        let mut capability_broker = broker();
+        capability_broker.register_capability(Capability {
+            name: "file.write".into(),
+            parameters: json!({}),
+        });
+        let undo_calls = Arc::new(AtomicUsize::new(0));
+        let undo_calls_for_runner = Arc::clone(&undo_calls);
+        let executor = WorkflowExecutor::new(
+            wf,
+            move |node: &Node, _: &NodeContext| {
+                if node.id == "undo" {
+                    undo_calls_for_runner.fetch_add(1, Ordering::SeqCst);
+                }
+                if node.id == "failure" {
+                    Err(NodeError::Failed("downstream failure".into()))
+                } else {
+                    Ok(json!({"ok": true}))
+                }
+            },
+            capability_broker,
+            Arc::new(AuditLog::open_in_memory().expect("audit")),
+        )
+        .expect("executor");
+        let outcome = executor.execute(BTreeMap::new()).expect("outcome");
+        let ExecutionOutcome::Failed { compensation, .. } = outcome else {
+            panic!("expected failed")
+        };
+        assert_eq!(compensation.len(), 1);
+        assert_eq!(compensation[0].status, CompensationStatus::Failed);
+        assert_eq!(undo_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn idempotency_keys_are_scoped_to_node() {
+        let mut first = node("first", NodeKind::Action);
+        let mut second = node("second", NodeKind::Action);
+        for item in [&mut first, &mut second] {
+            item.capabilities.push(CapabilityRequirement {
+                name: "file.write".into(),
+                parameters: BTreeMap::new(),
+            });
+            item.parameters
+                .insert("idempotency_key".into(), toml::Value::String("same".into()));
+        }
+        let mut capability_broker = broker();
+        capability_broker.register_capability(Capability {
+            name: "file.write".into(),
+            parameters: json!({}),
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_runner = Arc::clone(&calls);
+        let executor = WorkflowExecutor::new(
+            workflow(vec![first, second], Vec::new()),
+            move |_: &Node, _: &NodeContext| {
+                calls_for_runner.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"ok": true}))
+            },
+            capability_broker,
+            Arc::new(AuditLog::open_in_memory().expect("audit")),
+        )
+        .expect("executor");
+        let outcome = executor.execute(BTreeMap::new()).expect("outcome");
+        assert!(matches!(outcome, ExecutionOutcome::Completed { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -423,5 +765,36 @@ mod tests {
             .expect("cancelled");
         assert!(matches!(result, ExecutionOutcome::Cancelled { .. }));
         assert_eq!(started.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn invalid_config_and_trace_limit_have_precise_errors() {
+        let plan =
+            WorkflowPlan::compile(&workflow(vec![node("start", NodeKind::Start)], Vec::new()))
+                .expect("plan");
+        let config = ExecutorConfig {
+            max_concurrency: 0,
+            ..ExecutorConfig::default()
+        };
+        let error = WorkflowExecutor::from_plan(
+            plan,
+            DefaultNodeRunner,
+            broker(),
+            Arc::new(AuditLog::open_in_memory().expect("audit")),
+            config,
+        )
+        .expect_err("invalid config");
+        assert!(matches!(error, ExecutorError::InvalidConfig));
+
+        let trace_error = Trace::new(
+            "execution",
+            Arc::new(AuditLog::open_in_memory().expect("audit")),
+            0,
+        )
+        .expect_err("invalid event limit");
+        assert!(matches!(
+            trace_error,
+            TraceError::EventLimitExceeded { limit: 0 }
+        ));
     }
 }

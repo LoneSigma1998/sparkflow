@@ -14,6 +14,8 @@ pub enum PlanError {
     Empty,
     #[error("workflow graph is not acyclic")]
     Cycle,
+    #[error("invalid compensation plan: {0}")]
+    InvalidCompensation(String),
 }
 
 /// A validated workflow and its deterministic breadth-first topological layers.
@@ -41,6 +43,34 @@ impl WorkflowPlan {
             .cloned()
             .map(|node| (node.id.clone(), node))
             .collect();
+        for node in &workflow.nodes {
+            if let Some(plan) = &node.compensation {
+                let mut targets: Vec<&str> = plan
+                    .actions
+                    .iter()
+                    .map(|action| action.node.as_str())
+                    .collect();
+                if let Some(target) = &plan.workflow_node {
+                    targets.push(target.as_str());
+                }
+                for target in targets {
+                    let Some(target_node) = node_index.get(target) else {
+                        return Err(PlanError::InvalidCompensation(format!(
+                            "node '{}' references unknown compensation target '{}'",
+                            node.id, target
+                        )));
+                    };
+                    if target_node.effective_effect()
+                        == sparkflow_core_ir::EffectLevel::Irreversible
+                    {
+                        return Err(PlanError::InvalidCompensation(format!(
+                            "node '{}' compensation targets irreversible node '{}'",
+                            node.id, target
+                        )));
+                    }
+                }
+            }
+        }
         let mut incoming: BTreeMap<String, Vec<Edge>> = node_index
             .keys()
             .map(|id| (id.clone(), Vec::new()))
@@ -240,36 +270,47 @@ fn interpolate_text(
     text: &str,
     variables: &BTreeMap<String, serde_json::Value>,
 ) -> serde_json::Value {
-    for (open, close) in [("${", "}"), ("{{", "}}")] {
-        if text.starts_with(open) && text.ends_with(close) && text.len() > open.len() + close.len()
-        {
-            let path = &text[open.len()..text.len() - close.len()];
-            if let Some(value) = resolve_value(path, variables) {
-                return value;
-            }
-        }
+    let mut cursor = 0usize;
+    let mut output = String::with_capacity(text.len());
+    while let Some((start, open, close)) = next_template(text, cursor) {
+        let Some(close_offset) = text[start + open.len()..].find(close) else {
+            break;
+        };
+        let end = start + open.len() + close_offset;
+        output.push_str(&text[cursor..start]);
+        let path = &text[start + open.len()..end];
+        let replacement = resolve_value(path, variables)
+            .map(|value| match value {
+                serde_json::Value::String(text) => text,
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        output.push_str(&replacement);
+        cursor = end + close.len();
     }
-    let mut output = text.to_owned();
-    for (open, close) in [("${", "}"), ("{{", "}}")] {
-        let mut cursor = 0usize;
-        while let Some(start_rel) = output[cursor..].find(open) {
-            let start = cursor + start_rel;
-            let Some(end_rel) = output[start + open.len()..].find(close) else {
-                break;
-            };
-            let end = start + open.len() + end_rel;
-            let path = &output[start + open.len()..end];
-            let replacement = resolve_value(path, variables)
-                .map(|value| match value {
-                    serde_json::Value::String(text) => text,
-                    other => other.to_string(),
-                })
-                .unwrap_or_default();
-            output.replace_range(start..end + close.len(), &replacement);
-            cursor = start + replacement.len();
+    output.push_str(&text[cursor..]);
+    if let Some((start, open, close)) = next_template(text, 0)
+        && start == 0
+        && text.ends_with(close)
+        && text.len() > open.len() + close.len()
+    {
+        let path_end = text.len() - close.len();
+        if let Some(value) = resolve_value(&text[open.len()..path_end], variables) {
+            return value;
         }
     }
     serde_json::Value::String(output)
+}
+
+fn next_template(text: &str, cursor: usize) -> Option<(usize, &'static str, &'static str)> {
+    [("${", "}"), ("{{", "}}")]
+        .into_iter()
+        .filter_map(|(open, close)| {
+            text[cursor..]
+                .find(open)
+                .map(|offset| (cursor + offset, open, close))
+        })
+        .min_by_key(|(start, _, _)| *start)
 }
 
 pub(crate) fn evaluate_condition(
@@ -295,7 +336,7 @@ pub(crate) fn evaluate_condition(
     let negated = expression.starts_with('!');
     let expression = expression.strip_prefix('!').map_or(expression, str::trim);
     for operator in ["==", "!=", ">=", "<=", ">", "<"] {
-        if let Some(index) = expression.find(operator) {
+        if let Some(index) = find_operator(expression, operator) {
             let left = parse_condition_value(&expression[..index], variables);
             let right = parse_condition_value(&expression[index + operator.len()..], variables);
             let result = compare_values(&left, &right, operator);
@@ -306,8 +347,65 @@ pub(crate) fn evaluate_condition(
     if negated { !result } else { result }
 }
 
+fn find_operator(expression: &str, operator: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in expression.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && quote.is_some() {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(character, '\'' | '"') {
+            quote = Some(character);
+            continue;
+        }
+        if expression[index..].starts_with(operator) {
+            return Some(index);
+        }
+    }
+    None
+}
+
 fn split_boolean<'a>(expression: &'a str, operator: &str) -> Option<Vec<&'a str>> {
-    let parts: Vec<&str> = expression.split(operator).map(str::trim).collect();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in expression.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && quote.is_some() {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(character, '\'' | '"') {
+            quote = Some(character);
+            continue;
+        }
+        if expression[index..].starts_with(operator) {
+            parts.push(expression[start..index].trim());
+            start = index + operator.len();
+        }
+    }
+    parts.push(expression[start..].trim());
     (parts.len() > 1).then_some(parts)
 }
 
@@ -362,5 +460,34 @@ impl Truthy for serde_json::Value {
             serde_json::Value::Array(values) => !values.is_empty(),
             serde_json::Value::Object(values) => !values.is_empty(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interpolation_is_single_pass() {
+        let variables = BTreeMap::from([
+            ("first".to_owned(), serde_json::json!("${second}")),
+            ("second".to_owned(), serde_json::json!("expanded")),
+        ]);
+        let value = interpolate_value(serde_json::json!("value=${first}"), &variables);
+        assert_eq!(value, serde_json::json!("value=${second}"));
+    }
+
+    #[test]
+    fn condition_parser_ignores_operators_inside_quotes() {
+        let variables = BTreeMap::from([
+            ("text".to_owned(), serde_json::json!("x == y")),
+            ("joined".to_owned(), serde_json::json!("a && b || c")),
+        ]);
+        assert!(!evaluate_condition(Some(r#"text != "x == y""#), &variables));
+        assert!(evaluate_condition(Some(r#"text == "x == y""#), &variables));
+        assert!(evaluate_condition(
+            Some(r#"joined == "a && b || c""#),
+            &variables
+        ));
     }
 }
