@@ -12,4 +12,3 @@ serde_json.workspace = true
 sparkflow-core-search = { version = "0.1.0", path = "../../crates/core-search" }
 sparkflow-fixture-generator = { version = "0.1.0", path = "../fixture-generator" }
 sparkflow-ui-protocol = { version = "0.1.0", path = "../../crates/ui-protocol" }
-thiserror.workspace = true
