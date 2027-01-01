@@ -386,17 +386,16 @@ fn duration_ms(duration: Duration) -> f64 {
 fn memory_baseline() -> MemoryBaseline {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-            if let Some(pages) = statm
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
+            && let Some(pages) = statm
                 .split_whitespace()
                 .nth(1)
                 .and_then(|value| value.parse::<u64>().ok())
-            {
-                return MemoryBaseline {
-                    rss_bytes: Some(pages.saturating_mul(4096)),
-                    source: "linux:/proc/self/statm rss".to_owned(),
-                };
-            }
+        {
+            return MemoryBaseline {
+                rss_bytes: Some(pages.saturating_mul(4096)),
+                source: "linux:/proc/self/statm rss".to_owned(),
+            };
         }
     }
     let pid = std::process::id().to_string();

@@ -353,10 +353,15 @@ fn encode_json(value: &Value) -> Result<Vec<u8>, ControlError> {
 mod tests {
     use super::*;
     use crate::focus_and_selection::{BackendRestoreResult, FocusSnapshot, MockFocusBackend};
-    use crate::hotkey::{MockOsHotkeyBackend, OsHotkeyBackend};
+    #[cfg(unix)]
+    use crate::hotkey::MockOsHotkeyBackend;
+    use crate::hotkey::OsHotkeyBackend;
+    #[cfg(unix)]
     use crate::ipc::{IpcConfig, IpcListener, accept_authenticated, connect};
+    #[cfg(unix)]
     use sparkflow_core_protocol::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolVersion, SessionToken};
     use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
     use std::thread;
 
     #[derive(Debug)]
@@ -399,6 +404,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn request(id: &str, method: &str, params: Value) -> ControlPlaneRpcEnvelope {
         ControlPlaneRpcEnvelope {
             request_id: id.to_owned(),
@@ -415,6 +421,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn local_uds_control_plane_routes_all_helper_paths() {
         let directory = tempfile::tempdir().expect("tempdir");

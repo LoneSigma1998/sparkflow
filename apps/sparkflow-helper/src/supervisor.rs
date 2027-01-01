@@ -281,6 +281,8 @@ impl<C> SupervisorClient<C> {
                 message: "refusing to remove a non-socket path".to_owned(),
             });
         }
+        #[cfg(not(unix))]
+        let _ = metadata;
         #[cfg(unix)]
         {
             use std::os::unix::net::UnixStream;

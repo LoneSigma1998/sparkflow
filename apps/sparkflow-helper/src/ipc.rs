@@ -202,6 +202,9 @@ pub struct IpcStream {
 enum IpcStreamInner {
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
+    #[cfg(not(unix))]
+    #[allow(dead_code)]
+    Unsupported,
 }
 
 impl IpcStream {
@@ -254,6 +257,11 @@ impl IpcStream {
         match &mut self.inner {
             #[cfg(unix)]
             IpcStreamInner::Unix(stream) => write_frame(stream, payload, self.max_frame_bytes),
+            #[cfg(not(unix))]
+            IpcStreamInner::Unsupported => {
+                let _ = payload;
+                Err(IpcError::NamedPipeUnavailable)
+            }
         }
     }
 
@@ -261,6 +269,8 @@ impl IpcStream {
         match &mut self.inner {
             #[cfg(unix)]
             IpcStreamInner::Unix(stream) => read_frame(stream, self.max_frame_bytes),
+            #[cfg(not(unix))]
+            IpcStreamInner::Unsupported => Err(IpcError::NamedPipeUnavailable),
         }
     }
 }
@@ -549,6 +559,11 @@ fn write_frame_to_stream(
     match &mut stream.inner {
         #[cfg(unix)]
         IpcStreamInner::Unix(inner) => write_frame(inner, payload, max_frame_bytes),
+        #[cfg(not(unix))]
+        IpcStreamInner::Unsupported => {
+            let _ = (payload, max_frame_bytes);
+            Err(IpcError::NamedPipeUnavailable)
+        }
     }
 }
 
@@ -559,6 +574,11 @@ fn read_frame_from_stream(
     match &mut stream.inner {
         #[cfg(unix)]
         IpcStreamInner::Unix(inner) => read_frame(inner, max_frame_bytes),
+        #[cfg(not(unix))]
+        IpcStreamInner::Unsupported => {
+            let _ = max_frame_bytes;
+            Err(IpcError::NamedPipeUnavailable)
+        }
     }
 }
 
@@ -595,10 +615,14 @@ fn negotiated_frame_limit(
 mod tests {
     use super::*;
     use std::io::Cursor;
+    #[cfg(unix)]
     use std::sync::mpsc;
+    #[cfg(unix)]
     use std::thread;
+    #[cfg(unix)]
     use tempfile::tempdir;
 
+    #[cfg(unix)]
     fn token(expiry: u64) -> (Vec<u8>, Arc<SessionToken>) {
         let bytes = [7_u8; 32];
         let validator =
