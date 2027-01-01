@@ -538,12 +538,7 @@ fn real_examples_plugins_smart_dev_tools_and_timestamp_converter_e2e() {
         == "plugin:starter.dev-tools:starter.dev-tools.url.decode"
         && t == "hello world")));
 
-    send_search(&rt, &mut seq, "dev b64 hello");
-    assert!(wait_until(Duration::from_secs(2), || result_rows(
-        &rt.snapshot()
-    )
-    .iter()
-    .any(|(_, t)| t == "aGVsbG8=")));
+    search_select(&rt, &mut seq, "dev b64 hello", |_, t| t == "aGVsbG8=");
 
     search_select(&rt, &mut seq, "ts 1700000000", |id, t| {
         id == "plugin:starter.timestamp:starter.timestamp.seconds" && t == "1700000000"

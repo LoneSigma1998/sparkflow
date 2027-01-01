@@ -415,22 +415,39 @@ mod tests {
 
     #[test]
     fn cancellation_kills_the_process_group_and_sensitive_env_is_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let started_file = dir.path().join("started");
         let token = CancellationToken::new();
-        let runner = ScriptProcessRunner::new(RunnerConfig::default());
+        let runner = ScriptProcessRunner::new(RunnerConfig {
+            timeout: Duration::from_secs(5),
+            ..RunnerConfig::default()
+        });
         let mut spec = ProcessSpec::new("/bin/sh");
         spec.args = vec![
             "-c".into(),
-            "printf '%s' \"${OPENAI_API_KEY-unset}\"; sleep 30".into(),
+            format!(
+                "printf '%s' \"${{OPENAI_API_KEY-unset}}\" > \"{}\"; sleep 30",
+                started_file.display()
+            ),
         ];
         spec.env.insert("OPENAI_API_KEY".into(), "secret".into());
         let cancellation = token.clone();
         let handle = thread::spawn(move || runner.run(&spec, Some(&cancellation)));
-        thread::sleep(Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !started_file.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(started_file.exists(), "script did not start before cancel");
         token.cancel();
-        assert!(matches!(
-            handle.join().expect("runner thread"),
-            Err(ProcessError::Cancelled)
-        ));
+        let outcome = handle.join().expect("runner thread");
+        assert!(
+            matches!(outcome, Err(ProcessError::Cancelled)),
+            "expected Cancelled, got {outcome:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&started_file).expect("started file"),
+            "unset"
+        );
     }
 
     #[test]
