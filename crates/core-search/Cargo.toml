@@ -12,4 +12,4 @@ nucleo-matcher = "0.3"
 
 [dev-dependencies]
 criterion = "0.5"
-sparkflow-fixture-generator = { path = "../../tools/fixture-generator" }
+sparkflow-fixture-generator = { version = "0.1.0", path = "../../tools/fixture-generator" }
