@@ -1,14 +1,16 @@
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
-    ChaCha20Poly1305, Key, Nonce,
+    Key, XChaCha20Poly1305, XNonce,
+    aead::{Aead, KeyInit, Payload},
 };
-use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::{
+    fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlobKind {
@@ -17,6 +19,12 @@ pub enum BlobKind {
 }
 impl BlobKind {
     fn directory(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Thumbnail => "thumbnail",
+        }
+    }
+    fn tag(self) -> &'static str {
         match self {
             Self::Original => "original",
             Self::Thumbnail => "thumbnail",
@@ -42,19 +50,25 @@ pub enum BlobError {
     #[error("blob I/O: {0}")]
     Io(#[from] std::io::Error),
 }
-/// External, authenticated encrypted blob storage. SQLite only stores the returned BlobRef.
+/// External authenticated encrypted blob storage. SQLite only stores BlobRef.
+/// The key is held in a zeroizing allocation and every ciphertext is bound to
+/// both its namespace and logical identifier with associated authenticated data.
 pub struct BlobStore {
     root: PathBuf,
-    cipher: ChaCha20Poly1305,
+    _key: Zeroizing<[u8; 32]>,
+    cipher: XChaCha20Poly1305,
 }
 impl BlobStore {
     pub fn new(root: impl AsRef<Path>, key: [u8; 32]) -> Result<Self, BlobError> {
         let root = root.as_ref().to_path_buf();
-        std::fs::create_dir_all(root.join(BlobKind::Original.directory()))?;
-        std::fs::create_dir_all(root.join(BlobKind::Thumbnail.directory()))?;
+        fs::create_dir_all(root.join(BlobKind::Original.directory()))?;
+        fs::create_dir_all(root.join(BlobKind::Thumbnail.directory()))?;
+        let key = Zeroizing::new(key);
+        let cipher = XChaCha20Poly1305::new(Key::from_slice(&*key));
         Ok(Self {
             root,
-            cipher: ChaCha20Poly1305::new(Key::from_slice(&key)),
+            _key: key,
+            cipher,
         })
     }
     fn validate_id(id: &str) -> bool {
@@ -75,6 +89,18 @@ impl BlobStore {
         }
         Ok(path)
     }
+    fn aad(kind: BlobKind, id: &str) -> Vec<u8> {
+        format!("sparkflow.blob.v1\0{}\0{id}", kind.tag()).into_bytes()
+    }
+    fn random_temp_path(path: &Path, id: &str) -> Result<PathBuf, BlobError> {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|_| BlobError::Encryption)?;
+        let suffix = random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Ok(path.with_file_name(format!(".{id}.{suffix}.tmp")))
+    }
     pub fn put(
         &self,
         kind: BlobKind,
@@ -83,17 +109,35 @@ impl BlobStore {
         ttl: Option<Duration>,
     ) -> Result<BlobRef, BlobError> {
         let path = self.path(kind, id)?;
-        let mut nonce_bytes = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        let mut nonce_bytes = [0u8; 24];
+        getrandom::fill(&mut nonce_bytes).map_err(|_| BlobError::Encryption)?;
         let ciphertext = self
             .cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+            .encrypt(
+                XNonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad: &Self::aad(kind, id),
+                },
+            )
             .map_err(|_| BlobError::Encryption)?;
         let mut encoded = nonce_bytes.to_vec();
         encoded.extend_from_slice(&ciphertext);
-        let temp = path.with_extension("tmp");
-        std::fs::write(&temp, encoded)?;
-        std::fs::rename(temp, path)?;
+        let temp = Self::random_temp_path(&path, id)?;
+        let write_result = (|| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            file.write_all(&encoded)?;
+            file.sync_all()?;
+            fs::rename(&temp, &path)?;
+            Ok::<(), std::io::Error>(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        write_result?;
         let expires_at = ttl.map(|duration| now().saturating_add(duration.as_secs()));
         Ok(BlobRef {
             id: id.to_string(),
@@ -107,29 +151,34 @@ impl BlobStore {
             return Err(BlobError::Expired);
         }
         let path = self.path(reference.kind, &reference.id)?;
-        let encoded = std::fs::read(path).map_err(|error| {
+        let encoded = fs::read(path).map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 BlobError::NotFound
             } else {
                 BlobError::Io(error)
             }
         })?;
-        if encoded.len() < 12 {
+        if encoded.len() < 24 {
             return Err(BlobError::Encryption);
         }
         self.cipher
-            .decrypt(Nonce::from_slice(&encoded[..12]), &encoded[12..])
+            .decrypt(
+                XNonce::from_slice(&encoded[..24]),
+                Payload {
+                    msg: &encoded[24..],
+                    aad: &Self::aad(reference.kind, &reference.id),
+                },
+            )
             .map_err(|_| BlobError::Encryption)
     }
     pub fn destroy(&self, reference: &BlobRef) -> Result<(), BlobError> {
         let path = self.path(reference.kind, &reference.id)?;
-        match std::fs::remove_file(path) {
+        match fs::remove_file(path) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
         }
     }
-    /// Remove expired references. Since expiry is metadata, callers pass the refs indexed in clipboard.sqlite.
     pub fn cleanup_expired<'a>(
         &self,
         references: impl IntoIterator<Item = &'a BlobRef>,
@@ -161,7 +210,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     #[test]
-    fn encrypts_original_and_thumbnail_separately() {
+    fn encrypts_original_and_thumbnail_with_24_byte_nonce() {
         let dir = tempdir().unwrap();
         let store = BlobStore::new(dir.path(), [7; 32]).unwrap();
         let original = store
@@ -172,10 +221,27 @@ mod tests {
             .unwrap();
         assert_eq!(store.get(&original).unwrap(), b"secret");
         assert_eq!(store.get(&thumbnail).unwrap(), b"small");
-        assert_ne!(
-            std::fs::read(dir.path().join("original/item.blob")).unwrap(),
-            b"secret"
-        );
+        let encoded = fs::read(dir.path().join("original/item.blob")).unwrap();
+        assert!(encoded.len() > 24);
+        assert_ne!(&encoded[..24], &[0; 24]);
+    }
+    #[test]
+    fn aad_binds_kind_and_identifier() {
+        let dir = tempdir().unwrap();
+        let store = BlobStore::new(dir.path(), [7; 32]).unwrap();
+        let reference = store
+            .put(BlobKind::Original, "item", b"secret", None)
+            .unwrap();
+        let renamed = BlobRef {
+            id: "other".into(),
+            ..reference.clone()
+        };
+        fs::copy(
+            dir.path().join("original/item.blob"),
+            dir.path().join("original/other.blob"),
+        )
+        .unwrap();
+        assert!(matches!(store.get(&renamed), Err(BlobError::Encryption)));
     }
     #[test]
     fn rejects_path_traversal_and_expires() {

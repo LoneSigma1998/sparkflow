@@ -1,14 +1,21 @@
-use rusqlite::{Connection, Error as SqlError};
+use rusqlite::{
+    Connection, Error as SqlError, ToSql,
+    types::{ToSqlOutput, Value as SqlValue},
+};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
 };
 use thiserror::Error;
 
-pub const SCHEMA_VERSION: i64 = 1;
-const CACHE_SIZE_KIB: i64 = 32 * 1024;
+/// DatabaseSet owns persistence format versioning. v1 -> v2 is retained for
+/// databases created by the first parallel M0 implementation.
+pub const SCHEMA_VERSION: i64 = 2;
+// One writer plus two bounded readers per database stays below 8 MiB total.
+const CACHE_SIZE_KIB: i64 = 512;
+const DEFAULT_WRITE_QUEUE_CAPACITY: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DatabaseKind {
@@ -40,6 +47,8 @@ pub enum DatabaseError {
         found: i64,
         supported: i64,
     },
+    #[error("write queue capacity must be greater than zero")]
+    InvalidQueueCapacity,
     #[error("writer thread is unavailable")]
     WriterUnavailable,
     #[error("writer response channel closed")]
@@ -47,36 +56,98 @@ pub enum DatabaseError {
 }
 
 fn configure(conn: &Connection) -> Result<(), SqlError> {
-    conn.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-{CACHE_SIZE_KIB};"))?;
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-{CACHE_SIZE_KIB};"
+    ))?;
     Ok(())
+}
+fn open_read_connection(path: &Path) -> Result<Connection, DatabaseError> {
+    let conn = Connection::open(path)?;
+    configure(&conn)?;
+    // A reader handle is structurally incapable of changing the index.
+    conn.execute_batch("PRAGMA query_only=ON;")?;
+    Ok(conn)
 }
 fn schema_sql(kind: DatabaseKind) -> &'static str {
     match kind {
-        DatabaseKind::Catalog => "CREATE TABLE IF NOT EXISTS catalog_items (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL, payload_ref TEXT, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS catalog_kind_idx ON catalog_items(kind);",
-        DatabaseKind::Files => "CREATE TABLE IF NOT EXISTS files (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, extension TEXT, size INTEGER NOT NULL DEFAULT 0, modified_at INTEGER NOT NULL); CREATE VIRTUAL TABLE IF NOT EXISTS file_fts USING fts5(name, path, content='files', content_rowid='id'); CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN INSERT INTO file_fts(rowid,name,path) VALUES (new.id,new.name,new.path); END; CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN INSERT INTO file_fts(file_fts,rowid,name,path) VALUES('delete',old.id,old.name,old.path); END; CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN INSERT INTO file_fts(file_fts,rowid,name,path) VALUES('delete',old.id,old.name,old.path); INSERT INTO file_fts(rowid,name,path) VALUES(new.id,new.name,new.path); END;",
-        DatabaseKind::Clipboard => "CREATE TABLE IF NOT EXISTS clipboard_entries (id INTEGER PRIMARY KEY, source_app TEXT NOT NULL, content_type TEXT NOT NULL, blob_ref TEXT, byte_len INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, sensitive INTEGER NOT NULL DEFAULT 0, sync_allowed INTEGER NOT NULL DEFAULT 0 CHECK(sync_allowed=0)); CREATE INDEX IF NOT EXISTS clipboard_expiry_idx ON clipboard_entries(expires_at);",
-        DatabaseKind::Audit => "CREATE TABLE IF NOT EXISTS audit_entries (id INTEGER PRIMARY KEY, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, prev_hash BLOB NOT NULL, entry_hash BLOB NOT NULL, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS audit_created_idx ON audit_entries(created_at);",
+        DatabaseKind::Catalog => {
+            "CREATE TABLE IF NOT EXISTS catalog_items (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, label TEXT NOT NULL, payload_ref TEXT, created_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS catalog_kind_idx ON catalog_items(kind);"
+        }
+        DatabaseKind::Files => {
+            "CREATE TABLE IF NOT EXISTS files (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, extension TEXT, size INTEGER NOT NULL DEFAULT 0, modified_at INTEGER NOT NULL); CREATE VIRTUAL TABLE IF NOT EXISTS file_fts USING fts5(name, path, content='files', content_rowid='id'); CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN INSERT INTO file_fts(rowid,name,path) VALUES (new.id,new.name,new.path); END; CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN INSERT INTO file_fts(file_fts,rowid,name,path) VALUES('delete',old.id,old.name,old.path); END; CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN INSERT INTO file_fts(file_fts,rowid,name,path) VALUES('delete',old.id,old.name,old.path); INSERT INTO file_fts(rowid,name,path) VALUES(new.id,new.name,new.path); END;"
+        }
+        DatabaseKind::Clipboard => {
+            "CREATE TABLE IF NOT EXISTS clipboard_entries (id INTEGER PRIMARY KEY, source_app TEXT NOT NULL, content_type TEXT NOT NULL, blob_ref TEXT, byte_len INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, sensitive INTEGER NOT NULL DEFAULT 0, sync_allowed INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS clipboard_expiry_idx ON clipboard_entries(expires_at); CREATE TRIGGER IF NOT EXISTS clipboard_sensitive_sync_guard_insert BEFORE INSERT ON clipboard_entries WHEN NEW.sensitive != 0 AND NEW.sync_allowed != 0 BEGIN SELECT RAISE(ABORT, 'sensitive clipboard cannot sync'); END; CREATE TRIGGER IF NOT EXISTS clipboard_sensitive_sync_guard_update BEFORE UPDATE OF sensitive,sync_allowed ON clipboard_entries WHEN NEW.sensitive != 0 AND NEW.sync_allowed != 0 BEGIN SELECT RAISE(ABORT, 'sensitive clipboard cannot sync'); END;"
+        }
+        // This is the schema owned by core-audit. core-index only makes the
+        // audit database available and never adds a second audit table shape.
+        DatabaseKind::Audit => {
+            "CREATE TABLE IF NOT EXISTS audit_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS audit_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, segment INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL, event_type TEXT NOT NULL, payload TEXT NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL UNIQUE); CREATE INDEX IF NOT EXISTS idx_audit_entries_type ON audit_entries(event_type); CREATE INDEX IF NOT EXISTS idx_audit_entries_segment ON audit_entries(segment, id); INSERT OR IGNORE INTO audit_meta(key,value) VALUES ('schema_version','1'); INSERT OR IGNORE INTO audit_meta(key,value) VALUES ('current_segment','0');"
+        }
     }
 }
 fn validate_schema(conn: &Connection, kind: DatabaseKind) -> Result<(), SqlError> {
     let sql = match kind {
-        DatabaseKind::Catalog => {
-            "SELECT id, kind, label, created_at FROM catalog_items LIMIT 0".to_string()
-        }
-        DatabaseKind::Files => "SELECT id, path, name, modified_at FROM files LIMIT 0".to_string(),
+        DatabaseKind::Catalog => "SELECT id, kind, label, created_at FROM catalog_items LIMIT 0",
+        DatabaseKind::Files => "SELECT id, path, name, modified_at FROM files LIMIT 0",
         DatabaseKind::Clipboard => {
             "SELECT id, source_app, expires_at, sync_allowed FROM clipboard_entries LIMIT 0"
-                .to_string()
         }
         DatabaseKind::Audit => {
-            "SELECT id, event_type, prev_hash, entry_hash FROM audit_entries LIMIT 0".to_string()
+            "SELECT id, segment, timestamp_ms, event_type, payload, prev_hash, entry_hash FROM audit_entries LIMIT 0"
         }
     };
-    conn.prepare(&sql)?.execute([])?;
+    conn.prepare(sql)?.execute([])?;
+    Ok(())
+}
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, SqlError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(names.iter().any(|name| name == column))
+}
+fn clipboard_has_legacy_check(conn: &Connection) -> Result<bool, SqlError> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='clipboard_entries'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    Ok(sql.is_some_and(|definition| {
+        definition
+            .to_ascii_lowercase()
+            .contains("check(sync_allowed=0)")
+    }))
+}
+fn migrate_v1_to_v2(
+    tx: &rusqlite::Transaction<'_>,
+    kind: DatabaseKind,
+) -> Result<(), DatabaseError> {
+    match kind {
+        DatabaseKind::Clipboard => {
+            // SQLite cannot drop a CHECK constraint. Rebuild only old databases
+            // that carried the restrictive parallel-dev constraint.
+            if clipboard_has_legacy_check(tx)? {
+                tx.execute_batch("ALTER TABLE clipboard_entries RENAME TO clipboard_entries_legacy; CREATE TABLE clipboard_entries (id INTEGER PRIMARY KEY, source_app TEXT NOT NULL, content_type TEXT NOT NULL, blob_ref TEXT, byte_len INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, sensitive INTEGER NOT NULL DEFAULT 0, sync_allowed INTEGER NOT NULL DEFAULT 0); INSERT INTO clipboard_entries SELECT id,source_app,content_type,blob_ref,byte_len,created_at,expires_at,sensitive,sync_allowed FROM clipboard_entries_legacy; DROP TABLE clipboard_entries_legacy; CREATE INDEX IF NOT EXISTS clipboard_expiry_idx ON clipboard_entries(expires_at); CREATE TRIGGER IF NOT EXISTS clipboard_sensitive_sync_guard_insert BEFORE INSERT ON clipboard_entries WHEN NEW.sensitive != 0 AND NEW.sync_allowed != 0 BEGIN SELECT RAISE(ABORT, 'sensitive clipboard cannot sync'); END; CREATE TRIGGER IF NOT EXISTS clipboard_sensitive_sync_guard_update BEFORE UPDATE OF sensitive,sync_allowed ON clipboard_entries WHEN NEW.sensitive != 0 AND NEW.sync_allowed != 0 BEGIN SELECT RAISE(ABORT, 'sensitive clipboard cannot sync'); END;")?;
+            }
+        }
+        DatabaseKind::Audit => {
+            // Convert the old core-index table shape to core-audit's owner
+            // schema. BLOB hashes are normalized to lowercase hex strings.
+            if has_column(tx, "audit_entries", "payload_json")? {
+                tx.execute_batch("ALTER TABLE audit_entries RENAME TO audit_entries_legacy; CREATE TABLE audit_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE audit_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, segment INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL, event_type TEXT NOT NULL, payload TEXT NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL UNIQUE); INSERT INTO audit_entries(id,segment,timestamp_ms,event_type,payload,prev_hash,entry_hash) SELECT id,0,created_at,event_type,payload_json,CASE WHEN typeof(prev_hash)='blob' THEN lower(hex(prev_hash)) ELSE prev_hash END,CASE WHEN typeof(entry_hash)='blob' THEN lower(hex(entry_hash)) ELSE entry_hash END FROM audit_entries_legacy ORDER BY id; INSERT OR IGNORE INTO audit_meta(key,value) VALUES ('schema_version','1'); INSERT OR IGNORE INTO audit_meta(key,value) VALUES ('current_segment','0'); DROP TABLE audit_entries_legacy; CREATE INDEX IF NOT EXISTS idx_audit_entries_type ON audit_entries(event_type); CREATE INDEX IF NOT EXISTS idx_audit_entries_segment ON audit_entries(segment,id);")?;
+            } else {
+                tx.execute_batch("CREATE TABLE IF NOT EXISTS audit_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT OR IGNORE INTO audit_meta(key,value) VALUES ('schema_version','1'); INSERT OR IGNORE INTO audit_meta(key,value) VALUES ('current_segment','0');")?;
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 fn migrate(conn: &mut Connection, kind: DatabaseKind) -> Result<(), DatabaseError> {
-    let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let mut current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if current > SCHEMA_VERSION {
         return Err(DatabaseError::FutureVersion {
             kind,
@@ -84,21 +155,39 @@ fn migrate(conn: &mut Connection, kind: DatabaseKind) -> Result<(), DatabaseErro
             supported: SCHEMA_VERSION,
         });
     }
-    if current == SCHEMA_VERSION {
-        return Ok(());
+    while current < SCHEMA_VERSION {
+        let from = current;
+        let tx = conn.transaction()?;
+        match from {
+            0 => {
+                tx.execute_batch(schema_sql(kind))?;
+                validate_schema(&tx, kind)?;
+            }
+            1 => migrate_v1_to_v2(&tx, kind)?,
+            _ => unreachable!("future schema is rejected above"),
+        }
+        let next = from + 1;
+        tx.pragma_update(None, "user_version", next)?;
+        tx.commit()?;
+        current = next;
     }
-    // Each version is one transaction. A failed migration rolls back both schema and user_version.
-    let tx = conn.transaction()?;
-    if current == 0 {
-        tx.execute_batch(schema_sql(kind))?;
-        validate_schema(&tx, kind)?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+fn reject_future_version(conn: &Connection, kind: DatabaseKind) -> Result<(), DatabaseError> {
+    let found: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if found > SCHEMA_VERSION {
+        return Err(DatabaseError::FutureVersion {
+            kind,
+            found,
+            supported: SCHEMA_VERSION,
+        });
     }
-    tx.commit()?;
     Ok(())
 }
 fn open_database(path: &Path, kind: DatabaseKind) -> Result<Connection, DatabaseError> {
     let mut conn = Connection::open(path)?;
+    // Check before WAL setup so a future format is rejected without mutating it.
+    reject_future_version(&conn, kind)?;
     configure(&conn)?;
     migrate(&mut conn, kind)?;
     Ok(conn)
@@ -108,24 +197,76 @@ enum WriteMessage {
     Execute {
         kind: DatabaseKind,
         sql: String,
-        reply: mpsc::Sender<Result<usize, DatabaseError>>,
+        params: Vec<WriteParameter>,
+        reply: mpsc::SyncSender<Result<usize, DatabaseError>>,
     },
     Shutdown,
 }
+
+#[derive(Clone, Debug)]
+pub enum WriteParameter {
+    Null,
+    Integer(i64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+impl ToSql for WriteParameter {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(match self {
+            Self::Null => ToSqlOutput::Owned(SqlValue::Null),
+            Self::Integer(value) => ToSqlOutput::Owned(SqlValue::Integer(*value)),
+            Self::Text(value) => ToSqlOutput::Owned(SqlValue::Text(value.clone())),
+            Self::Blob(value) => ToSqlOutput::Owned(SqlValue::Blob(value.clone())),
+        })
+    }
+}
 struct ReadPool {
-    // A small bounded pool keeps read handles independent from the serialized
-    // writer. The mutex only protects checkout, never the writer queue.
+    root: PathBuf,
     connections: Mutex<HashMap<DatabaseKind, Vec<Connection>>>,
 }
-/// Four physically separate SQLite databases with one serialized writer and pooled readers.
+impl ReadPool {
+    fn checkout(&self, kind: DatabaseKind) -> Result<Connection, DatabaseError> {
+        let mut guard = self
+            .connections
+            .lock()
+            .map_err(|_| DatabaseError::WriterUnavailable)?;
+        if let Some(connection) = guard.get_mut(&kind).and_then(Vec::pop) {
+            return Ok(connection);
+        }
+        drop(guard);
+        open_read_connection(&self.root.join(kind.filename()))
+    }
+    fn return_connection(
+        &self,
+        kind: DatabaseKind,
+        connection: Connection,
+    ) -> Result<(), DatabaseError> {
+        let mut guard = self
+            .connections
+            .lock()
+            .map_err(|_| DatabaseError::WriterUnavailable)?;
+        guard.entry(kind).or_default().push(connection);
+        Ok(())
+    }
+}
+/// Four physically separate SQLite databases with one bounded writer queue and pooled readers.
 pub struct DatabaseSet {
     root: PathBuf,
-    tx: mpsc::Sender<WriteMessage>,
+    tx: mpsc::SyncSender<WriteMessage>,
     join: Option<JoinHandle<()>>,
     reads: Arc<ReadPool>,
 }
 impl DatabaseSet {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, DatabaseError> {
+        Self::open_with_capacity(root, DEFAULT_WRITE_QUEUE_CAPACITY)
+    }
+    pub fn open_with_capacity(
+        root: impl AsRef<Path>,
+        queue_capacity: usize,
+    ) -> Result<Self, DatabaseError> {
+        if queue_capacity == 0 {
+            return Err(DatabaseError::InvalidQueueCapacity);
+        }
         let root = root.as_ref().to_path_buf();
         std::fs::create_dir_all(&root)
             .map_err(|e| DatabaseError::Sql(SqlError::ToSqlConversionFailure(Box::new(e))))?;
@@ -133,27 +274,34 @@ impl DatabaseSet {
         let mut read_dbs: HashMap<DatabaseKind, Vec<Connection>> = HashMap::new();
         for kind in DatabaseKind::ALL {
             let path = root.join(kind.filename());
-            let writer_conn = open_database(&path, kind)?;
-            let reader_conn = open_database(&path, kind)?;
-            let second_reader_conn = open_database(&path, kind)?;
-            writer_dbs.insert(kind, writer_conn);
-            read_dbs.insert(kind, vec![reader_conn, second_reader_conn]);
+            writer_dbs.insert(kind, open_database(&path, kind)?);
+            read_dbs.insert(
+                kind,
+                vec![open_read_connection(&path)?, open_read_connection(&path)?],
+            );
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(queue_capacity);
         let join = thread::Builder::new()
             .name("sparkflow-index-writer".into())
             .spawn(move || {
                 let mut dbs = writer_dbs;
                 while let Ok(message) = rx.recv() {
                     match message {
-                        WriteMessage::Execute { kind, sql, reply } => {
+                        WriteMessage::Execute {
+                            kind,
+                            sql,
+                            params,
+                            reply,
+                        } => {
                             let result = dbs
                                 .get_mut(&kind)
                                 .ok_or(DatabaseError::WriterUnavailable)
                                 .and_then(|db| {
-                                    db.execute_batch(&sql)
-                                        .map(|_| 0usize)
-                                        .map_err(DatabaseError::from)
+                                    let transaction = db.transaction()?;
+                                    transaction
+                                        .execute(&sql, rusqlite::params_from_iter(params.iter()))?;
+                                    transaction.commit()?;
+                                    Ok(0usize)
                                 });
                             let _ = reply.send(result);
                         }
@@ -163,10 +311,11 @@ impl DatabaseSet {
             })
             .map_err(|e| DatabaseError::Sql(SqlError::ToSqlConversionFailure(Box::new(e))))?;
         Ok(Self {
-            root,
+            root: root.clone(),
             tx,
             join: Some(join),
             reads: Arc::new(ReadPool {
+                root,
                 connections: Mutex::new(read_dbs),
             }),
         })
@@ -174,51 +323,47 @@ impl DatabaseSet {
     pub fn root(&self) -> &Path {
         &self.root
     }
-    /// Queue a write. The SQL is executed on the single writer thread, never on a read connection.
-    pub fn execute_write(
+    pub fn execute_write_params(
         &self,
         kind: DatabaseKind,
         sql: impl Into<String>,
+        params: Vec<WriteParameter>,
     ) -> Result<usize, DatabaseError> {
-        let (reply_tx, reply_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(WriteMessage::Execute {
                 kind,
                 sql: sql.into(),
+                params,
                 reply: reply_tx,
             })
             .map_err(|_| DatabaseError::WriterUnavailable)?;
         reply_rx.recv().map_err(|_| DatabaseError::ResponseClosed)?
     }
-    /// Execute a read-only statement through the per-database reader pool.
     pub fn query_strings(
         &self,
         kind: DatabaseKind,
         sql: &str,
     ) -> Result<Vec<Vec<String>>, DatabaseError> {
-        let mut guard = self
-            .reads
-            .connections
-            .lock()
-            .map_err(|_| DatabaseError::WriterUnavailable)?;
-        let readers = guard
-            .get_mut(&kind)
-            .ok_or(DatabaseError::Missing(self.root.join(kind.filename())))?;
-        let conn = readers
-            .first_mut()
-            .ok_or(DatabaseError::Missing(self.root.join(kind.filename())))?;
-        let mut statement = conn.prepare(sql)?;
-        let columns = statement.column_count();
-        let rows = statement
-            .query_map([], |row| {
-                let mut values = Vec::with_capacity(columns);
-                for index in 0..columns {
-                    values.push(row.get::<_, String>(index).unwrap_or_default());
-                }
-                Ok(values)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let conn = self.reads.checkout(kind)?;
+        let result = (|| {
+            let mut statement = conn.prepare(sql)?;
+            let columns = statement.column_count();
+            let rows = statement
+                .query_map([], |row| {
+                    let mut values = Vec::with_capacity(columns);
+                    for index in 0..columns {
+                        values.push(row.get::<_, String>(index).unwrap_or_default());
+                    }
+                    Ok(values)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })();
+        // The statement is dropped with the closure before the handle is
+        // returned to its bucket, even when the query itself fails.
+        self.reads.return_connection(kind, conn)?;
+        result
     }
     pub fn database_path(&self, kind: DatabaseKind) -> PathBuf {
         self.root.join(kind.filename())
@@ -233,10 +378,10 @@ impl Drop for DatabaseSet {
     }
 }
 
-/// Initialize one database and apply adjacent migrations. Useful for recovery tools and tests.
 pub fn migrate_database(path: impl AsRef<Path>, kind: DatabaseKind) -> Result<(), DatabaseError> {
     let mut conn = Connection::open(path.as_ref())
         .map_err(|_| DatabaseError::Missing(path.as_ref().to_path_buf()))?;
+    reject_future_version(&conn, kind)?;
     configure(&conn)?;
     migrate(&mut conn, kind)
 }
@@ -269,8 +414,10 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
             .unwrap();
-        let error = migrate_database(&path, DatabaseKind::Catalog).unwrap_err();
-        assert!(matches!(error, DatabaseError::FutureVersion { .. }));
+        assert!(matches!(
+            migrate_database(&path, DatabaseKind::Catalog),
+            Err(DatabaseError::FutureVersion { .. })
+        ));
     }
     #[test]
     fn failed_migration_keeps_existing_data_and_version() {
@@ -281,28 +428,125 @@ mod tests {
         drop(conn);
         assert!(migrate_database(&path, DatabaseKind::Files).is_err());
         let conn = Connection::open(&path).unwrap();
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM files", [], |row| row.get(0))
-            .unwrap();
-        let version: i64 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(version, 0);
+        assert_eq!(
+            conn.query_row::<i64, _, _>("SELECT count(*) FROM files", [], |row| row.get(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))
+                .unwrap(),
+            0
+        );
     }
     #[test]
-    fn queued_writes_are_visible_to_read_pool() {
+    fn audit_schema_matches_core_audit_owner() {
+        let dir = tempdir().unwrap();
+        let store = DatabaseSet::open(dir.path()).unwrap();
+        let columns = store
+            .query_strings(
+                DatabaseKind::Audit,
+                "SELECT name FROM pragma_table_info('audit_entries') ORDER BY cid",
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            columns,
+            [
+                "id",
+                "segment",
+                "timestamp_ms",
+                "event_type",
+                "payload",
+                "prev_hash",
+                "entry_hash"
+            ]
+        );
+    }
+    #[test]
+    fn audit_log_and_database_set_share_one_audit_schema() {
+        let dir = tempdir().unwrap();
+        let store = DatabaseSet::open(dir.path()).unwrap();
+        let audit =
+            sparkflow_core_audit::AuditLog::open(store.database_path(DatabaseKind::Audit)).unwrap();
+        audit
+            .append_value("index.integration", serde_json::json!({"ok": true}))
+            .unwrap();
+        audit.verify_chain().unwrap();
+        let rows = store
+            .query_strings(
+                DatabaseKind::Audit,
+                "SELECT event_type FROM audit_entries ORDER BY id",
+            )
+            .unwrap();
+        assert_eq!(rows, vec![vec!["index.integration".to_owned()]]);
+        assert_eq!(audit.schema_version().unwrap(), 2);
+    }
+    #[test]
+    fn query_pool_is_read_only_and_queue_capacity_is_validated() {
+        let dir = tempdir().unwrap();
+        assert!(matches!(
+            DatabaseSet::open_with_capacity(dir.path(), 0),
+            Err(DatabaseError::InvalidQueueCapacity)
+        ));
+        let store = DatabaseSet::open_with_capacity(dir.path(), 1).unwrap();
+        assert!(
+            store
+                .query_strings(
+                    DatabaseKind::Catalog,
+                    "INSERT INTO catalog_items(kind,label,created_at) VALUES ('x','y',1)"
+                )
+                .is_err()
+        );
+        assert!(store.execute_write_params(DatabaseKind::Clipboard, "INSERT INTO clipboard_entries(source_app,content_type,created_at,expires_at,sensitive,sync_allowed) VALUES (?1,?2,?3,?4,?5,?6)", vec![WriteParameter::Text("x".into()), WriteParameter::Text("text".into()), WriteParameter::Integer(1), WriteParameter::Integer(2), WriteParameter::Integer(1), WriteParameter::Integer(1)]).is_err());
+        assert!(store.execute_write_params(DatabaseKind::Clipboard, "INSERT INTO clipboard_entries(source_app,content_type,created_at,expires_at,sensitive,sync_allowed) VALUES (?1,?2,?3,?4,?5,?6)", vec![WriteParameter::Text("x".into()), WriteParameter::Text("text".into()), WriteParameter::Integer(1), WriteParameter::Integer(2), WriteParameter::Integer(0), WriteParameter::Integer(1)]).is_ok());
+    }
+    #[test]
+    fn parameterized_write_binds_values_inside_writer_transaction() {
         let dir = tempdir().unwrap();
         let store = DatabaseSet::open(dir.path()).unwrap();
         store
-            .execute_write(
+            .execute_write_params(
                 DatabaseKind::Catalog,
-                "INSERT INTO catalog_items(kind,label,created_at) VALUES ('test','hello',1)",
+                "INSERT INTO catalog_items(kind,label,created_at) VALUES (?1,?2,?3)",
+                vec![
+                    WriteParameter::Text("kind".into()),
+                    WriteParameter::Text("label".into()),
+                    WriteParameter::Integer(7),
+                ],
             )
             .unwrap();
         let rows = store
-            .query_strings(DatabaseKind::Catalog, "SELECT label FROM catalog_items")
+            .query_strings(
+                DatabaseKind::Catalog,
+                "SELECT kind,label FROM catalog_items",
+            )
             .unwrap();
-        assert_eq!(rows[0][0], "hello");
+        assert_eq!(
+            rows,
+            vec![vec![String::from("kind"), String::from("label")]]
+        );
+    }
+    #[test]
+    fn queued_writes_are_transactional() {
+        let dir = tempdir().unwrap();
+        let store = DatabaseSet::open(dir.path()).unwrap();
+        assert!(
+            store
+                .execute_write_params(
+                    DatabaseKind::Catalog,
+                    "INSERT INTO missing_table VALUES (?1)",
+                    vec![WriteParameter::Integer(1)]
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .query_strings(DatabaseKind::Catalog, "SELECT label FROM catalog_items")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

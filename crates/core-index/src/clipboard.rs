@@ -38,6 +38,7 @@ pub struct ClipboardFilter {
     patterns: Vec<Regex>,
     blocked_apps: HashSet<String>,
     ttl: Duration,
+    sync_enabled: bool,
 }
 impl ClipboardFilter {
     pub fn new(
@@ -55,7 +56,17 @@ impl ClipboardFilter {
                 .map(|app| app.to_ascii_lowercase())
                 .collect(),
             ttl,
+            // Clipboard synchronization is opt-in. Sensitive candidates are
+            // dropped before this flag can ever be applied.
+            sync_enabled: false,
         })
+    }
+    pub fn with_sync_enabled(mut self, enabled: bool) -> Self {
+        self.sync_enabled = enabled;
+        self
+    }
+    pub fn sync_enabled(&self) -> bool {
+        self.sync_enabled
     }
     pub fn with_defaults(ttl: Duration) -> Result<Self, regex::Error> {
         Self::new(
@@ -107,7 +118,7 @@ impl ClipboardFilter {
             created_at,
             privacy: ClipboardPrivacy {
                 sensitive: false,
-                sync_allowed: false,
+                sync_allowed: self.sync_enabled,
                 expires_at: created_at.saturating_add(self.ttl.as_secs()),
                 reason: None,
             },
@@ -152,6 +163,24 @@ mod tests {
             ),
             ClipboardDecision::DropImmediately { .. }
         ));
+    }
+    #[test]
+    fn non_sensitive_clipboard_sync_is_explicit_opt_in() {
+        let filter = ClipboardFilter::with_defaults(Duration::from_secs(5))
+            .unwrap()
+            .with_sync_enabled(true);
+        let ClipboardDecision::Store(entry) = filter.assess(
+            "Finder",
+            "text/plain",
+            None,
+            4,
+            Default::default(),
+            None,
+            UNIX_EPOCH,
+        ) else {
+            panic!()
+        };
+        assert!(entry.privacy.sync_allowed);
     }
     #[test]
     fn stored_clipboard_is_metadata_only_and_never_syncable() {

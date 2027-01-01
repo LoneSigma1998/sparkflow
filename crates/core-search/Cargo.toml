@@ -1,8 +1,9 @@
 [package]
 name = "sparkflow-core-search"
-version = "0.1.0"
-edition = "2021"
-license = "Apache-2.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 arc-swap = "1.7"
@@ -11,3 +12,4 @@ nucleo-matcher = "0.3"
 
 [dev-dependencies]
 criterion = "0.5"
+sparkflow-fixture-generator = { path = "../../tools/fixture-generator" }
