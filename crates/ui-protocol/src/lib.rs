@@ -14,8 +14,9 @@ pub use types::{
     Density, ExecutionEvent, ExecutionEventKind, Field, FieldType, FontWeight, Form,
     KeyboardHintPrimitive, List, ListItem, MediaPreview, Metric, Notice, NoticeTone,
     PrimitiveCommon, Progress, RadiusTokens, Resource, ResourceList, RiskBadge, RiskLevel,
-    SearchField, SemanticNode, SpacingTokens, StatusDot, StatusState, Stream, ThemeTokens, Trend,
-    TypographyTokens, UiCapabilities, UiIntent, UiIntentKind, UiStateSnapshot, UnknownComponent,
+    SearchField, SelectOption, SemanticNode, SpacingTokens, StatusDot, StatusState, Stream,
+    ThemeTokens, Trend, TypographyTokens, UiCapabilities, UiIntent, UiIntentKind, UiStateSnapshot,
+    UnknownComponent,
 };
 pub use validate::{
     UiLimits, UiSafetyValidator, ValidationError, normalize_tree, validate_snapshot,
@@ -122,36 +123,38 @@ mod tests {
 
     #[test]
     fn protocol_conformance_and_golden_vectors_are_loaded() {
-        let valid: serde_json::Value = serde_json::from_str(include_str!(
+        let valid: UiStateSnapshot = serde_json::from_str(include_str!(
             "../../../protocols/ui-schema/conformance/valid.json"
         ))
-        .expect("valid UI conformance vector parses");
-        let golden: serde_json::Value = serde_json::from_str(include_str!(
+        .expect("valid UI conformance vector deserializes into production types");
+        validate_snapshot(&valid, &UiLimits::default()).expect("valid vector validates");
+        let golden: UiStateSnapshot = serde_json::from_str(include_str!(
             "../../../protocols/ui-schema/golden/ui-v1.json"
         ))
-        .expect("UI golden parses");
-        assert_eq!(valid["schema_version"].as_u64(), Some(1));
-        assert_eq!(golden["schema_version"].as_u64(), Some(1));
-        assert!(valid["root"]["accessibility_label"].is_string());
-        assert!(golden["root"]["accessibility_label"].is_string());
+        .expect("UI golden deserializes into production types");
+        validate_snapshot(&golden, &UiLimits::default()).expect("golden vector validates");
+        assert_eq!(valid.protocol_version, 1);
+        assert_eq!(golden.protocol_version, 1);
 
-        let invalid: serde_json::Value = serde_json::from_str(include_str!(
+        let invalid = serde_json::from_str::<UiStateSnapshot>(include_str!(
             "../../../protocols/ui-schema/conformance/invalid.json"
-        ))
-        .expect("invalid UI conformance vector parses");
-        assert!(invalid["root"]["accessibility_label"].is_null());
+        ));
+        assert!(invalid.is_err());
 
-        let unknown: serde_json::Value = serde_json::from_str(include_str!(
+        let unknown = serde_json::from_str::<UiStateSnapshot>(include_str!(
             "../../../protocols/ui-schema/conformance/unknown-field.json"
-        ))
-        .expect("unknown-field UI vector parses");
-        assert!(unknown["root"]["html"].is_string());
+        ));
+        assert!(unknown.is_err());
 
-        let oversized: serde_json::Value = serde_json::from_str(include_str!(
+        let oversized: UiStateSnapshot = serde_json::from_str(include_str!(
             "../../../protocols/ui-schema/conformance/oversized.json"
         ))
-        .expect("oversized UI vector parses");
-        assert!(oversized["root"]["children"].as_array().map_or(0, Vec::len) > 100);
+        .expect("oversized vector deserializes before safety validation");
+        let tight_limits = UiLimits {
+            max_nodes: 100,
+            ..UiLimits::default()
+        };
+        assert!(validate_snapshot(&oversized, &tight_limits).is_err());
     }
 
     #[test]
@@ -161,8 +164,36 @@ mod tests {
 
         let confirm = KeyboardState::permission_confirm(2);
         assert_eq!(confirm.reduce(Key::Tab).state.decision_index, 1);
-        assert_eq!(confirm.reduce(Key::Enter).action, KeyboardAction::Confirm);
-        assert_eq!(confirm.reduce(Key::Escape).action, KeyboardAction::Reject);
+        assert_eq!(
+            confirm.reduce(Key::Enter).action,
+            KeyboardAction::Confirm { decision_index: 0 }
+        );
+        assert_eq!(
+            confirm.reduce(Key::Escape).action,
+            KeyboardAction::Reject { decision_index: 0 }
+        );
+        assert_eq!(confirm.reduce(Key::Enter).state.mode, KeyboardMode::List);
+        let rejected = confirm.reduce(Key::Tab).state.reduce(Key::Enter);
+        assert_eq!(
+            rejected.action,
+            KeyboardAction::Reject { decision_index: 1 }
+        );
+        assert_eq!(rejected.state.mode, KeyboardMode::List);
+
+        let form = KeyboardState::popover_form(3);
+        assert_eq!(form.reduce(Key::Down).state.field_index, 1);
+        assert_eq!(form.reduce(Key::Up).state.field_index, 2);
+        assert_eq!(form.reduce(Key::Escape).action, KeyboardAction::Close);
+
+        let search = KeyboardState::new(KeyboardMode::List, 1, 0).with_search_query("daily");
+        let cleared = search.reduce(Key::Escape);
+        assert_eq!(cleared.action, KeyboardAction::ClearSearch);
+        assert!(cleared.state.search_query.is_empty());
+        assert_eq!(cleared.state.mode, KeyboardMode::List);
+        assert_eq!(
+            search.reduce(Key::Tab).action,
+            KeyboardAction::CompleteSearch
+        );
 
         let mut reducer = KeyboardReducer::new(list);
         assert_eq!(
@@ -196,5 +227,74 @@ mod tests {
             .normalize_and_validate(unknown)
             .expect("fallback validates");
         assert!(matches!(normalized.component, Component::Notice(_)));
+    }
+
+    #[test]
+    fn media_and_stream_limits_fail_closed() {
+        let media = SemanticNode::new(
+            "image",
+            "Image",
+            Component::MediaPreview(MediaPreview {
+                common: PrimitiveCommon::new("image", "Image"),
+                source: "https://evil.example/image.png".into(),
+                alt_text: "Image".into(),
+                width: 1,
+                height: 1,
+                mime_type: "image/png".into(),
+            }),
+        );
+        assert!(matches!(
+            validate_tree(&media, &UiLimits::default()),
+            Err(ValidationError::InvalidMedia { .. })
+        ));
+        let mut zero_media = media.clone();
+        if let Component::MediaPreview(value) = &mut zero_media.component {
+            value.width = 0;
+        }
+        assert!(matches!(
+            validate_tree(&zero_media, &UiLimits::default()),
+            Err(ValidationError::InvalidMedia { .. })
+        ));
+        let stream = SemanticNode::new(
+            "stream",
+            "Stream",
+            Component::Stream(Stream {
+                common: PrimitiveCommon::new("stream", "Stream"),
+                label: "Output".into(),
+                lines: vec!["a".into(), "b".into()],
+                done: false,
+            }),
+        );
+        assert!(matches!(
+            validate_tree(
+                &stream,
+                &UiLimits {
+                    max_stream_events: 1,
+                    ..UiLimits::default()
+                }
+            ),
+            Err(ValidationError::StreamLimitExceeded { limit: 1 })
+        ));
+    }
+
+    #[test]
+    fn unknown_fallback_drops_untrusted_children() {
+        let unknown = SemanticNode::new(
+            "vendor",
+            "Vendor widget",
+            Component::Unknown(UnknownComponent::new("vendor_widget", "Unavailable")),
+        )
+        .with_children(vec![SemanticNode::new(
+            "child",
+            "Child",
+            Component::Notice(Notice {
+                common: PrimitiveCommon::new("child", "Child"),
+                title: "Child".into(),
+                body: "body".into(),
+                tone: NoticeTone::Info,
+            }),
+        )]);
+        let normalized = normalize_tree(unknown);
+        assert!(normalized.children.is_empty());
     }
 }

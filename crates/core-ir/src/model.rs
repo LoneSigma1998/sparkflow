@@ -99,14 +99,18 @@ impl<'de> Deserialize<'de> for CapabilityRequirement {
         D: serde::Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct DetailedCapability {
+            name: String,
+            #[serde(default)]
+            parameters: BTreeMap<String, String>,
+        }
+
+        #[derive(Deserialize)]
         #[serde(untagged)]
         enum CapabilityInput {
             Name(String),
-            Detailed {
-                name: String,
-                #[serde(default)]
-                parameters: BTreeMap<String, String>,
-            },
+            Detailed(DetailedCapability),
         }
 
         match CapabilityInput::deserialize(deserializer)? {
@@ -114,7 +118,9 @@ impl<'de> Deserialize<'de> for CapabilityRequirement {
                 name,
                 parameters: BTreeMap::new(),
             }),
-            CapabilityInput::Detailed { name, parameters } => Ok(Self { name, parameters }),
+            CapabilityInput::Detailed(DetailedCapability { name, parameters }) => {
+                Ok(Self { name, parameters })
+            }
         }
     }
 }
@@ -256,6 +262,13 @@ impl Node {
             .effect_scope
             .as_ref()
             .map_or(implied, |scope| implied.max(scope.implied_effect()));
+        let implied = self.compensation.as_ref().map_or(implied, |plan| {
+            if matches!(plan.guarantee, Some(CompensationGuarantee::BestEffort)) {
+                EffectLevel::Irreversible
+            } else {
+                implied
+            }
+        });
         match self.effect {
             Some(_) if implied == EffectLevel::Irreversible => EffectLevel::Irreversible,
             Some(explicit) => explicit.max(implied),

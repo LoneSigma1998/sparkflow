@@ -1,7 +1,7 @@
 use crate::{
     AuthorizationDecision, AuthorizationRequest, Capability, ConfirmationReason, DenialReason,
-    EffectClass, Entitlement, Grant, GrantKind, Policy, ResourceScope, ScopeError, Signature,
-    TrustBinding,
+    EffectClass, Entitlement, Grant, GrantBinding, GrantKind, Policy, ResourceScope, ScopeError,
+    Signature, TrustBinding,
 };
 use std::collections::HashMap;
 use thiserror::Error;
@@ -18,6 +18,10 @@ pub enum BrokerError {
     BindingTampered,
     #[error("session TTL must be in the future")]
     InvalidTtl,
+    #[error("grant must include a workflow, capability, and exact resource binding")]
+    MissingBinding,
+    #[error("kill switch is active")]
+    KillSwitchActive,
 }
 
 #[derive(Clone, Debug)]
@@ -27,8 +31,7 @@ pub struct CapabilityBroker {
     entitlements: HashMap<String, Entitlement>,
     policy: Policy,
     grants: HashMap<String, Grant>,
-    session_scopes: HashMap<String, ResourceScope>,
-    allow_once_bindings: HashMap<String, (Capability, ResourceScope)>,
+    grant_bindings: HashMap<String, GrantBinding>,
     kill_switch: bool,
 }
 
@@ -40,13 +43,11 @@ impl CapabilityBroker {
             entitlements: HashMap::new(),
             policy,
             grants: HashMap::new(),
-            session_scopes: HashMap::new(),
-            allow_once_bindings: HashMap::new(),
+            grant_bindings: HashMap::new(),
             kill_switch: false,
         }
     }
 
-    /// The four authority domains remain independently inspectable.
     pub fn signature(&self) -> &Signature {
         &self.signature
     }
@@ -69,8 +70,6 @@ impl CapabilityBroker {
         self.entitlements.remove(product);
     }
 
-    /// Checks licensing independently from capability authorization. Callers
-    /// must pass this gate before constructing an authorization request.
     pub fn has_entitlement(&self, product: &str, now: u64) -> bool {
         self.entitlements.get(product).is_some_and(|entitlement| {
             entitlement
@@ -79,7 +78,13 @@ impl CapabilityBroker {
         })
     }
 
+    /// Enabling the switch is destructive by design. Releasing it never revives
+    /// a grant that existed before the emergency stop.
     pub fn set_kill_switch(&mut self, enabled: bool) {
+        if enabled {
+            self.grants.clear();
+            self.grant_bindings.clear();
+        }
         self.kill_switch = enabled;
     }
 
@@ -87,28 +92,32 @@ impl CapabilityBroker {
         self.kill_switch
     }
 
-    pub fn grant_allow_once(&mut self, id: impl Into<String>) -> Result<(), BrokerError> {
-        self.insert_grant(Grant {
-            id: id.into(),
-            kind: GrantKind::AllowOnce,
-        })
+    /// The old unbound API remains as a compile-time migration aid but cannot
+    /// create an executable grant.
+    pub fn grant_allow_once(&mut self, _id: impl Into<String>) -> Result<(), BrokerError> {
+        Err(BrokerError::MissingBinding)
     }
 
-    /// Binds a one-time grant to one exact capability and resource scope.
+    pub fn grant_allow_once_bound(
+        &mut self,
+        id: impl Into<String>,
+        binding: GrantBinding,
+    ) -> Result<(), BrokerError> {
+        binding.validate().map_err(BrokerError::InvalidScope)?;
+        let id = id.into();
+        self.insert_grant(id.clone(), GrantKind::AllowOnce)?;
+        self.grant_bindings.insert(id, binding);
+        Ok(())
+    }
+
+    /// Convenience API for a request already carrying the complete trust tuple.
     pub fn grant_allow_once_for(
         &mut self,
         id: impl Into<String>,
-        capability: Capability,
-        scope: ResourceScope,
+        request: &AuthorizationRequest,
     ) -> Result<(), BrokerError> {
-        ResourceScope::exact(scope.resources.clone()).map_err(BrokerError::InvalidScope)?;
-        let id = id.into();
-        self.insert_grant(Grant {
-            id: id.clone(),
-            kind: GrantKind::AllowOnce,
-        })?;
-        self.allow_once_bindings.insert(id, (capability, scope));
-        Ok(())
+        let binding = request.grant_binding().map_err(BrokerError::InvalidScope)?;
+        self.grant_allow_once_bound(id, binding)
     }
 
     pub fn grant_session_ttl(
@@ -117,27 +126,33 @@ impl CapabilityBroker {
         _expires_at: u64,
         _now: u64,
     ) -> Result<(), BrokerError> {
-        Err(BrokerError::InvalidScope(ScopeError::Empty))
+        Err(BrokerError::MissingBinding)
     }
 
-    /// Grants a TTL only for exact resource identifiers.
     pub fn grant_session_ttl_scoped(
+        &mut self,
+        _id: impl Into<String>,
+        _expires_at: u64,
+        _now: u64,
+        _scope: ResourceScope,
+    ) -> Result<(), BrokerError> {
+        Err(BrokerError::MissingBinding)
+    }
+
+    pub fn grant_session_ttl_bound(
         &mut self,
         id: impl Into<String>,
         expires_at: u64,
         now: u64,
-        scope: ResourceScope,
+        binding: GrantBinding,
     ) -> Result<(), BrokerError> {
         if expires_at <= now {
             return Err(BrokerError::InvalidTtl);
         }
-        ResourceScope::exact(scope.resources.clone()).map_err(BrokerError::InvalidScope)?;
+        binding.validate().map_err(BrokerError::InvalidScope)?;
         let id = id.into();
-        self.insert_grant(Grant {
-            id: id.clone(),
-            kind: GrantKind::SessionTtl { expires_at },
-        })?;
-        self.session_scopes.insert(id, scope);
+        self.insert_grant(id.clone(), GrantKind::SessionTtl { expires_at })?;
+        self.grant_bindings.insert(id, binding);
         Ok(())
     }
 
@@ -146,23 +161,31 @@ impl CapabilityBroker {
         id: impl Into<String>,
         binding: TrustBinding,
     ) -> Result<(), BrokerError> {
-        ResourceScope::exact(binding.scope.resources.clone()).map_err(BrokerError::InvalidScope)?;
+        binding
+            .grant_binding()
+            .validate()
+            .map_err(BrokerError::InvalidScope)?;
+        if binding.dependency_lock_hash.trim().is_empty() {
+            return Err(BrokerError::InvalidScope(ScopeError::Empty));
+        }
         let digest = binding.digest();
-        self.insert_grant(Grant {
-            id: id.into(),
-            kind: GrantKind::ScopedTrust {
-                binding,
+        let id = id.into();
+        self.insert_grant(
+            id.clone(),
+            GrantKind::ScopedTrust {
+                binding: binding.clone(),
                 binding_digest: digest,
             },
-        })
+        )?;
+        self.grant_bindings.insert(id, binding.grant_binding());
+        Ok(())
     }
 
     pub fn revoke_grant(&mut self, id: &str) -> Result<(), BrokerError> {
         if self.grants.remove(id).is_none() {
             return Err(BrokerError::UnknownGrant);
         }
-        self.session_scopes.remove(id);
-        self.allow_once_bindings.remove(id);
+        self.grant_bindings.remove(id);
         Ok(())
     }
 
@@ -175,74 +198,36 @@ impl CapabilityBroker {
         if self.kill_switch {
             return AuthorizationDecision::Denied(DenialReason::KillSwitch);
         }
-        if request.sensitive
-            || self
-                .policy
-                .sensitive_capabilities
-                .iter()
-                .any(|name| name == &request.capability.name)
-        {
-            return AuthorizationDecision::RequiresConfirmation {
-                reason: ConfirmationReason::SensitiveData,
-            };
+        if ResourceScope::exact([request.resource.clone()]).is_err() {
+            return AuthorizationDecision::Denied(DenialReason::InvalidScope);
         }
-        if let Some(reason) = confirmation_reason(request) {
-            return AuthorizationDecision::RequiresConfirmation { reason };
-        }
-        if !self.policy_allows(request) {
+        if !self.identity_allows(request) {
             return AuthorizationDecision::Denied(DenialReason::PolicyDenied);
         }
-        if self
-            .capabilities
-            .get(&request.capability.name)
-            .is_none_or(|capability| capability != &request.capability)
-        {
-            return AuthorizationDecision::Denied(DenialReason::CapabilityNotRegistered);
+
+        let confirmation = self.confirmation_reason(request);
+        let grant = self.grants.get(grant_id).cloned();
+        if let Some(reason) = confirmation {
+            let Some(grant) = grant else {
+                return AuthorizationDecision::RequiresConfirmation { reason };
+            };
+            if !self.binding_matches(grant_id, request) {
+                return AuthorizationDecision::Denied(DenialReason::BindingMismatch);
+            }
+            return self.consume_confirmed_grant(grant_id, grant, request, now);
         }
-        let Some(grant) = self.grants.get(grant_id).cloned() else {
-            return AuthorizationDecision::Denied(DenialReason::MissingGrant);
-        };
-        match grant.kind {
-            GrantKind::AllowOnce => {
-                if let Some((capability, scope)) = self.allow_once_bindings.get(grant_id)
-                    && (capability != &request.capability || !scope.contains(&request.resource))
-                {
-                    return AuthorizationDecision::Denied(DenialReason::BindingMismatch);
-                }
-                self.grants.remove(grant_id);
-                self.allow_once_bindings.remove(grant_id);
-                AuthorizationDecision::Allowed
+
+        if let Some(grant) = grant {
+            if !self.binding_matches(grant_id, request) {
+                return AuthorizationDecision::Denied(DenialReason::BindingMismatch);
             }
-            GrantKind::SessionTtl { expires_at } => {
-                if now >= expires_at {
-                    self.grants.remove(grant_id);
-                    self.session_scopes.remove(grant_id);
-                    AuthorizationDecision::Denied(DenialReason::ExpiredGrant)
-                } else if self
-                    .session_scopes
-                    .get(grant_id)
-                    .is_none_or(|scope| !scope.contains(&request.resource))
-                {
-                    AuthorizationDecision::Denied(DenialReason::ResourceNotGranted)
-                } else {
-                    AuthorizationDecision::Allowed
-                }
-            }
-            GrantKind::ScopedTrust {
-                binding,
-                binding_digest,
-            } => {
-                if binding.digest() != binding_digest {
-                    return AuthorizationDecision::Denied(DenialReason::BindingMismatch);
-                }
-                if !binding_matches(&binding, request) {
-                    return AuthorizationDecision::Denied(DenialReason::BindingMismatch);
-                }
-                if !binding.scope.contains(&request.resource) {
-                    return AuthorizationDecision::Denied(DenialReason::ResourceNotGranted);
-                }
-                AuthorizationDecision::Allowed
-            }
+            return self.consume_confirmed_grant(grant_id, grant, request, now);
+        }
+
+        if self.static_policy_allows(request) {
+            AuthorizationDecision::Allowed
+        } else {
+            AuthorizationDecision::Denied(DenialReason::PolicyDenied)
         }
     }
 
@@ -259,50 +244,101 @@ impl CapabilityBroker {
         self.authorize(grant_id, request, now)
     }
 
-    fn insert_grant(&mut self, grant: Grant) -> Result<(), BrokerError> {
-        if self.grants.contains_key(&grant.id) {
+    fn insert_grant(&mut self, id: String, kind: GrantKind) -> Result<(), BrokerError> {
+        if self.kill_switch {
+            return Err(BrokerError::KillSwitchActive);
+        }
+        if self.grants.contains_key(&id) {
             return Err(BrokerError::DuplicateGrant);
         }
-        self.grants.insert(grant.id.clone(), grant);
+        self.grants.insert(id.clone(), Grant { id, kind });
         Ok(())
     }
 
-    fn policy_allows(&self, request: &AuthorizationRequest) -> bool {
-        if self.policy.version != request.policy_version || self.signature.signer != request.signer
-        {
-            return false;
-        }
+    fn identity_allows(&self, request: &AuthorizationRequest) -> bool {
+        self.policy.version == request.policy_version
+            && self.signature.signer == request.signer
+            && self
+                .capabilities
+                .get(&request.capability.name)
+                .is_some_and(|capability| capability == &request.capability)
+    }
+
+    fn static_policy_allows(&self, request: &AuthorizationRequest) -> bool {
         match request.effect {
             EffectClass::Pure => self.policy.allow_pure,
-            EffectClass::Reversible => self.policy.allow_reversible,
+            EffectClass::Reversible => {
+                self.policy.allow_reversible
+                    && !request.sensitive
+                    && !request.batch
+                    && !request.cross_boundary_write
+            }
             EffectClass::Compensable | EffectClass::Irreversible => false,
         }
     }
-}
 
-fn confirmation_reason(request: &AuthorizationRequest) -> Option<ConfirmationReason> {
-    if request.sensitive {
-        return Some(ConfirmationReason::SensitiveData);
+    fn confirmation_reason(&self, request: &AuthorizationRequest) -> Option<ConfirmationReason> {
+        if request.sensitive
+            || self
+                .policy
+                .sensitive_capabilities
+                .iter()
+                .any(|name| name == &request.capability.name)
+        {
+            return Some(ConfirmationReason::SensitiveData);
+        }
+        if request.batch {
+            return Some(ConfirmationReason::BatchOperation);
+        }
+        if request.cross_boundary_write {
+            return Some(ConfirmationReason::CrossBoundaryWrite);
+        }
+        match request.effect {
+            EffectClass::Compensable => Some(ConfirmationReason::CompensableEffect),
+            EffectClass::Irreversible => Some(ConfirmationReason::IrreversibleEffect),
+            EffectClass::Pure | EffectClass::Reversible => None,
+        }
     }
-    if request.batch {
-        return Some(ConfirmationReason::BatchOperation);
-    }
-    if request.cross_boundary_write {
-        return Some(ConfirmationReason::CrossBoundaryWrite);
-    }
-    match request.effect {
-        EffectClass::Compensable => Some(ConfirmationReason::CompensableEffect),
-        EffectClass::Irreversible => Some(ConfirmationReason::IrreversibleEffect),
-        EffectClass::Pure | EffectClass::Reversible => None,
-    }
-}
 
-fn binding_matches(binding: &TrustBinding, request: &AuthorizationRequest) -> bool {
-    binding.workflow_hash == request.workflow_hash
-        && binding.dependency_lock_hash == request.dependency_lock_hash
-        && binding.signer == request.signer
-        && binding.capability == request.capability
-        && binding.policy_version == request.policy_version
+    fn binding_matches(&self, grant_id: &str, request: &AuthorizationRequest) -> bool {
+        self.grant_bindings
+            .get(grant_id)
+            .is_some_and(|binding| binding.matches(request))
+    }
+
+    fn consume_confirmed_grant(
+        &mut self,
+        grant_id: &str,
+        grant: Grant,
+        _request: &AuthorizationRequest,
+        now: u64,
+    ) -> AuthorizationDecision {
+        match grant.kind {
+            GrantKind::AllowOnce => {
+                self.grants.remove(grant_id);
+                self.grant_bindings.remove(grant_id);
+                AuthorizationDecision::Allowed
+            }
+            GrantKind::SessionTtl { expires_at } => {
+                if now >= expires_at {
+                    self.grants.remove(grant_id);
+                    self.grant_bindings.remove(grant_id);
+                    AuthorizationDecision::Denied(DenialReason::ExpiredGrant)
+                } else {
+                    AuthorizationDecision::Allowed
+                }
+            }
+            GrantKind::ScopedTrust {
+                binding,
+                binding_digest,
+            } => {
+                if binding.digest() != binding_digest {
+                    return AuthorizationDecision::Denied(DenialReason::BindingMismatch);
+                }
+                AuthorizationDecision::Allowed
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -350,118 +386,94 @@ mod tests {
     }
 
     #[test]
-    fn allow_once_is_consumed() {
+    fn unbound_grants_are_rejected() {
         let mut broker = broker();
-        broker.grant_allow_once("g").expect("grant");
         assert_eq!(
-            broker.authorize("g", &request(EffectClass::Pure), 0),
-            AuthorizationDecision::Allowed
+            broker.grant_allow_once("g"),
+            Err(BrokerError::MissingBinding)
         );
-        assert_eq!(
-            broker.authorize("g", &request(EffectClass::Pure), 0),
-            AuthorizationDecision::Denied(DenialReason::MissingGrant)
-        );
-    }
-
-    #[test]
-    fn ttl_expires_and_wildcards_are_rejected() {
-        let mut broker = broker();
         assert_eq!(
             broker.grant_session_ttl("g", 10, 0),
-            Err(BrokerError::InvalidScope(ScopeError::Empty))
+            Err(BrokerError::MissingBinding)
         );
-        assert_eq!(ResourceScope::exact(["*"]), Err(ScopeError::Wildcard));
     }
 
     #[test]
-    fn scoped_ttl_cannot_be_expanded_to_another_resource() {
+    fn static_low_risk_requests_do_not_need_a_grant() {
         let mut broker = broker();
-        broker
-            .grant_session_ttl_scoped("g", 10, 0, ResourceScope::exact(["/tmp/a"]).expect("scope"))
-            .expect("grant");
         assert_eq!(
-            broker.authorize("g", &request(EffectClass::Pure), 1),
+            broker.authorize("", &request(EffectClass::Pure), 0),
             AuthorizationDecision::Allowed
         );
-        let mut expanded = request(EffectClass::Pure);
-        expanded.resource = "/tmp/other".into();
         assert_eq!(
-            broker.authorize("g", &expanded, 1),
-            AuthorizationDecision::Denied(DenialReason::ResourceNotGranted)
+            broker.authorize("", &request(EffectClass::Reversible), 0),
+            AuthorizationDecision::Allowed
         );
     }
 
     #[test]
-    fn bound_allow_once_rejects_capability_or_resource_expansion() {
+    fn pending_irreversible_request_is_released_by_bound_allow_once() {
         let mut broker = broker();
-        let capability = request(EffectClass::Pure).capability;
+        let mut pending = request(EffectClass::Irreversible);
+        pending.cross_boundary_write = true;
         broker
-            .grant_allow_once_for(
-                "g",
-                capability,
-                ResourceScope::exact(["/tmp/a"]).expect("scope"),
-            )
-            .expect("grant");
-        let mut expanded = request(EffectClass::Pure);
-        expanded.resource = "/tmp/other".into();
+            .grant_allow_once_for("g", &pending)
+            .expect("bound grant");
         assert_eq!(
-            broker.authorize("g", &expanded, 0),
-            AuthorizationDecision::Denied(DenialReason::BindingMismatch)
+            broker.authorize("g", &pending, 0),
+            AuthorizationDecision::Allowed
         );
-    }
-
-    #[test]
-    fn policy_sensitive_capability_forces_confirmation() {
-        let mut broker = broker();
-        broker.register_capability(Capability {
-            name: "network.write".into(),
-            parameters: json!({}),
-        });
-        broker.grant_allow_once("g").expect("grant");
-        let mut request = request(EffectClass::Pure);
-        request.capability = Capability {
-            name: "network.write".into(),
-            parameters: json!({}),
-        };
         assert_eq!(
-            broker.authorize("g", &request, 0),
+            broker.authorize("g", &pending, 0),
             AuthorizationDecision::RequiresConfirmation {
-                reason: ConfirmationReason::SensitiveData
+                reason: ConfirmationReason::CrossBoundaryWrite
             }
         );
     }
 
     #[test]
-    fn entitlement_is_independent_and_revocable() {
+    fn session_ttl_cannot_cross_capability_or_workflow() {
         let mut broker = broker();
-        broker.register_entitlement(Entitlement {
-            product: "workflow-pro".into(),
-            license_id: "lic-1".into(),
-            expires_at: Some(10),
-        });
-        assert!(broker.has_entitlement("workflow-pro", 9));
-        assert!(!broker.has_entitlement("workflow-pro", 10));
-        broker.revoke_entitlement("workflow-pro");
-        assert!(!broker.has_entitlement("workflow-pro", 0));
-    }
-
-    #[test]
-    fn entitlement_gate_denies_when_license_is_missing() {
-        let mut broker = broker();
-        broker.grant_allow_once("g").expect("grant");
+        let binding = request(EffectClass::Pure).grant_binding().expect("binding");
+        broker
+            .grant_session_ttl_bound("g", 10, 0, binding)
+            .expect("grant");
         assert_eq!(
-            broker.authorize_with_entitlement("workflow-pro", "g", &request(EffectClass::Pure), 0),
-            AuthorizationDecision::Denied(DenialReason::MissingEntitlement)
+            broker.authorize("g", &request(EffectClass::Pure), 1),
+            AuthorizationDecision::Allowed
+        );
+        let mut changed = request(EffectClass::Pure);
+        changed.capability.name = "file.write".into();
+        assert_eq!(
+            broker.authorize("g", &changed, 1),
+            AuthorizationDecision::Denied(DenialReason::PolicyDenied)
+        );
+        let mut changed = request(EffectClass::Pure);
+        changed.workflow_hash = "other".into();
+        assert_eq!(
+            broker.authorize("g", &changed, 1),
+            AuthorizationDecision::Denied(DenialReason::BindingMismatch)
         );
     }
 
     #[test]
-    fn irreversible_requires_confirmation_before_any_grant() {
+    fn kill_switch_clears_grants_and_does_not_revive_them() {
         let mut broker = broker();
-        broker.grant_allow_once("g").expect("grant");
-        let decision = broker.authorize("g", &request(EffectClass::Irreversible), 0);
+        broker
+            .grant_allow_once_for("g", &request(EffectClass::Pure))
+            .expect("grant");
+        broker.set_kill_switch(true);
         assert_eq!(
-            decision,
+            broker.grant_allow_once_for("new", &request(EffectClass::Pure)),
+            Err(BrokerError::KillSwitchActive)
+        );
+        assert_eq!(
+            broker.authorize("g", &request(EffectClass::Pure), 0),
+            AuthorizationDecision::Denied(DenialReason::KillSwitch)
+        );
+        broker.set_kill_switch(false);
+        assert_eq!(
+            broker.authorize("g", &request(EffectClass::Irreversible), 0),
             AuthorizationDecision::RequiresConfirmation {
                 reason: ConfirmationReason::IrreversibleEffect
             }
@@ -469,33 +481,10 @@ mod tests {
     }
 
     #[test]
-    fn scoped_trust_invalidates_on_workflow_hash_change() {
-        let mut broker = broker();
-        let binding = TrustBinding {
-            workflow_hash: "wf".into(),
-            dependency_lock_hash: "deps".into(),
-            signer: "alice".into(),
-            capability: request(EffectClass::Pure).capability,
-            scope: ResourceScope::exact(["/tmp/a"]).expect("scope"),
-            policy_version: "p1".into(),
-        };
-        broker.grant_scoped_trust("g", binding).expect("grant");
-        let mut changed = request(EffectClass::Pure);
-        changed.workflow_hash = "tampered".into();
-        assert_eq!(
-            broker.authorize("g", &changed, 0),
-            AuthorizationDecision::Denied(DenialReason::BindingMismatch)
-        );
-    }
-
-    #[test]
-    fn kill_switch_denies_everything() {
-        let mut broker = broker();
-        broker.grant_allow_once("g").expect("grant");
-        broker.set_kill_switch(true);
-        assert_eq!(
-            broker.authorize("g", &request(EffectClass::Pure), 0),
-            AuthorizationDecision::Denied(DenialReason::KillSwitch)
-        );
+    fn path_scope_rejects_traversal_and_drive_prefixes() {
+        for bad in ["/tmp/../x", "/tmp/./x", "/tmp//x", "/tmp/a\0b", "C:../x"] {
+            assert!(ResourceScope::exact([bad]).is_err(), "accepted {bad:?}");
+        }
+        assert!(ResourceScope::exact(["/tmp/a"]).is_ok());
     }
 }

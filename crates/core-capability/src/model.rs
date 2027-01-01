@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Signature {
     pub signer: String,
     pub algorithm: String,
@@ -9,12 +10,14 @@ pub struct Signature {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Capability {
     pub name: String,
     pub parameters: serde_json::Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Entitlement {
     pub product: String,
     pub license_id: String,
@@ -22,6 +25,7 @@ pub struct Entitlement {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     pub version: String,
     pub allow_pure: bool,
@@ -39,7 +43,7 @@ pub enum EffectClass {
 }
 
 impl EffectClass {
-    pub fn requires_confirmation(
+    pub const fn requires_confirmation(
         self,
         sensitive: bool,
         batch: bool,
@@ -53,8 +57,9 @@ impl EffectClass {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceScope {
-    /// Exact resource identifiers only. `*`, empty identifiers and path globs are rejected.
+    /// Exact, already-normalized resource identifiers. Globs and path traversal are rejected.
     pub resources: Vec<String>,
 }
 
@@ -73,6 +78,40 @@ impl ResourceScope {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantBinding {
+    pub workflow_hash: String,
+    pub capability: Capability,
+    pub scope: ResourceScope,
+    pub signer: String,
+    pub policy_version: String,
+}
+
+impl GrantBinding {
+    pub fn validate(&self) -> Result<(), ScopeError> {
+        if self.workflow_hash.trim().is_empty()
+            || self.signer.trim().is_empty()
+            || self.policy_version.trim().is_empty()
+        {
+            return Err(ScopeError::Empty);
+        }
+        if self.capability.name.trim().is_empty() {
+            return Err(ScopeError::Empty);
+        }
+        ResourceScope::exact(self.scope.resources.clone()).map(|_| ())
+    }
+
+    pub fn matches(&self, request: &AuthorizationRequest) -> bool {
+        self.workflow_hash == request.workflow_hash
+            && self.capability == request.capability
+            && self.scope.contains(&request.resource)
+            && self.signer == request.signer
+            && self.policy_version == request.policy_version
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrustBinding {
     pub workflow_hash: String,
     pub dependency_lock_hash: String,
@@ -89,9 +128,20 @@ impl TrustBinding {
         let bytes = serde_json::to_vec(&canonical).expect("canonical binding is serializable");
         hex::encode(Sha256::digest(bytes))
     }
+
+    pub fn grant_binding(&self) -> GrantBinding {
+        GrantBinding {
+            workflow_hash: self.workflow_hash.clone(),
+            capability: self.capability.clone(),
+            scope: self.scope.clone(),
+            signer: self.signer.clone(),
+            policy_version: self.policy_version.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum GrantKind {
     AllowOnce,
     SessionTtl {
@@ -104,12 +154,14 @@ pub enum GrantKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Grant {
     pub id: String,
     pub kind: GrantKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthorizationRequest {
     pub capability: Capability,
     pub resource: String,
@@ -121,6 +173,21 @@ pub struct AuthorizationRequest {
     pub dependency_lock_hash: String,
     pub signer: String,
     pub policy_version: String,
+}
+
+impl AuthorizationRequest {
+    pub fn grant_binding(&self) -> Result<GrantBinding, ScopeError> {
+        let scope = ResourceScope::exact([self.resource.clone()])?;
+        let binding = GrantBinding {
+            workflow_hash: self.workflow_hash.clone(),
+            capability: self.capability.clone(),
+            scope,
+            signer: self.signer.clone(),
+            policy_version: self.policy_version.clone(),
+        };
+        binding.validate()?;
+        Ok(binding)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,23 +224,43 @@ pub enum ScopeError {
     Empty,
     Wildcard,
     Glob,
+    PathTraversal,
+    EmptySegment,
+    NullByte,
+    DrivePrefix,
 }
 
 fn validate_resources(resources: &[String]) -> Result<(), ScopeError> {
     if resources.is_empty() {
         return Err(ScopeError::Empty);
     }
-    if resources.iter().any(|resource| resource.is_empty()) {
-        return Err(ScopeError::Empty);
-    }
-    if resources.iter().any(|resource| resource == "*") {
-        return Err(ScopeError::Wildcard);
-    }
-    if resources
-        .iter()
-        .any(|resource| resource.contains('*') || resource.contains('?') || resource.contains('['))
-    {
-        return Err(ScopeError::Glob);
+    for resource in resources {
+        if resource.is_empty() {
+            return Err(ScopeError::Empty);
+        }
+        if resource.contains('\0') {
+            return Err(ScopeError::NullByte);
+        }
+        if resource == "*" {
+            return Err(ScopeError::Wildcard);
+        }
+        if resource.contains('*') || resource.contains('?') || resource.contains('[') {
+            return Err(ScopeError::Glob);
+        }
+        let bytes = resource.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            return Err(ScopeError::DrivePrefix);
+        }
+        let segments = resource.split(['/', '\\']).collect::<Vec<_>>();
+        let start = usize::from(resource.starts_with('/') || resource.starts_with('\\'));
+        for (index, segment) in segments.iter().enumerate() {
+            if *segment == "." || *segment == ".." {
+                return Err(ScopeError::PathTraversal);
+            }
+            if segment.is_empty() && index >= start {
+                return Err(ScopeError::EmptySegment);
+            }
+        }
     }
     Ok(())
 }

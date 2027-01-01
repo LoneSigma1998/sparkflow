@@ -1,1 +1,1 @@
-{"schema_version":1,"object_id":"workflow.test","object_type":"workflow","ciphertext":"AAE=","nonce":"AAECAwQFBgcICQ==","key_id":"k1","version_vector":{"device-a":1}}
+{"schema_version":1,"object_id":"workflow.daily-backup","object_type":"workflow","format":"toml","version_vector":{"device-a":3,"device-b":2},"key_id":"device-key-1","algorithm":"xchacha20poly1305","nonce_b64":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX","ciphertext_b64":"AAECAw==","aad_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}

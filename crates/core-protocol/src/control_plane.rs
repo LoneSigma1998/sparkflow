@@ -4,6 +4,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProtocolVersion {
     #[prost(uint32, tag = "1")]
     pub major: u32,
@@ -14,12 +15,14 @@ pub struct ProtocolVersion {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VersionRange {
     pub min: Option<ProtocolVersion>,
     pub max: Option<ProtocolVersion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilityAdvertisement {
     pub capabilities: Vec<String>,
     pub max_in_flight: u32,
@@ -27,6 +30,7 @@ pub struct CapabilityAdvertisement {
 }
 
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilitySet {
     #[prost(string, repeated, tag = "1")]
     pub capabilities: Vec<String>,
@@ -41,6 +45,7 @@ pub struct CapabilitySet {
 }
 
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Hello {
     #[prost(message, optional, tag = "1")]
     pub version: Option<ProtocolVersion>,
@@ -53,6 +58,7 @@ pub struct Hello {
 }
 
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelloAck {
     #[prost(message, optional, tag = "1")]
     pub negotiated_version: Option<ProtocolVersion>,
@@ -69,6 +75,7 @@ pub struct HelloAck {
 /// Wire representation of one-time token metadata. Secret validation is implemented by
 /// [`crate::SessionToken`], which never serializes its secret digest.
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionToken {
     #[prost(bytes = "vec", tag = "1")]
     pub token: Vec<u8>,
@@ -81,6 +88,7 @@ pub struct SessionToken {
 }
 
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResourceLimit {
     #[prost(uint64, tag = "1")]
     pub max_bytes: u64,
@@ -93,6 +101,7 @@ pub struct ResourceLimit {
 /// Exact prost binding for the proto envelope. Higher-level validation lives in
 /// [`crate::RpcEnvelope`] so transports can use typed process roles and JSON data.
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlPlaneRpcEnvelope {
     #[prost(string, tag = "1")]
     pub request_id: String,
@@ -111,6 +120,7 @@ pub struct ControlPlaneRpcEnvelope {
 }
 
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RpcReply {
     #[prost(string, tag = "1")]
     pub request_id: String,
@@ -125,6 +135,7 @@ pub struct RpcReply {
 }
 
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecuteRequest {
     #[prost(message, optional, tag = "1")]
     pub envelope: Option<ControlPlaneRpcEnvelope>,
@@ -137,6 +148,7 @@ pub struct ExecuteRequest {
 }
 
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CancelToken {
     #[prost(string, tag = "1")]
     pub token_id: String,
@@ -147,6 +159,7 @@ pub struct CancelToken {
 }
 
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionStarted {
     #[prost(string, tag = "1")]
     pub execution_id: String,
@@ -155,6 +168,7 @@ pub struct ExecutionStarted {
 }
 
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionProgress {
     #[prost(string, tag = "1")]
     pub execution_id: String,
@@ -167,6 +181,7 @@ pub struct ExecutionProgress {
 }
 
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionOutput {
     #[prost(string, tag = "1")]
     pub execution_id: String,
@@ -179,6 +194,7 @@ pub struct ExecutionOutput {
 }
 
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionCompleted {
     #[prost(string, tag = "1")]
     pub execution_id: String,
@@ -191,6 +207,7 @@ pub struct ExecutionCompleted {
 }
 
 #[derive(Clone, PartialEq, Message, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionEvent {
     #[prost(string, tag = "1")]
     pub execution_id: String,
@@ -207,6 +224,7 @@ pub mod execution_event {
     use serde::{Deserialize, Serialize};
 
     #[derive(Clone, PartialEq, prost::Oneof, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub enum Event {
         #[prost(message, tag = "3")]
         Started(ExecutionStarted),

@@ -2,11 +2,13 @@ use crate::types::{ColorToken, Component, SemanticNode, ThemeTokens, UiStateSnap
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiLimits {
     pub max_nodes: usize,
     pub max_text_bytes: usize,
     pub max_depth: usize,
     pub max_image_pixels: u64,
+    pub max_stream_events: usize,
 }
 
 impl Default for UiLimits {
@@ -16,6 +18,7 @@ impl Default for UiLimits {
             max_text_bytes: 256 * 1024,
             max_depth: 32,
             max_image_pixels: 20_000_000,
+            max_stream_events: 4_096,
         }
     }
 }
@@ -31,6 +34,8 @@ pub enum ValidationError {
     UnknownComponent { node_id: String, kind: String },
     InvalidColorToken { value: String },
     InvalidProgress { node_id: String },
+    InvalidMedia { node_id: String },
+    StreamLimitExceeded { limit: usize },
 }
 
 impl std::fmt::Display for ValidationError {
@@ -57,6 +62,10 @@ impl std::fmt::Display for ValidationError {
             }
             Self::InvalidColorToken { value } => write!(formatter, "invalid color token {value}"),
             Self::InvalidProgress { node_id } => write!(formatter, "invalid progress at {node_id}"),
+            Self::InvalidMedia { node_id } => write!(formatter, "invalid media at {node_id}"),
+            Self::StreamLimitExceeded { limit } => {
+                write!(formatter, "stream event limit exceeded ({limit})")
+            }
         }
     }
 }
@@ -123,6 +132,7 @@ fn normalize_node(node: &mut SemanticNode) {
         let fallback = unknown.into_fallback(node.id.clone());
         node.accessibility_label = fallback.accessibility_label;
         node.component = fallback.component;
+        node.children.clear();
     }
     for child in &mut node.children {
         normalize_node(child);
@@ -262,10 +272,20 @@ fn validate_component(
         Component::MediaPreview(value) => {
             add_text(&value.source, limits, state)?;
             add_text(&value.alt_text, limits, state)?;
+            if value.width == 0 || value.height == 0 {
+                return Err(ValidationError::InvalidMedia {
+                    node_id: node.id.clone(),
+                });
+            }
             let pixels = u64::from(value.width).saturating_mul(u64::from(value.height));
             if pixels > limits.max_image_pixels {
                 return Err(ValidationError::ImagePixelsExceeded {
                     limit: limits.max_image_pixels,
+                });
+            }
+            if !valid_media_uri(&value.source) || !valid_mime(&value.mime_type) {
+                return Err(ValidationError::InvalidMedia {
+                    node_id: node.id.clone(),
                 });
             }
         }
@@ -291,9 +311,17 @@ fn validate_component(
                     node_id: node.id.clone(),
                 });
             }
+            if let Some(action) = &value.cancel_action {
+                add_text(action, limits, state)?;
+            }
         }
         Component::Stream(value) => {
             add_text(&value.label, limits, state)?;
+            if value.lines.len() > limits.max_stream_events {
+                return Err(ValidationError::StreamLimitExceeded {
+                    limit: limits.max_stream_events,
+                });
+            }
             for line in &value.lines {
                 add_text(line, limits, state)?;
             }
@@ -310,6 +338,25 @@ fn validate_component(
         }
     }
     Ok(())
+}
+
+fn valid_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+fn valid_media_uri(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.contains('\0')
+    {
+        return false;
+    }
+    lower.starts_with("data:image/") || lower.starts_with("file:") || lower.starts_with("asset:")
 }
 
 /// Reusable safety circuit breaker for untrusted semantic UI payloads.

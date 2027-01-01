@@ -1,1 +1,1 @@
-{"schema_version":1,"object_id":"workflow.test","object_type":"sqlite-wal","ciphertext":"not-base64","nonce":"x","key_id":"k1","version_vector":{}}
+{"schema_version":1,"object_id":"workflow.daily-backup","object_type":"sqlite-wal","format":"yaml","version_vector":{},"key_id":"device-key-1","algorithm":"aes-gcm","nonce_b64":"bad","ciphertext_b64":"not-base64","aad_sha256":"not-a-hash"}
