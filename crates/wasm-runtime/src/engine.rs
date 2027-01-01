@@ -218,6 +218,19 @@ impl WasmEngine {
         input: ExecutionInput,
         timeout: Duration,
     ) -> Result<ExecutionOutput, WasmError> {
+        self.execute_with_limits(input, &self.config, timeout)
+    }
+
+    /// Executes a request on this engine with per-store limits. The underlying
+    /// compiled engine and its epoch ticker are shared, while fuel, memory,
+    /// output, and duration limits are applied to this invocation's Store.
+    pub fn execute_with_limits(
+        &self,
+        input: ExecutionInput,
+        limits: &EngineConfig,
+        timeout: Duration,
+    ) -> Result<ExecutionOutput, WasmError> {
+        limits.validate()?;
         let (exports, is_query, request) = match &input.operation {
             ExecutionOperation::Query {
                 sequence,
@@ -241,7 +254,8 @@ impl WasmEngine {
             ),
         };
         for export in exports {
-            match self.execute_request_with_timeout(&input.wasm, export, &request, timeout) {
+            match self.execute_request_with_timeout(&input.wasm, export, &request, timeout, limits)
+            {
                 Ok(mut output) => {
                     if is_query {
                         output.query_items = decode_json_items(&output.output);
@@ -278,7 +292,7 @@ impl WasmEngine {
         request: &[u8],
         timeout: Duration,
     ) -> Result<ExecutionOutput, WasmError> {
-        self.execute_request_with_timeout(module_bytes, export, request, timeout)
+        self.execute_request_with_timeout(module_bytes, export, request, timeout, &self.config)
     }
 
     fn execute_request_with_timeout(
@@ -287,20 +301,21 @@ impl WasmEngine {
         export: &str,
         request: &[u8],
         timeout: Duration,
+        limits: &EngineConfig,
     ) -> Result<ExecutionOutput, WasmError> {
         let module = Module::new(self.engine.as_ref(), module_bytes)
             .map_err(|error| WasmError::InvalidModule(error.to_string()))?;
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(self.config.max_memory_bytes)
-            .table_elements(self.config.max_table_elements)
-            .instances(self.config.max_instances)
-            .tables(self.config.max_tables)
-            .memories(self.config.max_memories)
+        let store_limits = StoreLimitsBuilder::new()
+            .memory_size(limits.max_memory_bytes)
+            .table_elements(limits.max_table_elements)
+            .instances(limits.max_instances)
+            .tables(limits.max_tables)
+            .memories(limits.max_memories)
             .trap_on_grow_failure(true)
             .build();
-        let mut store = self.new_store(limits, timeout)?;
+        let mut store = self.new_store(store_limits, limits, timeout)?;
         let instance = Instance::new(&mut store, &module, &[])
-            .map_err(|error| classify_error(error, &self.config))?;
+            .map_err(|error| classify_error(error, limits))?;
         let function = instance
             .get_func(&mut store, export)
             .ok_or_else(|| WasmError::MissingExport(export.to_owned()))?;
@@ -316,7 +331,7 @@ impl WasmEngine {
             let request_len = i64::try_from(request.len())
                 .map_err(|_| WasmError::InvalidArgument { index: 1 })?;
             let pointer = call_function(&mut store, allocator, &[request_len])
-                .map_err(|error| classify_error(error, &self.config))?
+                .map_err(|error| classify_error(error, limits))?
                 .first()
                 .copied()
                 .ok_or(WasmError::SignatureMismatch)?;
@@ -335,9 +350,9 @@ impl WasmEngine {
             return Err(WasmError::SignatureMismatch);
         };
         let values = call_function(&mut store, function, &args)
-            .map_err(|error| classify_error(error, &self.config))?;
+            .map_err(|error| classify_error(error, limits))?;
         let output = if request_abi {
-            decode_packed_output(&instance, &mut store, &values, self.config.max_output_bytes)?
+            decode_packed_output(&instance, &mut store, &values, limits.max_output_bytes)?
         } else {
             Vec::new()
         };
@@ -355,17 +370,20 @@ impl WasmEngine {
 
     fn new_store(
         &self,
-        limits: wasmtime::StoreLimits,
+        store_limits: wasmtime::StoreLimits,
+        limits: &EngineConfig,
         timeout: Duration,
     ) -> Result<Store<StoreState>, WasmError> {
-        let mut store = Store::new(self.engine.as_ref(), StoreState { limits });
-        store
-            .set_fuel(self.config.max_fuel)
-            .map_err(|error| WasmError::Engine(error.to_string()))?;
-        let ticks = duration_to_ticks(
-            timeout.min(self.config.max_duration),
-            self.config.epoch_tick,
+        let mut store = Store::new(
+            self.engine.as_ref(),
+            StoreState {
+                limits: store_limits,
+            },
         );
+        store
+            .set_fuel(limits.max_fuel)
+            .map_err(|error| WasmError::Engine(error.to_string()))?;
+        let ticks = duration_to_ticks(timeout.min(limits.max_duration), self.config.epoch_tick);
         store.set_epoch_deadline(ticks);
         store.epoch_deadline_trap();
         store.limiter(|state| &mut state.limits);
@@ -381,7 +399,7 @@ impl WasmEngine {
     ) -> Result<ExecutionOutput, WasmError> {
         let module = Module::new(self.engine.as_ref(), module_bytes)
             .map_err(|error| WasmError::InvalidModule(error.to_string()))?;
-        let limits = StoreLimitsBuilder::new()
+        let store_limits = StoreLimitsBuilder::new()
             .memory_size(self.config.max_memory_bytes)
             .table_elements(self.config.max_table_elements)
             .instances(self.config.max_instances)
@@ -389,7 +407,7 @@ impl WasmEngine {
             .memories(self.config.max_memories)
             .trap_on_grow_failure(true)
             .build();
-        let mut store = self.new_store(limits, timeout)?;
+        let mut store = self.new_store(store_limits, &self.config, timeout)?;
 
         let instance = Instance::new(&mut store, &module, &[])
             .map_err(|error| classify_error(error, &self.config))?;

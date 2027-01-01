@@ -20,6 +20,7 @@ pub enum SandboxError {
 pub struct SeatbeltProfile {
     runtime_paths: Vec<PathBuf>,
     uds_path: PathBuf,
+    executable: Option<PathBuf>,
 }
 
 impl SeatbeltProfile {
@@ -43,7 +44,27 @@ impl SeatbeltProfile {
         Ok(Self {
             runtime_paths,
             uds_path,
+            executable: None,
         })
+    }
+
+    /// Builds a profile for a process that must be exec'd by `sandbox-exec`.
+    /// The executable is canonicalized by the caller so Seatbelt's literal
+    /// path rule remains stable across macOS symlinked system directories.
+    pub fn for_executable(
+        runtime_paths: impl IntoIterator<Item = PathBuf>,
+        uds_path: PathBuf,
+        executable: PathBuf,
+    ) -> Result<Self, SandboxError> {
+        if !executable.is_absolute() {
+            return Err(SandboxError::RelativePath(executable));
+        }
+        if has_control_character(&executable) {
+            return Err(SandboxError::UnsafePath);
+        }
+        let mut profile = Self::new(runtime_paths, uds_path)?;
+        profile.executable = Some(executable);
+        Ok(profile)
     }
 
     pub fn runtime_paths(&self) -> &[PathBuf] {
@@ -54,10 +75,14 @@ impl SeatbeltProfile {
         &self.uds_path
     }
 
+    pub fn executable(&self) -> Option<&Path> {
+        self.executable.as_deref()
+    }
+
     /// Returns a Seatbelt `.sb` profile with no network or arbitrary filesystem
     /// access. Paths are escaped before being inserted into the profile.
     pub fn render(&self) -> String {
-        let mut profile = String::from("(version 1)\n(deny default)\n");
+        let mut profile = String::from("(version 1)\n(import \"system.sb\")\n(deny default)\n");
         for path in &self.runtime_paths {
             profile.push_str("(allow file-read* (subpath \"");
             profile.push_str(&escape(path));
@@ -78,6 +103,15 @@ impl SeatbeltProfile {
         profile.push_str("(allow network-bind (literal \"");
         profile.push_str(&escape(&self.uds_path));
         profile.push_str("\"))\n");
+        if let Some(executable) = &self.executable {
+            profile.push_str("(allow process-exec (literal \"");
+            profile.push_str(&escape(executable));
+            profile.push_str("\"))\n");
+            profile.push_str("(allow file-read* (literal \"");
+            profile.push_str(&escape(executable));
+            profile.push_str("\"))\n");
+            profile.push_str("(allow dynamic-code-generation)\n");
+        }
         profile
     }
 }
@@ -184,22 +218,48 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn seatbelt_denies_an_unapproved_file_read_in_a_real_process() {
+    fn seatbelt_allows_scoped_read_and_denies_unapproved_file() {
+        use std::fs;
+
         let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
         if !sandbox_exec.is_file() {
             return;
         }
-        let profile = SeatbeltProfile::new([], PathBuf::from("/tmp/sparkflow-host.sock"))
-            .expect("profile")
-            .render();
-        let profile = format!(
-            "{profile}(allow process-exec (literal \"/bin/cat\"))\n\
-             (allow file-read* (literal \"/bin/cat\"))\n"
-        );
-        let status = std::process::Command::new(sandbox_exec)
-            .args(["-p", profile.as_str(), "/bin/cat", "/etc/hosts"])
-            .status()
+        let directory = tempfile::tempdir().expect("tempdir");
+        let allowed_file = directory.path().join("allowed.txt");
+        fs::write(&allowed_file, "seatbelt-ok\n").expect("allowed file");
+        let directory = fs::canonicalize(directory.path()).expect("canonical directory");
+        let allowed_file = fs::canonicalize(allowed_file).expect("canonical file");
+        let executable = fs::canonicalize("/bin/cat").expect("canonical cat");
+        let profile = SeatbeltProfile::for_executable(
+            [directory],
+            PathBuf::from("/private/tmp/sparkflow-host.sock"),
+            executable,
+        )
+        .expect("profile")
+        .render();
+        let allowed = std::process::Command::new(sandbox_exec)
+            .args([
+                "-p",
+                profile.as_str(),
+                "/bin/cat",
+                allowed_file.to_str().expect("path"),
+            ])
+            .output()
             .expect("sandbox-exec should start");
-        assert!(!status.success(), "Seatbelt allowed an unapproved read");
+        assert!(allowed.status.success());
+        assert_eq!(allowed.stdout, b"seatbelt-ok\n");
+
+        let denied = std::process::Command::new(sandbox_exec)
+            .args(["-p", profile.as_str(), "/bin/cat", "/etc/hosts"])
+            .output()
+            .expect("sandbox-exec should start");
+        assert!(!denied.status.success());
+        assert_ne!(
+            denied.status.code(),
+            Some(134),
+            "sandbox aborted instead of denying"
+        );
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("Operation not permitted"));
     }
 }

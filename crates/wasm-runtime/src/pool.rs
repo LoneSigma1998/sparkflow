@@ -121,8 +121,8 @@ impl WorkerPool {
     }
 
     /// Executes with an admission-time quota override while retaining the
-    /// bounded tier slot and RAII release. The override is intentionally a
-    /// fresh engine so one plugin cannot mutate another plugin's limits.
+    /// bounded tier slot and RAII release. The compiled tier engine remains
+    /// shared, while the override applies only to this request's Store.
     pub fn execute_request_with_config(
         &self,
         tier: TrustTier,
@@ -131,11 +131,7 @@ impl WorkerPool {
         timeout: Duration,
     ) -> Result<ExecutionOutput, PoolError> {
         let lease = self.acquire(tier)?;
-        let engine = WasmEngine::new(config).map_err(|error| PoolError::EngineStart {
-            tier,
-            message: error.to_string(),
-        })?;
-        let result = engine.execute(input, timeout);
+        let result = lease.engine.execute_with_limits(input, &config, timeout);
         drop(lease);
         result.map_err(PoolError::Wasm)
     }
@@ -245,6 +241,17 @@ mod tests {
         wat::parse_str("(module (func (export \"answer\") (result i32) i32.const 7))").expect("WAT")
     }
 
+    fn request_bytes() -> Vec<u8> {
+        wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "alloc") (param i32) (result i32) i32.const 0)
+                (func (export "query") (param i32 i32) (result i64)
+                    i64.const 274877906946))"#,
+        )
+        .expect("WAT")
+    }
+
     #[test]
     fn tiers_are_created_lazily_and_count_requests() {
         let pool = WorkerPool::new(EngineConfig::default(), PoolConfig::default()).expect("pool");
@@ -320,5 +327,42 @@ mod tests {
                 .active_workers,
             0
         );
+    }
+
+    #[test]
+    fn quota_overrides_reuse_the_tier_engine_and_apply_per_store() {
+        let pool = WorkerPool::new(EngineConfig::default(), PoolConfig::default()).expect("pool");
+        let module = request_bytes();
+        let input = ExecutionInput::query(&module, "query", 1);
+        let permissive = EngineConfig {
+            max_output_bytes: 2,
+            ..EngineConfig::default()
+        };
+        pool.execute_request_with_config(
+            TrustTier::Standard,
+            permissive,
+            input,
+            Duration::from_millis(20),
+        )
+        .expect("permissive quota");
+
+        let restrictive = EngineConfig {
+            max_output_bytes: 1,
+            ..EngineConfig::default()
+        };
+        let result = pool.execute_request_with_config(
+            TrustTier::Standard,
+            restrictive,
+            ExecutionInput::query(&module, "query", 1),
+            Duration::from_millis(20),
+        );
+        assert_eq!(
+            result,
+            Err(PoolError::Wasm(WasmError::OutputLimitExceeded { limit: 1 }))
+        );
+        let stats = pool.stats(TrustTier::Standard).expect("stats");
+        assert_eq!(stats.started_workers, 1);
+        assert_eq!(stats.completed_requests, 2);
+        assert_eq!(stats.active_workers, 0);
     }
 }
