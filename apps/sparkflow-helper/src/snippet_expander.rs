@@ -20,6 +20,7 @@ const MAX_EXPANSION_BYTES: usize = 64 * 1024;
 #[derive(Clone, Debug)]
 pub struct SecureInputGuard {
     secure: Arc<AtomicBool>,
+    override_set: Arc<AtomicBool>,
 }
 
 /// Platform adapters can implement this trait when they obtain the state from
@@ -39,15 +40,35 @@ impl SecureInputGuard {
     pub fn new(secure_input_enabled: bool) -> Self {
         Self {
             secure: Arc::new(AtomicBool::new(secure_input_enabled)),
+            override_set: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Uses the native platform detector when available. Tests can call
+    /// `set_secure_input` to install a deterministic override.
+    #[must_use]
+    pub fn native() -> Self {
+        Self {
+            secure: Arc::new(AtomicBool::new(false)),
+            override_set: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn is_secure_input_enabled(&self) -> bool {
-        self.secure.load(Ordering::Acquire)
+        self.is_enabled()
+    }
+
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        if self.override_set.load(Ordering::Acquire) {
+            return self.secure.load(Ordering::Acquire);
+        }
+        crate::macos::secure_input_enabled()
     }
 
     pub fn set_secure_input(&self, enabled: bool) {
         self.secure.store(enabled, Ordering::Release);
+        self.override_set.store(true, Ordering::Release);
     }
 
     pub fn pause(&self) {
@@ -58,6 +79,10 @@ impl SecureInputGuard {
         self.set_secure_input(false);
     }
 
+    pub fn clear_override(&self) {
+        self.override_set.store(false, Ordering::Release);
+    }
+
     pub fn is_active(&self) -> bool {
         self.is_secure_input_enabled()
     }
@@ -65,7 +90,7 @@ impl SecureInputGuard {
 
 impl SecureInputDetector for SecureInputGuard {
     fn is_secure_input_enabled(&self) -> bool {
-        SecureInputGuard::is_secure_input_enabled(self)
+        self.is_enabled()
     }
 }
 
@@ -124,15 +149,27 @@ pub fn expand_placeholders(
     context: &PlaceholderContext,
 ) -> Result<String, SnippetError> {
     let mut output = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        output.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find('}') else {
-            output.push_str(&rest[open..]);
+    let mut cursor = 0;
+    while let Some(relative_open) = template[cursor..].find('{') {
+        let open = cursor + relative_open;
+        output.push_str(&template[cursor..open]);
+        let after_open = open + 1;
+        let Some(relative_close) = template[after_open..].find('}') else {
+            output.push_str(&template[open..]);
+            cursor = template.len();
             break;
         };
-        let name = &after_open[..close];
+        let close = after_open + relative_close;
+        if let Some(relative_nested) = template[after_open..close].find('{') {
+            let nested = after_open + relative_nested;
+            output.push_str(&template[open..nested]);
+            if output.len() > MAX_EXPANSION_BYTES {
+                return Err(SnippetError::ExpansionTooLarge);
+            }
+            cursor = nested;
+            continue;
+        }
+        let name = &template[after_open..close];
         let replacement = match name {
             "date" => Some(context.date.as_str()),
             "time" => Some(context.time.as_str()),
@@ -150,10 +187,10 @@ pub fn expand_placeholders(
         if output.len() > MAX_EXPANSION_BYTES {
             return Err(SnippetError::ExpansionTooLarge);
         }
-        rest = &after_open[close + 1..];
+        cursor = close + 1;
     }
-    if !rest.is_empty() && !rest.contains('{') {
-        output.push_str(rest);
+    if cursor < template.len() {
+        output.push_str(&template[cursor..]);
     }
     if output.len() > MAX_EXPANSION_BYTES {
         return Err(SnippetError::ExpansionTooLarge);
@@ -246,7 +283,7 @@ impl SnippetExpander {
     }
 
     pub fn buffer_contents(&self) -> String {
-        if self.secure_input.is_secure_input_enabled() {
+        if self.secure_input.is_enabled() {
             String::new()
         } else {
             self.buffer.iter().collect()
@@ -254,7 +291,7 @@ impl SnippetExpander {
     }
 
     pub fn buffer_len(&self) -> usize {
-        if self.secure_input.is_secure_input_enabled() {
+        if self.secure_input.is_enabled() {
             0
         } else {
             self.buffer.len()
@@ -292,7 +329,12 @@ impl SnippetExpander {
     /// Feeds one key and returns expanded text when a registered trigger is
     /// recognized. Secure Input causes the key to be discarded immediately.
     pub fn feed_key(&mut self, key: char) -> Option<String> {
-        if self.secure_input.is_secure_input_enabled() {
+        if self.secure_input.is_enabled() {
+            self.buffer.clear();
+            return None;
+        }
+        if matches!(key, '\r' | '\n' | '\t' | '\u{1b}') || ('\u{f700}'..='\u{f8ff}').contains(&key)
+        {
             self.buffer.clear();
             return None;
         }
@@ -330,6 +372,11 @@ impl SnippetExpander {
 
     pub fn process_key(&mut self, key: char) -> Option<String> {
         self.feed_key(key)
+    }
+
+    /// Clears recognition state after the active window changes.
+    pub fn reset_for_window_change(&mut self) {
+        self.buffer.clear();
     }
 }
 
@@ -418,5 +465,31 @@ mod tests {
             expand_placeholders("{clipboard}", &context),
             Err(SnippetError::ExpansionTooLarge)
         );
+    }
+
+    #[test]
+    fn nested_outer_braces_preserve_and_expand_inner_placeholder() {
+        let context = PlaceholderContext {
+            date: "2027-01-01".into(),
+            ..PlaceholderContext::default()
+        };
+        assert_eq!(
+            expand_placeholders("if (ok) { \"{date}\" }", &context).expect("expand"),
+            "if (ok) { \"2027-01-01\" }"
+        );
+    }
+
+    #[test]
+    fn line_and_navigation_boundaries_reset_buffer() {
+        let mut expander = SnippetExpander::new();
+        expander.register(":x", "expanded").expect("register");
+        for boundary in ['\r', '\n', '\t', '\u{1b}', '\u{f700}'] {
+            expander.feed_key('a');
+            expander.feed_key(boundary);
+            assert_eq!(expander.buffer_len(), 0);
+        }
+        expander.feed_key('a');
+        expander.reset_for_window_change();
+        assert_eq!(expander.buffer_len(), 0);
     }
 }

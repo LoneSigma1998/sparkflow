@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const DEFAULT_INITIAL_BACKOFF_MS: u64 = 25;
@@ -66,6 +68,8 @@ pub enum SupervisorError {
     Transport(String),
     #[error("helper reconnect attempts exhausted after {attempts} attempts: {last_error}")]
     ReconnectExhausted { attempts: usize, last_error: String },
+    #[error("helper reconnect cancelled after {attempts} attempts")]
+    ReconnectCancelled { attempts: usize },
     #[error("socket cleanup failed for {path}: {message}")]
     Cleanup { path: PathBuf, message: String },
 }
@@ -79,6 +83,26 @@ pub trait SupervisorTransport: Send {
 /// Factory for reconnecting transports.
 pub trait SupervisorConnector: Send + Sync {
     fn connect(&self, socket_path: &Path) -> Result<Box<dyn SupervisorTransport>, String>;
+}
+
+/// Cooperative cancellation for reconnect attempts and backoff sleeps.
+#[derive(Clone, Debug, Default)]
+pub struct ReconnectCancellation(Arc<AtomicBool>);
+
+impl ReconnectCancellation {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// Reconnecting helper client owned by the bar process.
@@ -117,7 +141,7 @@ where
             connector,
             policy: ReconnectPolicy::default(),
             connection: None,
-            cleanup_on_drop: true,
+            cleanup_on_drop: false,
         }
     }
 
@@ -137,6 +161,12 @@ where
     #[must_use]
     pub fn without_socket_cleanup(mut self) -> Self {
         self.cleanup_on_drop = false;
+        self
+    }
+
+    #[must_use]
+    pub fn with_socket_cleanup(mut self) -> Self {
+        self.cleanup_on_drop = true;
         self
     }
 
@@ -162,14 +192,33 @@ where
 
     /// Reconnect with bounded exponential backoff.
     pub fn reconnect(&mut self) -> Result<(), SupervisorError> {
+        self.reconnect_with_cancel(&ReconnectCancellation::new())
+    }
+
+    /// Reconnect with bounded exponential backoff and cooperative cancellation.
+    pub fn reconnect_with_cancel(
+        &mut self,
+        cancellation: &ReconnectCancellation,
+    ) -> Result<(), SupervisorError> {
         self.connection = None;
         let attempts_limit = self.policy.max_attempts.clamp(1, MAX_RECONNECT_ATTEMPTS);
         let mut last_error = String::from("no connection attempt was made");
         for attempt in 0..attempts_limit {
+            if cancellation.is_cancelled() {
+                return Err(SupervisorError::ReconnectCancelled { attempts: attempt });
+            }
             if attempt > 0 {
                 let delay = self.policy.delay_for_attempt(attempt - 1);
-                if !delay.is_zero() {
-                    thread::sleep(delay);
+                let started = Instant::now();
+                while started.elapsed() < delay {
+                    if cancellation.is_cancelled() {
+                        return Err(SupervisorError::ReconnectCancelled { attempts: attempt });
+                    }
+                    thread::sleep(
+                        delay
+                            .saturating_sub(started.elapsed())
+                            .min(Duration::from_millis(10)),
+                    );
                 }
             }
             match self.connect_once() {
@@ -198,7 +247,8 @@ where
         }
     }
 
-    /// Gracefully close the transport, then unlink the local endpoint.
+    /// Gracefully close the client transport. The helper owns its server
+    /// socket, so a client shutdown never unlinks that active endpoint.
     pub fn graceful_shutdown(&mut self) -> Result<(), SupervisorError> {
         let transport_result = self.connection.as_mut().map(|connection| {
             connection
@@ -206,12 +256,7 @@ where
                 .map_err(SupervisorError::Transport)
         });
         self.connection = None;
-        let cleanup_result = Self::cleanup_socket(&self.socket_path);
-        match (transport_result, cleanup_result) {
-            (Some(Err(error)), _) => Err(error),
-            (_, Err(error)) => Err(error),
-            _ => Ok(()),
-        }
+        transport_result.unwrap_or(Ok(()))
     }
 }
 
@@ -219,6 +264,48 @@ impl<C> SupervisorClient<C> {
     /// Remove a Unix socket path when it exists. Named-pipe backends can use
     /// the same method and report `NotFound` after their own close operation.
     pub fn cleanup_socket(path: &Path) -> Result<(), SupervisorError> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(SupervisorError::Cleanup {
+                    path: path.to_path_buf(),
+                    message: error.to_string(),
+                });
+            }
+        };
+        #[cfg(unix)]
+        if !std::os::unix::fs::FileTypeExt::is_socket(&metadata.file_type()) {
+            return Err(SupervisorError::Cleanup {
+                path: path.to_path_buf(),
+                message: "refusing to remove a non-socket path".to_owned(),
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixStream;
+            match UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(SupervisorError::Cleanup {
+                        path: path.to_path_buf(),
+                        message: "refusing to remove an active server socket".to_owned(),
+                    });
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::NotFound
+                            | io::ErrorKind::InvalidInput
+                    ) => {}
+                Err(error) => {
+                    return Err(SupervisorError::Cleanup {
+                        path: path.to_path_buf(),
+                        message: format!("socket activity probe failed: {error}"),
+                    });
+                }
+            }
+        }
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -330,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn graceful_shutdown_unlinks_socket_path() {
+    fn graceful_shutdown_does_not_remove_regular_file() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("helper.sock");
         std::fs::write(&path, b"socket placeholder").expect("placeholder");
@@ -344,13 +431,13 @@ mod tests {
         });
         let mut client = SupervisorClient::new(&path, connector);
         client.connect_once().expect("connect");
-        client.graceful_shutdown().expect("shutdown");
-        assert!(!path.exists());
+        assert!(client.graceful_shutdown().is_ok());
+        assert!(path.exists());
         assert_eq!(*shutdowns.lock().expect("shutdown mutex"), 1);
     }
 
     #[test]
-    fn drop_also_unlinks_socket_path() {
+    fn drop_preserves_regular_file_by_default() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("helper.sock");
         std::fs::write(&path, b"socket placeholder").expect("placeholder");
@@ -364,6 +451,45 @@ mod tests {
             let mut client = SupervisorClient::new(&path, connector);
             client.connect_once().expect("connect");
         }
-        assert!(!path.exists());
+        assert!(path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_refuses_active_socket_path() {
+        use std::os::unix::net::UnixListener;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("helper.sock");
+        let _listener = UnixListener::bind(&path).expect("socket");
+        let connector = FnConnector(|_path: &Path| {
+            Ok(MockTransport {
+                heartbeat_ok: true,
+                shutdowns: Arc::new(Mutex::new(0)),
+            })
+        });
+        let mut client = SupervisorClient::new(&path, connector);
+        client.connect_once().expect("connect");
+        assert!(SupervisorClient::<()>::cleanup_socket(&path).is_err());
+        assert!(path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_preserves_active_socket_when_cleanup_requested() {
+        use std::os::unix::net::UnixListener;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("helper.sock");
+        let _listener = UnixListener::bind(&path).expect("socket");
+        let connector = FnConnector(|_path: &Path| {
+            Ok(MockTransport {
+                heartbeat_ok: true,
+                shutdowns: Arc::new(Mutex::new(0)),
+            })
+        });
+        {
+            let mut client = SupervisorClient::new(&path, connector).with_socket_cleanup();
+            client.connect_once().expect("connect");
+        }
+        assert!(path.exists());
     }
 }

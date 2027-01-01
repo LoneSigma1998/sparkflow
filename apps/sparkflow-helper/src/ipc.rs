@@ -18,6 +18,7 @@ use thiserror::Error;
 /// otherwise. The limit is checked before allocating a receive buffer.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const FRAME_LENGTH_BYTES: usize = 4;
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A negotiated local IPC transport configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,9 +61,9 @@ impl IpcConfig {
                 minor: self.protocol.minor,
             });
         }
-        if self.capabilities.max_message_bytes as usize > self.max_frame_bytes {
+        if self.capabilities.max_message_bytes == 0 {
             return Err(IpcError::InvalidConfiguration(
-                "capability max_message_bytes exceeds max_frame_bytes",
+                "capability max_message_bytes must be non-zero",
             ));
         }
         Ok(())
@@ -212,6 +213,43 @@ impl IpcStream {
         }
     }
 
+    #[cfg(unix)]
+    fn set_timeouts(&self, timeout: std::time::Duration) -> Result<(), IpcError> {
+        match &self.inner {
+            IpcStreamInner::Unix(stream) => {
+                stream.set_read_timeout(Some(timeout))?;
+                stream.set_write_timeout(Some(timeout))?;
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn clear_timeouts(&self) -> Result<(), IpcError> {
+        match &self.inner {
+            IpcStreamInner::Unix(stream) => {
+                stream.set_read_timeout(None)?;
+                stream.set_write_timeout(None)?;
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn clear_timeouts(&self) -> Result<(), IpcError> {
+        Ok(())
+    }
+
+    fn set_max_frame_bytes(&mut self, max_frame_bytes: usize) -> Result<(), IpcError> {
+        if max_frame_bytes == 0 || max_frame_bytes > u32::MAX as usize {
+            return Err(IpcError::InvalidConfiguration(
+                "negotiated max_message_bytes must fit in a non-zero u32",
+            ));
+        }
+        self.max_frame_bytes = max_frame_bytes;
+        Ok(())
+    }
+
     pub fn write_frame(&mut self, payload: &[u8]) -> Result<(), IpcError> {
         match &mut self.inner {
             #[cfg(unix)]
@@ -238,15 +276,25 @@ pub struct IpcListener {
 impl IpcListener {
     #[cfg(unix)]
     pub fn bind(path: impl AsRef<Path>, config: IpcConfig) -> Result<Self, IpcError> {
-        use std::os::unix::fs::FileTypeExt;
         config.validate()?;
         let path = path.as_ref().to_path_buf();
-        if path.exists() {
-            let metadata = std::fs::symlink_metadata(&path)?;
-            if !metadata.file_type().is_socket() {
-                return Err(IpcError::UnsafeSocketPath);
+        ensure_private_parent(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        use std::os::unix::fs::FileTypeExt;
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(IpcError::UnsafeSocketPath);
+                }
+                if !metadata.file_type().is_socket() {
+                    return Err(IpcError::UnsafeSocketPath);
+                }
+                if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+                    return Err(IpcError::UnsafeSocketPath);
+                }
+                std::fs::remove_file(&path)?;
             }
-            std::fs::remove_file(&path)?;
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(IpcError::Io(error)),
         }
         let listener = std::os::unix::net::UnixListener::bind(&path)?;
         if let Err(error) = set_socket_permissions(&path) {
@@ -269,7 +317,9 @@ impl IpcListener {
         #[cfg(unix)]
         {
             let (stream, _) = self.inner.accept()?;
-            Ok(IpcStream::from_unix(stream, self.config.max_frame_bytes))
+            let stream = IpcStream::from_unix(stream, self.config.max_frame_bytes);
+            stream.set_timeouts(HANDSHAKE_TIMEOUT)?;
+            Ok(stream)
         }
         #[cfg(not(unix))]
         {
@@ -310,6 +360,33 @@ fn set_socket_permissions(path: &Path) -> Result<(), IpcError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn ensure_private_parent(parent: &Path) -> Result<(), IpcError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if parent.as_os_str().is_empty() {
+        return Err(IpcError::InvalidConfiguration("socket parent is empty"));
+    }
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)?;
+        let mut permissions = std::fs::metadata(parent)?.permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(parent, permissions)?;
+    }
+    let metadata = std::fs::symlink_metadata(parent)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(IpcError::UnsafeSocketPath);
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    let current_uid = unsafe { libc::geteuid() };
+    if metadata.uid() != current_uid || mode != 0o700 {
+        return Err(IpcError::InvalidConfiguration(
+            "socket parent must be current-user-owned and mode 0700",
+        ));
+    }
+    Ok(())
+}
+
 /// Connects to a local helper socket and performs the authenticated handshake.
 #[cfg(unix)]
 pub fn connect(
@@ -319,8 +396,9 @@ pub fn connect(
 ) -> Result<AuthenticatedConnection, IpcError> {
     config.validate()?;
     let stream = std::os::unix::net::UnixStream::connect(path)?;
-    let mut stream = IpcStream::from_unix(stream, config.max_frame_bytes);
-    client_handshake(&mut stream, token, &config)
+    let stream = IpcStream::from_unix(stream, config.max_frame_bytes);
+    stream.set_timeouts(HANDSHAKE_TIMEOUT)?;
+    client_handshake(stream, token, &config)
 }
 
 #[cfg(not(unix))]
@@ -337,12 +415,12 @@ pub fn accept_authenticated(
     listener: &IpcListener,
     validator: &Arc<SessionToken>,
 ) -> Result<AuthenticatedConnection, IpcError> {
-    let mut stream = listener.accept()?;
-    server_handshake(&mut stream, validator, listener.config())
+    let stream = listener.accept()?;
+    server_handshake(stream, validator, listener.config())
 }
 
 fn client_handshake(
-    stream: &mut IpcStream,
+    mut stream: IpcStream,
     token: &[u8],
     config: &IpcConfig,
 ) -> Result<AuthenticatedConnection, IpcError> {
@@ -355,8 +433,8 @@ fn client_handshake(
         capabilities: Some(config.capabilities.clone()),
         one_time_session_token: token.to_vec(),
     };
-    send_message(stream, &hello, config.max_frame_bytes)?;
-    let ack: HelloAck = receive_message(stream, config.max_frame_bytes)?;
+    send_message(&mut stream, &hello, config.max_frame_bytes)?;
+    let ack: HelloAck = receive_message(&mut stream, config.max_frame_bytes)?;
     if !ack.accepted {
         return Err(IpcError::HandshakeRejected(ack.rejection_reason));
     }
@@ -366,24 +444,30 @@ fn client_handshake(
     let capabilities = ack
         .negotiated_capabilities
         .ok_or_else(|| IpcError::HandshakeRejected("missing negotiated capabilities".into()))?;
+    let max_frame_bytes = negotiated_frame_limit(&capabilities, config.max_frame_bytes)?;
+    let mut negotiated_capabilities = capabilities;
+    negotiated_capabilities.max_message_bytes =
+        u32::try_from(max_frame_bytes).map_err(|_| IpcError::InvalidFrameLength(u32::MAX))?;
+    stream.set_max_frame_bytes(max_frame_bytes)?;
+    stream.clear_timeouts()?;
     Ok(AuthenticatedConnection {
-        stream: std::mem::replace(stream, placeholder_stream(config.max_frame_bytes)?),
+        stream,
         negotiated_version: version,
-        negotiated_capabilities: capabilities,
+        negotiated_capabilities,
     })
 }
 
 fn server_handshake(
-    stream: &mut IpcStream,
+    mut stream: IpcStream,
     validator: &Arc<SessionToken>,
     config: &IpcConfig,
 ) -> Result<AuthenticatedConnection, IpcError> {
-    let hello: Hello = receive_message(stream, config.max_frame_bytes)?;
+    let hello: Hello = receive_message(&mut stream, config.max_frame_bytes)?;
     let version = hello
         .version
         .ok_or(IpcError::UnsupportedVersion { major: 0, minor: 0 })?;
     if version.major != config.protocol.major || version.minor > config.protocol.minor {
-        let _ = send_rejection(stream, config, "unsupported protocol version");
+        let _ = send_rejection(&mut stream, config, "unsupported protocol version");
         return Err(IpcError::UnsupportedVersion {
             major: version.major,
             minor: version.minor,
@@ -395,16 +479,14 @@ fn server_handshake(
         minor: version.minor.min(config.protocol.minor),
         revision: config.protocol.revision.clone(),
     };
-    let negotiated_capabilities = negotiate_capabilities(
-        &config.capabilities,
-        hello.capabilities.as_ref().unwrap_or(&CapabilitySet {
-            capabilities: Vec::new(),
-            max_message_bytes: 0,
-            max_stream_events: 0,
-            supports_cancellation: false,
-            supports_resume: false,
-        }),
-    );
+    let remote_capabilities = hello.capabilities.as_ref().unwrap_or(&config.capabilities);
+    let mut negotiated_capabilities =
+        negotiate_capabilities(&config.capabilities, remote_capabilities);
+    let effective_limit = usize::try_from(negotiated_capabilities.max_message_bytes)
+        .map_err(|_| IpcError::InvalidFrameLength(negotiated_capabilities.max_message_bytes))?
+        .min(config.max_frame_bytes);
+    negotiated_capabilities.max_message_bytes =
+        u32::try_from(effective_limit).map_err(|_| IpcError::InvalidFrameLength(u32::MAX))?;
     let ack = HelloAck {
         negotiated_version: Some(negotiated_version.clone()),
         negotiated_capabilities: Some(negotiated_capabilities.clone()),
@@ -412,9 +494,12 @@ fn server_handshake(
         accepted: true,
         rejection_reason: String::new(),
     };
-    send_message(stream, &ack, config.max_frame_bytes)?;
+    send_message(&mut stream, &ack, config.max_frame_bytes)?;
+    let max_frame_bytes = negotiated_frame_limit(&negotiated_capabilities, config.max_frame_bytes)?;
+    stream.set_max_frame_bytes(max_frame_bytes)?;
+    stream.clear_timeouts()?;
     Ok(AuthenticatedConnection {
-        stream: std::mem::replace(stream, placeholder_stream(config.max_frame_bytes)?),
+        stream,
         negotiated_version,
         negotiated_capabilities,
     })
@@ -492,20 +577,18 @@ fn negotiate_capabilities(local: &CapabilitySet, remote: &CapabilitySet) -> Capa
     }
 }
 
-// `AuthenticatedConnection` owns the original stream after `mem::replace`.
-// This helper is unreachable for supported targets because callers always pass
-// a live stream. Keeping it fallible avoids an unwrap in production code.
-fn placeholder_stream(max_frame_bytes: usize) -> Result<IpcStream, IpcError> {
-    #[cfg(unix)]
-    {
-        let (left, _right) = std::os::unix::net::UnixStream::pair()?;
-        Ok(IpcStream::from_unix(left, max_frame_bytes))
+fn negotiated_frame_limit(
+    capabilities: &CapabilitySet,
+    server_limit: usize,
+) -> Result<usize, IpcError> {
+    let limit = usize::try_from(capabilities.max_message_bytes)
+        .map_err(|_| IpcError::InvalidFrameLength(capabilities.max_message_bytes))?;
+    if limit == 0 || limit > server_limit {
+        return Err(IpcError::InvalidConfiguration(
+            "negotiated max_message_bytes must be non-zero and within server limit",
+        ));
     }
-    #[cfg(not(unix))]
-    {
-        let _ = max_frame_bytes;
-        Err(IpcError::NamedPipeUnavailable)
-    }
+    Ok(limit)
 }
 
 #[cfg(test)]
@@ -549,6 +632,7 @@ mod tests {
     #[test]
     fn local_socket_handshake_consumes_token_once_and_cleans_up() {
         let directory = tempdir().expect("tempdir");
+        set_directory_mode(&directory);
         let path = directory.path().join("helper.sock");
         let config = IpcConfig::default();
         let (bytes, validator) = token(u64::MAX);
@@ -586,6 +670,7 @@ mod tests {
     #[test]
     fn expired_and_replayed_tokens_are_rejected() {
         let directory = tempdir().expect("tempdir");
+        set_directory_mode(&directory);
         let path = directory.path().join("helper.sock");
         let config = IpcConfig::default();
         let (bytes, validator) = token(1);
@@ -601,5 +686,107 @@ mod tests {
             IpcError::Authentication(TokenError::Expired)
         ));
         assert!(worker.join().expect("join").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_parent_directory_is_rejected() {
+        let directory = tempdir().expect("tempdir");
+        let path = directory.path().join("helper.sock");
+        let error = match IpcListener::bind(&path, IpcConfig::default()) {
+            Ok(_) => panic!("shared parent accepted"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, IpcError::InvalidConfiguration(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_parent_directory_is_rejected() {
+        let directory = tempdir().expect("tempdir");
+        let target = directory.path().join("target");
+        std::fs::create_dir(&target).expect("target directory");
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("parent symlink");
+        let path = link.join("helper.sock");
+        let error = match IpcListener::bind(&path, IpcConfig::default()) {
+            Ok(_) => panic!("symlink parent accepted"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, IpcError::UnsafeSocketPath));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_probe_does_not_prevent_later_valid_handshake() {
+        let directory = tempdir().expect("tempdir");
+        set_directory_mode(&directory);
+        let path = directory.path().join("helper.sock");
+        let config = IpcConfig::default();
+        let (token_bytes, validator) = token(u64::MAX);
+        let listener = IpcListener::bind(&path, config.clone()).expect("bind");
+
+        let bad_path = path.clone();
+        let bad_config = config.clone();
+        let bad = thread::spawn(move || connect(bad_path, &[8_u8; 32], bad_config).err());
+        let bad_error = accept_authenticated(&listener, &validator).expect_err("bad token");
+        assert!(matches!(
+            bad_error,
+            IpcError::Authentication(TokenError::Mismatch)
+        ));
+        assert!(bad.join().expect("bad join").is_some());
+
+        let good_path = path.clone();
+        let good_config = config.clone();
+        let good_token = token_bytes.clone();
+        let good = thread::spawn(move || connect(good_path, &good_token, good_config).map(|_| ()));
+        let _connection = accept_authenticated(&listener, &validator).expect("good handshake");
+        assert!(good.join().expect("good join").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn negotiated_frame_limit_is_enforced_after_handshake() {
+        let directory = tempdir().expect("tempdir");
+        set_directory_mode(&directory);
+        let path = directory.path().join("helper.sock");
+        let config = IpcConfig {
+            max_frame_bytes: 1024,
+            capabilities: CapabilitySet {
+                max_message_bytes: 16,
+                ..IpcConfig::default().capabilities
+            },
+            ..IpcConfig::default()
+        };
+        let (token_bytes, validator) = token(u64::MAX);
+        let listener = IpcListener::bind(&path, config.clone()).expect("bind");
+        let client_path = path.clone();
+        let client_config = config.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let result = connect(client_path, &token_bytes, client_config);
+            ready_tx.send(result.is_ok()).expect("ready send");
+            let _ = release_rx.recv();
+        });
+        let mut server = accept_authenticated(&listener, &validator).expect("accept");
+        assert!(ready_rx.recv().expect("ready"));
+        assert_eq!(server.negotiated_capabilities.max_message_bytes, 16);
+        assert!(matches!(
+            server.send_frame(&[0_u8; 17]),
+            Err(IpcError::FrameTooLarge { limit: 16 })
+        ));
+        release_tx.send(()).expect("release send");
+        client.join().expect("client join");
+    }
+
+    #[cfg(unix)]
+    fn set_directory_mode(directory: &tempfile::TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(directory.path())
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o700);
+        std::fs::set_permissions(directory.path(), permissions).expect("permissions");
     }
 }
