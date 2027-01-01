@@ -1456,6 +1456,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkflow-core-workflow"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sparkflow-core-audit",
+ "sparkflow-core-capability",
+ "sparkflow-core-ir",
+ "sparkflow-core-protocol",
+ "sparkflow-ui-protocol",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "sparkflow-fixture-generator"
 version = "0.1.0"
 dependencies = [
@@ -1471,6 +1486,20 @@ dependencies = [
  "prost",
  "serde",
  "serde_json",
+ "sparkflow-core-protocol",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "sparkflow-mcp-runtime"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sparkflow-core-audit",
+ "sparkflow-core-capability",
+ "sparkflow-core-ir",
  "sparkflow-core-protocol",
  "tempfile",
  "thiserror",
@@ -1505,11 +1534,72 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkflow-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "sparkflow-script-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sparkflow-core-protocol",
+ "sparkflow-script-runtime",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "sparkflow-script-runtime"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sparkflow-core-audit",
+ "sparkflow-core-capability",
+ "sparkflow-core-ir",
+ "sparkflow-core-protocol",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "sparkflow-ui-protocol"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "sparkflow-wasm-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sparkflow-core-protocol",
+ "sparkflow-wasm-runtime",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "sparkflow-wasm-runtime"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sparkflow-core-audit",
+ "sparkflow-core-capability",
+ "sparkflow-core-protocol",
+ "sparkflow-plugin-sdk",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

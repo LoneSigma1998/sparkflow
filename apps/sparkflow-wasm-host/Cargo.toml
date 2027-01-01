@@ -1,0 +1,17 @@
+[package]
+name = "sparkflow-wasm-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Isolated OS host process for executing Sparkflow WASM plugins"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sparkflow-core-protocol = { version = "0.1.0", path = "../../crates/core-protocol" }
+sparkflow-wasm-runtime = { version = "0.1.0", path = "../../crates/wasm-runtime" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
