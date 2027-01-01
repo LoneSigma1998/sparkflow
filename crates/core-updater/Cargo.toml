@@ -1,0 +1,18 @@
+[package]
+name = "sparkflow-core-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+sparkflow-core-audit = { version = "0.1.0", path = "../core-audit" }
+
+[dev-dependencies]
+tempfile = "3"

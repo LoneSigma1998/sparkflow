@@ -18,6 +18,8 @@ members = [
     "crates/core-workflow",
     "crates/core-ai-authoring",
     "crates/core-control-plane",
+    "crates/core-store",
+    "crates/core-updater",
     "crates/plugin-sdk",
     "crates/wasm-runtime",
     "crates/script-runtime",
@@ -25,6 +27,7 @@ members = [
     "crates/platform-macos",
     "crates/platform-windows",
     "tools/alfred-importer",
+    "tools/package-signer",
     "tools/fixture-generator",
     "tools/benchmark-runner",
 ]
@@ -44,3 +47,4 @@ hex = "0.4"
 subtle = "2.6"
 thiserror = "2.0"
 getrandom = "0.3"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
