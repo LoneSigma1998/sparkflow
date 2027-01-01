@@ -1,7 +1,10 @@
 //! Sparkflow out-of-process script and Alfred Script Filter compatibility runtime.
 pub mod alfred;
+pub(crate) mod env;
 pub mod jsonrpc;
 pub mod process;
+#[cfg(windows)]
+pub(crate) mod windows_job;
 pub use alfred::{
     AlfredArg, AlfredCache, AlfredError, AlfredFilterResponse, AlfredIcon, AlfredItem,
     AlfredLimits, AlfredMod, AlfredMods, AlfredResponse, AlfredText, ScriptEligibility,
@@ -17,3 +20,5 @@ pub use process::{
 };
 #[cfg(windows)]
 pub use process::{JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, WindowsJobObjectReservation};
+#[cfg(windows)]
+pub use windows_job::WindowsJobObject;

@@ -14,8 +14,8 @@ use sparkflow_core_capability::{
 };
 use sparkflow_core_protocol::SessionToken;
 use sparkflow_script_runtime::{
-    AlfredLimits, AlfredResponse, FrameMode, PersistentJsonRpcWorker, ScriptEligibility,
-    parse_alfred_filter,
+    AlfredLimits, AlfredResponse, CancellationToken, FrameMode, PersistentJsonRpcWorker,
+    ProcessSpec, RunnerConfig, ScriptProcessRunner, parse_alfred_filter,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -23,11 +23,18 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+mod client;
+mod helpers;
+pub use client::ScriptHostClient;
+use helpers::{
+    execute, now_ms, read_frame, remove_stale_socket, script_resource, unique_suffix, write_frame,
+};
+
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -35,6 +42,9 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const QUERY_TIMEOUT: Duration = Duration::from_millis(120);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_ACTIVE_REQUESTS: usize = 8;
+const MAX_WORKERS: usize = 8;
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 static HOST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
@@ -175,10 +185,17 @@ enum Response {
     },
 }
 
+struct WorkerEntry {
+    worker: PersistentJsonRpcWorker,
+    fingerprint: String,
+    last_used: Instant,
+}
+
 struct HostState {
     broker: CapabilityBroker,
     audit: AuditLog,
-    workers: BTreeMap<String, PersistentJsonRpcWorker>,
+    workers: BTreeMap<String, WorkerEntry>,
+    active_requests: BTreeMap<String, CancellationToken>,
 }
 
 pub struct ScriptHostServer {
@@ -186,7 +203,6 @@ pub struct ScriptHostServer {
     listener: UnixListener,
     socket_path: PathBuf,
     token: SessionToken,
-    token_text: String,
     config: HostConfig,
     state: Arc<Mutex<HostState>>,
 }
@@ -204,7 +220,7 @@ impl ScriptHostServer {
             return Err(HostError::Protocol("invalid output limit".into()));
         }
         let parent = config.parent_dir.clone().unwrap_or_else(|| {
-            PathBuf::from("/tmp").join(format!(
+            std::env::temp_dir().join(format!(
                 "sfsh-{}-{}",
                 std::process::id(),
                 (unique_suffix() as u64).wrapping_add(HOST_COUNTER.fetch_add(1, Ordering::Relaxed))
@@ -217,11 +233,16 @@ impl ScriptHostServer {
                     "socket parent must be a real directory".into(),
                 ));
             }
+            #[cfg(unix)]
+            // SAFETY: geteuid only reads the current process credentials.
+            if metadata.uid() != unsafe { libc::geteuid() } {
+                return Err(HostError::Protocol("socket parent owner mismatch".into()));
+            }
         }
         fs::create_dir_all(&parent)?;
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
         let socket_path = parent.join("host.sock");
-        let _ = fs::remove_file(&socket_path);
+        remove_stale_socket(&socket_path)?;
         let listener = UnixListener::bind(&socket_path)?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
         let (token_text, token) = SessionToken::generate()
@@ -250,12 +271,12 @@ impl ScriptHostServer {
                 listener,
                 socket_path,
                 token,
-                token_text: token_text.clone(),
                 config,
                 state: Arc::new(Mutex::new(HostState {
                     broker,
                     audit,
                     workers: BTreeMap::new(),
+                    active_requests: BTreeMap::new(),
                 })),
             },
             token_text,
@@ -274,10 +295,6 @@ impl ScriptHostServer {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
-    pub fn token(&self) -> &str {
-        &self.token_text
-    }
-
     /// Accepts authenticated clients until the listener is closed. Invalid
     /// probes are dropped and the loop continues, preventing one bad client
     /// from becoming a denial of service for the real client.
@@ -319,18 +336,41 @@ impl ScriptHostServer {
                 error: None,
             },
         )?;
-        stream.set_read_timeout(None)?;
-        loop {
-            let request = match read_frame::<Request>(&mut stream, self.config.max_frame_bytes) {
-                Ok(request) => request,
-                Err(HostError::Io(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return Ok(());
+        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+        let writer = Arc::new(Mutex::new(stream.try_clone()?));
+        std::thread::scope(|scope| -> Result<(), HostError> {
+            loop {
+                let request = match read_frame::<Request>(&mut stream, self.config.max_frame_bytes)
+                {
+                    Ok(request) => request,
+                    Err(HostError::Io(error))
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Request::Cancel { request_id } = request {
+                    let _ = self.cancel(request_id);
+                    continue;
                 }
-                Err(error) => return Err(error),
-            };
-            let response = self.dispatch(request);
-            write_frame(&mut stream, self.config.max_frame_bytes, &response)?;
-        }
+                let writer = Arc::clone(&writer);
+                let max_frame = self.config.max_frame_bytes;
+                scope.spawn(move || {
+                    let response = self.dispatch(request);
+                    if let Ok(mut output) = writer.lock() {
+                        let _ = write_frame(&mut *output, max_frame, &response);
+                    }
+                });
+            }
+            Ok(())
+        })?;
+        self.cancel_all();
+        Ok(())
     }
 
     fn dispatch(&self, request: Request) -> Response {
@@ -340,7 +380,7 @@ impl ScriptHostServer {
                 request_id: None,
                 message: "handshake already completed".into(),
             },
-            Request::Cancel { request_id } => Response::Cancelled { request_id },
+            Request::Cancel { request_id } => self.cancel(request_id),
             Request::RunOneshot { request_id, spec } => self.run(request_id, spec, false),
             Request::QueryAlfredFilter { request_id, spec } => self.run(request_id, spec, true),
             Request::QueryPersistentWorker {
@@ -364,15 +404,26 @@ impl ScriptHostServer {
                 message: error.to_string(),
             };
         }
-        let output = match execute(&spec, self.config.timeout, self.config.max_output_bytes) {
+        let token = match self.begin_request(&request_id) {
+            Ok(token) => token,
+            Err(response) => return response,
+        };
+        let output = match execute(
+            &spec,
+            self.config.timeout,
+            self.config.max_output_bytes,
+            Some(&token),
+        ) {
             Ok(output) => output,
             Err(error) => {
+                self.end_request(&request_id);
                 return Response::Error {
                     request_id: Some(request_id),
                     message: error.to_string(),
                 };
             }
         };
+        self.end_request(&request_id);
         let parsed = if alfred {
             match parse_alfred_filter(&output.stdout, AlfredLimits::default()) {
                 Ok(response) => serde_json::to_value(response).ok(),
@@ -410,17 +461,23 @@ impl ScriptHostServer {
                 message: error.to_string(),
             };
         }
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(_) => {
+        let token = match self.begin_request(&request_id) {
+            Ok(token) => token,
+            Err(response) => return response,
+        };
+        let fingerprint = match serde_json::to_string(&(&spec.program, &spec.args, &spec.env)) {
+            Ok(value) => value,
+            Err(error) => {
+                self.end_request(&request_id);
                 return Response::Error {
                     request_id: Some(request_id),
-                    message: "host state lock poisoned".into(),
+                    message: error.to_string(),
                 };
             }
         };
-        if !state.workers.contains_key(&worker_id) {
-            let worker = match PersistentJsonRpcWorker::spawn_with_env(
+        let worker = match self.take_worker(&worker_id, &fingerprint) {
+            Ok(Some(worker)) => worker,
+            Ok(None) => match PersistentJsonRpcWorker::spawn_with_env(
                 &spec.program,
                 &spec.args,
                 FrameMode::Ndjson,
@@ -429,30 +486,33 @@ impl ScriptHostServer {
             ) {
                 Ok(worker) => worker,
                 Err(error) => {
+                    self.end_request(&request_id);
                     return Response::Error {
                         request_id: Some(request_id),
                         message: error.to_string(),
                     };
                 }
-            };
-            state.workers.insert(worker_id.clone(), worker);
-        }
-        let params = serde_json::json!({ "query": spec.query, "args": spec.args });
-        let result = match state.workers.get(&worker_id) {
-            Some(worker) => worker.query::<Value, Value>("query", params, self.config.timeout),
-            None => {
+            },
+            Err(error) => {
+                self.end_request(&request_id);
                 return Response::Error {
                     request_id: Some(request_id),
-                    message: "worker unavailable".into(),
+                    message: error,
                 };
             }
         };
+        let params = serde_json::json!({ "query": spec.query, "args": spec.args });
+        let result = worker.query_with_cancellation::<Value, Value>(
+            "query",
+            params,
+            self.config.timeout,
+            Some(&token),
+        );
+        self.end_request(&request_id);
         let value = match result {
             Ok(value) => value,
             Err(error) => {
-                if let Some(worker) = state.workers.remove(&worker_id) {
-                    worker.terminate();
-                }
+                worker.terminate();
                 return Response::Error {
                     request_id: Some(request_id),
                     message: error.to_string(),
@@ -468,8 +528,12 @@ impl ScriptHostServer {
                 };
             }
         };
-        let audit_payload = serde_json::json!({"request_id": request_id, "worker_id": worker_id});
-        let _ = state.audit.append("script_worker_query", &audit_payload);
+        self.return_worker(worker_id.clone(), fingerprint, worker);
+        if let Ok(state) = self.state.lock() {
+            let audit_payload =
+                serde_json::json!({"request_id": request_id, "worker_id": worker_id});
+            let _ = state.audit.append("script_worker_query", &audit_payload);
+        }
         Response::Result {
             request_id,
             output: ScriptOutput {
@@ -482,14 +546,58 @@ impl ScriptHostServer {
         }
     }
 
-    fn authorize(&self, spec: &ScriptSpec) -> Result<(), HostError> {
-        ScriptEligibility {
-            quarantined: spec.quarantined,
-            enabled: spec.enabled,
-            explicitly_allowed: spec.explicitly_allowed,
+    fn take_worker(
+        &self,
+        worker_id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<PersistentJsonRpcWorker>, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "host state lock poisoned".to_owned())?;
+        state
+            .workers
+            .retain(|_, entry| entry.last_used.elapsed() <= WORKER_IDLE_TIMEOUT);
+        Ok(state.workers.remove(worker_id).and_then(|entry| {
+            if entry.fingerprint == fingerprint {
+                Some(entry.worker)
+            } else {
+                drop(entry.worker);
+                None
+            }
+        }))
+    }
+
+    fn return_worker(
+        &self,
+        worker_id: String,
+        fingerprint: String,
+        worker: PersistentJsonRpcWorker,
+    ) {
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .workers
+                .retain(|_, entry| entry.last_used.elapsed() <= WORKER_IDLE_TIMEOUT);
+            if state.workers.len() < MAX_WORKERS {
+                state.workers.insert(
+                    worker_id,
+                    WorkerEntry {
+                        worker,
+                        fingerprint,
+                        last_used: Instant::now(),
+                    },
+                );
+            }
         }
-        .ensure_runnable()
-        .map_err(|error| HostError::CapabilityDenied(error.to_string()))?;
+    }
+
+    fn authorize(&self, spec: &ScriptSpec) -> Result<(), HostError> {
+        if spec.quarantined || !spec.enabled || spec.explicitly_allowed {
+            return Err(HostError::CapabilityDenied(
+                "client trust claims cannot change host policy".into(),
+            ));
+        }
+        let resource = script_resource(&spec.program)?;
         let mut state = self
             .state
             .lock()
@@ -499,8 +607,8 @@ impl ScriptHostServer {
                 name: "script.execute".into(),
                 parameters: Value::Null,
             },
-            resource: spec.program.clone(),
-            effect: EffectClass::Pure,
+            resource,
+            effect: EffectClass::Reversible,
             sensitive: false,
             batch: false,
             cross_boundary_write: false,
@@ -509,12 +617,67 @@ impl ScriptHostServer {
             signer: "sparkflow-script-host".into(),
             policy_version: "1".into(),
         };
+        state
+            .broker
+            .grant_allow_once_for("internal-script", &request)
+            .map_err(|error| HostError::CapabilityDenied(error.to_string()))?;
         match state
             .broker
             .authorize("internal-script", &request, now_ms())
         {
             AuthorizationDecision::Allowed => Ok(()),
             decision => Err(HostError::CapabilityDenied(format!("{decision:?}"))),
+        }
+    }
+
+    fn begin_request(&self, request_id: &str) -> Result<CancellationToken, Response> {
+        let mut state = self.state.lock().map_err(|_| Response::Error {
+            request_id: Some(request_id.to_owned()),
+            message: "host state lock poisoned".into(),
+        })?;
+        if state.active_requests.len() >= MAX_ACTIVE_REQUESTS
+            || state.active_requests.contains_key(request_id)
+        {
+            return Err(Response::Error {
+                request_id: Some(request_id.to_owned()),
+                message: "active request limit reached or duplicate request id".into(),
+            });
+        }
+        let token = CancellationToken::new();
+        state
+            .active_requests
+            .insert(request_id.to_owned(), token.clone());
+        Ok(token)
+    }
+
+    fn end_request(&self, request_id: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.active_requests.remove(request_id);
+        }
+    }
+
+    fn cancel(&self, request_id: String) -> Response {
+        let found = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.active_requests.get(&request_id).cloned())
+            .map(|token| token.cancel())
+            .is_some();
+        Response::Cancelled {
+            request_id: if found {
+                request_id
+            } else {
+                format!("unknown:{request_id}")
+            },
+        }
+    }
+
+    fn cancel_all(&self) {
+        if let Ok(state) = self.state.lock() {
+            for token in state.active_requests.values() {
+                token.cancel();
+            }
         }
     }
 }
@@ -542,220 +705,4 @@ impl ScriptHostServer {
     pub fn serve(&self) -> Result<(), HostError> {
         Err(HostError::UnsupportedPlatform)
     }
-}
-
-#[derive(Debug)]
-pub struct ScriptHostClient {
-    #[cfg(unix)]
-    stream: UnixStream,
-    max_frame_bytes: usize,
-}
-
-impl ScriptHostClient {
-    #[cfg(unix)]
-    pub fn connect(path: impl AsRef<Path>, token: &str) -> Result<Self, HostError> {
-        let mut stream = UnixStream::connect(path)?;
-        stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-        write_frame(
-            &mut stream,
-            MAX_FRAME_BYTES,
-            &Request::Handshake {
-                token: token.to_owned(),
-            },
-        )?;
-        let response: Response = read_frame(&mut stream, MAX_FRAME_BYTES)?;
-        match response {
-            Response::Handshake { accepted: true, .. } => {
-                stream.set_read_timeout(None)?;
-                Ok(Self {
-                    stream,
-                    max_frame_bytes: MAX_FRAME_BYTES,
-                })
-            }
-            Response::Handshake { error, .. } => Err(HostError::Authentication(
-                error.unwrap_or_else(|| "rejected".into()),
-            )),
-            _ => Err(HostError::InvalidFrame),
-        }
-    }
-
-    #[cfg(not(unix))]
-    pub fn connect(_path: impl AsRef<Path>, _token: &str) -> Result<Self, HostError> {
-        Err(HostError::UnsupportedPlatform)
-    }
-
-    #[cfg(unix)]
-    fn request(&mut self, request: Request) -> Result<Response, HostError> {
-        write_frame(&mut self.stream, self.max_frame_bytes, &request)?;
-        read_frame(&mut self.stream, self.max_frame_bytes)
-    }
-    #[cfg(unix)]
-    pub fn ping(&mut self) -> Result<(), HostError> {
-        match self.request(Request::Ping)? {
-            Response::Pong => Ok(()),
-            Response::Error { message, .. } => Err(HostError::Protocol(message)),
-            _ => Err(HostError::InvalidFrame),
-        }
-    }
-    #[cfg(unix)]
-    pub fn run_oneshot(
-        &mut self,
-        request_id: impl Into<String>,
-        spec: ScriptSpec,
-    ) -> Result<ScriptOutput, HostError> {
-        self.result(Request::RunOneshot {
-            request_id: request_id.into(),
-            spec,
-        })
-    }
-    #[cfg(unix)]
-    pub fn query_alfred_filter(
-        &mut self,
-        request_id: impl Into<String>,
-        spec: ScriptSpec,
-    ) -> Result<(ScriptOutput, AlfredResponse), HostError> {
-        match self.request(Request::QueryAlfredFilter {
-            request_id: request_id.into(),
-            spec,
-        })? {
-            Response::Result {
-                output,
-                alfred: Some(value),
-                ..
-            } => {
-                let bytes = serde_json::to_vec(&value)?;
-                let response = parse_alfred_filter(&bytes, AlfredLimits::default())
-                    .map_err(|error| HostError::Protocol(error.to_string()))?;
-                Ok((output, response))
-            }
-            Response::Result { .. } => Err(HostError::Protocol(
-                "Alfred output is not valid JSON".into(),
-            )),
-            Response::Error { message, .. } => Err(HostError::Execution(message)),
-            _ => Err(HostError::InvalidFrame),
-        }
-    }
-    #[cfg(unix)]
-    pub fn query_persistent_worker(
-        &mut self,
-        worker_id: impl Into<String>,
-        request_id: impl Into<String>,
-        spec: ScriptSpec,
-    ) -> Result<(ScriptOutput, Option<AlfredResponse>), HostError> {
-        match self.request(Request::QueryPersistentWorker {
-            worker_id: worker_id.into(),
-            request_id: request_id.into(),
-            spec,
-        })? {
-            Response::Result {
-                output,
-                alfred: Some(value),
-                ..
-            } => {
-                let bytes = serde_json::to_vec(&value)?;
-                let response = parse_alfred_filter(&bytes, AlfredLimits::default())
-                    .map_err(|error| HostError::Protocol(error.to_string()))?;
-                Ok((output, Some(response)))
-            }
-            Response::Result { output, .. } => Ok((output, None)),
-            Response::Error { message, .. } => Err(HostError::Execution(message)),
-            _ => Err(HostError::InvalidFrame),
-        }
-    }
-    #[cfg(unix)]
-    pub fn cancel(&mut self, request_id: impl Into<String>) -> Result<(), HostError> {
-        match self.request(Request::Cancel {
-            request_id: request_id.into(),
-        })? {
-            Response::Cancelled { .. } => Ok(()),
-            Response::Error { message, .. } => Err(HostError::Protocol(message)),
-            _ => Err(HostError::InvalidFrame),
-        }
-    }
-    #[cfg(unix)]
-    fn result(&mut self, request: Request) -> Result<ScriptOutput, HostError> {
-        match self.request(request)? {
-            Response::Result { output, .. } => Ok(output),
-            Response::Error { message, .. } => Err(HostError::Execution(message)),
-            _ => Err(HostError::InvalidFrame),
-        }
-    }
-}
-
-fn write_frame<T: Serialize>(
-    stream: &mut impl Write,
-    max: usize,
-    value: &T,
-) -> Result<(), HostError> {
-    let data = serde_json::to_vec(value)?;
-    if data.len() > max || data.len() > u32::MAX as usize {
-        return Err(HostError::FrameTooLarge);
-    }
-    stream.write_all(&(data.len() as u32).to_be_bytes())?;
-    stream.write_all(&data)?;
-    stream.flush()?;
-    Ok(())
-}
-
-fn read_frame<T: for<'de> Deserialize<'de>>(
-    stream: &mut impl Read,
-    max: usize,
-) -> Result<T, HostError> {
-    let mut length = [0_u8; 4];
-    stream.read_exact(&mut length)?;
-    let size = u32::from_be_bytes(length) as usize;
-    if size > max {
-        return Err(HostError::FrameTooLarge);
-    }
-    let mut data = vec![0_u8; size];
-    stream.read_exact(&mut data)?;
-    serde_json::from_slice(&data).map_err(HostError::Json)
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            duration.as_millis().min(u64::MAX as u128) as u64
-        })
-}
-
-fn unique_suffix() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos())
-}
-
-fn execute(
-    spec: &ScriptSpec,
-    default_timeout: Duration,
-    max_output: usize,
-) -> Result<ScriptOutput, HostError> {
-    use sparkflow_script_runtime::{ProcessSpec, RunnerConfig, ScriptProcessRunner};
-    let timeout = spec
-        .timeout_ms
-        .map(Duration::from_millis)
-        .unwrap_or(default_timeout)
-        .min(default_timeout);
-    let mut process = ProcessSpec::new(spec.program.clone());
-    process.args = spec.args.clone();
-    if let Some(query) = &spec.query {
-        process.args.push(query.clone());
-    }
-    process.env = spec.env.clone();
-    let runner = ScriptProcessRunner::new(RunnerConfig {
-        timeout,
-        max_stdout_bytes: max_output,
-        max_stderr_bytes: max_output,
-        ..RunnerConfig::default()
-    });
-    let output = runner
-        .run(&process, None)
-        .map_err(|error| HostError::Execution(error.to_string()))?;
-    Ok(ScriptOutput {
-        stdout: output.stdout,
-        stderr: output.stderr,
-        status: output.status.and_then(|status| status.code()),
-        timed_out: output.timed_out,
-    })
 }
