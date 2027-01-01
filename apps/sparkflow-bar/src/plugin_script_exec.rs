@@ -835,24 +835,23 @@ mod tests {
                 .envs(sanitized_env("starter.uuid-generator", "warmup"));
         }
         let ok = warmup.output().is_ok_and(|o| o.status.success());
-        if cfg!(windows) && !ok {
-            return;
-        }
-        assert!(ok);
+        assert!(ok, "python3 must execute uuid-generator warmup");
         let b = WarmPluginBridge::with_options(reg, 2, None);
         let mut r1 = PluginQueryBatch::default();
-        for seq in 1..=4 {
+        for seq in 1..=8 {
             r1 = b.query_batch_sync_bounded("uuid sparkflow", seq, Duration::from_millis(120));
             if r1.items.len() == 3 {
                 break;
             }
+            thread::sleep(Duration::from_millis(25));
         }
         let mut r2 = PluginQueryBatch::default();
-        for seq in 5..=8 {
+        for seq in 9..=16 {
             r2 = b.query_batch_sync_bounded("uuid", seq, Duration::from_millis(120));
             if r2.items.len() == 3 {
                 break;
             }
+            thread::sleep(Duration::from_millis(25));
         }
         assert!(r1.items.len() == 3 && r2.items.len() == 3);
         let (u1, u2) = (&r1.items[0], &r2.items[0]);

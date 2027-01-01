@@ -165,10 +165,10 @@ fn search_select(
     let mut found = false;
     for _ in 0..4 {
         send_search(rt, seq, query);
+        let target_seq = *seq;
         if wait_until(Duration::from_millis(800), || {
-            result_rows(&rt.snapshot())
-                .iter()
-                .any(|(id, t)| pred(id, t))
+            let snap = rt.snapshot();
+            snap.sequence >= target_seq && result_rows(&snap).iter().any(|(id, t)| pred(id, t))
         }) {
             found = true;
             break;
@@ -185,7 +185,7 @@ fn search_select(
         .position(|(id, t)| pred(id, t))
         .expect("row index");
     *seq += 1;
-    rt.dispatch(UiIntent::new(*seq, UiIntentKind::Select { index: idx }));
+    dispatch_and_wait(rt, UiIntent::new(*seq, UiIntentKind::Select { index: idx }));
     rows[idx].clone()
 }
 
