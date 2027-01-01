@@ -1,21 +1,34 @@
-//! Ed25519 package signing helpers.
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde::{Deserialize, Serialize};
+//! Ed25519 package signing helpers backed by the core-store envelope contract.
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use sparkflow_core_store::{
+    CapabilityClaim, PackageManifest, PermissionEscalationDiff, SignedPackageEnvelope, StaticIndex,
+    StoreError, TrustedKeyring,
+};
 use std::{
-    fs, io,
+    fs::{self, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use thiserror::Error;
+
 pub const TOOL_NAME: &str = "sparkflow-package-signer";
 pub const CORE_STORE_CRATE: &str = sparkflow_core_store::CRATE_NAME;
+pub type CapabilityClaimData = CapabilityClaim;
+pub type PackageManifestData = PackageManifest;
+pub type PackageEnvelopeData = SignedPackageEnvelope;
+pub type PermissionDiffData = PermissionEscalationDiff;
+
 #[derive(Debug, Error)]
 pub enum SigningError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
     #[error("invalid key: {0}")]
     Key(String),
     #[error("invalid package: {0}")]
@@ -29,55 +42,7 @@ pub enum SigningError {
     #[error("usage: {0}")]
     Usage(String),
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CapabilityClaimData {
-    pub name: String,
-    #[serde(default)]
-    pub resources: Vec<String>,
-    pub effect: String,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PackageManifestData {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub publisher_id: String,
-    pub canonical_workflow_hash: String,
-    pub dependency_lock_hash: String,
-    pub artifact_sha256: String,
-    #[serde(default)]
-    pub capabilities: Vec<CapabilityClaimData>,
-    #[serde(default)]
-    pub entitlement_product: Option<String>,
-    pub min_core_version: String,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PackageEnvelopeData {
-    pub manifest: PackageManifestData,
-    pub signer_key_id: String,
-    pub signature_hex: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload_bytes: Option<Vec<u8>>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PermissionDiffData {
-    pub escalated: bool,
-    pub added_capabilities: Vec<String>,
-    pub added_resources: Vec<String>,
-    pub elevated_effects: Vec<String>,
-    pub v2_canonical_workflow_hash: Option<String>,
-    pub v2_dependency_lock_hash: Option<String>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StaticIndex {
-    pub packages: Vec<PackageEnvelopeData>,
-    pub signer_key_id: String,
-    pub signature_hex: String,
-}
+
 pub fn generate_keypair() -> Result<(String, String), SigningError> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| SigningError::Key(e.to_string()))?;
@@ -87,16 +52,13 @@ pub fn generate_keypair() -> Result<(String, String), SigningError> {
         hex::encode(key.verifying_key().to_bytes()),
     ))
 }
+
 pub fn keygen(private: impl AsRef<Path>, public: impl AsRef<Path>) -> Result<(), SigningError> {
     let (secret, verify) = generate_keypair()?;
-    atomic_write(private.as_ref(), format!("{secret}\n").as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(private, fs::Permissions::from_mode(0o600))?;
-    }
-    atomic_write(public.as_ref(), format!("{verify}\n").as_bytes())
+    atomic_write(private.as_ref(), secret.as_bytes(), Some(0o600))?;
+    atomic_write(public.as_ref(), verify.as_bytes(), None)
 }
+
 pub fn sign_package(
     dir: impl AsRef<Path>,
     private: impl AsRef<Path>,
@@ -104,368 +66,283 @@ pub fn sign_package(
     output: impl AsRef<Path>,
 ) -> Result<PackageEnvelopeData, SigningError> {
     let dir = dir.as_ref();
+    let output = output.as_ref();
+    if output.starts_with(dir) {
+        return Err(SigningError::Package(
+            "envelope output must be outside package directory".into(),
+        ));
+    }
     let mut manifest = load_manifest(dir)?;
-    manifest.canonical_workflow_hash =
-        named_hash(dir, &["workflow.json", "workflow.yaml", "workflow.yml"])?;
-    manifest.dependency_lock_hash = named_hash(
-        dir,
-        &[
-            "dependency-lock.json",
-            "dependency.lock",
-            "Cargo.lock",
-            "package-lock.json",
-        ],
-    )?;
-    manifest.artifact_sha256 = artifact_hash(dir)?;
-    validate_manifest(&manifest)?;
+    manifest.canonical_workflow_hash = workflow_hash(dir)?;
+    manifest.dependency_lock_hash = dependency_hash(dir)?;
+    let payload = build_payload(dir)?;
+    manifest.artifact_sha256 = hash(&payload);
     let key = read_signing(private.as_ref())?;
-    let sig = key.sign(&canonical(&serde_json::to_value(&manifest)?)?);
-    let envelope = PackageEnvelopeData {
-        manifest,
-        signer_key_id: signer_key_id.into(),
-        signature_hex: hex::encode(sig.to_bytes()),
-        payload_bytes: None,
-    };
-    atomic_write(output.as_ref(), &serde_json::to_vec_pretty(&envelope)?)?;
+    let envelope = SignedPackageEnvelope::sign(manifest, payload, signer_key_id, &key)?;
+    atomic_write(output, &serde_json::to_vec_pretty(&envelope)?, None)?;
     Ok(envelope)
 }
+
 pub fn verify_package(
     envelope: impl AsRef<Path>,
     dir: impl AsRef<Path>,
     public: impl AsRef<Path>,
 ) -> Result<PackageEnvelopeData, SigningError> {
     let envelope: PackageEnvelopeData = serde_json::from_slice(&fs::read(envelope)?)?;
-    validate_manifest(&envelope.manifest)?;
     let key = read_verifying(public.as_ref())?;
-    let sig = Signature::from_slice(
-        &hex::decode(&envelope.signature_hex).map_err(|e| SigningError::Hex(e.to_string()))?,
-    )
-    .map_err(|e| SigningError::Key(e.to_string()))?;
-    key.verify_strict(
-        &canonical(&serde_json::to_value(&envelope.manifest)?)?,
-        &sig,
-    )
-    .map_err(|_| SigningError::Verification)?;
-    let dir = dir.as_ref();
-    if named_hash(dir, &["workflow.json", "workflow.yaml", "workflow.yml"])?
-        != envelope.manifest.canonical_workflow_hash
-    {
+    let mut keyring = TrustedKeyring::new();
+    keyring.insert(envelope.signer_key_id.clone(), key);
+    envelope.verify(&keyring)?;
+    if workflow_hash(dir.as_ref())? != envelope.manifest.canonical_workflow_hash {
         return Err(SigningError::HashMismatch("canonical_workflow_hash".into()));
     }
-    if named_hash(
-        dir,
-        &[
-            "dependency-lock.json",
-            "dependency.lock",
-            "Cargo.lock",
-            "package-lock.json",
-        ],
-    )? != envelope.manifest.dependency_lock_hash
-    {
+    if dependency_hash(dir.as_ref())? != envelope.manifest.dependency_lock_hash {
         return Err(SigningError::HashMismatch("dependency_lock_hash".into()));
     }
-    if artifact_hash(dir)? != envelope.manifest.artifact_sha256 {
-        return Err(SigningError::HashMismatch("artifact_sha256".into()));
+    if build_payload(dir.as_ref())? != envelope.payload_bytes {
+        return Err(SigningError::HashMismatch("payload_bytes".into()));
     }
     Ok(envelope)
 }
+
 pub fn permission_diff(
     old: impl AsRef<Path>,
     new: impl AsRef<Path>,
 ) -> Result<PermissionDiffData, SigningError> {
     let old: PackageEnvelopeData = serde_json::from_slice(&fs::read(old)?)?;
     let new: PackageEnvelopeData = serde_json::from_slice(&fs::read(new)?)?;
-    Ok(diff_manifests(&old.manifest, &new.manifest))
+    Ok(PermissionEscalationDiff::between(
+        &old.manifest,
+        &new.manifest,
+    )?)
 }
+
 pub fn build_index(
     paths: &[PathBuf],
     private: impl AsRef<Path>,
     signer_key_id: impl Into<String>,
     output: impl AsRef<Path>,
 ) -> Result<StaticIndex, SigningError> {
-    let mut packages: Vec<PackageEnvelopeData> = Vec::with_capacity(paths.len());
+    let mut packages = Vec::with_capacity(paths.len());
     for path in paths {
         packages.push(serde_json::from_slice(&fs::read(path)?)?);
     }
-    packages.sort_by(|a, b| {
+    packages.sort_by(|a: &PackageEnvelopeData, b: &PackageEnvelopeData| {
         a.manifest
             .id
             .cmp(&b.manifest.id)
             .then(a.manifest.version.cmp(&b.manifest.version))
     });
     let key = read_signing(private.as_ref())?;
-    let signer_key_id = signer_key_id.into();
-    let unsigned = serde_json::json!({"packages":packages,"signer_key_id":signer_key_id});
-    let sig = key.sign(&canonical(&unsigned)?);
-    let index = StaticIndex {
-        packages: serde_json::from_value(unsigned["packages"].clone())?,
-        signer_key_id,
-        signature_hex: hex::encode(sig.to_bytes()),
-    };
-    atomic_write(output.as_ref(), &serde_json::to_vec_pretty(&index)?)?;
+    let index = StaticIndex::sign(packages, signer_key_id, &key)?;
+    atomic_write(output.as_ref(), &serde_json::to_vec_pretty(&index)?, None)?;
     Ok(index)
 }
-fn diff_manifests(old: &PackageManifestData, new: &PackageManifestData) -> PermissionDiffData {
-    let mut ac = Vec::new();
-    let mut ar = Vec::new();
-    let mut ee = Vec::new();
-    for c in &new.capabilities {
-        match old.capabilities.iter().find(|x| x.name == c.name) {
-            None => {
-                ac.push(c.name.clone());
-                for r in &c.resources {
-                    ar.push(r.clone());
-                }
-                ee.push(format!("{}:{}", c.name, c.effect));
-            }
-            Some(p) => {
-                for r in &c.resources {
-                    if !p.resources.contains(r) {
-                        ar.push(r.clone());
-                    }
-                }
-                if rank(&c.effect) > rank(&p.effect) {
-                    ee.push(format!("{}:{}->{}", c.name, p.effect, c.effect));
-                }
-            }
-        }
-    }
-    ac.sort();
-    ar.sort();
-    ee.sort();
-    PermissionDiffData {
-        escalated: !ac.is_empty() || !ar.is_empty() || !ee.is_empty(),
-        added_capabilities: ac,
-        added_resources: ar,
-        elevated_effects: ee,
-        v2_canonical_workflow_hash: Some(new.canonical_workflow_hash.clone()),
-        v2_dependency_lock_hash: Some(new.dependency_lock_hash.clone()),
-    }
+
+pub fn verify_index(
+    index: impl AsRef<Path>,
+    public: impl AsRef<Path>,
+) -> Result<StaticIndex, SigningError> {
+    let index: StaticIndex = serde_json::from_slice(&fs::read(index)?)?;
+    let key = read_verifying(public.as_ref())?;
+    let mut keyring = TrustedKeyring::new();
+    keyring.insert(index.signer_key_id.clone(), key);
+    index.verify(&keyring)?;
+    Ok(index)
 }
-fn rank(v: &str) -> u8 {
-    match v.to_ascii_lowercase().as_str() {
-        "pure" => 0,
-        "reversible" => 1,
-        "compensable" => 2,
-        "irreversible" => 3,
-        _ => 255,
-    }
-}
-fn load_manifest(dir: &Path) -> Result<PackageManifestData, SigningError> {
+
+fn load_manifest(dir: &Path) -> Result<PackageManifest, SigningError> {
     let path = dir.join("manifest.json");
-    if path.is_file() {
-        return Ok(serde_json::from_slice(&fs::read(path)?)?);
+    if !path.is_file() {
+        return Err(SigningError::Package("manifest.json is required".into()));
     }
-    let id = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| SigningError::Package("package directory has no name".into()))?
-        .to_owned();
-    Ok(PackageManifestData {
-        id: id.clone(),
-        name: id,
-        version: "0.1.0".into(),
-        publisher_id: "local".into(),
-        canonical_workflow_hash: String::new(),
-        dependency_lock_hash: String::new(),
-        artifact_sha256: String::new(),
-        capabilities: Vec::new(),
-        entitlement_product: None,
-        min_core_version: "0.1.0".into(),
-    })
-}
-fn validate_manifest(m: &PackageManifestData) -> Result<(), SigningError> {
-    for (label, v) in [
-        ("id", &m.id),
-        ("name", &m.name),
-        ("publisher_id", &m.publisher_id),
-        ("min_core_version", &m.min_core_version),
+    let mut value: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| SigningError::Package("manifest.json must be an object".into()))?;
+    let empty_hash = "0".repeat(64);
+    for field in [
+        "canonical_workflow_hash",
+        "dependency_lock_hash",
+        "artifact_sha256",
     ] {
-        if v.trim().is_empty() {
-            return Err(SigningError::Package(format!("{label} is empty")));
-        }
-    }
-    if !semver(&m.version) || !semver(&m.min_core_version) {
-        return Err(SigningError::Package(
-            "version must be strict SemVer".into(),
-        ));
-    }
-    for claim in &m.capabilities {
-        if claim.name.trim().is_empty()
-            || !matches!(
-                claim.effect.to_ascii_lowercase().as_str(),
-                "pure" | "reversible" | "compensable" | "irreversible"
-            )
+        if object
+            .get(field)
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
         {
-            return Err(SigningError::Package("invalid capability claim".into()));
-        }
-        if claim.resources.is_empty()
-            || claim.resources.iter().any(|resource| {
-                resource.is_empty()
-                    || resource == "*"
-                    || resource.contains(['*', '?', '['])
-                    || resource.contains("..")
-                    || resource.contains('\0')
-                    || (resource.len() >= 2
-                        && resource.as_bytes()[1] == b':'
-                        && resource.as_bytes()[0].is_ascii_alphabetic())
-            })
-        {
-            return Err(SigningError::Package(
-                "invalid capability resource scope".into(),
-            ));
+            object.insert(field.into(), Value::String(empty_hash.clone()));
         }
     }
-    Ok(())
+    Ok(serde_json::from_value(value)?)
 }
-fn semver(v: &str) -> bool {
-    let (without_build, build) = v
-        .split_once('+')
-        .map_or((v, None), |(core, build)| (core, Some(build)));
-    if let Some(build) = build
-        && (build.is_empty()
-            || build.split('.').any(|part| {
-                part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            }))
-    {
-        return false;
-    }
-    let (core, pre) = without_build
-        .split_once('-')
-        .map_or((without_build, None), |(core, pre)| (core, Some(pre)));
-    if let Some(pre) = pre
-        && (pre.is_empty()
-            || pre.split('.').any(|part| {
-                part.is_empty()
-                    || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    || (part.len() > 1
-                        && part.starts_with('0')
-                        && part.bytes().all(|b| b.is_ascii_digit()))
-            }))
-    {
-        return false;
-    }
-    let parts: Vec<_> = core.split('.').collect();
-    parts.len() == 3
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && part.bytes().all(|b| b.is_ascii_digit())
-                && (part == &"0" || !part.starts_with('0'))
-        })
+
+fn workflow_hash(dir: &Path) -> Result<String, SigningError> {
+    let bytes = fs::read(dir.join("workflow.toml")).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            SigningError::Package("workflow.toml is required".into())
+        } else {
+            SigningError::Io(error)
+        }
+    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| SigningError::Package("workflow.toml must be UTF-8".into()))?;
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let canonical = normalized
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(hash(
+        if canonical.ends_with('\n') {
+            canonical.into_bytes()
+        } else {
+            format!("{canonical}\n").into_bytes()
+        }
+        .as_slice(),
+    ))
 }
-fn named_hash(dir: &Path, names: &[&str]) -> Result<String, SigningError> {
-    for name in names {
+
+fn dependency_hash(dir: &Path) -> Result<String, SigningError> {
+    for name in [
+        "dependency-lock.json",
+        "dependency.lock",
+        "Cargo.lock",
+        "package-lock.json",
+    ] {
         let path = dir.join(name);
         if path.is_file() {
-            let b = fs::read(path)?;
+            let bytes = fs::read(path)?;
             if name.ends_with(".json") {
-                let v: Value = serde_json::from_slice(&b)?;
-                return Ok(hash(&canonical(&v)?));
+                let value: Value = serde_json::from_slice(&bytes)?;
+                return Ok(hash(&canonical(&value)?));
             }
-            return Ok(hash(&b));
+            return Ok(hash(&bytes));
         }
     }
-    Ok(hash(&[]))
+    Err(SigningError::Package(
+        "dependency lock file is required".into(),
+    ))
 }
-fn artifact_hash(dir: &Path) -> Result<String, SigningError> {
-    let mut f = Vec::new();
-    collect_files(dir, dir, &mut f)?;
-    f.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut h = Sha256::new();
-    h.update(b"sparkflow.package.artifact.v1\0");
-    for (p, b) in f {
-        if p == Path::new("manifest.json") {
-            continue;
-        }
-        h.update(p.to_string_lossy().replace('\\', "/").as_bytes());
-        h.update([0]);
-        h.update((b.len() as u64).to_be_bytes());
-        h.update(b)
+
+fn build_payload(dir: &Path) -> Result<Vec<u8>, SigningError> {
+    let mut files = Vec::new();
+    collect_files(dir, dir, &mut files)?;
+    files.retain(|(path, _)| path != Path::new("manifest.json"));
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut payload = b"sparkflow.package.payload.v1\0".to_vec();
+    for (path, bytes) in files {
+        let path = path.to_string_lossy().replace('\\', "/");
+        payload.extend_from_slice(&(path.len() as u64).to_be_bytes());
+        payload.extend_from_slice(path.as_bytes());
+        payload.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        payload.extend_from_slice(&bytes);
     }
-    Ok(hex::encode(h.finalize()))
+    Ok(payload)
 }
 fn collect_files(
     root: &Path,
-    cur: &Path,
+    current: &Path,
     out: &mut Vec<(PathBuf, Vec<u8>)>,
 ) -> Result<(), SigningError> {
-    for e in fs::read_dir(cur)? {
-        let p = e?.path();
-        let rel = p
+    for entry in fs::read_dir(current)? {
+        let path = entry?.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        let relative = path
             .strip_prefix(root)
-            .map_err(|x| SigningError::Package(x.to_string()))?
+            .map_err(|error| SigningError::Package(error.to_string()))?
             .to_path_buf();
-        let m = fs::symlink_metadata(&p)?;
-        if m.file_type().is_symlink() {
+        if metadata.file_type().is_symlink() {
             return Err(SigningError::Package(format!(
                 "symlink is not allowed: {}",
-                rel.display()
+                relative.display()
             )));
         }
-        if m.is_dir() {
-            collect_files(root, &p, out)?
-        } else if m.is_file() {
-            out.push((rel, fs::read(p)?))
+        if metadata.is_dir() {
+            collect_files(root, &path, out)?;
+        } else if metadata.is_file() {
+            out.push((relative, fs::read(path)?));
         }
     }
     Ok(())
 }
-fn canonical(v: &Value) -> Result<Vec<u8>, SigningError> {
-    fn sort(v: &Value) -> Value {
-        match v {
-            Value::Object(m) => {
-                let mut e: Vec<_> = m.iter().collect();
-                e.sort_by(|a, b| a.0.cmp(b.0));
-                let mut o = Map::new();
-                for (k, c) in e {
-                    o.insert(k.clone(), sort(c));
+fn canonical(value: &Value) -> Result<Vec<u8>, SigningError> {
+    fn sort(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                let mut sorted = Map::new();
+                for (key, child) in entries {
+                    sorted.insert(key.clone(), sort(child));
                 }
-                Value::Object(o)
+                Value::Object(sorted)
             }
-            Value::Array(a) => Value::Array(a.iter().map(sort).collect()),
-            _ => v.clone(),
+            Value::Array(items) => Value::Array(items.iter().map(sort).collect()),
+            other => other.clone(),
         }
     }
-    Ok(serde_json::to_vec(&sort(v))?)
+    Ok(serde_json::to_vec(&sort(value))?)
 }
-fn hash(b: &[u8]) -> String {
-    hex::encode(Sha256::digest(b))
+fn hash(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
 }
-fn read_key(p: &Path) -> Result<Vec<u8>, SigningError> {
-    let b = fs::read(p)?;
-    let t = String::from_utf8_lossy(&b).trim().to_owned();
-    if t.len() == 64 {
-        hex::decode(t).map_err(|e| SigningError::Hex(e.to_string()))
+fn read_key(path: &Path) -> Result<Vec<u8>, SigningError> {
+    let bytes = fs::read(path)?;
+    let text = String::from_utf8_lossy(&bytes).trim().to_owned();
+    if text.len() == 64 {
+        Ok(hex::decode(text).map_err(|error| SigningError::Hex(error.to_string()))?)
     } else {
-        Ok(b)
+        Ok(bytes)
     }
 }
-fn read_signing(p: &Path) -> Result<SigningKey, SigningError> {
-    let b: [u8; 32] = read_key(p)?
-        .try_into()
-        .map_err(|_| SigningError::Key("private key must be 32 bytes".into()))?;
-    Ok(SigningKey::from_bytes(&b))
+fn read_signing(path: &Path) -> Result<SigningKey, SigningError> {
+    Ok(SigningKey::from_bytes(
+        &read_key(path)?
+            .try_into()
+            .map_err(|_| SigningError::Key("private key must be 32 bytes".into()))?,
+    ))
 }
-fn read_verifying(p: &Path) -> Result<VerifyingKey, SigningError> {
-    let b: [u8; 32] = read_key(p)?
-        .try_into()
-        .map_err(|_| SigningError::Key("public key must be 32 bytes".into()))?;
-    VerifyingKey::from_bytes(&b).map_err(|e| SigningError::Key(e.to_string()))
+fn read_verifying(path: &Path) -> Result<VerifyingKey, SigningError> {
+    VerifyingKey::from_bytes(
+        &read_key(path)?
+            .try_into()
+            .map_err(|_| SigningError::Key("public key must be 32 bytes".into()))?,
+    )
+    .map_err(|error| SigningError::Key(error.to_string()))
 }
-fn atomic_write(p: &Path, b: &[u8]) -> Result<(), SigningError> {
-    let parent = p.parent().unwrap_or_else(|| Path::new("."));
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<(), SigningError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let temp = parent.join(format!(
-        ".{}.tmp-{}",
-        p.file_name().and_then(|x| x.to_str()).unwrap_or("out"),
-        std::process::id()
+        ".{}.{}.{}.tmp",
+        path.file_name().and_then(|x| x.to_str()).unwrap_or("out"),
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::write(&temp, b)?;
-    fs::rename(temp, p)?;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = OpenOptions::new();
+        options
+            .create_new(true)
+            .write(true)
+            .mode(mode.unwrap_or(0o644));
+        options.open(&temp)?
+    };
+    #[cfg(not(unix))]
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(temp, path)?;
     Ok(())
 }
-/// Alias retained for callers that model the CLI verbs directly.
+
 pub fn sign(
     dir: impl AsRef<Path>,
     private: impl AsRef<Path>,
@@ -566,31 +443,30 @@ pub fn run_cli<I: IntoIterator<Item = String>>(arguments: I) -> Result<(), Signi
         )
         .map(|_| ()),
         "diff" => {
-            let diff = permission_diff(
+            let result = permission_diff(
                 required_arg(&rest, &["old", "old-envelope"], 0, "diff OLD NEW")?,
                 required_arg(&rest, &["new", "new-envelope"], 1, "missing new envelope")?,
             )?;
-            println!("{}", serde_json::to_string_pretty(&diff)?);
+            println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
         }
         "build-index" => {
             let values = positional(&rest);
-            let output_from_flag = option_value(&rest, &["output", "index"]).is_some();
-            let private_from_flag = option_value(&rest, &["private-key", "private"]).is_some();
-            let signer_from_flag = option_value(&rest, &["signer-key-id", "signer"]).is_some();
+            let output_flag = option_value(&rest, &["output", "index"]).is_some();
+            let private_flag = option_value(&rest, &["private-key", "private"]).is_some();
+            let signer_flag = option_value(&rest, &["signer-key-id", "signer"]).is_some();
             let output = required_arg(&rest, &["output", "index"], 0, "missing output")?;
             let private =
                 required_arg(&rest, &["private-key", "private"], 1, "missing private key")?;
             let signer = required_arg(&rest, &["signer-key-id", "signer"], 2, "missing key id")?;
-            let positional_required = usize::from(!output_from_flag)
-                + usize::from(!private_from_flag)
-                + usize::from(!signer_from_flag);
-            let packages: Vec<PathBuf> = values
-                .get(positional_required..)
+            let required =
+                usize::from(!output_flag) + usize::from(!private_flag) + usize::from(!signer_flag);
+            let packages = values
+                .get(required..)
                 .unwrap_or_default()
                 .iter()
                 .map(PathBuf::from)
-                .collect();
+                .collect::<Vec<_>>();
             build_index(&packages, private, signer, output).map(|_| ())
         }
         _ => Err(SigningError::Usage(
@@ -602,24 +478,57 @@ pub fn run_cli<I: IntoIterator<Item = String>>(arguments: I) -> Result<(), Signi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparkflow_core_store::ExtensionStore;
     use tempfile::tempdir;
     #[test]
-    fn sign_verify_and_tamper() {
-        let t = tempdir().unwrap();
-        let p = t.path().join("pkg");
-        fs::create_dir(&p).unwrap();
-        fs::write(p.join("manifest.json"), r#"{"id":"demo","name":"Demo","version":"1.2.3","publisher_id":"pub","canonical_workflow_hash":"","dependency_lock_hash":"","artifact_sha256":"","capabilities":[],"entitlement_product":null,"min_core_version":"0.1.0"}"#).unwrap();
-        fs::write(p.join("workflow.json"), b"{}").unwrap();
-        let sk = t.path().join("sk");
-        let pk = t.path().join("pk");
-        keygen(&sk, &pk).unwrap();
-        let e = t.path().join("e");
-        sign_package(&p, &sk, "k", &e).unwrap();
-        verify_package(&e, &p, &pk).unwrap();
-        fs::write(p.join("x"), b"tamper").unwrap();
-        assert!(matches!(
-            verify_package(&e, &p, &pk),
-            Err(SigningError::HashMismatch(_))
-        ));
+    fn signer_round_trip_requires_workflow_toml_and_core_verify() {
+        let directory = tempdir().unwrap();
+        let package = directory.path().join("package");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("manifest.json"), r#"{"id":"demo","name":"Demo","version":"1.0.0","publisher_id":"pub","canonical_workflow_hash":"","dependency_lock_hash":"","artifact_sha256":"","capabilities":[],"entitlement_product":null,"min_core_version":"0.1.0"}"#).unwrap();
+        fs::write(
+            package.join("workflow.toml"),
+            b"[workflow]\nname = \"demo\"\n",
+        )
+        .unwrap();
+        fs::write(package.join("dependency.lock"), b"dep = 1\n").unwrap();
+        let private = directory.path().join("private");
+        let public = directory.path().join("public");
+        keygen(&private, &public).unwrap();
+        let envelope_path = directory.path().join("envelope.json");
+        let envelope = sign_package(&package, &private, "publisher", &envelope_path).unwrap();
+        verify_package(&envelope_path, &package, &public).unwrap();
+        let key = read_verifying(&public).unwrap();
+        let mut keyring = TrustedKeyring::new();
+        keyring.insert("publisher", key);
+        envelope.verify(&keyring).unwrap();
+        let mut store = ExtensionStore::new(directory.path().join("store")).unwrap();
+        store.install(&envelope, &keyring).unwrap();
+        let index_path = directory.path().join("index.json");
+        build_index(
+            std::slice::from_ref(&envelope_path),
+            &private,
+            "publisher",
+            &index_path,
+        )
+        .unwrap();
+        verify_index(&index_path, &public).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(
+            sign_package(
+                directory.path().join("missing"),
+                &private,
+                "publisher",
+                directory.path().join("missing.json")
+            )
+            .is_err()
+        );
     }
 }

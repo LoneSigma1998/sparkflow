@@ -1,7 +1,9 @@
 //! Auditable extension store with strict Ed25519 verification and rollback.
 use ed25519_dalek::{Signature, VerifyingKey};
+use getrandom as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use sparkflow_core_ir as _;
 
 use sparkflow_core_audit::AuditLog;
 use sparkflow_core_capability::{EffectClass, ResourceScope};
@@ -86,15 +88,7 @@ impl PackageManifest {
         parse_semver(&self.version)?;
         parse_semver(&self.min_core_version)?;
         validate_sha256(&self.artifact_sha256, "artifact_sha256")?;
-        for c in &self.capabilities {
-            if c.name.trim().is_empty() {
-                return Err(StoreError::InvalidManifest(
-                    "capability name is empty".into(),
-                ));
-            }
-            ResourceScope::exact(c.resources.clone())
-                .map_err(|e| StoreError::InvalidResourceScope(format!("{e:?}")))?;
-        }
+        claims_by_name(self)?;
         Ok(())
     }
 }
@@ -117,14 +111,12 @@ impl SignedPackageEnvelope {
         if self.signer_key_id.trim().is_empty() {
             return Err(StoreError::SignatureInvalid("empty signer key id".into()));
         }
-        if !self.payload_bytes.is_empty() {
-            let actual = sha256_hex(&self.payload_bytes);
-            if actual != self.manifest.artifact_sha256.to_ascii_lowercase() {
-                return Err(StoreError::ArtifactHashMismatch {
-                    expected: self.manifest.artifact_sha256.clone(),
-                    actual,
-                });
-            }
+        let actual = sha256_hex(&self.payload_bytes);
+        if actual != self.manifest.artifact_sha256.to_ascii_lowercase() {
+            return Err(StoreError::ArtifactHashMismatch {
+                expected: self.manifest.artifact_sha256.clone(),
+                actual,
+            });
         }
         keyring.verify(
             &self.signer_key_id,
@@ -154,6 +146,42 @@ impl SignedPackageEnvelope {
             signer_key_id: signer_key_id.into(),
             signature_hex: hex::encode(sig.to_bytes()),
         })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticIndex {
+    pub packages: Vec<SignedPackageEnvelope>,
+    pub signer_key_id: String,
+    pub signature_hex: String,
+}
+impl StaticIndex {
+    pub fn sign(
+        packages: Vec<SignedPackageEnvelope>,
+        signer_key_id: impl Into<String>,
+        key: &ed25519_dalek::SigningKey,
+    ) -> Result<Self, StoreError> {
+        let signer_key_id = signer_key_id.into();
+        let unsigned = serde_json::json!({"packages":packages,"signer_key_id":signer_key_id});
+        let signature = ed25519_dalek::Signer::sign(key, &canonical_json_bytes(&unsigned)?);
+        Ok(Self {
+            packages: serde_json::from_value(unsigned["packages"].clone())?,
+            signer_key_id,
+            signature_hex: hex::encode(signature.to_bytes()),
+        })
+    }
+    pub fn verify(&self, keyring: &TrustedKeyring) -> Result<(), StoreError> {
+        for package in &self.packages {
+            package.verify(keyring)?;
+        }
+        let unsigned =
+            serde_json::json!({"packages":self.packages,"signer_key_id":self.signer_key_id});
+        keyring.verify(
+            &self.signer_key_id,
+            &self.signature_hex,
+            &canonical_json_bytes(&unsigned)?,
+        )
     }
 }
 
@@ -242,6 +270,29 @@ pub struct PermissionEscalationDiff {
     pub to_dependency_lock_hash: String,
 }
 impl PermissionEscalationDiff {
+    pub fn for_fresh_install(target: &PackageManifest) -> Result<Self, StoreError> {
+        target.validate()?;
+        let claims = claims_by_name(target)?;
+        let mut added_capabilities = Vec::new();
+        let mut added_resources = Vec::new();
+        for (name, claim) in claims {
+            added_capabilities.push(name);
+            added_resources.extend(claim.resources);
+        }
+        added_capabilities.sort();
+        added_resources.sort();
+        Ok(Self {
+            escalated: !added_capabilities.is_empty() || !added_resources.is_empty(),
+            added_capabilities,
+            added_resources,
+            elevated_effects: Vec::new(),
+            from_workflow_hash: String::new(),
+            to_workflow_hash: target.canonical_workflow_hash.clone(),
+            from_dependency_lock_hash: String::new(),
+            to_dependency_lock_hash: target.dependency_lock_hash.clone(),
+        })
+    }
+
     pub fn between(from: &PackageManifest, to: &PackageManifest) -> Result<Self, StoreError> {
         from.validate()?;
         to.validate()?;
@@ -259,7 +310,7 @@ impl PermissionEscalationDiff {
             let old_resources: BTreeSet<_> = previous.resources.iter().collect();
             for r in &candidate.resources {
                 if !old_resources.contains(r) {
-                    resources.push(format!("{name}:{r}"));
+                    resources.push(r.clone());
                 }
             }
             if effect_rank(candidate.effect) > effect_rank(previous.effect) {
@@ -349,6 +400,12 @@ pub enum StoreError {
     PrivilegeEscalationRequiresReapproval(Box<PermissionEscalationDiff>),
     #[error("package {0} is not installed")]
     NotInstalled(String),
+    #[error("package {0} is already installed, use upgrade")]
+    AlreadyInstalled(String),
+    #[error("candidate version {candidate} is not newer than current version {current}")]
+    VersionNotIncreasing { current: String, candidate: String },
+    #[error("historical version {0} is immutable")]
+    HistoricalVersionImmutable(String),
     #[error("no previous version to roll back for {0}")]
     NoRollback(String),
     #[error("state file is invalid: {0}")]
@@ -434,9 +491,17 @@ impl ExtensionStore {
         k: &TrustedKeyring,
         v: Option<&dyn EntitlementVerifier>,
     ) -> Result<InstalledPackage, StoreError> {
+        if self.state.packages.contains_key(&e.manifest.id) {
+            let error = StoreError::AlreadyInstalled(e.manifest.id.clone());
+            self.audit_event(
+                "store.install.failed",
+                serde_json::json!({"id":e.manifest.id,"version":e.manifest.version,"error":error.to_string()}),
+            )?;
+            return Err(error);
+        }
         let result = self.install_inner(e, k, v);
         if let Err(err) = &result {
-            self.audit_event("store.install.failed",serde_json::json!({"id":e.manifest.id,"version":e.manifest.version,"error":err.to_string()}));
+            self.audit_event("store.install.failed",serde_json::json!({"id":e.manifest.id,"version":e.manifest.version,"error":err.to_string()}))?;
         }
         result
     }
@@ -450,6 +515,14 @@ impl ExtensionStore {
         verify_entitlement(&e.manifest, v)?;
         let id = &e.manifest.id;
         let version = &e.manifest.version;
+        if self
+            .state
+            .packages
+            .get(id)
+            .is_some_and(|state| state.versions.contains(version))
+        {
+            return Err(StoreError::HistoricalVersionImmutable(version.clone()));
+        }
         let dir = self.root.join("packages").join(id).join(version);
         fs::create_dir_all(&dir)?;
         atomic_write(&dir.join("envelope.json"), &serde_json::to_vec_pretty(e)?)?;
@@ -466,9 +539,10 @@ impl ExtensionStore {
                 active_version: version.clone(),
                 versions: Vec::new(),
             });
-        if !p.versions.contains(version) {
-            p.versions.push(version.clone());
+        if p.versions.contains(version) {
+            return Err(StoreError::HistoricalVersionImmutable(version.clone()));
         }
+        p.versions.push(version.clone());
         p.active_version = version.clone();
         self.persist_state()?;
         let out = InstalledPackage {
@@ -481,7 +555,7 @@ impl ExtensionStore {
         self.audit_event(
             "store.install",
             serde_json::json!({"id":id,"version":version,"signer_key_id":e.signer_key_id}),
-        );
+        )?;
         Ok(out)
     }
     pub fn preview_upgrade(
@@ -490,6 +564,16 @@ impl ExtensionStore {
     ) -> Result<PermissionEscalationDiff, StoreError> {
         let current = self.active_manifest(&e.manifest.id)?;
         PermissionEscalationDiff::between(&current, &e.manifest)
+    }
+    pub fn preview_candidate(
+        &self,
+        e: &SignedPackageEnvelope,
+    ) -> Result<PermissionEscalationDiff, StoreError> {
+        if self.state.packages.contains_key(&e.manifest.id) {
+            self.preview_upgrade(e)
+        } else {
+            PermissionEscalationDiff::for_fresh_install(&e.manifest)
+        }
     }
     pub fn upgrade(
         &mut self,
@@ -510,13 +594,39 @@ impl ExtensionStore {
             self.audit_event(
                 "store.upgrade.failed",
                 serde_json::json!({"id":e.manifest.id,"version":e.manifest.version,"error":error.to_string()}),
-            );
+            )?;
             return Err(error);
         }
         let current = self.active_manifest(&e.manifest.id)?;
+        let current_version: SemVer = parse_semver(&current.version)?;
+        let candidate_version = parse_semver(&e.manifest.version)?;
+        let state = self
+            .state
+            .packages
+            .get(&e.manifest.id)
+            .ok_or_else(|| StoreError::NotInstalled(e.manifest.id.clone()))?;
+        if state.versions.contains(&e.manifest.version) {
+            let error = StoreError::HistoricalVersionImmutable(e.manifest.version.clone());
+            self.audit_event(
+                "store.upgrade.failed",
+                serde_json::json!({"id":e.manifest.id,"version":e.manifest.version,"error":error.to_string()}),
+            )?;
+            return Err(error);
+        }
+        if candidate_version <= current_version {
+            let error = StoreError::VersionNotIncreasing {
+                current: current.version.clone(),
+                candidate: e.manifest.version.clone(),
+            };
+            self.audit_event(
+                "store.upgrade.failed",
+                serde_json::json!({"id":e.manifest.id,"version":e.manifest.version,"error":error.to_string()}),
+            )?;
+            return Err(error);
+        }
         let diff = PermissionEscalationDiff::between(&current, &e.manifest)?;
         if diff.escalated && !r.is_some_and(|x| x.binds(&e.manifest)) {
-            self.audit_event("store.upgrade.escalation_blocked",serde_json::json!({"id":e.manifest.id,"from":current.version,"to":e.manifest.version,"diff":diff}));
+            self.audit_event("store.upgrade.escalation_blocked",serde_json::json!({"id":e.manifest.id,"from":current.version,"to":e.manifest.version,"diff":diff}))?;
             return Err(StoreError::PrivilegeEscalationRequiresReapproval(Box::new(
                 diff,
             )));
@@ -526,9 +636,9 @@ impl ExtensionStore {
             self.audit_event(
                 "store.upgrade.failed",
                 serde_json::json!({"id":e.manifest.id,"version":e.manifest.version,"error":error.to_string()}),
-            );
+            )?;
         } else {
-            self.audit_event("store.upgrade",serde_json::json!({"id":e.manifest.id,"version":e.manifest.version,"escalated":diff.escalated}));
+            self.audit_event("store.upgrade",serde_json::json!({"id":e.manifest.id,"version":e.manifest.version,"escalated":diff.escalated}))?;
         }
         result
     }
@@ -560,7 +670,7 @@ impl ExtensionStore {
         self.audit_event(
             "store.rollback",
             serde_json::json!({"id":id,"version":previous}),
-        );
+        )?;
         Ok(out)
     }
     pub fn uninstall(&mut self, id: &str) -> Result<(), StoreError> {
@@ -573,7 +683,7 @@ impl ExtensionStore {
             fs::remove_dir_all(path)?;
         }
         self.persist_state()?;
-        self.audit_event("store.uninstall", serde_json::json!({"id":id}));
+        self.audit_event("store.uninstall", serde_json::json!({"id":id}))?;
         Ok(())
     }
     pub fn list_installed(&self) -> Result<Vec<InstalledPackage>, StoreError> {
@@ -618,8 +728,8 @@ impl ExtensionStore {
             &serde_json::to_vec_pretty(&self.state)?,
         )
     }
-    fn audit_event(&self, event: &str, payload: Value) {
-        let _ = self.audit.append_value(event, payload);
+    fn audit_event(&self, event: &str, payload: Value) -> Result<String, StoreError> {
+        Ok(self.audit.append_value(event, payload)?.entry_hash)
     }
 }
 
@@ -636,6 +746,11 @@ fn verify_entitlement(
 fn claims_by_name(m: &PackageManifest) -> Result<BTreeMap<String, CapabilityClaim>, StoreError> {
     let mut out = BTreeMap::new();
     for c in &m.capabilities {
+        if c.name.trim().is_empty() {
+            return Err(StoreError::InvalidManifest(
+                "capability name is empty".into(),
+            ));
+        }
         ResourceScope::exact(c.resources.clone())
             .map_err(|e| StoreError::InvalidResourceScope(format!("{e:?}")))?;
         if out.insert(c.name.clone(), c.clone()).is_some() {
@@ -658,6 +773,6 @@ fn effect_rank(e: EffectClass) -> u8 {
 
 mod helpers;
 use helpers::{
-    atomic_write, canonical_json_bytes, parse_semver, sha256_hex, validate_component,
+    SemVer, atomic_write, canonical_json_bytes, parse_semver, sha256_hex, validate_component,
     validate_outbound_url, validate_sha256,
 };
