@@ -29,6 +29,8 @@ def build_item(uid, title, subtitle, value):
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     query = " ".join(sys.argv[1:]).strip() if len(sys.argv) > 1 else ""
     uid_v4 = str(uuid.uuid4())
     short_id = generate_short_id(12)

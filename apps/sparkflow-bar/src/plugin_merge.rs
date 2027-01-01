@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Component as PathComponent, Path};
 use std::sync::Arc;
 
+use sparkflow_core_protocol::decode_bounded_json;
 use sparkflow_core_search::SearchItem;
 use sparkflow_ui_protocol::{
     ActionCard, CodeBlock, Component, ListItem, PrimitiveCommon, Resource, ResourceList, RiskBadge,
@@ -12,8 +13,10 @@ use sparkflow_ui_protocol::{
 };
 
 use crate::plugins::{
-    MAX_ALFRED_VARIABLE_VALUE_BYTES, MAX_ALFRED_VARIABLES, PluginArg, PluginError, PluginIcon,
-    PluginIconKind, PluginItemMeta, PluginKind, PluginMod, PluginRegistry, non_empty,
+    MAX_ALFRED_ARG_ARRAY_LEN, MAX_ALFRED_ITEMS, MAX_ALFRED_MODS, MAX_ALFRED_VARIABLE_VALUE_BYTES,
+    MAX_ALFRED_VARIABLES, MAX_RERUN_SECS, MAX_STDOUT_BYTES, MIN_RERUN_SECS, PluginArg, PluginError,
+    PluginIcon, PluginIconKind, PluginItemMeta, PluginKind, PluginMod, PluginQueryBatch,
+    PluginRegistry, PluginRichItem, PluginText, non_empty,
 };
 
 const MAX_MERGED_PLUGIN_ITEMS: usize = 64;
@@ -395,14 +398,11 @@ pub fn build_plugin_detail_nodes(meta: &PluginItemMeta) -> Vec<SemanticNode> {
         Some(sub) if !sub.is_empty() => truncate_utf8(&format!("{sub} · {hints}"), 280),
         _ => truncate_utf8(&hints, 280),
     };
-    let is_degraded = meta
-        .variables
-        .get("wasm_status")
-        .is_some_and(|s| s == "degraded");
-    let badge_text = if is_degraded {
-        "温路径插件（降级）"
-    } else {
-        "温路径插件"
+    let wasm_status = meta.variables.get("wasm_status").map(String::as_str);
+    let badge_text = match wasm_status {
+        Some("error") => "温路径插件（错误）",
+        Some("degraded") => "温路径插件（降级）",
+        _ => "温路径插件",
     };
 
     let mut resources = Vec::with_capacity(MAX_DETAIL_RESOURCES);
@@ -697,7 +697,14 @@ pub(crate) fn resolve_plugin_execution(
             || item.is_some_and(|entry| entry.source == exact)
     });
     if let Some(plugin) = plugin
-        && matches!(plugin.kind, PluginKind::ScriptFilter { .. })
+        && matches!(
+            plugin.kind,
+            PluginKind::ScriptFilter { .. }
+                | PluginKind::Workflow {
+                    script: Some(_),
+                    ..
+                }
+        )
         && let Some(item) = item
     {
         if let Some(auto) = extract_invalid_autocomplete(item) {
@@ -793,6 +800,232 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     format!("{}…", &text[..end])
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum AlfredArgRaw {
+    Single(String),
+    Array(Vec<String>),
+}
+impl AlfredArgRaw {
+    fn into_arg(self) -> PluginArg {
+        match self {
+            Self::Single(s) => PluginArg::Single(strip_nul(&s)),
+            Self::Array(v) => PluginArg::Array(
+                v.into_iter()
+                    .take(MAX_ALFRED_ARG_ARRAY_LEN)
+                    .map(|s| strip_nul(&s))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct AlfredIconRaw {
+    path: String,
+    #[serde(rename = "type")]
+    icon_type: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct AlfredTextRaw {
+    copy: Option<String>,
+    largetype: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum AlfredScalar {
+    S(String),
+    B(bool),
+    I(i64),
+    U(u64),
+    F(f64),
+}
+impl AlfredScalar {
+    fn into_str(self) -> String {
+        match self {
+            Self::S(s) => s,
+            Self::B(b) => b.to_string(),
+            Self::I(n) => n.to_string(),
+            Self::U(n) => n.to_string(),
+            Self::F(f) => f.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct AlfredModRaw {
+    subtitle: Option<String>,
+    arg: Option<AlfredArgRaw>,
+    valid: Option<bool>,
+    variables: BTreeMap<String, AlfredScalar>,
+    icon: Option<AlfredIconRaw>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct AlfredItemRaw {
+    uid: Option<String>,
+    title: String,
+    subtitle: Option<String>,
+    arg: Option<AlfredArgRaw>,
+    valid: Option<bool>,
+    autocomplete: Option<String>,
+    icon: Option<AlfredIconRaw>,
+    mods: BTreeMap<String, AlfredModRaw>,
+    text: Option<AlfredTextRaw>,
+    quicklookurl: Option<String>,
+    variables: BTreeMap<String, AlfredScalar>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct AlfredRespRaw {
+    items: Vec<AlfredItemRaw>,
+    #[serde(default)]
+    rerun: Option<f64>,
+    #[serde(default)]
+    variables: BTreeMap<String, AlfredScalar>,
+}
+
+fn strip_nul(s: &str) -> String {
+    s.chars().filter(|c| *c != '\0').collect()
+}
+
+fn str_vars(raw: BTreeMap<String, AlfredScalar>) -> BTreeMap<String, String> {
+    raw.into_iter().map(|(k, v)| (k, v.into_str())).collect()
+}
+
+fn opt_icon(
+    raw: Option<AlfredIconRaw>,
+    id: &str,
+    lbl: &str,
+    w: &mut Vec<String>,
+) -> Option<PluginIcon> {
+    let ic = raw.filter(|i| !i.path.trim().is_empty())?;
+    validate_plugin_icon(&ic.path, ic.icon_type.as_deref())
+        .map_err(|e| w.push(format!("{id}: rejected {lbl}: {e}")))
+        .ok()
+}
+
+/// Parses bounded Alfred Script Filter JSON v1/v2 into a full [`PluginQueryBatch`].
+pub fn parse_alfred_batch(plugin_id: &str, bytes: &[u8]) -> Result<PluginQueryBatch, PluginError> {
+    if bytes.len() > MAX_STDOUT_BYTES {
+        return Err(PluginError::OutputTooLarge {
+            limit: MAX_STDOUT_BYTES,
+        });
+    }
+    let resp: AlfredRespRaw = decode_bounded_json(bytes, MAX_STDOUT_BYTES)
+        .map_err(|e| PluginError::InvalidAlfredJson(e.to_string()))?;
+    let resp_vars = str_vars(resp.variables);
+    validate_variables(&resp_vars)?;
+    let rerun_secs = match resp.rerun {
+        Some(v) if v.is_finite() => Some(v.clamp(MIN_RERUN_SECS, MAX_RERUN_SECS)),
+        Some(_) => {
+            return Err(PluginError::InvalidAlfredJson(
+                "rerun must be finite".into(),
+            ));
+        }
+        None => None,
+    };
+    let source = format!("plugin:{plugin_id}");
+    let (mut warnings, mut items) = (Vec::new(), Vec::new());
+    for (idx, raw) in resp.items.into_iter().take(MAX_ALFRED_ITEMS).enumerate() {
+        let Some(t_raw) = non_empty(Some(&raw.title)) else {
+            continue;
+        };
+        let title = strip_nul(t_raw);
+        let uid = strip_nul(non_empty(raw.uid.as_deref()).unwrap_or(&idx.to_string()));
+        let item_id = format!("plugin:{plugin_id}:{uid}");
+        let subtitle = non_empty(raw.subtitle.as_deref()).map(strip_nul);
+        let arg = raw.arg.map(AlfredArgRaw::into_arg);
+        let valid = raw.valid.unwrap_or(true);
+        let autocomplete = non_empty(raw.autocomplete.as_deref()).map(strip_nul);
+
+        let raw_vars = str_vars(raw.variables);
+        validate_variables(&raw_vars)?;
+        let mut merged_vars = resp_vars.clone();
+        merged_vars.extend(raw_vars);
+        validate_variables(&merged_vars)?;
+
+        let icon = opt_icon(raw.icon, &item_id, "icon", &mut warnings);
+        let quicklook_url = non_empty(raw.quicklookurl.as_deref()).and_then(|u| {
+            validate_quicklook_url(u)
+                .map_err(|e| warnings.push(format!("{item_id}: rejected quicklookurl: {e}")))
+                .ok()
+        });
+        let mut mods = BTreeMap::new();
+        for (rk, rm) in raw.mods.into_iter().take(MAX_ALFRED_MODS) {
+            let mv = str_vars(rm.variables);
+            validate_variables(&mv)?;
+            let Some(nk) = normalize_modifier_key(&rk) else {
+                warnings.push(format!("{item_id}: ignored unknown mod `{rk}`"));
+                continue;
+            };
+            mods.insert(
+                nk,
+                PluginMod {
+                    subtitle: non_empty(rm.subtitle.as_deref()).map(strip_nul),
+                    arg: rm.arg.map(AlfredArgRaw::into_arg),
+                    valid: rm.valid,
+                    variables: mv,
+                    icon: opt_icon(rm.icon, &item_id, "mod icon", &mut warnings),
+                },
+            );
+        }
+        let text = raw.text.and_then(|t| {
+            let copy = non_empty(t.copy.as_deref()).map(strip_nul);
+            let largetype = non_empty(t.largetype.as_deref()).map(strip_nul);
+            (copy.is_some() || largetype.is_some()).then_some(PluginText { copy, largetype })
+        });
+        let arg_j = arg.as_ref().map(PluginArg::joined);
+        let mut parts: Vec<String> = subtitle.iter().cloned().collect();
+        if let Some(a) = non_empty(arg_j.as_deref()).filter(|a| subtitle.as_deref() != Some(*a)) {
+            parts.push(a.to_owned());
+        }
+        if let Some(auto) = autocomplete.as_deref() {
+            if !valid {
+                parts.push(format!("autocomplete:{auto}"));
+            } else if parts.is_empty() {
+                parts.push(auto.to_owned());
+            }
+        }
+        let mut search_item = SearchItem::new(item_id.clone(), title.clone(), parts.join(" — "));
+        search_item.source = source.clone();
+        search_item.last_used_unix_ms = 0;
+        let meta = PluginItemMeta {
+            plugin_id: plugin_id.to_owned(),
+            item_id,
+            keyword: None,
+            title,
+            subtitle,
+            arg,
+            valid,
+            autocomplete,
+            icon,
+            mods,
+            text,
+            quicklook_url,
+            variables: merged_vars,
+        };
+        items.push(PluginRichItem { search_item, meta });
+    }
+    Ok(PluginQueryBatch {
+        items,
+        rerun_secs,
+        variables: resp_vars,
+        warnings,
+    })
+}
+
+/// Parses bounded Alfred Script Filter JSON v1/v2 into `SearchItem`s (`source = "plugin:<id>"`).
+pub fn parse_alfred_json(plugin_id: &str, bytes: &[u8]) -> Result<Vec<SearchItem>, PluginError> {
+    parse_alfred_batch(plugin_id, bytes).map(PluginQueryBatch::into_search_items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -845,48 +1078,7 @@ mod tests {
 
     #[test]
     fn parses_full_alfred_v2_fields_renders_preview_and_resolves_modifiers() {
-        let raw = r#"{
-            "rerun": 12.5,
-            "variables": { "workspace": "sparkflow", "env": "prod" },
-            "items": [{
-                "uid": "doc-1",
-                "title": "Architecture Spec",
-                "subtitle": "Core v1.0 design document",
-                "arg": ["open", "docs/ARCHITECTURE.md"],
-                "valid": true,
-                "autocomplete": "arch",
-                "icon": { "path": "assets/doc.png" },
-                "quicklookurl": "https://docs.sparkflow.dev/architecture",
-                "text": {
-                    "copy": "https://docs.sparkflow.dev/architecture#copy",
-                    "largetype": "Sparkflow Architecture v1.0"
-                },
-                "mods": {
-                    "cmd": {
-                        "subtitle": "复制原文路径",
-                        "arg": "docs/ARCHITECTURE.md",
-                        "valid": true,
-                        "variables": { "action": "copy_path" }
-                    },
-                    "alt": {
-                        "subtitle": "在线查看",
-                        "arg": "https://docs.sparkflow.dev/architecture",
-                        "valid": true
-                    },
-                    "ctrl": {
-                        "subtitle": "仅补全",
-                        "valid": false
-                    },
-                    "shift+cmd": {
-                        "subtitle": "浅克隆",
-                        "arg": ["--depth", "1"],
-                        "valid": true,
-                        "variables": { "shallow": "true" }
-                    }
-                }
-            }]
-        }"#
-        .as_bytes();
+        let raw = r#"{"rerun":12.5,"variables":{"workspace":"sparkflow","env":"prod"},"items":[{"uid":"doc-1","title":"Architecture Spec","subtitle":"Core v1.0 design document","arg":["open","docs/ARCHITECTURE.md"],"valid":true,"autocomplete":"arch","icon":{"path":"assets/doc.png"},"quicklookurl":"https://docs.sparkflow.dev/architecture","text":{"copy":"https://docs.sparkflow.dev/architecture#copy","largetype":"Sparkflow Architecture v1.0"},"mods":{"cmd":{"subtitle":"复制原文路径","arg":"docs/ARCHITECTURE.md","valid":true,"variables":{"action":"copy_path"}},"alt":{"subtitle":"在线查看","arg":"https://docs.sparkflow.dev/architecture","valid":true},"ctrl":{"subtitle":"仅补全","valid":false},"shift+cmd":{"subtitle":"浅克隆","arg":["--depth","1"],"valid":true,"variables":{"shallow":"true"}}}}]}"#.as_bytes();
         let mut batch = parse_alfred_batch("docs.plugin", raw).expect("parse v2");
         assert_eq!(batch.rerun_secs, Some(MAX_RERUN_SECS));
         assert!(batch.warnings.is_empty(), "{:?}", batch.warnings);
@@ -899,13 +1091,12 @@ mod tests {
                 kind: PluginIconKind::Image
             })
         );
-        let metas = batch.meta_map();
-        let items = batch.into_search_items();
+        let (metas, items) = (batch.meta_map(), batch.into_search_items());
 
         let base = list_snapshot();
-        let local_count = count_result_items(&base);
-        let merged = merge_plugin_items_with_meta(&base, &items, &metas, local_count, 9)
-            .expect("merged snapshot");
+        let merged =
+            merge_plugin_items_with_meta(&base, &items, &metas, count_result_items(&base), 9)
+                .expect("merged snapshot");
         validate_snapshot(&merged, &UiLimits::default()).expect("snapshot validates");
 
         let card = merged
@@ -918,12 +1109,14 @@ mod tests {
             })
             .expect("detail card");
         assert_eq!(card.title, "Architecture Spec");
-        assert!(card.summary.contains("↩ 执行"));
-        assert!(card.summary.contains("⌘↩ 复制原文路径"));
-        assert!(card.summary.contains("⌥↩ 在线查看"));
-        assert!(card.summary.contains("⌘P 预览"));
+        assert!(
+            card.summary.contains("↩ 执行")
+                && card.summary.contains("⌘↩ 复制原文路径")
+                && card.summary.contains("⌥↩ 在线查看")
+                && card.summary.contains("⌘P 预览")
+        );
 
-        let resources = merged
+        let res = merged
             .root
             .children
             .iter()
@@ -932,16 +1125,10 @@ mod tests {
                 _ => None,
             })
             .expect("detail resources");
-        assert!(resources.resources.len() <= MAX_DETAIL_RESOURCES);
+        assert!(res.resources.len() <= MAX_DETAIL_RESOURCES);
+        assert!(res.resources.iter().any(|r| r.scope == "assets/doc.png"));
         assert!(
-            resources
-                .resources
-                .iter()
-                .any(|r| r.scope == "assets/doc.png")
-        );
-        assert!(
-            resources
-                .resources
+            res.resources
                 .iter()
                 .any(|r| r.kind == "quicklook" && r.scope.contains("docs.sparkflow.dev"))
         );
@@ -958,9 +1145,9 @@ mod tests {
         assert!(
             code.code
                 .contains("https://docs.sparkflow.dev/architecture#copy")
+                && code.code.contains("open docs/ARCHITECTURE.md")
+                && code.code.contains("Sparkflow Architecture v1.0")
         );
-        assert!(code.code.contains("open docs/ARCHITECTURE.md"));
-        assert!(code.code.contains("Sparkflow Architecture v1.0"));
 
         assert_eq!(
             resolve_plugin_copy(&meta).as_deref(),
@@ -974,124 +1161,99 @@ mod tests {
             resolve_plugin_autocomplete(&meta).as_deref(),
             Some("doc arch")
         );
-        assert!(matches!(
-            resolve_plugin_meta_execution(&meta, None),
-            PluginMetaAction::Execute { ref args, modifier: None, .. }
-                if args == &["open", "docs/ARCHITECTURE.md"]
-        ));
-        assert!(matches!(
-            resolve_plugin_meta_execution(&meta, Some("cmd+enter")),
-            PluginMetaAction::Execute { ref arg, ref modifier, ref variables, .. }
-                if arg == "docs/ARCHITECTURE.md"
-                && modifier.as_deref() == Some("cmd")
-                && variables.get("action").map(String::as_str) == Some("copy_path")
-                && variables.get("workspace").map(String::as_str) == Some("sparkflow")
-        ));
-        assert!(matches!(
-            resolve_plugin_meta_execution(&meta, Some("alt+enter")),
-            PluginMetaAction::Execute { ref arg, ref modifier, .. }
-                if arg == "https://docs.sparkflow.dev/architecture"
-                && modifier.as_deref() == Some("alt")
-        ));
-        assert!(matches!(
-            resolve_plugin_meta_execution(&meta, Some("ctrl+enter")),
-            PluginMetaAction::Autocomplete { ref query, ref modifier }
-                if query == "doc arch" && modifier.as_deref() == Some("ctrl")
-        ));
-        assert!(matches!(
-            resolve_plugin_meta_execution(&meta, Some("shift+cmd+enter")),
-            PluginMetaAction::Execute { ref args, ref modifier, ref variables, .. }
-                if args == &["--depth", "1"]
-                && modifier.as_deref() == Some("cmd+shift")
-                && variables.get("shallow").map(String::as_str) == Some("true")
-        ));
-
-        let low = parse_alfred_batch("p", br#"{"rerun":0.01,"items":[]}"#).expect("low");
-        assert_eq!(low.rerun_secs, Some(MIN_RERUN_SECS));
+        assert!(
+            matches!(resolve_plugin_meta_execution(&meta, None), PluginMetaAction::Execute { ref args, modifier: None, .. } if args == &["open", "docs/ARCHITECTURE.md"])
+        );
+        assert!(
+            matches!(resolve_plugin_meta_execution(&meta, Some("cmd+enter")), PluginMetaAction::Execute { ref arg, ref modifier, ref variables, .. } if arg == "docs/ARCHITECTURE.md" && modifier.as_deref() == Some("cmd") && variables.get("action").map(String::as_str) == Some("copy_path") && variables.get("workspace").map(String::as_str) == Some("sparkflow"))
+        );
+        assert!(
+            matches!(resolve_plugin_meta_execution(&meta, Some("alt+enter")), PluginMetaAction::Execute { ref arg, ref modifier, .. } if arg == "https://docs.sparkflow.dev/architecture" && modifier.as_deref() == Some("alt"))
+        );
+        assert!(
+            matches!(resolve_plugin_meta_execution(&meta, Some("ctrl+enter")), PluginMetaAction::Autocomplete { ref query, ref modifier } if query == "doc arch" && modifier.as_deref() == Some("ctrl"))
+        );
+        assert!(
+            matches!(resolve_plugin_meta_execution(&meta, Some("shift+cmd+enter")), PluginMetaAction::Execute { ref args, ref modifier, ref variables, .. } if args == &["--depth", "1"] && modifier.as_deref() == Some("cmd+shift") && variables.get("shallow").map(String::as_str) == Some("true"))
+        );
+        assert_eq!(
+            parse_alfred_batch("p", br#"{"rerun":0.01,"items":[]}"#)
+                .expect("low")
+                .rerun_secs,
+            Some(MIN_RERUN_SECS)
+        );
     }
 
     #[test]
     fn rejects_malicious_quicklookurl_icon_traversal_and_oversized_variables() {
-        assert!(validate_quicklook_url("javascript:alert(1)").is_err());
-        assert!(validate_quicklook_url("JAVASCRIPT:alert(1)").is_err());
-        assert!(validate_quicklook_url("file:///etc/passwd").is_err());
-        assert!(validate_quicklook_url("http://insecure.example/a").is_err());
-        assert!(validate_quicklook_url("../../etc/passwd").is_err());
+        for bad in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "file:///etc/passwd",
+            "http://insecure.example/a",
+            "../../etc/passwd",
+        ] {
+            assert!(validate_quicklook_url(bad).is_err());
+        }
         assert!(validate_quicklook_url("https://safe.example/doc").is_ok());
         assert!(validate_quicklook_url("docs/preview.md").is_ok());
-
         assert!(validate_plugin_icon("../../etc/passwd", None).is_err());
         assert!(validate_plugin_icon("icons/a\0b.png", None).is_err());
         assert!(validate_plugin_icon("file:///etc/passwd", Some("fileicon")).is_err());
         assert!(validate_plugin_icon("../evil", Some("filetype")).is_err());
         assert_eq!(
             validate_plugin_icon("public.jpeg", Some("filetype"))
-                .expect("filetype")
+                .unwrap()
                 .kind,
             PluginIconKind::FileType
         );
         assert_eq!(
             validate_plugin_icon("/Applications/Safari.app", Some("fileicon"))
-                .expect("fileicon")
+                .unwrap()
                 .kind,
             PluginIconKind::FileIcon
         );
 
-        let unsafe_item = br#"{
-            "items": [{
-                "uid": "x",
-                "title": "Evil",
-                "quicklookurl": "javascript:alert(1)",
-                "icon": { "path": "../../etc/passwd" }
-            }]
-        }"#;
+        let unsafe_item = br#"{"items":[{"uid":"x","title":"Evil","quicklookurl":"javascript:alert(1)","icon":{"path":"../../etc/passwd"}}]}"#;
         let batch = parse_alfred_batch("evil.plugin", unsafe_item).expect("sanitized");
         let meta = &batch.items[0].meta;
-        assert!(meta.quicklook_url.is_none());
-        assert!(resolve_plugin_quicklook(meta).is_none());
-        assert!(meta.icon.is_none());
-        assert_eq!(batch.warnings.len(), 2);
+        assert!(
+            meta.quicklook_url.is_none()
+                && resolve_plugin_quicklook(meta).is_none()
+                && meta.icon.is_none()
+                && batch.warnings.len() == 2
+        );
 
-        let mut too_many = BTreeMap::new();
-        for i in 0..=MAX_ALFRED_VARIABLES {
-            too_many.insert(format!("k{i}"), "v".to_owned());
-        }
-        let body = serde_json::json!({ "variables": too_many, "items": [] });
+        let too_many: BTreeMap<String, String> = (0..=MAX_ALFRED_VARIABLES)
+            .map(|i| (format!("k{i}"), "v".into()))
+            .collect();
+        let body =
+            serde_json::to_vec(&serde_json::json!({ "variables": too_many, "items": [] })).unwrap();
         assert!(matches!(
-            parse_alfred_batch("p", &serde_json::to_vec(&body).expect("json")),
+            parse_alfred_batch("p", &body),
+            Err(PluginError::InvalidAlfredJson(_))
+        ));
+        let huge = serde_json::to_vec(&serde_json::json!({ "variables": { "big": "x".repeat(MAX_ALFRED_VARIABLE_VALUE_BYTES + 1) }, "items": [] })).unwrap();
+        assert!(matches!(
+            parse_alfred_batch("p", &huge),
             Err(PluginError::InvalidAlfredJson(_))
         ));
 
-        let huge_val = "x".repeat(MAX_ALFRED_VARIABLE_VALUE_BYTES + 1);
-        let body = serde_json::json!({ "variables": { "big": huge_val }, "items": [] });
-        assert!(matches!(
-            parse_alfred_batch("p", &serde_json::to_vec(&body).expect("json")),
-            Err(PluginError::InvalidAlfredJson(_))
-        ));
-
-        let mut fallback_meta = PluginItemMeta {
+        let mut fb = PluginItemMeta {
             plugin_id: "p".into(),
             item_id: "plugin:p:1".into(),
             keyword: Some("p".into()),
             title: "Item".into(),
-            subtitle: None,
             arg: Some(PluginArg::Array(vec!["hello".into(), "world".into()])),
             valid: true,
-            autocomplete: None,
-            icon: None,
-            mods: BTreeMap::new(),
-            text: None,
             quicklook_url: Some("javascript:alert(1)".into()),
-            variables: BTreeMap::new(),
+            ..Default::default()
         };
+        assert_eq!(resolve_plugin_copy(&fb).as_deref(), Some("hello world"));
+        assert!(resolve_plugin_quicklook(&fb).is_none());
+        fb.quicklook_url = Some("docs/safe.pdf".into());
         assert_eq!(
-            resolve_plugin_copy(&fallback_meta).as_deref(),
-            Some("hello world")
-        );
-        assert!(resolve_plugin_quicklook(&fallback_meta).is_none());
-        fallback_meta.quicklook_url = Some("docs/safe.pdf".into());
-        assert_eq!(
-            resolve_plugin_quicklook(&fallback_meta).as_deref(),
+            resolve_plugin_quicklook(&fb).as_deref(),
             Some("docs/safe.pdf")
         );
     }
