@@ -1,5 +1,12 @@
 {
   "maxLines": 1500,
-  "skip": ["target", "node_modules", "spikes", ".git"],
+  "skip": [
+    "target",
+    "node_modules",
+    "spikes",
+    ".git",
+    "apps/sparkflow-studio/web/node_modules",
+    "apps/sparkflow-studio/web/dist"
+  ],
   "exemptions": {}
 }

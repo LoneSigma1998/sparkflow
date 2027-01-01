@@ -1976,12 +1976,11 @@ name = "sparkflow-studio"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "libc",
+ "prost",
  "serde",
  "serde_json",
- "sparkflow-core-ai-authoring",
- "sparkflow-core-control-plane",
  "sparkflow-core-protocol",
- "sparkflow-ui-protocol",
  "tempfile",
  "thiserror",
 ]

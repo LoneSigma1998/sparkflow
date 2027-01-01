@@ -42,3 +42,27 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --locked
+
+  studio-web:
+    name: L1 / studio-web
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/sparkflow-studio/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/sparkflow-studio/web/pnpm-lock.yaml
+      - name: Install, typecheck, test, build, and check bundle budget
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run typecheck
+          pnpm test
+          pnpm run build
+          pnpm run check:budget
