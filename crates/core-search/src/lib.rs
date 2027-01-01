@@ -60,9 +60,10 @@ pub struct SearchIndexSnapshot {
     pub generation: u64,
     pub items: Arc<[SearchItem]>,
     pub normalized_texts: Arc<[String]>,
+    pub ascii_texts: Arc<[Vec<u8>]>,
     pub utf32_texts: Arc<[Vec<char>]>,
     pub frecencies: Arc<[f64]>,
-    pub char_masks: Arc<[u64]>,
+    pub char_masks: Arc<[u128]>,
     pub exact_postings: Arc<HashMap<String, Arc<[usize]>>>,
 }
 
@@ -405,14 +406,10 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
     let query_lower = query.to_lowercase();
     let query_mask = query_lower
         .chars()
-        .fold(0u64, |mask, ch| mask | char_bit(ch));
+        .fold(0u128, |mask, ch| mask | char_bit(ch));
     let query_chars: Vec<char> = query_lower.chars().collect();
     let mut best_scores = vec![f64::NEG_INFINITY; items.len()];
-    let mut update = |index: usize, score: f64| {
-        if score > best_scores[index] {
-            best_scores[index] = score;
-        }
-    };
+    let mut matched_indices = Vec::with_capacity(limit.min(items.len()));
     if let Some(indices) = snapshot.exact_postings.get(&query_lower) {
         for &index in indices.iter() {
             let text = &texts[index];
@@ -423,7 +420,7 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
                     + frecencies[index],
                 CORE_SCORE_BUDGET,
             );
-            update(index, score);
+            update_score(&mut best_scores, &mut matched_indices, index, score);
         }
     }
     let mut substring_matches = 0usize;
@@ -432,9 +429,14 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
             continue;
         }
         let text = &texts[index];
+        if query_lower.len() > text.len() {
+            continue;
+        }
         if let Some(position) = text.find(&query_lower) {
             substring_matches += 1;
-            update(
+            update_score(
+                &mut best_scores,
+                &mut matched_indices,
                 index,
                 normalize(
                     1.0 / (1.0 + position as f64)
@@ -446,22 +448,43 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
         }
     }
     if substring_matches <= limit {
-        let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
+        let (case_matching, normalization) = if query_lower.is_ascii() {
+            (CaseMatching::Respect, Normalization::Never)
+        } else {
+            (CaseMatching::Ignore, Normalization::Smart)
+        };
+        let pattern = Pattern::parse(&query_lower, case_matching, normalization);
         let mut matcher = Matcher::new(Config::DEFAULT);
         for index in 0..items.len() {
             if query_mask & !snapshot.char_masks[index] != 0 {
                 continue;
             }
-            if !is_subsequence(&query_chars, &snapshot.utf32_texts[index]) {
+            if best_scores[index].is_finite() {
                 continue;
             }
-            let Some(fuzzy_score) = pattern.score(
-                Utf32Str::Unicode(&snapshot.utf32_texts[index]),
-                &mut matcher,
-            ) else {
+            let (haystack, subsequence_match) = if query_lower.is_ascii() {
+                let query_bytes = query_lower.as_bytes();
+                let text_bytes = &snapshot.ascii_texts[index];
+                (
+                    Utf32Str::Ascii(text_bytes.as_slice()),
+                    is_ascii_subsequence(query_bytes, text_bytes),
+                )
+            } else {
+                let utf32 = &snapshot.utf32_texts[index];
+                (
+                    Utf32Str::Unicode(utf32),
+                    is_subsequence(&query_chars, utf32),
+                )
+            };
+            if !subsequence_match {
+                continue;
+            }
+            let Some(fuzzy_score) = pattern.score(haystack, &mut matcher) else {
                 continue;
             };
-            update(
+            update_score(
+                &mut best_scores,
+                &mut matched_indices,
                 index,
                 normalize(
                     fuzzy_score as f64 / 100.0 + frecencies[index],
@@ -471,16 +494,15 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
         }
     }
     let mut heap = BinaryHeap::with_capacity(limit + 1);
-    for (index, score) in best_scores.into_iter().enumerate() {
-        if score.is_finite() {
-            heap.push(ScoredIndex {
-                score,
-                index,
-                id: &items[index].id,
-            });
-            if heap.len() > limit {
-                heap.pop();
-            }
+    for index in matched_indices {
+        let score = best_scores[index];
+        heap.push(ScoredIndex {
+            score,
+            index,
+            id: &items[index].id,
+        });
+        if heap.len() > limit {
+            heap.pop();
         }
     }
     let mut scored: Vec<_> = heap.into_vec();
@@ -544,9 +566,20 @@ fn build_snapshot(items: Vec<SearchItem>, generation: u64) -> SearchIndexSnapsho
         .map(|item| item.searchable().to_lowercase())
         .collect::<Vec<_>>()
         .into();
+    let ascii_texts: Arc<[Vec<u8>]> = normalized_texts
+        .iter()
+        .map(|text| text.bytes().filter(u8::is_ascii).collect())
+        .collect::<Vec<_>>()
+        .into();
     let utf32_texts: Arc<[Vec<char>]> = normalized_texts
         .iter()
-        .map(|text| text.chars().collect::<Vec<_>>())
+        .map(|text| {
+            if text.is_ascii() {
+                Vec::new()
+            } else {
+                text.chars().collect::<Vec<_>>()
+            }
+        })
         .collect::<Vec<_>>()
         .into();
     let frecencies: Arc<[f64]> = items
@@ -554,9 +587,9 @@ fn build_snapshot(items: Vec<SearchItem>, generation: u64) -> SearchIndexSnapsho
         .map(|item| frecency_at(item, now))
         .collect::<Vec<_>>()
         .into();
-    let char_masks: Arc<[u64]> = normalized_texts
+    let char_masks: Arc<[u128]> = normalized_texts
         .iter()
-        .map(|text| text.chars().fold(0u64, |mask, ch| mask | char_bit(ch)))
+        .map(|text| text.chars().fold(0u128, |mask, ch| mask | char_bit(ch)))
         .collect::<Vec<_>>()
         .into();
     let mut postings = HashMap::<String, Vec<usize>>::new();
@@ -581,6 +614,7 @@ fn build_snapshot(items: Vec<SearchItem>, generation: u64) -> SearchIndexSnapsho
         generation,
         items,
         normalized_texts,
+        ascii_texts,
         utf32_texts,
         frecencies,
         char_masks,
@@ -606,18 +640,54 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn char_bit(ch: char) -> u64 {
+fn update_score(
+    best_scores: &mut [f64],
+    matched_indices: &mut Vec<usize>,
+    index: usize,
+    score: f64,
+) {
+    if score > best_scores[index] {
+        if !best_scores[index].is_finite() {
+            matched_indices.push(index);
+        }
+        best_scores[index] = score;
+    }
+}
+
+fn char_bit(ch: char) -> u128 {
+    if ch.is_ascii() {
+        return 1u128 << (ch as u32);
+    }
     let mut hash = ch as u64;
     hash ^= hash >> 33;
     hash = hash.wrapping_mul(0xff51afd7ed558ccd);
     hash ^= hash >> 29;
-    1u64 << (hash & 63)
+    1u128 << (hash & 127)
 }
 
 fn is_subsequence(needle: &[char], haystack: &[char]) -> bool {
+    if needle.len() > haystack.len() {
+        return false;
+    }
     let mut cursor = 0;
     for character in haystack {
         if needle.get(cursor) == Some(character) {
+            cursor += 1;
+            if cursor == needle.len() {
+                return true;
+            }
+        }
+    }
+    needle.is_empty()
+}
+
+fn is_ascii_subsequence(needle: &[u8], haystack: &[u8]) -> bool {
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let mut cursor = 0;
+    for &character in haystack {
+        if needle.get(cursor) == Some(&character) {
             cursor += 1;
             if cursor == needle.len() {
                 return true;
