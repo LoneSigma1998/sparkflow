@@ -193,18 +193,13 @@ impl SyncObject {
             return Err(SyncError::Blacklisted("path traversal".into()));
         }
         if let Some(term) = blacklist_path(&self.id).or_else(|| {
-            blacklist_path(
-                &self
-                    .metadata
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
+            self.metadata
+                .iter()
+                .find_map(|(key, value)| blacklist_path(key).or_else(|| blacklist_path(value)))
         }) {
             return Err(SyncError::Blacklisted(term));
         }
-        if contains_secret_value(&self.payload) {
+        if contains_sensitive_value(&self.payload) {
             return Err(SyncError::Blacklisted("plaintext secret".into()));
         }
         if self.kind.is_clipboard()
@@ -264,6 +259,9 @@ impl TryFrom<EncryptedBlobWire> for EncryptedBlob {
         }
         if value.version_vector.0.is_empty() || value.version_vector.0.len() > 64 {
             return Err("invalid encrypted blob version vector".into());
+        }
+        if transfer_key_is_allowed(&value.object_id).is_err() {
+            return Err("encrypted blob object is blacklisted".into());
         }
         if value.nonce_b64.len() != 32
             || STANDARD
@@ -348,10 +346,32 @@ pub struct DeviceKeyEnvelope {
 
 pub(crate) fn blacklist_path(value: &str) -> Option<String> {
     let lower = value.to_ascii_lowercase();
-    [".sqlite", ".wal", ".shm"]
+    [".db", ".sqlite", ".wal", ".shm", ".pem", ".key", ".env"]
         .iter()
-        .find(|term| lower.contains(**term))
+        .find(|term| has_sensitive_suffix(&lower, term))
         .map(|term| (*term).to_owned())
+        .or_else(|| {
+            ["-wal", "-shm", "-journal"]
+                .iter()
+                .find(|term| lower.contains(**term))
+                .map(|term| (*term).to_owned())
+        })
+}
+fn has_sensitive_suffix(value: &str, marker: &str) -> bool {
+    let mut offset = 0;
+    while let Some(index) = value[offset..].find(marker) {
+        let end = offset + index + marker.len();
+        if end == value.len() || matches!(value.as_bytes()[end], b'-' | b'.') {
+            return true;
+        }
+        offset += index + marker.len();
+    }
+    false
+}
+pub(crate) fn contains_forbidden_database_bytes(value: &[u8]) -> bool {
+    value.starts_with(b"SQLite format 3\0")
+        || value.starts_with(&[0x37, 0x7f, 0x06, 0x82])
+        || value.starts_with(&[0x37, 0x7f, 0x06, 0x83])
 }
 pub(crate) fn transfer_key_is_allowed(value: &str) -> Result<(), SyncError> {
     if let Some(term) = blacklist_path(value) {
@@ -396,7 +416,7 @@ pub(crate) fn contains_secret(value: &str) -> bool {
         || contains_jwt_prefix(value)
         || (lower.contains("://") && lower.contains('@') && lower.contains(':'))
         || value.contains("SQLite format 3\0")
-        || value.as_bytes().starts_with(b"SQLite format 3\0")
+        || contains_forbidden_database_bytes(value.as_bytes())
         || (value.starts_with("ASIA") && value.len() >= 20)
 }
 
@@ -429,13 +449,13 @@ fn contains_jwt_prefix(value: &str) -> bool {
             })
     })
 }
-fn contains_secret_value(value: &Value) -> bool {
+fn contains_sensitive_value(value: &Value) -> bool {
     match value {
-        Value::String(text) => contains_secret(text),
-        Value::Array(items) => items.iter().any(contains_secret_value),
-        Value::Object(map) => map
-            .iter()
-            .any(|(key, child)| contains_secret(key) || contains_secret_value(child)),
+        Value::String(text) => blacklist_path(text).is_some() || contains_secret(text),
+        Value::Array(items) => items.iter().any(contains_sensitive_value),
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            blacklist_path(key).is_some() || contains_secret(key) || contains_sensitive_value(child)
+        }),
         _ => false,
     }
 }

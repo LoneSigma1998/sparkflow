@@ -5,10 +5,12 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 pub const DEFAULT_OFFLINE_QUEUE_CAPACITY: usize = 1024;
 pub const MAX_CONFLICT_RECORDS: usize = 4096;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -180,7 +182,11 @@ pub(crate) fn conflict_id(state: &mut EngineState) -> String {
 }
 pub(crate) fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), SyncError> {
     let bytes = serde_json::to_vec(value).map_err(|_| SyncError::Encryption)?;
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let temp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::write(&temp, bytes).map_err(|_| SyncError::Transport("state write failed".into()))?;
     fs::rename(temp, path).map_err(|_| SyncError::Transport("state replace failed".into()))
 }

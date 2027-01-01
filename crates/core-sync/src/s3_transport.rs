@@ -65,7 +65,12 @@ impl<H: HttpClient> S3SyncTransport<H> {
     }
     pub fn with_addressing_style(mut self, style: S3AddressingStyle) -> Result<Self, SyncError> {
         if style == S3AddressingStyle::VirtualHost {
-            let virtual_endpoint = format!("https://{}.{}", self.bucket, self.policy.host());
+            let virtual_endpoint = format!("https://{}", self.policy.host_with_port());
+            let virtual_endpoint = format!(
+                "https://{}.{}",
+                self.bucket,
+                virtual_endpoint.trim_start_matches("https://")
+            );
             self.policy = RemoteEndpointPolicy::new(virtual_endpoint)?;
         }
         self.style = style;
@@ -96,14 +101,19 @@ impl<H: HttpClient> S3SyncTransport<H> {
         if key.contains("..") || key.starts_with('/') {
             return Err(SyncError::InvalidObject("invalid S3 object key".into()));
         }
-        if self.style == S3AddressingStyle::Path {
+        let url = if self.style == S3AddressingStyle::Path {
             self.policy.join(&format!("{}/{}", self.bucket, key))
         } else {
             self.policy.join(key)
+        }?;
+        if key.is_empty() && !url.ends_with('/') {
+            Ok(format!("{url}/"))
+        } else {
+            Ok(url)
         }
     }
     fn host(&self) -> String {
-        self.policy.host().to_owned()
+        self.policy.host_with_port()
     }
     fn etag(&self, url: &str) -> Option<String> {
         self.etags.lock().ok().and_then(|map| map.get(url).cloned())
@@ -411,20 +421,28 @@ fn hmac_bytes(key: &[u8], data: &[u8]) -> Result<Vec<u8>, SyncError> {
     mac.update(data);
     Ok(mac.finalize().into_bytes().to_vec())
 }
-fn canonical_uri(url: &str) -> Result<String, SyncError> {
+pub(crate) fn canonical_uri(url: &str) -> Result<String, SyncError> {
     let path = url
         .split_once("://")
         .and_then(|(_, rest)| rest.split_once('/').map(|(_, path)| path))
         .unwrap_or_default();
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    Ok(format!(
-        "/{}",
-        path.split('/')
+    if path.is_empty() {
+        return Ok("/".into());
+    }
+    let mut canonical = String::from("/");
+    canonical.push_str(
+        &path
+            .split('/')
             .filter(|part| !part.is_empty())
             .map(percent_encode)
             .collect::<Vec<_>>()
-            .join("/")
-    ))
+            .join("/"),
+    );
+    if path.ends_with('/') {
+        canonical.push('/');
+    }
+    Ok(canonical)
 }
 fn percent_encode(value: &str) -> String {
     let mut out = String::new();
