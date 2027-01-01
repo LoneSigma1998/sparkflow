@@ -80,7 +80,7 @@ fn process_rss_kb() -> Option<u64> {
     {
         let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
         let pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
-        return Some(pages.saturating_mul(4096) / 1024);
+        Some(pages.saturating_mul(4096) / 1024)
     }
     #[cfg(not(target_os = "linux"))]
     {

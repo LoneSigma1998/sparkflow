@@ -18,6 +18,7 @@ use thiserror::Error;
 /// otherwise. The limit is checked before allocating a receive buffer.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const FRAME_LENGTH_BYTES: usize = 4;
+#[cfg(unix)]
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A negotiated local IPC transport configuration.
@@ -319,7 +320,8 @@ impl IpcListener {
     }
 
     #[cfg(not(unix))]
-    pub fn bind(_path: impl AsRef<Path>, _config: IpcConfig) -> Result<Self, IpcError> {
+    pub fn bind(_path: impl AsRef<Path>, config: IpcConfig) -> Result<Self, IpcError> {
+        config.validate()?;
         Err(IpcError::NamedPipeUnavailable)
     }
 
@@ -429,6 +431,7 @@ pub fn accept_authenticated(
     server_handshake(stream, validator, listener.config())
 }
 
+#[cfg(unix)]
 fn client_handshake(
     mut stream: IpcStream,
     token: &[u8],
