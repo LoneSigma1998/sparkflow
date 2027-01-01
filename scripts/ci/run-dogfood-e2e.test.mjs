@@ -193,15 +193,22 @@ test('copyStarterPlugins and validateInstalledPluginsDir verify starter plugins 
 
   const pluginsDir = path.join(tmp, 'plugins');
   const copied = copyStarterPlugins(path.join(REPO_ROOT, 'examples', 'plugins'), pluginsDir);
-  assert.deepEqual(copied, ['git-quick-status', 'timestamp-converter', 'uuid-generator']);
+  assert.deepEqual(copied, [
+    'git-quick-status',
+    'smart-dev-tools',
+    'timestamp-converter',
+    'uuid-generator',
+    'wasm-unit-converter',
+  ]);
 
-  // Valid WASM binary header (\0asm + version 1) passes
+  // Valid WASM binary header (\0asm + version 1) passes on real bundled plugin.wasm and added fixture
   const validWasm = path.join(pluginsDir, 'uuid-generator', 'demo.wasm');
   fs.writeFileSync(validWasm, Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
   validateWasmMagic(validWasm);
 
   const validated = validateInstalledPluginsDir(pluginsDir);
-  assert.equal(validated.length, 3);
+  assert.equal(validated.length, 5);
+  assert.equal(validated.find((p) => p.dirName === 'wasm-unit-converter')?.wasmFilesChecked, 1);
   assert.equal(validated.find((p) => p.dirName === 'uuid-generator')?.wasmFilesChecked, 1);
 
   // Corrupted WASM magic fails closed

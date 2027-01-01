@@ -450,7 +450,13 @@ export function validateInstalledPluginsDir(pluginsDir) {
       } catch (error) {
         throw new Error(`invalid JSON in ${manifestJsonPath}: ${error.message}`);
       }
-      for (const key of REQUIRED_MANIFEST_KEYS) {
+      const isWasmPluginManifest =
+        Object.prototype.hasOwnProperty.call(manifest, 'quota') &&
+        Object.prototype.hasOwnProperty.call(manifest, 'signer');
+      const requiredKeys = isWasmPluginManifest
+        ? ['id', 'version', 'signer', 'capabilities', 'quota']
+        : REQUIRED_MANIFEST_KEYS;
+      for (const key of requiredKeys) {
         if (!Object.prototype.hasOwnProperty.call(manifest, key)) {
           throw new Error(`${manifestJsonPath} missing required key '${key}'`);
         }
@@ -466,7 +472,8 @@ export function validateInstalledPluginsDir(pluginsDir) {
         throw new Error(`${dir} missing dependency lock file alongside manifest.json`);
       }
       id = id ?? manifest.id;
-      kind = kind ? `${kind}+declarative` : 'declarative-workflow';
+      const manifestKind = isWasmPluginManifest ? 'wasm-plugin' : 'declarative-workflow';
+      kind = kind ? `${kind}+${manifestKind}` : manifestKind;
     }
 
     if (!kind) {

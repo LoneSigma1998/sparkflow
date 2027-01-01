@@ -641,6 +641,23 @@ fn real_examples_plugins_smart_dev_tools_and_timestamp_converter_e2e() {
         result_rows(&runtime.snapshot())
     );
 
+    // 2e. dev b64 hello exercises scalar bool/int Alfred v2 variables end-to-end.
+    runtime.dispatch(UiIntent::new(
+        19,
+        UiIntentKind::SearchChanged {
+            query: "dev b64 hello".into(),
+        },
+    ));
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            result_rows(&runtime.snapshot())
+                .iter()
+                .any(|(_, title)| title == "aGVsbG8=")
+        }),
+        "dev b64 hello with bool/int variables should parse and merge: {:?}",
+        result_rows(&runtime.snapshot())
+    );
+
     // 3. timestamp-converter: `ts 1700000000` -> renders conversions + cmd+enter copies ISO-8601 UTC.
     runtime.dispatch(UiIntent::new(
         20,

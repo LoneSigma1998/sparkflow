@@ -588,13 +588,39 @@ struct AlfredTextRaw {
     largetype: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum AlfredScalar {
+    String(String),
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+}
+
+impl AlfredScalar {
+    fn into_string(self) -> String {
+        match self {
+            Self::String(s) => s,
+            Self::Bool(b) => b.to_string(),
+            Self::Int(n) => n.to_string(),
+            Self::Uint(n) => n.to_string(),
+            Self::Float(f) => f.to_string(),
+        }
+    }
+}
+
+fn stringify_variables(raw: BTreeMap<String, AlfredScalar>) -> BTreeMap<String, String> {
+    raw.into_iter().map(|(k, v)| (k, v.into_string())).collect()
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct AlfredModRaw {
     subtitle: Option<String>,
     arg: Option<AlfredArgRaw>,
     valid: Option<bool>,
-    variables: BTreeMap<String, String>,
+    variables: BTreeMap<String, AlfredScalar>,
     icon: Option<AlfredIconRaw>,
 }
 
@@ -611,7 +637,7 @@ struct AlfredItemRaw {
     mods: BTreeMap<String, AlfredModRaw>,
     text: Option<AlfredTextRaw>,
     quicklookurl: Option<String>,
-    variables: BTreeMap<String, String>,
+    variables: BTreeMap<String, AlfredScalar>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -620,7 +646,7 @@ struct AlfredResponseRaw {
     #[serde(default)]
     rerun: Option<f64>,
     #[serde(default)]
-    variables: BTreeMap<String, String>,
+    variables: BTreeMap<String, AlfredScalar>,
 }
 
 fn strip_nul(s: &str) -> String {
@@ -656,7 +682,8 @@ pub fn parse_alfred_batch(plugin_id: &str, bytes: &[u8]) -> Result<PluginQueryBa
     }
     let resp: AlfredResponseRaw = decode_bounded_json(bytes, MAX_STDOUT_BYTES)
         .map_err(|e| PluginError::InvalidAlfredJson(e.to_string()))?;
-    validate_variables(&resp.variables)?;
+    let resp_variables = stringify_variables(resp.variables);
+    validate_variables(&resp_variables)?;
     let rerun_secs = match resp.rerun {
         Some(v) if v.is_finite() => Some(v.clamp(MIN_RERUN_SECS, MAX_RERUN_SECS)),
         Some(_) => {
@@ -680,9 +707,10 @@ pub fn parse_alfred_batch(plugin_id: &str, bytes: &[u8]) -> Result<PluginQueryBa
         let valid = raw.valid.unwrap_or(true);
         let autocomplete = non_empty(raw.autocomplete.as_deref()).map(strip_nul);
 
-        validate_variables(&raw.variables)?;
-        let mut merged_vars = resp.variables.clone();
-        merged_vars.extend(raw.variables);
+        let raw_variables = stringify_variables(raw.variables);
+        validate_variables(&raw_variables)?;
+        let mut merged_vars = resp_variables.clone();
+        merged_vars.extend(raw_variables);
         validate_variables(&merged_vars)?;
 
         let icon = parse_optional_icon(raw.icon, &item_id, "icon", &mut warnings);
@@ -701,7 +729,8 @@ pub fn parse_alfred_batch(plugin_id: &str, bytes: &[u8]) -> Result<PluginQueryBa
 
         let mut mods = BTreeMap::new();
         for (raw_key, raw_mod) in raw.mods.into_iter().take(MAX_ALFRED_MODS) {
-            validate_variables(&raw_mod.variables)?;
+            let mod_variables = stringify_variables(raw_mod.variables);
+            validate_variables(&mod_variables)?;
             let Some(norm_key) = normalize_modifier_key(&raw_key) else {
                 warnings.push(format!("{item_id}: ignored unknown mod `{raw_key}`"));
                 continue;
@@ -713,7 +742,7 @@ pub fn parse_alfred_batch(plugin_id: &str, bytes: &[u8]) -> Result<PluginQueryBa
                     subtitle: non_empty(raw_mod.subtitle.as_deref()).map(strip_nul),
                     arg: raw_mod.arg.map(AlfredArgRaw::into_plugin_arg),
                     valid: raw_mod.valid,
-                    variables: raw_mod.variables,
+                    variables: mod_variables,
                     icon: mod_icon,
                 },
             );
@@ -763,7 +792,7 @@ pub fn parse_alfred_batch(plugin_id: &str, bytes: &[u8]) -> Result<PluginQueryBa
     Ok(PluginQueryBatch {
         items,
         rerun_secs,
-        variables: resp.variables,
+        variables: resp_variables,
         warnings,
     })
 }
