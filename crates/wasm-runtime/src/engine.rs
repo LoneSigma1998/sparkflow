@@ -3,7 +3,7 @@ use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::Duration;
 
-use sparkflow_plugin_sdk::{ExecutionEvent, ExecutionRequest, QueryItem};
+use sparkflow_plugin_sdk::{ExecutionEvent, ExecutionRequest, QueryItem, QueryRequest};
 use thiserror::Error;
 use wasmtime::{
     Config, Engine, Extern, Func, Instance, Module, OptLevel, Store, StoreLimitsBuilder, Val,
@@ -108,15 +108,26 @@ pub struct ExecutionInput {
 
 #[derive(Clone, Debug)]
 enum ExecutionOperation {
-    Query { text: String, limit: u32 },
-    Invoke { request: ExecutionRequest },
+    Query {
+        sequence: u64,
+        text: String,
+        limit: u32,
+    },
+    Invoke {
+        request: ExecutionRequest,
+    },
 }
 
 impl ExecutionInput {
     pub fn query(wasm: &[u8], text: &str, limit: u32) -> Self {
+        Self::query_with_sequence(wasm, 0, text, limit)
+    }
+
+    pub fn query_with_sequence(wasm: &[u8], sequence: u64, text: &str, limit: u32) -> Self {
         Self {
             wasm: wasm.to_vec(),
             operation: ExecutionOperation::Query {
+                sequence,
                 text: text.to_owned(),
                 limit,
             },
@@ -207,18 +218,30 @@ impl WasmEngine {
         input: ExecutionInput,
         timeout: Duration,
     ) -> Result<ExecutionOutput, WasmError> {
-        let (exports, is_query) = match &input.operation {
-            ExecutionOperation::Query { text, limit } => {
-                let _ = (text.len(), *limit);
-                (&["query", "search", "answer"][..], true)
-            }
-            ExecutionOperation::Invoke { request } => {
-                let _ = request.request_id.len();
-                (&["execute", "invoke", "run", "answer"][..], false)
-            }
+        let (exports, is_query, request) = match &input.operation {
+            ExecutionOperation::Query {
+                sequence,
+                text,
+                limit,
+            } => (
+                &["query", "search", "answer"][..],
+                true,
+                serde_json::to_vec(&QueryRequest {
+                    sequence: *sequence,
+                    text: text.clone(),
+                    limit: *limit,
+                })
+                .map_err(|error| WasmError::Engine(error.to_string()))?,
+            ),
+            ExecutionOperation::Invoke { request } => (
+                &["execute", "invoke", "run", "answer"][..],
+                false,
+                serde_json::to_vec(request)
+                    .map_err(|error| WasmError::Engine(error.to_string()))?,
+            ),
         };
         for export in exports {
-            match self.execute_module_with_timeout(&input.wasm, export, &[], timeout) {
+            match self.execute_request_with_timeout(&input.wasm, export, &request, timeout) {
                 Ok(mut output) => {
                     if is_query {
                         output.query_items = decode_json_items(&output.output);
@@ -244,6 +267,111 @@ impl WasmEngine {
         self.execute_module_with_timeout(module_bytes, export, args, self.config.max_duration)
     }
 
+    /// Executes a bounded JSON request using the plugin ABI. A guest with an
+    /// `alloc` export and a `(ptr, len) -> i64` operation receives the request
+    /// bytes and returns packed `(output_ptr << 32) | output_len`. No-argument
+    /// exports remain supported and emit no implicit linear-memory output.
+    pub fn execute_request(
+        &self,
+        module_bytes: &[u8],
+        export: &str,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Result<ExecutionOutput, WasmError> {
+        self.execute_request_with_timeout(module_bytes, export, request, timeout)
+    }
+
+    fn execute_request_with_timeout(
+        &self,
+        module_bytes: &[u8],
+        export: &str,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Result<ExecutionOutput, WasmError> {
+        let module = Module::new(self.engine.as_ref(), module_bytes)
+            .map_err(|error| WasmError::InvalidModule(error.to_string()))?;
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(self.config.max_memory_bytes)
+            .table_elements(self.config.max_table_elements)
+            .instances(self.config.max_instances)
+            .tables(self.config.max_tables)
+            .memories(self.config.max_memories)
+            .trap_on_grow_failure(true)
+            .build();
+        let mut store = self.new_store(limits, timeout)?;
+        let instance = Instance::new(&mut store, &module, &[])
+            .map_err(|error| classify_error(error, &self.config))?;
+        let function = instance
+            .get_func(&mut store, export)
+            .ok_or_else(|| WasmError::MissingExport(export.to_owned()))?;
+        let params = function.ty(&mut store).params().collect::<Vec<_>>();
+        let request_abi = params.len() == 2;
+        let args = if request_abi {
+            let memory = instance
+                .get_memory(&mut store, "memory")
+                .ok_or(WasmError::SignatureMismatch)?;
+            let allocator = instance
+                .get_func(&mut store, "alloc")
+                .ok_or_else(|| WasmError::MissingExport("alloc".to_owned()))?;
+            let request_len = i64::try_from(request.len())
+                .map_err(|_| WasmError::InvalidArgument { index: 1 })?;
+            let pointer = call_function(&mut store, allocator, &[request_len])
+                .map_err(|error| classify_error(error, &self.config))?
+                .first()
+                .copied()
+                .ok_or(WasmError::SignatureMismatch)?;
+            let pointer = usize::try_from(pointer).map_err(|_| WasmError::SignatureMismatch)?;
+            let end = pointer
+                .checked_add(request.len())
+                .ok_or(WasmError::MemoryLimitExceeded)?;
+            if end > memory.data_size(&store) {
+                return Err(WasmError::MemoryLimitExceeded);
+            }
+            memory.data_mut(&mut store)[pointer..end].copy_from_slice(request);
+            vec![pointer as i64, request_len]
+        } else if params.is_empty() {
+            Vec::new()
+        } else {
+            return Err(WasmError::SignatureMismatch);
+        };
+        let values = call_function(&mut store, function, &args)
+            .map_err(|error| classify_error(error, &self.config))?;
+        let output = if request_abi {
+            decode_packed_output(&instance, &mut store, &values, self.config.max_output_bytes)?
+        } else {
+            Vec::new()
+        };
+        let fuel_remaining = store
+            .get_fuel()
+            .map_err(|error| WasmError::Engine(error.to_string()))?;
+        Ok(ExecutionOutput {
+            values,
+            output,
+            query_items: Vec::new(),
+            events: Vec::new(),
+            fuel_remaining,
+        })
+    }
+
+    fn new_store(
+        &self,
+        limits: wasmtime::StoreLimits,
+        timeout: Duration,
+    ) -> Result<Store<StoreState>, WasmError> {
+        let mut store = Store::new(self.engine.as_ref(), StoreState { limits });
+        store
+            .set_fuel(self.config.max_fuel)
+            .map_err(|error| WasmError::Engine(error.to_string()))?;
+        let ticks = duration_to_ticks(
+            timeout.min(self.config.max_duration),
+            self.config.epoch_tick,
+        );
+        store.set_epoch_deadline(ticks);
+        store.epoch_deadline_trap();
+        store.limiter(|state| &mut state.limits);
+        Ok(store)
+    }
+
     fn execute_module_with_timeout(
         &self,
         module_bytes: &[u8],
@@ -261,17 +389,7 @@ impl WasmEngine {
             .memories(self.config.max_memories)
             .trap_on_grow_failure(true)
             .build();
-        let mut store = Store::new(self.engine.as_ref(), StoreState { limits });
-        store
-            .set_fuel(self.config.max_fuel)
-            .map_err(|error| WasmError::Engine(error.to_string()))?;
-        let ticks = duration_to_ticks(
-            timeout.min(self.config.max_duration),
-            self.config.epoch_tick,
-        );
-        store.set_epoch_deadline(ticks);
-        store.epoch_deadline_trap();
-        store.limiter(|state| &mut state.limits);
+        let mut store = self.new_store(limits, timeout)?;
 
         let instance = Instance::new(&mut store, &module, &[])
             .map_err(|error| classify_error(error, &self.config))?;
@@ -283,7 +401,8 @@ impl WasmEngine {
         let fuel_remaining = store
             .get_fuel()
             .map_err(|error| WasmError::Engine(error.to_string()))?;
-        let memory_output = exported_memory(&instance, &mut store, self.config.max_output_bytes)?;
+        let memory_output =
+            decode_packed_output(&instance, &mut store, &output, self.config.max_output_bytes)?;
         Ok(ExecutionOutput {
             values: output,
             output: memory_output,
@@ -408,21 +527,36 @@ fn val_to_i64(value: &Val) -> Result<i64, WasmError> {
     }
 }
 
-fn exported_memory(
+fn decode_packed_output(
     instance: &Instance,
     store: &mut Store<StoreState>,
+    values: &[i64],
     max_output_bytes: usize,
 ) -> Result<Vec<u8>, WasmError> {
     let Some(Extern::Memory(memory)) = instance.get_export(&mut *store, "memory") else {
         return Ok(Vec::new());
     };
-    let data = memory.data(&*store);
-    if data.len() > max_output_bytes {
+    let Some(packed) = values.first().copied() else {
+        return Ok(Vec::new());
+    };
+    let packed = packed as u64;
+    let pointer = u32::try_from((packed >> 32) & u64::from(u32::MAX))
+        .map_err(|_| WasmError::SignatureMismatch)? as usize;
+    let length = u32::try_from(packed & u64::from(u32::MAX))
+        .map_err(|_| WasmError::SignatureMismatch)? as usize;
+    if length > max_output_bytes {
         return Err(WasmError::OutputLimitExceeded {
             limit: max_output_bytes,
         });
     }
-    Ok(data.to_vec())
+    let end = pointer
+        .checked_add(length)
+        .ok_or(WasmError::MemoryLimitExceeded)?;
+    let data = memory.data(&*store);
+    if end > data.len() {
+        return Err(WasmError::MemoryLimitExceeded);
+    }
+    Ok(data[pointer..end].to_vec())
 }
 
 fn classify_error(error: wasmtime::Error, config: &EngineConfig) -> WasmError {
@@ -513,17 +647,79 @@ mod tests {
     }
 
     #[test]
-    fn exported_memory_cannot_exceed_output_cap() {
+    fn large_linear_memory_with_small_packed_output_is_allowed() {
         let engine = WasmEngine::new(EngineConfig {
-            max_output_bytes: 1,
+            max_output_bytes: 2,
             ..EngineConfig::default()
         })
         .expect("engine");
-        let bytes = module("(module (memory (export \"memory\") 1) (func (export \"read\")))");
+        let bytes = module(
+            "(module (memory (export \"memory\") 16) (func (export \"read\") (result i64) i64.const 274877906946))",
+        );
+        let output = engine.execute_module(&bytes, "read", &[]).expect("output");
+        assert_eq!(output.output, vec![0, 0]);
+    }
+
+    #[test]
+    fn request_abi_passes_json_and_enforces_actual_output_length() {
+        let engine = WasmEngine::new(EngineConfig::default()).expect("engine");
+        let bytes = module(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "alloc") (param i32) (result i32) i32.const 0)
+                (func (export "query") (param $ptr i32) (param $len i32) (result i64)
+                    i32.const 64 (local.get $ptr) i32.load8_u i32.store8
+                    i32.const 65 (i32.load8_u offset=22 (local.get $ptr)) i32.store8
+                    i64.const 274877906946))"#,
+        );
+        let output = engine
+            .execute(
+                ExecutionInput::query(&bytes, "needle", 3),
+                Duration::from_millis(20),
+            )
+            .expect("request ABI");
+        assert_eq!(output.output, vec![b'{', b'n']);
+        let tiny = WasmEngine::new(EngineConfig {
+            max_output_bytes: 1,
+            ..EngineConfig::default()
+        })
+        .expect("tiny engine");
         assert_eq!(
-            engine.execute_module(&bytes, "read", &[]),
+            tiny.execute(
+                ExecutionInput::query(&bytes, "needle", 3),
+                Duration::from_millis(20)
+            ),
             Err(WasmError::OutputLimitExceeded { limit: 1 })
         );
+    }
+
+    #[test]
+    fn invoke_abi_passes_execution_parameters_to_the_guest() {
+        let engine = WasmEngine::new(EngineConfig::default()).expect("engine");
+        // serde_json emits the `value` parameter at byte 66 for this request.
+        // The guest copies that byte into its bounded output, proving that the
+        // host supplied the structured request instead of dropping it.
+        let bytes = module(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "alloc") (param i32) (result i32) i32.const 0)
+                (func (export "execute") (param $ptr i32) (param $len i32) (result i64)
+                    i32.const 64 (i32.load8_u offset=66 (local.get $ptr)) i32.store8
+                    i64.const 274877906945))"#,
+        );
+        let request = ExecutionRequest {
+            request_id: "req".to_owned(),
+            capability: "demo.run".to_owned(),
+            parameters: vec![("key".to_owned(), "value".to_owned())],
+            cancel_token: None,
+        };
+        let output = engine
+            .execute(
+                ExecutionInput::invoke(&bytes, &request),
+                Duration::from_millis(20),
+            )
+            .expect("invoke ABI");
+        assert_eq!(output.output, vec![b'v']);
     }
 
     #[test]

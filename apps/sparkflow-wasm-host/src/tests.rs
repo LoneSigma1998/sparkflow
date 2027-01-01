@@ -1,24 +1,50 @@
 use super::*;
-use sparkflow_plugin_sdk::ExecutionRequest;
+use sparkflow_plugin_sdk::{CapabilityClaim, ExecutionRequest, PluginManifest, ResourceQuota};
+use std::io::Cursor;
 use std::time::Duration;
 
 fn tiny_plugin() -> Vec<u8> {
     wat::parse_str(
         r#"(module
+            (memory (export "memory") 1)
+            (func (export "alloc") (param i32) (result i32) i32.const 0)
             (func (export "query") (result i32) i32.const 42)
-            (func (export "execute") (result i32) i32.const 7)
+            (func (export "execute") (param i32 i32) (result i64)
+                local.get 0
+                i64.extend_i32_u
+                i64.const 32
+                i64.shl
+                local.get 1
+                i64.extend_i32_u
+                i64.or)
         )"#,
     )
     .expect("test WAT must be valid")
 }
 
+fn test_manifest() -> PluginManifest {
+    PluginManifest {
+        id: "demo".to_owned(),
+        version: "1.0.0".to_owned(),
+        signer: "test-signer".to_owned(),
+        capabilities: vec![CapabilityClaim {
+            name: "demo.run".to_owned(),
+            parameters: vec![("value".to_owned(), "string".to_owned())],
+            sensitive: false,
+        }],
+        quota: ResourceQuota::standard(),
+    }
+}
+
 #[test]
-fn frame_rejects_large_payload_before_write() {
-    let result = write_frame(
-        &mut UnixStreamCompat::Unix(std::os::unix::net::UnixStream::pair().expect("pair").0),
-        &[1, 2, 3],
-        2,
-    );
+fn frame_roundtrip_works_with_cursor_and_rejects_large_payload() {
+    let mut cursor = Cursor::new(Vec::new());
+    write_frame(&mut cursor, &[1, 2, 3], 3).expect("write");
+    cursor.set_position(0);
+    assert_eq!(read_frame(&mut cursor, 3).expect("read"), vec![1, 2, 3]);
+
+    let mut rejected = Cursor::new(Vec::new());
+    let result = write_frame(&mut rejected, &[1, 2, 3], 2);
     assert!(matches!(result, Err(HostError::FrameTooLarge { .. })));
 }
 
@@ -55,6 +81,14 @@ fn token_decoder_is_strict() {
 }
 
 #[test]
+fn session_credentials_expire_and_reject_forged_tokens() {
+    let (token, credential) = helpers::generate_session(0).expect("entropy");
+    assert!(credential.matches(&token, 1));
+    assert!(!credential.matches(&token, helpers::SESSION_TTL_MS));
+    assert!(!credential.matches(&[0_u8; 32], 1));
+}
+
+#[test]
 fn query_timeout_is_contract_value() {
     assert_eq!(QUERY_TIMEOUT, Duration::from_millis(120));
 }
@@ -70,7 +104,7 @@ fn authenticated_uds_executes_real_wasm_and_reconnects() {
     let mut client = WasmHostClient::connect(&path, &token).expect("connect");
     client.ping().expect("ping");
     client
-        .register("demo", tiny_plugin(), None)
+        .register("demo", tiny_plugin(), test_manifest())
         .expect("register");
     let items = client
         .query(
@@ -90,7 +124,7 @@ fn authenticated_uds_executes_real_wasm_and_reconnects() {
             ExecutionRequest {
                 request_id: "r1".to_owned(),
                 capability: "demo.run".to_owned(),
-                parameters: Vec::new(),
+                parameters: vec![("value".to_owned(), "hello guest".to_owned())],
                 cancel_token: None,
             },
         )
@@ -99,8 +133,47 @@ fn authenticated_uds_executes_real_wasm_and_reconnects() {
         events.last(),
         Some(ExecutionEvent::Completed(true))
     ));
+    assert!(events.iter().any(|event| match event {
+        ExecutionEvent::Output(value) => value.contains("hello guest"),
+        _ => false,
+    }));
+    let missing_parameter = client.invoke(
+        "demo",
+        ExecutionRequest {
+            request_id: "r-missing".to_owned(),
+            capability: "demo.run".to_owned(),
+            parameters: Vec::new(),
+            cancel_token: None,
+        },
+    );
+    assert!(
+        missing_parameter.is_err(),
+        "missing claim parameter was accepted"
+    );
+    let old_session = client.session_id.clone();
     client.stream = None;
     client.ping().expect("session reconnect");
+
+    let stream = std::os::unix::net::UnixStream::connect(&path).expect("replay connect");
+    stream
+        .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+        .expect("timeout");
+    stream
+        .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
+        .expect("timeout");
+    let mut compat = UnixStreamCompat::Unix(stream);
+    write_json_frame(
+        &mut compat,
+        &Handshake::Hello {
+            token: Vec::new(),
+            session_id: old_session,
+        },
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .expect("write replay");
+    let reply: HandshakeReply =
+        read_json_frame(&mut compat, DEFAULT_MAX_FRAME_BYTES).expect("read replay");
+    assert!(matches!(reply, HandshakeReply::Rejected { .. }));
     handle.stop();
 }
 

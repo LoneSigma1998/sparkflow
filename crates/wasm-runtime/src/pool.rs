@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{EngineConfig, ExecutionOutput, WasmEngine, WasmError};
+use crate::{EngineConfig, ExecutionInput, ExecutionOutput, WasmEngine, WasmError};
 
 /// Trust classes use independent pools and independent Wasmtime engines.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -66,12 +66,9 @@ pub struct WorkerStats {
 #[derive(Debug)]
 struct TierState {
     engine: Option<WasmEngine>,
-    workers: Vec<WorkerRecord>,
+    active_workers: usize,
+    started_workers: usize,
     completed_requests: u64,
-}
-
-#[derive(Debug)]
-struct WorkerRecord {
     last_used: Instant,
 }
 
@@ -103,9 +100,43 @@ impl WorkerPool {
         export: &str,
         args: &[i64],
     ) -> Result<ExecutionOutput, PoolError> {
-        let engine = self.acquire(tier)?;
-        let result = engine.execute_module(module_bytes, export, args);
-        self.release(tier, result.is_ok())?;
+        let lease = self.acquire(tier)?;
+        let result = lease.engine.execute_module(module_bytes, export, args);
+        drop(lease);
+        result.map_err(PoolError::Wasm)
+    }
+
+    /// Executes a high-level plugin request while keeping the active worker
+    /// accounting under the same RAII lease as low-level exports.
+    pub fn execute_request(
+        &self,
+        tier: TrustTier,
+        input: ExecutionInput,
+        timeout: Duration,
+    ) -> Result<ExecutionOutput, PoolError> {
+        let lease = self.acquire(tier)?;
+        let result = lease.engine.execute(input, timeout);
+        drop(lease);
+        result.map_err(PoolError::Wasm)
+    }
+
+    /// Executes with an admission-time quota override while retaining the
+    /// bounded tier slot and RAII release. The override is intentionally a
+    /// fresh engine so one plugin cannot mutate another plugin's limits.
+    pub fn execute_request_with_config(
+        &self,
+        tier: TrustTier,
+        config: EngineConfig,
+        input: ExecutionInput,
+        timeout: Duration,
+    ) -> Result<ExecutionOutput, PoolError> {
+        let lease = self.acquire(tier)?;
+        let engine = WasmEngine::new(config).map_err(|error| PoolError::EngineStart {
+            tier,
+            message: error.to_string(),
+        })?;
+        let result = engine.execute(input, timeout);
+        drop(lease);
         result.map_err(PoolError::Wasm)
     }
 
@@ -116,16 +147,15 @@ impl WorkerPool {
         let now = Instant::now();
         let mut removed = 0;
         for tier_state in state.values_mut() {
-            let before = tier_state.workers.len();
-            tier_state
-                .workers
-                .retain(|worker| now.duration_since(worker.last_used) < self.config.idle_timeout);
-            removed += before.saturating_sub(tier_state.workers.len());
-            if tier_state.workers.is_empty() {
+            if tier_state.active_workers == 0
+                && tier_state.engine.is_some()
+                && now.duration_since(tier_state.last_used) >= self.config.idle_timeout
+            {
                 tier_state.engine = None;
+                removed += 1;
             }
         }
-        state.retain(|_, tier_state| tier_state.engine.is_some() || !tier_state.workers.is_empty());
+        state.retain(|_, tier_state| tier_state.engine.is_some() || tier_state.active_workers > 0);
         Ok(removed)
     }
 
@@ -134,20 +164,22 @@ impl WorkerPool {
         Ok(state
             .get(&tier)
             .map_or_else(WorkerStats::default, |tier_state| WorkerStats {
-                started_workers: tier_state.workers.len(),
-                active_workers: tier_state.workers.len(),
+                started_workers: tier_state.started_workers,
+                active_workers: tier_state.active_workers,
                 completed_requests: tier_state.completed_requests,
             }))
     }
 
-    fn acquire(&self, tier: TrustTier) -> Result<WasmEngine, PoolError> {
+    fn acquire(&self, tier: TrustTier) -> Result<WorkerLease, PoolError> {
         let mut state = self.state.lock().map_err(|_| PoolError::LockPoisoned)?;
         let tier_state = state.entry(tier).or_insert_with(|| TierState {
             engine: None,
-            workers: Vec::new(),
+            active_workers: 0,
+            started_workers: 0,
             completed_requests: 0,
+            last_used: Instant::now(),
         });
-        if tier_state.workers.len() >= self.config.max_workers_per_tier {
+        if tier_state.active_workers >= self.config.max_workers_per_tier {
             return Err(PoolError::AtCapacity { tier });
         }
         let engine = match tier_state.engine.clone() {
@@ -167,26 +199,41 @@ impl WorkerPool {
                         message: error.to_string(),
                     })?;
                 tier_state.engine = Some(engine.clone());
+                tier_state.started_workers = tier_state.started_workers.saturating_add(1);
                 engine
             }
         };
-        tier_state.workers.push(WorkerRecord {
-            last_used: Instant::now(),
-        });
-        Ok(engine)
+        tier_state.active_workers = tier_state.active_workers.saturating_add(1);
+        Ok(WorkerLease {
+            pool: self.clone(),
+            tier,
+            engine,
+        })
     }
 
-    fn release(&self, tier: TrustTier, _success: bool) -> Result<(), PoolError> {
-        let mut state = self.state.lock().map_err(|_| PoolError::LockPoisoned)?;
+    fn release(&self, tier: TrustTier) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
         if let Some(tier_state) = state.get_mut(&tier)
-            && let Some(worker) = tier_state.workers.pop()
+            && tier_state.active_workers > 0
         {
+            tier_state.active_workers -= 1;
             tier_state.completed_requests = tier_state.completed_requests.saturating_add(1);
-            tier_state.workers.push(WorkerRecord {
-                last_used: Instant::now().max(worker.last_used),
-            });
+            tier_state.last_used = Instant::now();
         }
-        Ok(())
+    }
+}
+
+struct WorkerLease {
+    pool: WorkerPool,
+    tier: TrustTier,
+    engine: WasmEngine,
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        self.pool.release(self.tier);
     }
 }
 
@@ -218,6 +265,60 @@ mod tests {
         assert_eq!(
             pool.stats(TrustTier::Elevated).expect("stats"),
             WorkerStats::default()
+        );
+    }
+
+    #[test]
+    fn serial_requests_can_reuse_a_tier_without_hitting_capacity() {
+        let pool = WorkerPool::new(
+            EngineConfig::default(),
+            PoolConfig {
+                max_workers_per_tier: 2,
+                ..PoolConfig::default()
+            },
+        )
+        .expect("pool");
+        for _ in 0..10 {
+            pool.execute(TrustTier::Standard, &bytes(), "answer", &[])
+                .expect("serial request");
+        }
+        let stats = pool.stats(TrustTier::Standard).expect("stats");
+        assert_eq!(stats.active_workers, 0);
+        assert_eq!(stats.completed_requests, 10);
+        assert_eq!(stats.started_workers, 1);
+    }
+
+    #[test]
+    fn concurrent_requests_are_bounded_and_release_on_completion() {
+        let pool = std::sync::Arc::new(
+            WorkerPool::new(
+                EngineConfig::default(),
+                PoolConfig {
+                    max_workers_per_tier: 10,
+                    ..PoolConfig::default()
+                },
+            )
+            .expect("pool"),
+        );
+        let mut threads = Vec::new();
+        for _ in 0..10 {
+            let pool = std::sync::Arc::clone(&pool);
+            threads.push(std::thread::spawn(move || {
+                pool.execute(TrustTier::Standard, &bytes(), "answer", &[])
+            }));
+        }
+        let mut completed = 0;
+        for thread in threads {
+            if thread.join().expect("worker join").is_ok() {
+                completed += 1;
+            }
+        }
+        assert_eq!(completed, 10);
+        assert_eq!(
+            pool.stats(TrustTier::Standard)
+                .expect("stats")
+                .active_workers,
+            0
         );
     }
 }
