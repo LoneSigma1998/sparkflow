@@ -48,13 +48,21 @@ test('blocks core UI/platform edges and keeps plugin SDK as the only plugin depe
 
 test('blocks expanded hot-path and ui-protocol dependency sets', () => {
   const value = metadata(
-    pkg('sparkflow-ui-protocol', 'crates/ui-protocol', ['objc2-foundation', 'windows-sys', 'wasmtime-runtime']),
-    pkg('sparkflow-bar', 'apps/sparkflow-bar', ['libsqlite3-sys', 'ureq', 'wasm-runtime', 'script-runtime', 'mcp-runtime', 'sparkflow-studio']),
+    pkg('sparkflow-ui-protocol', 'crates/ui-protocol', ['objc2-foundation', 'windows-sys', 'wasmtime-runtime', 'sparkflow-wasm-runtime']),
+    pkg('sparkflow-bar', 'apps/sparkflow-bar', ['libsqlite3-sys', 'ureq', 'sparkflow-wasm-runtime', 'sparkflow-script-runtime', 'sparkflow-mcp-runtime', 'sparkflow-studio']),
     pkg('sparkflow-studio', 'apps/sparkflow-studio'),
   );
   const rules = validateMetadata(value, { root }).map((item) => item.rule);
-  assert.equal(rules.filter((rule) => rule === 'ui-protocol-pure').length, 3);
+  assert.equal(rules.filter((rule) => rule === 'ui-protocol-pure').length, 4);
   assert.equal(rules.filter((rule) => rule === 'bar-hot-path-pure').length, 6);
+});
+
+test('blocks heavy isolated runtime dependencies in core-* crates', () => {
+  const value = metadata(
+    pkg('sparkflow-core-workflow', 'crates/core-workflow', ['wasmtime', 'sparkflow-wasm-runtime', 'sparkflow-script-runtime', 'sparkflow-mcp-runtime']),
+  );
+  const rules = validateMetadata(value, { root }).map((item) => item.rule);
+  assert.deepEqual(rules, ['core-no-heavy-runtime', 'core-no-heavy-runtime', 'core-no-heavy-runtime', 'core-no-heavy-runtime']);
 });
 
 test('blocks direct SQLite dependencies in core-kernel', () => {

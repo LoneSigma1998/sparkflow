@@ -8,11 +8,19 @@ import { fileURLToPath } from 'node:url';
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const UI_PROTOCOL_FORBIDDEN = [
   'rusqlite', 'libsqlite3-sys', 'reqwest', 'ureq', 'hyper', 'tokio',
-  'wasmtime', 'wasm-runtime', 'script-runtime', 'mcp-runtime',
+  'wasmtime', 'wasm-runtime', 'sparkflow-wasm-runtime',
+  'script-runtime', 'sparkflow-script-runtime',
+  'mcp-runtime', 'sparkflow-mcp-runtime',
   'objc2', 'windows',
 ];
 const BAR_HOT_PATH_FORBIDDEN = [...UI_PROTOCOL_FORBIDDEN, 'sparkflow-studio'];
 const CORE_KERNEL_SQLITE_FORBIDDEN = ['rusqlite', 'libsqlite3-sys'];
+const CORE_HEAVY_RUNTIME_FORBIDDEN = [
+  'wasmtime',
+  'wasm-runtime', 'sparkflow-wasm-runtime',
+  'script-runtime', 'sparkflow-script-runtime',
+  'mcp-runtime', 'sparkflow-mcp-runtime',
+];
 
 function rel(root, path) {
   return relative(root, path).split(sep).join('/');
@@ -62,6 +70,7 @@ export function validateMetadata(metadata, { root = ROOT } = {}) {
         if (dep.path?.startsWith('crates/platform-') || startsWithAny(dep.name, ['platform'])) add('core-no-platform-dependency', pkg, dep.name, 'core crates cannot depend on platform crates');
         if (isUiOrPlatformDependency(dep)) add('core-no-ui-platform-dependency', pkg, dep.name, 'core crates cannot depend on UI or platform libraries');
         if (isExternalPlugin(dep.name, dep.path)) add('core-no-external-plugin', pkg, dep.name, 'core crates cannot depend on concrete plugins');
+        if (isForbiddenName(dep.name, CORE_HEAVY_RUNTIME_FORBIDDEN)) add('core-no-heavy-runtime', pkg, dep.name, 'core crates cannot depend on isolated runtime engines or wasmtime');
       }
     }
     if (path === 'crates/core-kernel' || pkg.name === 'sparkflow-core-kernel') {
