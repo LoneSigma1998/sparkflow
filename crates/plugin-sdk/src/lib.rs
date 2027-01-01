@@ -218,7 +218,7 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), ManifestValida
                 claim.name.clone(),
             ));
         }
-        if seen_capabilities.iter().any(|name| *name == &claim.name) {
+        if seen_capabilities.contains(&&claim.name) {
             return Err(ManifestValidationError::DuplicateCapability(
                 claim.name.clone(),
             ));
@@ -239,7 +239,7 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), ManifestValida
                     parameter: parameter.clone(),
                 });
             }
-            if seen_parameters.iter().any(|name| *name == parameter) {
+            if seen_parameters.contains(&parameter) {
                 return Err(ManifestValidationError::DuplicateParameter {
                     capability: claim.name.clone(),
                     parameter: parameter.clone(),
@@ -309,10 +309,10 @@ fn is_semver(value: &str) -> bool {
         Some(_) => return false,
         None => (value, None),
     };
-    if let Some(build) = build {
-        if !build.split('.').all(valid_build_identifier) {
-            return false;
-        }
+    if let Some(build) = build
+        && !build.split('.').all(valid_build_identifier)
+    {
+        return false;
     }
     let (core, pre) = match core_and_pre.split_once('-') {
         Some((left, right)) if !right.is_empty() => (left, Some(right)),
