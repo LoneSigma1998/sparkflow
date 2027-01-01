@@ -6,7 +6,6 @@ use crate::{
 };
 use serde_json::json;
 use std::{
-    fs,
     process::Command,
     sync::{Arc, Mutex},
     time::Duration,
@@ -205,6 +204,7 @@ fn git_rejects_unsafe_repository_targets() {
 #[cfg(unix)]
 #[test]
 fn failed_git_push_rolls_back_and_offline_flush_recovers_after_remote_advance() {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().unwrap();
