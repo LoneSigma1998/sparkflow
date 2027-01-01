@@ -10,6 +10,7 @@ use chacha20poly1305::{
 };
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
 
 const RECOVERY_SALT_LEN: usize = 16;
 const ENVELOPE_SALT_LEN: usize = 16;
@@ -132,6 +133,7 @@ pub struct SyncEngine {
     pub(crate) device_key: [u8; 32],
     pub(crate) key_id: String,
     pub(crate) clipboard_enabled: bool,
+    pub(crate) state: Arc<Mutex<crate::engine::EngineState>>,
 }
 impl SyncEngine {
     pub fn new(device_id: impl Into<String>, device_key: [u8; 32]) -> Self {
@@ -141,7 +143,19 @@ impl SyncEngine {
             device_id,
             device_key,
             clipboard_enabled: false,
+            state: Arc::new(Mutex::new(crate::engine::EngineState::default())),
         }
+    }
+    pub fn new_with_queue_capacity(
+        device_id: impl Into<String>,
+        device_key: [u8; 32],
+        capacity: usize,
+    ) -> Self {
+        let engine = Self::new(device_id, device_key);
+        if let Ok(mut state) = engine.state.lock() {
+            state.offline_queue = crate::engine::OfflineQueue::new(capacity);
+        }
+        engine
     }
     pub fn from_recovery_secret(
         device_id: impl Into<String>,

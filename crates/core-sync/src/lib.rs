@@ -1,17 +1,42 @@
 //! Object-level E2EE synchronization with fail-closed transport handling.
 
+#[cfg(test)]
+mod adapters_tests;
 mod crypto;
+mod engine;
+mod git_transport;
 mod merge;
 mod model;
+mod policy;
+mod s3_transport;
 mod transport;
+mod webdav;
 
 pub use crypto::{RecoveryKey, SyncEngine, derive_recovery_key, generate_recovery_key};
+pub use engine::{
+    ConflictDiff, ConflictField, ConflictRecord, OfflineQueue, QueuedUpload, ResolutionChoice,
+};
+pub use git_transport::GitSyncTransport;
 pub use merge::{Conflict, MergeOutcome, merge_objects};
 pub use model::{
     DeviceKeyEnvelope, EncryptedBlob, Manifest, ObjectFormat, SCHEMA_VERSION, SyncError,
     SyncObject, SyncObjectKind, VersionVector,
 };
-pub use transport::{InMemoryTransport, LocalFsTransport, SyncTransport};
+pub use policy::{
+    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT, MAX_RESPONSE_BYTES, MAX_TIMEOUT,
+    RemoteEndpointPolicy,
+};
+pub use s3_transport::{S3AddressingStyle, S3SyncTransport, sigv4_signature};
+pub use transport::{
+    HttpClient, HttpResponse, HttpTransport, InMemoryTransport, LocalFsTransport, SyncTransport,
+};
+pub use webdav::WebDavSyncTransport;
+
+use crate::engine::{conflict_id, load_json, save_json};
+use std::{
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 impl SyncEngine {
     pub fn put<T: SyncTransport>(
@@ -19,7 +44,34 @@ impl SyncEngine {
         transport: &T,
         object: &SyncObject,
     ) -> Result<(), SyncError> {
-        transport.put(self.encrypt_object(object)?)
+        let blob = self.encrypt_object(object)?;
+        match transport.put_object(blob.clone()) {
+            Ok(()) => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?;
+                state
+                    .last_verified_local
+                    .insert(object.id.clone(), object.clone());
+                state.offline_queue.remove_object(&object.id);
+                Ok(())
+            }
+            Err(error) => {
+                let queue_error = self.enqueue_blob(blob);
+                if matches!(&error, SyncError::Conflict(_))
+                    && let Ok(Some(remote_blob)) = transport.get_object(&object.id)
+                    && let Ok(remote) = self.decrypt_object(&remote_blob)
+                {
+                    self.record_conflict(object, &remote)?;
+                }
+                if queue_error.is_err() {
+                    queue_error
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
     pub fn get<T: SyncTransport>(
         &self,
@@ -27,25 +79,243 @@ impl SyncEngine {
         id: &str,
         current: Option<&SyncObject>,
     ) -> Result<Option<SyncObject>, SyncError> {
-        let Some(blob) = transport.get(id)? else {
+        let Some(blob) = transport.get_object(id)? else {
             return Ok(None);
         };
         let remote = self.decrypt_object(&blob)?;
         let Some(local) = current else {
+            self.remember_verified(&remote)?;
             return Ok(Some(remote));
         };
         if local.version_vector == remote.version_vector
             || local.version_vector.dominates(&remote.version_vector)
         {
+            self.remember_verified(local)?;
             return Ok(Some(local.clone()));
         }
         if remote.version_vector.dominates(&local.version_vector) {
+            self.remember_verified(&remote)?;
             return Ok(Some(remote));
         }
+        if let Some(base) = self.last_verified_local(id)?
+            && base.payload != local.payload
+            && base.payload != remote.payload
+            && local.payload != remote.payload
+            && let MergeOutcome::Merged(mut merged) = merge_objects(&base, local, &remote)?
+        {
+            merged.device_id = self.device_id.clone();
+            merged.version_vector.increment(&self.device_id);
+            let blob = self.encrypt_object(&merged)?;
+            self.enqueue_blob(blob)?;
+            self.remember_verified(&merged)?;
+            return Ok(Some(merged));
+        }
+        self.record_conflict(local, &remote)?;
         Err(SyncError::Conflict(
             "concurrent version vectors require three-way merge".into(),
         ))
     }
+
+    pub fn offline_queue(&self) -> Result<OfflineQueue, SyncError> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?
+            .offline_queue
+            .clone())
+    }
+    pub fn last_verified_local(&self, object_id: &str) -> Result<Option<SyncObject>, SyncError> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?
+            .last_verified_local
+            .get(object_id)
+            .cloned())
+    }
+    pub fn conflicts(&self) -> Result<Vec<ConflictRecord>, SyncError> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?
+            .conflicts
+            .values()
+            .cloned()
+            .collect())
+    }
+    pub fn conflict_diff(&self, id: &str) -> Result<ConflictDiff, SyncError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?;
+        state
+            .conflicts
+            .get(id)
+            .map(ConflictRecord::diff)
+            .ok_or_else(|| SyncError::ConflictNotFound(id.into()))
+    }
+    pub fn enqueue_blob(&self, blob: EncryptedBlob) -> Result<(), SyncError> {
+        self.state
+            .lock()
+            .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?
+            .offline_queue
+            .enqueue(blob, now_ms())
+    }
+    pub fn flush_offline<T: SyncTransport>(&self, transport: &T) -> Result<usize, SyncError> {
+        let entries = self.offline_queue()?.entries().cloned().collect::<Vec<_>>();
+        let mut pushed = 0;
+        for entry in entries {
+            match transport.put_object(entry.blob.clone()) {
+                Ok(()) => {
+                    let object = self.decrypt_object(&entry.blob)?;
+                    let mut state = self
+                        .state
+                        .lock()
+                        .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?;
+                    state.offline_queue.remove_object(&entry.blob.object_id);
+                    state.last_verified_local.insert(object.id.clone(), object);
+                    pushed += 1;
+                }
+                Err(error) => {
+                    self.state
+                        .lock()
+                        .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?
+                        .offline_queue
+                        .mark_attempt(&entry.blob.object_id);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(pushed)
+    }
+    pub fn retry_offline<T: SyncTransport>(&self, transport: &T) -> Result<usize, SyncError> {
+        self.flush_offline(transport)
+    }
+    pub fn resolve_conflict(
+        &self,
+        id: &str,
+        choice: ResolutionChoice,
+    ) -> Result<SyncObject, SyncError> {
+        let record = self
+            .state
+            .lock()
+            .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?
+            .conflicts
+            .get(id)
+            .cloned()
+            .ok_or_else(|| SyncError::ConflictNotFound(id.into()))?;
+        let payload = match choice {
+            ResolutionChoice::KeepLocal => record.local_json.clone(),
+            ResolutionChoice::KeepRemote => record.remote_json.clone(),
+            ResolutionChoice::ManualMerge(value) => value,
+        };
+        let mut vector = record.local_vector.clone();
+        vector.merge(&record.remote_vector);
+        vector.increment(&self.device_id);
+        let object = SyncObject::new(
+            record.object_id.clone(),
+            record.kind.clone(),
+            payload,
+            vector.max_version(),
+            self.device_id.clone(),
+        )
+        .with_version_vector(vector);
+        let blob = self.encrypt_object(&object)?;
+        self.enqueue_blob(blob)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?;
+        state.conflicts.remove(id);
+        state
+            .last_verified_local
+            .insert(object.id.clone(), object.clone());
+        Ok(object)
+    }
+    pub fn save_offline_queue(&self, path: impl AsRef<Path>) -> Result<(), SyncError> {
+        self.offline_queue()?.save(path)
+    }
+    pub fn load_offline_queue(
+        &self,
+        path: impl AsRef<Path>,
+        capacity: usize,
+    ) -> Result<(), SyncError> {
+        let queue = OfflineQueue::load(path, capacity)?;
+        self.state
+            .lock()
+            .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?
+            .offline_queue = queue;
+        Ok(())
+    }
+    pub fn save_conflicts(&self, path: impl AsRef<Path>) -> Result<(), SyncError> {
+        let conflicts = self
+            .state
+            .lock()
+            .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?
+            .conflicts
+            .clone();
+        save_json(path.as_ref(), &conflicts)
+    }
+    pub fn load_conflicts(&self, path: impl AsRef<Path>) -> Result<(), SyncError> {
+        let conflicts: std::collections::BTreeMap<String, ConflictRecord> =
+            load_json(path.as_ref())?;
+        if conflicts.len() > engine::MAX_CONFLICT_RECORDS {
+            return Err(SyncError::QueueFull);
+        }
+        self.state
+            .lock()
+            .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?
+            .conflicts = conflicts;
+        Ok(())
+    }
+
+    fn remember_verified(&self, object: &SyncObject) -> Result<(), SyncError> {
+        self.state
+            .lock()
+            .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?
+            .last_verified_local
+            .insert(object.id.clone(), object.clone());
+        Ok(())
+    }
+    fn record_conflict(&self, local: &SyncObject, remote: &SyncObject) -> Result<(), SyncError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?;
+        if state.conflicts.len() >= engine::MAX_CONFLICT_RECORDS {
+            return Err(SyncError::QueueFull);
+        }
+        let base = state
+            .last_verified_local
+            .get(&local.id)
+            .map(|object| object.payload.clone())
+            .unwrap_or(serde_json::Value::Null);
+        let id = conflict_id(&mut state);
+        state.conflicts.insert(
+            id.clone(),
+            ConflictRecord {
+                id,
+                object_id: local.id.clone(),
+                kind: local.kind.clone(),
+                base_json: base,
+                local_json: local.payload.clone(),
+                remote_json: remote.payload.clone(),
+                local_vector: local.version_vector.clone(),
+                remote_vector: remote.version_vector.clone(),
+                created_at_ms: now_ms(),
+            },
+        );
+        Ok(())
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
@@ -331,5 +601,78 @@ mod tests {
         assert!(crate::model::contains_secret(
             "prefix eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature suffix"
         ));
+    }
+
+    #[test]
+    fn conflict_center_diff_and_resolution_keep_local_remote_manual_merge() {
+        let transport = InMemoryTransport::default();
+        let local_engine = SyncEngine::new("local", [7; 32]);
+        let remote_engine = SyncEngine::new("remote", [7; 32]);
+        let base = SyncObject::new(
+            "conflict",
+            SyncObjectKind::Settings,
+            json!({"x": 1}),
+            1,
+            "local",
+        );
+        local_engine.put(&transport, &base).unwrap();
+        let mut remote_vector = base.version_vector.clone();
+        remote_vector.0.insert("remote".into(), 1);
+        let remote = SyncObject::new(
+            "conflict",
+            SyncObjectKind::Settings,
+            json!({"x": 3}),
+            1,
+            "remote",
+        )
+        .with_version_vector(remote_vector);
+        remote_engine.put(&transport, &remote).unwrap();
+        let mut local_vector = base.version_vector.clone();
+        local_vector.0.insert("local".into(), 2);
+        let local = base.clone().with_version_vector(local_vector);
+        assert!(matches!(
+            local_engine.get(&transport, "conflict", Some(&local)),
+            Err(SyncError::Conflict(_))
+        ));
+        let conflicts = local_engine.conflicts().unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            local_engine
+                .conflict_diff(&conflicts[0].id)
+                .unwrap()
+                .fields
+                .len(),
+            1
+        );
+        let resolved = local_engine
+            .resolve_conflict(
+                &conflicts[0].id,
+                ResolutionChoice::ManualMerge(json!({"x": 2})),
+            )
+            .unwrap();
+        assert_eq!(resolved.payload, json!({"x": 2}));
+        assert_eq!(local_engine.offline_queue().unwrap().len(), 1);
+        local_engine.flush_offline(&transport).unwrap();
+        assert!(local_engine.conflicts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn offline_queue_is_bounded_and_persistent() {
+        let engine = SyncEngine::new_with_queue_capacity("a", [7; 32], 1);
+        let first = SyncObject::new("one", SyncObjectKind::Workflow, json!({"x": 1}), 1, "a");
+        let second = SyncObject::new("two", SyncObjectKind::Workflow, json!({"x": 2}), 1, "a");
+        engine
+            .enqueue_blob(engine.encrypt_object(&first).unwrap())
+            .unwrap();
+        assert!(matches!(
+            engine.enqueue_blob(engine.encrypt_object(&second).unwrap()),
+            Err(SyncError::QueueFull)
+        ));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("queue.json");
+        engine.save_offline_queue(&path).unwrap();
+        let restored = SyncEngine::new("a", [7; 32]);
+        restored.load_offline_queue(&path, 2).unwrap();
+        assert_eq!(restored.offline_queue().unwrap().len(), 1);
     }
 }
