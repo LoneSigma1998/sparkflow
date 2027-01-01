@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub const MAX_EXPANSION_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snippet {
     pub id: String,
@@ -59,7 +61,7 @@ impl SnippetStore {
 pub fn expand_snippet(
     snippet: &Snippet,
     clipboard: Option<&str>,
-    cursor: Option<&str>,
+    cursor_value: Option<&str>,
 ) -> ExpandedSnippet {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -67,38 +69,66 @@ pub fn expand_snippet(
         .as_secs();
     let date = format_date(now);
     let time = format_time(now);
-    let mut result = String::with_capacity(snippet.template.len().saturating_add(32));
+    let mut result = String::with_capacity(
+        snippet
+            .template
+            .len()
+            .saturating_add(32)
+            .min(MAX_EXPANSION_BYTES),
+    );
     let mut offset = None;
-    let mut rest = snippet.template.as_str();
-    while let Some(start) = rest.find('{') {
-        result.push_str(&rest[..start]);
-        let Some(end_rel) = rest[start..].find('}') else {
-            result.push_str(&rest[start..]);
-            break;
-        };
-        let end = start + end_rel;
-        let key = &rest[start + 1..end];
-        let value = match key {
-            "date" => date.clone(),
-            "time" => time.clone(),
-            "clipboard" => clipboard.unwrap_or_default().to_owned(),
-            "cursor" => cursor.unwrap_or_default().to_owned(),
-            "cursor_offset" => String::new(),
-            _ => format!("{{{key}}}"),
-        };
-        if key == "cursor" {
-            offset = Some(result.len());
+    let mut scan_pos = 0;
+    while scan_pos < snippet.template.len() {
+        let remaining = &snippet.template[scan_pos..];
+        if remaining.as_bytes()[0] == b'{'
+            && let Some(end_rel) = remaining.find('}')
+        {
+            let end = scan_pos + end_rel;
+            let key = &snippet.template[scan_pos + 1..end];
+            let value = match key {
+                "date" => Some(date.as_str().to_owned()),
+                "time" => Some(time.as_str().to_owned()),
+                "clipboard" => Some(clipboard.unwrap_or_default().to_owned()),
+                "cursor" => {
+                    offset.get_or_insert(result.len());
+                    Some(cursor_value.unwrap_or_default().to_owned())
+                }
+                "cursor_offset" => Some(result.len().to_string()),
+                _ => None,
+            };
+            if let Some(value) = value {
+                if !push_bounded(&mut result, &value) {
+                    break;
+                }
+                scan_pos = end + 1;
+                continue;
+            }
         }
-        result.push_str(&value);
-        rest = &rest[end + 1..];
-    }
-    if !rest.is_empty() {
-        result.push_str(rest);
+        let character = remaining.chars().next().unwrap_or_default();
+        if !push_bounded(&mut result, &character.to_string()) {
+            break;
+        }
+        scan_pos += character.len_utf8();
     }
     ExpandedSnippet {
         snippet_id: snippet.id.clone(),
-        cursor_offset: offset.unwrap_or(result.len()),
+        cursor_offset: offset.unwrap_or(result.len()).min(result.len()),
         text: result,
+    }
+}
+
+fn push_bounded(output: &mut String, value: &str) -> bool {
+    let remaining = MAX_EXPANSION_BYTES.saturating_sub(output.len());
+    if value.len() <= remaining {
+        output.push_str(value);
+        true
+    } else {
+        let mut end = remaining;
+        while end > 0 && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        output.push_str(&value[..end]);
+        false
     }
 }
 fn format_date(seconds: u64) -> String {
@@ -147,4 +177,35 @@ pub fn snippets_from_map(values: &HashMap<String, String>, group: &str) -> Vec<S
             template: template.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expansion_preserves_outer_braces_and_tracks_cursor_offset() {
+        let snippet = Snippet {
+            id: "x".into(),
+            keyword: "x".into(),
+            group: "test".into(),
+            template: "if (ok) { \"{date}\" }-{cursor_offset}-{cursor}".into(),
+        };
+        let expanded = expand_snippet(&snippet, None, Some("here"));
+        assert!(expanded.text.starts_with("if (ok) { \"20"));
+        assert!(expanded.text.ends_with("-here"));
+        assert_eq!(expanded.cursor_offset, expanded.text.len() - 4);
+    }
+
+    #[test]
+    fn expansion_is_hard_bounded() {
+        let snippet = Snippet {
+            id: "large".into(),
+            keyword: "large".into(),
+            group: "test".into(),
+            template: "x".repeat(MAX_EXPANSION_BYTES * 2),
+        };
+        let expanded = expand_snippet(&snippet, None, None);
+        assert_eq!(expanded.text.len(), MAX_EXPANSION_BYTES);
+    }
 }

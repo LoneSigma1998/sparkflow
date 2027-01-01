@@ -71,7 +71,7 @@ impl ActionCatalog {
         let mut values = self
             .actions
             .iter()
-            .filter(|a| a.resource == resource)
+            .filter(|a| a.resource == resource && a.enabled)
             .cloned()
             .collect::<Vec<_>>();
         values.sort_by(|a, b| {
@@ -142,4 +142,39 @@ pub fn universal_search_items(
             item
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rank_excludes_disabled_actions_before_sorting() {
+        let catalog = ActionCatalog::new(vec![
+            UniversalAction {
+                id: "disabled".into(),
+                title: "A disabled action".into(),
+                origin: ActionOrigin::UserDefault,
+                resource: ResourceKind::SelectedText,
+                enabled: false,
+                focus: FocusStatus::Restored,
+            },
+            UniversalAction {
+                id: "enabled".into(),
+                title: "B enabled action".into(),
+                origin: ActionOrigin::Community,
+                resource: ResourceKind::SelectedText,
+                enabled: true,
+                focus: FocusStatus::Restored,
+            },
+        ]);
+        let ranked = catalog.rank(ResourceKind::SelectedText);
+        assert_eq!(
+            ranked
+                .iter()
+                .map(|action| action.id.as_str())
+                .collect::<Vec<_>>(),
+            ["enabled"]
+        );
+    }
 }

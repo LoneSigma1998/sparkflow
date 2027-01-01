@@ -1,11 +1,11 @@
 use rusqlite::{
     Connection, Error as SqlError, ToSql,
-    types::{ToSqlOutput, Value as SqlValue},
+    types::{ToSqlOutput, Value as SqlValue, ValueRef},
 };
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, mpsc},
     thread::{self, JoinHandle},
 };
 use thiserror::Error;
@@ -77,7 +77,7 @@ fn schema_sql(kind: DatabaseKind) -> &'static str {
             "CREATE TABLE IF NOT EXISTS files (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL, extension TEXT, size INTEGER NOT NULL DEFAULT 0, modified_at INTEGER NOT NULL); CREATE VIRTUAL TABLE IF NOT EXISTS file_fts USING fts5(name, path, content='files', content_rowid='id'); CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN INSERT INTO file_fts(rowid,name,path) VALUES (new.id,new.name,new.path); END; CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN INSERT INTO file_fts(file_fts,rowid,name,path) VALUES('delete',old.id,old.name,old.path); END; CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN INSERT INTO file_fts(file_fts,rowid,name,path) VALUES('delete',old.id,old.name,old.path); INSERT INTO file_fts(rowid,name,path) VALUES(new.id,new.name,new.path); END;"
         }
         DatabaseKind::Clipboard => {
-            "CREATE TABLE IF NOT EXISTS clipboard_entries (id INTEGER PRIMARY KEY, source_app TEXT NOT NULL, content_type TEXT NOT NULL, blob_ref TEXT, byte_len INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, sensitive INTEGER NOT NULL DEFAULT 0, sync_allowed INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS clipboard_expiry_idx ON clipboard_entries(expires_at); CREATE TRIGGER IF NOT EXISTS clipboard_sensitive_sync_guard_insert BEFORE INSERT ON clipboard_entries WHEN NEW.sensitive != 0 AND NEW.sync_allowed != 0 BEGIN SELECT RAISE(ABORT, 'sensitive clipboard cannot sync'); END; CREATE TRIGGER IF NOT EXISTS clipboard_sensitive_sync_guard_update BEFORE UPDATE OF sensitive,sync_allowed ON clipboard_entries WHEN NEW.sensitive != 0 AND NEW.sync_allowed != 0 BEGIN SELECT RAISE(ABORT, 'sensitive clipboard cannot sync'); END;"
+            "CREATE TABLE IF NOT EXISTS clipboard_entries (id INTEGER PRIMARY KEY, source_app TEXT NOT NULL, content_type TEXT NOT NULL, blob_ref TEXT, byte_len INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, sensitive INTEGER NOT NULL DEFAULT 0, sync_allowed INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS clipboard_expiry_idx ON clipboard_entries(expires_at); CREATE TRIGGER IF NOT EXISTS clipboard_sensitive_sync_guard_insert BEFORE INSERT ON clipboard_entries WHEN NEW.sensitive != 0 AND NEW.sync_allowed != 0 BEGIN SELECT RAISE(ABORT, 'sensitive clipboard cannot sync'); END; CREATE TRIGGER IF NOT EXISTS clipboard_sensitive_sync_guard_update BEFORE UPDATE OF sensitive,sync_allowed ON clipboard_entries WHEN NEW.sensitive != 0 AND NEW.sync_allowed != 0 BEGIN SELECT RAISE(ABORT, 'sensitive clipboard cannot sync'); END;"
         }
         // This is the schema owned by core-audit. core-index only makes the
         // audit database available and never adds a second audit table shape.
@@ -190,6 +190,12 @@ fn open_database(path: &Path, kind: DatabaseKind) -> Result<Connection, Database
     reject_future_version(&conn, kind)?;
     configure(&conn)?;
     migrate(&mut conn, kind)?;
+    if matches!(kind, DatabaseKind::Clipboard) && !has_column(&conn, "clipboard_entries", "pinned")?
+    {
+        conn.execute_batch(
+            "ALTER TABLE clipboard_entries ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     Ok(conn)
 }
 
@@ -221,8 +227,8 @@ impl ToSql for WriteParameter {
     }
 }
 struct ReadPool {
-    root: PathBuf,
     connections: Mutex<HashMap<DatabaseKind, Vec<Connection>>>,
+    available: Condvar,
 }
 impl ReadPool {
     fn checkout(&self, kind: DatabaseKind) -> Result<Connection, DatabaseError> {
@@ -230,11 +236,15 @@ impl ReadPool {
             .connections
             .lock()
             .map_err(|_| DatabaseError::WriterUnavailable)?;
-        if let Some(connection) = guard.get_mut(&kind).and_then(Vec::pop) {
-            return Ok(connection);
+        loop {
+            if let Some(connection) = guard.get_mut(&kind).and_then(Vec::pop) {
+                return Ok(connection);
+            }
+            guard = self
+                .available
+                .wait(guard)
+                .map_err(|_| DatabaseError::WriterUnavailable)?;
         }
-        drop(guard);
-        open_read_connection(&self.root.join(kind.filename()))
     }
     fn return_connection(
         &self,
@@ -246,6 +256,7 @@ impl ReadPool {
             .lock()
             .map_err(|_| DatabaseError::WriterUnavailable)?;
         guard.entry(kind).or_default().push(connection);
+        self.available.notify_one();
         Ok(())
     }
 }
@@ -315,8 +326,8 @@ impl DatabaseSet {
             tx,
             join: Some(join),
             reads: Arc::new(ReadPool {
-                root,
                 connections: Mutex::new(read_dbs),
+                available: Condvar::new(),
             }),
         })
     }
@@ -340,33 +351,126 @@ impl DatabaseSet {
             .map_err(|_| DatabaseError::WriterUnavailable)?;
         reply_rx.recv().map_err(|_| DatabaseError::ResponseClosed)?
     }
+
+    /// Executes one parameterized statement on the bounded per-process writer.
+    /// Callers never receive a mutable SQLite connection, so all writes retain
+    /// the single-writer WAL invariant.
+    pub fn execute_write(
+        &self,
+        kind: DatabaseKind,
+        sql: impl Into<String>,
+        params: impl IntoIterator<Item = WriteParameter>,
+    ) -> Result<usize, DatabaseError> {
+        self.execute_write_params(kind, sql, params.into_iter().collect())
+    }
+
+    /// Runs a read-only closure against a pooled `query_only` connection.
+    /// The connection is returned to the bounded pool before this method
+    /// returns, including when the closure reports a SQLite error.
+    pub fn with_read<T, F>(&self, kind: DatabaseKind, reader: F) -> Result<T, DatabaseError>
+    where
+        F: FnOnce(&Connection) -> Result<T, SqlError>,
+    {
+        let connection = self.reads.checkout(kind)?;
+        let result = reader(&connection).map_err(DatabaseError::Sql);
+        self.reads.return_connection(kind, connection)?;
+        result
+    }
+
+    /// Parameterized read helper for small metadata queries.
+    pub fn query_params(
+        &self,
+        kind: DatabaseKind,
+        sql: &str,
+        params: impl IntoIterator<Item = WriteParameter>,
+    ) -> Result<Vec<Vec<String>>, DatabaseError> {
+        let params = params.into_iter().collect::<Vec<_>>();
+        self.with_read(kind, |connection| {
+            let mut statement = connection.prepare(sql)?;
+            let columns = statement.column_count();
+            statement
+                .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+                    let mut values = Vec::with_capacity(columns);
+                    for index in 0..columns {
+                        let value = match row.get_ref(index)? {
+                            ValueRef::Null => String::new(),
+                            ValueRef::Integer(value) => value.to_string(),
+                            ValueRef::Real(value) => value.to_string(),
+                            ValueRef::Text(value) => String::from_utf8_lossy(value).into_owned(),
+                            ValueRef::Blob(value) => String::from_utf8_lossy(value).into_owned(),
+                        };
+                        values.push(value);
+                    }
+                    Ok(values)
+                })?
+                .collect::<Result<Vec<_>, _>>()
+        })
+    }
     pub fn query_strings(
         &self,
         kind: DatabaseKind,
         sql: &str,
     ) -> Result<Vec<Vec<String>>, DatabaseError> {
-        let conn = self.reads.checkout(kind)?;
-        let result = (|| {
-            let mut statement = conn.prepare(sql)?;
-            let columns = statement.column_count();
-            let rows = statement
-                .query_map([], |row| {
-                    let mut values = Vec::with_capacity(columns);
-                    for index in 0..columns {
-                        values.push(row.get::<_, String>(index).unwrap_or_default());
-                    }
-                    Ok(values)
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
-        })();
-        // The statement is dropped with the closure before the handle is
-        // returned to its bucket, even when the query itself fails.
-        self.reads.return_connection(kind, conn)?;
-        result
+        self.query_params(kind, sql, std::iter::empty())
     }
     pub fn database_path(&self, kind: DatabaseKind) -> PathBuf {
         self.root.join(kind.filename())
+    }
+}
+
+/// Escapes `%`, `_`, and the escape character for a SQLite LIKE expression.
+pub fn escape_like_pattern(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if matches!(character, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileIndexRow {
+    pub path: String,
+    pub name: String,
+    pub size: i64,
+    pub modified_at: i64,
+}
+
+impl DatabaseSet {
+    /// Searches the FTS5 file index with a parameterized query. If a query
+    /// contains FTS syntax unsupported by SQLite, the escaped LIKE fallback is
+    /// used through the same query-only reader pool.
+    pub fn search_files(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<FileIndexRow>, DatabaseError> {
+        let limit = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+        let normalized = query.trim();
+        if normalized.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fts = self.with_read(DatabaseKind::Files, |connection| {
+            let mut statement = connection.prepare("SELECT files.path, files.name, files.size, files.modified_at FROM file_fts JOIN files ON files.id = file_fts.rowid WHERE file_fts MATCH ?1 ORDER BY files.modified_at DESC LIMIT ?2")?;
+            statement.query_map(rusqlite::params![normalized, limit], |row| {
+                Ok(FileIndexRow { path: row.get(0)?, name: row.get(1)?, size: row.get(2)?, modified_at: row.get(3)? })
+            })?.collect::<Result<Vec<_>, _>>()
+        });
+        match fts {
+            Ok(rows) if !rows.is_empty() => Ok(rows),
+            Ok(_) | Err(DatabaseError::Sql(_)) => {
+                let pattern = format!("%{}%", escape_like_pattern(normalized));
+                self.with_read(DatabaseKind::Files, |connection| {
+                    let mut statement = connection.prepare("SELECT path, name, size, modified_at FROM files WHERE path LIKE ?1 ESCAPE '\\' OR name LIKE ?1 ESCAPE '\\' ORDER BY modified_at DESC LIMIT ?2")?;
+                    statement.query_map(rusqlite::params![pattern, limit], |row| {
+                        Ok(FileIndexRow { path: row.get(0)?, name: row.get(1)?, size: row.get(2)?, modified_at: row.get(3)? })
+                    })?.collect::<Result<Vec<_>, _>>()
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 impl Drop for DatabaseSet {
@@ -383,7 +487,14 @@ pub fn migrate_database(path: impl AsRef<Path>, kind: DatabaseKind) -> Result<()
         .map_err(|_| DatabaseError::Missing(path.as_ref().to_path_buf()))?;
     reject_future_version(&conn, kind)?;
     configure(&conn)?;
-    migrate(&mut conn, kind)
+    migrate(&mut conn, kind)?;
+    if matches!(kind, DatabaseKind::Clipboard) && !has_column(&conn, "clipboard_entries", "pinned")?
+    {
+        conn.execute_batch(
+            "ALTER TABLE clipboard_entries ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -464,6 +575,35 @@ mod tests {
                 "entry_hash"
             ]
         );
+    }
+
+    #[test]
+    fn parameterized_writer_and_reader_keep_queries_bounded() {
+        let dir = tempdir().unwrap();
+        let store = DatabaseSet::open(dir.path()).unwrap();
+        store
+            .execute_write(
+                DatabaseKind::Files,
+                "INSERT INTO files(path,name,extension,size,modified_at) VALUES(?1,?2,?3,?4,?5)",
+                [
+                    WriteParameter::Text("/tmp/100%_report.txt".into()),
+                    WriteParameter::Text("100%_report.txt".into()),
+                    WriteParameter::Text("txt".into()),
+                    WriteParameter::Integer(12),
+                    WriteParameter::Integer(3),
+                ],
+            )
+            .unwrap();
+        let rows = store.search_files("100%_report", 4).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "100%_report.txt");
+        assert_eq!(escape_like_pattern("a%b_c\\d"), "a\\%b\\_c\\\\d");
+        let query_only = store
+            .with_read(DatabaseKind::Files, |connection| {
+                connection.query_row("PRAGMA query_only", [], |row| row.get::<_, i64>(0))
+            })
+            .unwrap();
+        assert_eq!(query_only, 1);
     }
     #[test]
     fn audit_log_and_database_set_share_one_audit_schema() {

@@ -1,6 +1,6 @@
 //! Hybrid file search and immutable session-scoped TTL File Buffers.
 
-use sparkflow_core_index::{DatabaseKind, DatabaseSet};
+use sparkflow_core_index::{DatabaseKind, DatabaseSet, FileIndexRow, WriteParameter};
 use sparkflow_core_search::SearchItem;
 use std::{
     collections::HashMap,
@@ -13,6 +13,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
+
+const MAX_FILE_BYTES: u64 = 1_048_576;
+const MAX_BUFFER_BYTES: u64 = 8 * 1_048_576;
 
 #[derive(Debug, Error)]
 pub enum FileError {
@@ -90,19 +93,9 @@ impl FileManager {
                 break;
             }
         }
-        let mut connection = rusqlite::Connection::open(self.db.database_path(DatabaseKind::Files))
-            .map_err(|error| {
-                FileError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-            })?;
-        let transaction = connection.transaction().map_err(|error| {
-            FileError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-        })?;
         for entry in &entries {
-            transaction.execute("INSERT INTO files(path,name,extension,size,modified_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(path) DO UPDATE SET name=excluded.name, extension=excluded.extension, size=excluded.size, modified_at=excluded.modified_at", rusqlite::params![entry.path.to_string_lossy().into_owned(), entry.name, entry.path.extension().and_then(|v| v.to_str()).unwrap_or_default(), i64::try_from(entry.size).unwrap_or(i64::MAX), i64::try_from(entry.modified_at).unwrap_or(i64::MAX)]).map_err(|error| FileError::Database(sparkflow_core_index::DatabaseError::Sql(error)))?;
+            self.db.execute_write(DatabaseKind::Files, "INSERT INTO files(path,name,extension,size,modified_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(path) DO UPDATE SET name=excluded.name, extension=excluded.extension, size=excluded.size, modified_at=excluded.modified_at", [WriteParameter::Text(entry.path.to_string_lossy().into_owned()), WriteParameter::Text(entry.name.clone()), WriteParameter::Text(entry.path.extension().and_then(|v| v.to_str()).unwrap_or_default().to_owned()), WriteParameter::Integer(i64::try_from(entry.size).unwrap_or(i64::MAX)), WriteParameter::Integer(i64::try_from(entry.modified_at).unwrap_or(i64::MAX))])?;
         }
-        transaction.commit().map_err(|error| {
-            FileError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-        })?;
         Ok(entries)
     }
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<FileEntry>, FileError> {
@@ -114,38 +107,30 @@ impl FileManager {
         if path.is_dir() {
             return Ok(list_directory(&path, self.max_entries.min(limit.max(1))));
         }
-        let connection = rusqlite::Connection::open(self.db.database_path(DatabaseKind::Files))
-            .map_err(|error| {
-                FileError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-            })?;
-        let mut statement = connection.prepare("SELECT path,name,size,modified_at FROM files WHERE path LIKE ?1 OR name LIKE ?1 ORDER BY modified_at DESC LIMIT ?2").map_err(|error| FileError::Database(sparkflow_core_index::DatabaseError::Sql(error)))?;
-        let pattern = format!("%{query}%");
-        let max = i64::try_from(limit.max(1).min(self.max_entries)).unwrap_or(i64::MAX);
-        let rows = statement
-            .query_map(rusqlite::params![pattern, max], |row| {
-                Ok(FileEntry {
-                    path: PathBuf::from(row.get::<_, String>(0)?),
-                    name: row.get(1)?,
-                    size: row.get::<_, i64>(2)?.try_into().unwrap_or(0),
-                    modified_at: row.get::<_, i64>(3)?.try_into().unwrap_or(0),
-                })
-            })
-            .map_err(|error| FileError::Database(sparkflow_core_index::DatabaseError::Sql(error)))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| {
-                FileError::Database(sparkflow_core_index::DatabaseError::Sql(error))
-            })?;
-        Ok(rows)
+        Ok(self
+            .db
+            .search_files(query, limit.max(1).min(self.max_entries))?
+            .into_iter()
+            .map(file_entry_from_index)
+            .collect())
     }
     pub fn open_buffer(&self, paths: &[PathBuf], ttl: Duration) -> Result<FileBuffer, FileError> {
         if paths.is_empty() || paths.len() > self.max_entries {
             return Err(FileError::InvalidPath);
         }
         let mut contents = Vec::with_capacity(paths.len());
+        let mut total_bytes = 0_u64;
         for path in paths {
             if !path.is_file() || path.to_string_lossy().contains('\0') {
                 return Err(FileError::InvalidPath);
             }
+            let metadata = fs::metadata(path)?;
+            if metadata.len() > MAX_FILE_BYTES
+                || total_bytes.saturating_add(metadata.len()) > MAX_BUFFER_BYTES
+            {
+                return Err(FileError::InvalidPath);
+            }
+            total_bytes = total_bytes.saturating_add(metadata.len());
             contents.push(Arc::<str>::from(fs::read_to_string(path)?));
         }
         let id = format!("buffer-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
@@ -270,6 +255,15 @@ fn now_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn file_entry_from_index(row: FileIndexRow) -> FileEntry {
+    FileEntry {
+        path: PathBuf::from(row.path),
+        name: row.name,
+        size: row.size.try_into().unwrap_or(0),
+        modified_at: row.modified_at.try_into().unwrap_or(0),
+    }
 }
 pub fn file_search_items(entries: &[FileEntry]) -> Vec<SearchItem> {
     entries
