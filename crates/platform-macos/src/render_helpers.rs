@@ -6,22 +6,376 @@ use std::path::Path;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly, sel};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSButton, NSButtonType, NSColor, NSEvent, NSFont, NSImage, NSImageScaling,
-    NSImageView, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSScreen, NSStatusBar,
-    NSStatusItem, NSTextAlignment, NSTextField, NSVariableStatusItemLength, NSView, NSWindow,
+    NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
+    NSAppearanceNameDarkAqua, NSApplication, NSButton, NSButtonType, NSColor, NSEvent, NSFont,
+    NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString,
+    NSScreen, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSVariableStatusItemLength,
+    NSView, NSWindow,
 };
-use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
-    ButtonKind, Component, Resource, RiskLevel, SemanticNode, StatusState, UiStateSnapshot,
+    ButtonKind, Chip, ChipTone, Component, MediaPreview, Resource, RiskLevel, SemanticNode,
+    StatusState, ThemeTokens, UiStateSnapshot,
 };
 
 use crate::controls::StatusMenuTarget;
 use crate::layout::{
     PanelLayout, ScreenPoint, ScreenRect, panel_origin_for_screen, select_screen_for_cursor,
 };
-use crate::theme::{PlainSurfaceTheme, RgbColor};
+use crate::preview::{ChipBarLayout, MediaPreviewTarget, validate_local_image_source};
+use crate::theme::{
+    PlainSurfaceTheme, RgbColor, ThemeMode, detect_system_dark_mode, resolve_theme_with_system,
+};
+
+/// Resolves the live theme on the AppKit main thread using `NSApplication.effectiveAppearance`
+/// (with `.GlobalPreferences` fallback) when `mode == ThemeMode::Auto`.
+pub(crate) fn resolve_panel_theme(
+    mode: ThemeMode,
+    tokens: &ThemeTokens,
+    mtm: MainThreadMarker,
+) -> PlainSurfaceTheme {
+    let system_is_dark = match mode {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::Auto => {
+            let app = NSApplication::sharedApplication(mtm);
+            let effective = app.effectiveAppearance();
+            // SAFETY: `NSAppearanceNameAqua` and `NSAppearanceNameDarkAqua` are static AppKit names.
+            let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+            let candidates = NSArray::from_slice(&[aqua, dark_aqua]);
+            effective
+                .bestMatchFromAppearancesWithNames(&candidates)
+                .map(|matched| matched.to_string() == dark_aqua.to_string())
+                .unwrap_or_else(detect_system_dark_mode)
+        }
+    };
+    resolve_theme_with_system(mode, tokens, system_is_dark)
+}
+
+/// Applies explicit `NSAppearanceNameDarkAqua` or `NSAppearanceNameAqua` to the
+/// panel so native AppKit subviews never exhibit light/dark bleed.
+pub(crate) fn apply_panel_appearance(panel: &NSWindow, theme: PlainSurfaceTheme) {
+    // SAFETY: `NSAppearanceNameDarkAqua` and `NSAppearanceNameAqua` are static AppKit names.
+    let appearance_name = unsafe {
+        if theme.is_dark() {
+            NSAppearanceNameDarkAqua
+        } else {
+            NSAppearanceNameAqua
+        }
+    };
+    if let Some(appearance) = NSAppearance::appearanceNamed(appearance_name) {
+        panel.setAppearance(Some(&appearance));
+    }
+}
+
+/// Renders compact horizontal rounded filter capsules (`Component::Chip`) inside
+/// the left rail above the result list.
+pub(crate) fn render_chip_bar(
+    container: &NSView,
+    chips: &[&Chip],
+    layout: &ChipBarLayout,
+    theme: PlainSurfaceTheme,
+    mtm: MainThreadMarker,
+) {
+    for placement in &layout.placements {
+        let Some(chip) = chips.get(placement.index) else {
+            continue;
+        };
+        let (fill, border, text_color) = chip_colors(chip.tone, theme);
+        let frame = NSRect::new(
+            NSPoint::new(placement.x, placement.y),
+            NSSize::new(placement.width, placement.height),
+        );
+        let pill = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        style_view(&pill, fill, border, placement.height / 2.0, false);
+        pill.setAccessibilityLabel(Some(&NSString::from_str(&chip.common.accessibility_label)));
+        container.addSubview(&pill);
+
+        let text = label(
+            &chip.text,
+            NSRect::new(
+                NSPoint::new(placement.x + 4.0, placement.y + 3.0),
+                NSSize::new((placement.width - 8.0).max(12.0), 15.0),
+            ),
+            11.0,
+            text_color,
+            &chip.common.accessibility_label,
+            mtm,
+        );
+        text.setAlignment(NSTextAlignment::Center);
+        container.addSubview(&text);
+
+        let button = transparent_button(frame, 1000 + placement.index as isize, mtm);
+        button.setAccessibilityLabel(Some(&NSString::from_str(&chip.common.accessibility_label)));
+        container.addSubview(&button);
+    }
+}
+
+fn chip_colors(tone: ChipTone, theme: PlainSurfaceTheme) -> (RgbColor, RgbColor, RgbColor) {
+    match tone {
+        ChipTone::Accent => (theme.accent, theme.accent, RgbColor::rgb(255, 255, 255)),
+        ChipTone::Neutral => (theme.surface_subtle, theme.border, theme.text_muted),
+        ChipTone::Risk => (theme.risk_surface, theme.risk, theme.risk),
+        ChipTone::Success => {
+            let fill = if theme.is_dark() {
+                RgbColor::rgba(
+                    theme.success.red,
+                    theme.success.green,
+                    theme.success.blue,
+                    0x24,
+                )
+            } else {
+                RgbColor::rgba(
+                    theme.success.red,
+                    theme.success.green,
+                    theme.success.blue,
+                    0x1A,
+                )
+            };
+            (fill, theme.success, theme.success)
+        }
+    }
+}
+
+/// Renders a `Component::MediaPreview` in the right detail pane.
+///
+/// Verified local regular image files (`<= 20 MiB`, non-symlink) are decoded
+/// natively via `NSImage::initWithContentsOfFile` and scaled proportionally
+/// inside a rounded bordered frame. Video assets and missing/invalid sources
+/// render a clean semantic media placeholder with title and caption metadata.
+pub(crate) fn render_media_preview(
+    container: &NSView,
+    preview: &MediaPreview,
+    x: f64,
+    top_y: f64,
+    width: f64,
+    theme: PlainSurfaceTheme,
+    mtm: MainThreadMarker,
+) -> f64 {
+    let box_height = 192.0;
+    let box_y = top_y - box_height;
+    let box_frame = NSRect::new(NSPoint::new(x, box_y), NSSize::new(width, box_height));
+    let frame_view = NSView::initWithFrame(NSView::alloc(mtm), box_frame);
+    style_view(&frame_view, theme.surface_subtle, theme.border, 10.0, false);
+    if let Some(layer) = frame_view.layer() {
+        layer.setMasksToBounds(true);
+    }
+    frame_view.setAccessibilityLabel(Some(&NSString::from_str(
+        &preview.common.accessibility_label,
+    )));
+    container.addSubview(&frame_view);
+
+    let target = validate_local_image_source(&preview.source, &preview.mime_type);
+    let mut rendered_native = false;
+    if let MediaPreviewTarget::LocalImage(path) = &target {
+        let path_str = NSString::from_str(&path.to_string_lossy());
+        if let Some(image) = NSImage::initWithContentsOfFile(NSImage::alloc(), &path_str) {
+            let inset = 6.0;
+            let img_view = NSImageView::initWithFrame(
+                NSImageView::alloc(mtm),
+                NSRect::new(
+                    NSPoint::new(x + inset, box_y + inset),
+                    NSSize::new((width - inset * 2.0).max(20.0), box_height - inset * 2.0),
+                ),
+            );
+            img_view.setImage(Some(&image));
+            img_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            img_view.setWantsLayer(true);
+            if let Some(layer) = img_view.layer() {
+                layer.setCornerRadius(6.0);
+                layer.setMasksToBounds(true);
+            }
+            img_view.setAccessibilityLabel(Some(&NSString::from_str(&preview.alt_text)));
+            container.addSubview(&img_view);
+            rendered_native = true;
+        }
+    }
+
+    if !rendered_native {
+        let symbol = match target {
+            MediaPreviewTarget::VideoPlaceholder => "film",
+            MediaPreviewTarget::LocalImage(_) | MediaPreviewTarget::FallbackPlaceholder => "photo",
+        };
+        if let Some(icon_img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(symbol),
+            Some(&NSString::from_str(&preview.alt_text)),
+        ) {
+            let icon_view = NSImageView::initWithFrame(
+                NSImageView::alloc(mtm),
+                NSRect::new(
+                    NSPoint::new(x + (width - 36.0) / 2.0, box_y + box_height / 2.0 + 4.0),
+                    NSSize::new(36.0, 36.0),
+                ),
+            );
+            icon_view.setImage(Some(&icon_img));
+            icon_view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+            icon_view.setContentTintColor(Some(&color(theme.text_muted)));
+            container.addSubview(&icon_view);
+        }
+        let title_text = if preview.alt_text.trim().is_empty() {
+            "媒体预览"
+        } else {
+            preview.alt_text.as_str()
+        };
+        let placeholder_title = label(
+            title_text,
+            NSRect::new(
+                NSPoint::new(x + 16.0, box_y + box_height / 2.0 - 22.0),
+                NSSize::new((width - 32.0).max(40.0), 18.0),
+            ),
+            12.5,
+            theme.text,
+            "媒体预览标题",
+            mtm,
+        );
+        placeholder_title.setAlignment(NSTextAlignment::Center);
+        container.addSubview(&placeholder_title);
+
+        let sub_text = preview
+            .common
+            .description
+            .as_deref()
+            .filter(|desc| !desc.trim().is_empty())
+            .unwrap_or(preview.mime_type.as_str());
+        let placeholder_sub = label(
+            sub_text,
+            NSRect::new(
+                NSPoint::new(x + 16.0, box_y + box_height / 2.0 - 42.0),
+                NSSize::new((width - 32.0).max(40.0), 16.0),
+            ),
+            11.0,
+            theme.text_muted,
+            "媒体预览说明",
+            mtm,
+        );
+        placeholder_sub.setAlignment(NSTextAlignment::Center);
+        container.addSubview(&placeholder_sub);
+    }
+
+    let caption_y = box_y - 22.0;
+    let meta = build_media_caption(preview);
+    container.addSubview(&label(
+        &meta,
+        NSRect::new(NSPoint::new(x, caption_y), NSSize::new(width, 16.0)),
+        11.0,
+        theme.text_muted,
+        "媒体元信息",
+        mtm,
+    ));
+    caption_y - 8.0
+}
+
+fn build_media_caption(preview: &MediaPreview) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if !preview.alt_text.trim().is_empty() {
+        parts.push(preview.alt_text.trim().to_owned());
+    }
+    if let Some(description) = preview
+        .common
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && parts.first().map(String::as_str) != Some(description)
+    {
+        parts.push(description.to_owned());
+    }
+    if preview.width > 0 && preview.height > 0 {
+        parts.push(format!(
+            "{}×{} · {}",
+            preview.width, preview.height, preview.mime_type
+        ));
+    } else if !preview.mime_type.trim().is_empty() {
+        parts.push(preview.mime_type.trim().to_owned());
+    }
+    parts.join(" · ")
+}
+
+pub(crate) fn render_auxiliary_components(
+    container: &NSView,
+    components: &[&Component],
+    theme: PlainSurfaceTheme,
+    mtm: MainThreadMarker,
+    show_metric_primary: bool,
+    top: f64,
+) {
+    let mut entries = Vec::new();
+    for component in components {
+        let text = match component {
+            Component::ActionCard(card) => Some(format!("{} · {}", card.title, card.summary)),
+            Component::Notice(notice) => Some(format!("{} · {}", notice.title, notice.body)),
+            Component::Form(form) => Some(format!("{} · {}", form.title, form.submit_label)),
+            Component::Field(field) => Some(format!("{}: {}", field.label, field.value)),
+            Component::Progress(progress) => Some(format!(
+                "{} · {:.0}%",
+                progress.label,
+                progress.value * 100.0
+            )),
+            Component::Stream(stream) => {
+                Some(format!("{} · {}", stream.label, stream.lines.join(" · ")))
+            }
+            Component::Metric(metric) if !show_metric_primary => {
+                Some(format!("{} · {}", metric.label, metric.value))
+            }
+            _ => None,
+        };
+        if let Some(text) = text {
+            entries.push(text);
+        }
+    }
+    for (index, text) in entries.iter().enumerate() {
+        let column = index % 2;
+        let row = index / 2;
+        let x = 24.0 + 215.0 * column as f64;
+        let y = top - 20.0 * row as f64;
+        container.addSubview(&label(
+            text,
+            NSRect::new(NSPoint::new(x, y), NSSize::new(205.0, 18.0)),
+            11.0,
+            theme.text_muted,
+            "语义组件",
+            mtm,
+        ));
+    }
+}
+
+pub(crate) fn render_footer(
+    container: &NSView,
+    snapshot: &UiStateSnapshot,
+    theme: PlainSurfaceTheme,
+    mtm: MainThreadMarker,
+) {
+    let line = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(PanelLayout::plain_surface().width, 1.0),
+        ),
+    );
+    style_view(&line, theme.divider, theme.divider, 0.0, false);
+    container.addSubview(&line);
+    let hint = snapshot
+        .keyboard
+        .hint
+        .entries
+        .iter()
+        .map(|entry| format!("{} {}", entry.key, entry.label))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    container.addSubview(&label(
+        &hint,
+        NSRect::new(
+            NSPoint::new(20.0, 14.0),
+            NSSize::new(PanelLayout::plain_surface().width - 40.0, 16.0),
+        ),
+        11.0,
+        theme.text_muted,
+        "键盘操作提示",
+        mtm,
+    ));
+}
 
 pub(crate) fn render_badge(
     container: &NSView,
@@ -204,13 +558,18 @@ pub(crate) fn position_panel_on_cursor_screen(
     panel.center();
 }
 
-/// Writes plain UTF-8 text to the macOS general pasteboard (`⌘C`).
+/// Writes plain UTF-8 text to the macOS general pasteboard (`⌘C`) and records
+/// the resulting `changeCount` so the live clipboard monitor ignores our echo.
 pub(crate) fn write_string_to_pasteboard(text: &str) -> bool {
     let pasteboard = NSPasteboard::generalPasteboard();
     pasteboard.clearContents();
     // SAFETY: `NSPasteboardTypeString` is a static AppKit pasteboard type constant.
     let string_type = unsafe { NSPasteboardTypeString };
-    pasteboard.setString_forType(&NSString::from_str(text), string_type)
+    let wrote = pasteboard.setString_forType(&NSString::from_str(text), string_type);
+    if wrote {
+        crate::clipboard_monitor::record_internal_change_count(pasteboard.changeCount());
+    }
+    wrote
 }
 
 /// Creates a restrained monochrome macOS `NSStatusBar` item and menu for

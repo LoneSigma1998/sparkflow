@@ -12,39 +12,43 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSApplication,
-    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
-    NSFont, NSImage, NSImageScaling, NSImageView, NSRunningApplication, NSStatusItem,
-    NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
-    NSWorkspace,
+    NSAccessibility, NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
+    NSBackingStoreType, NSColor, NSFont, NSImage, NSImageScaling, NSImageView,
+    NSRunningApplication, NSStatusItem, NSTextAlignment, NSTextField, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
-    Component, KeyboardMode, ListItem, StatusState, UiIntent, UiIntentKind, UiStateSnapshot,
+    Chip, Component, KeyboardMode, ListItem, StatusState, UiIntent, UiIntentKind, UiStateSnapshot,
 };
 
+use crate::clipboard_monitor::{
+    ClipboardMonitor, DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS, record_previous_app_pid,
+};
 use crate::controls::{PanelWindowDelegate, SearchDelegate, SparkflowPanel, StatusMenuTarget};
 use crate::events::{
     EventMonitor, dismiss_intent, install_keyboard_monitor, open_studio_intent, search_intent,
 };
 use crate::hotkey::GlobalHotKey;
 use crate::icons::native::NativeIconResolver;
-use crate::layout::{PanelLayout, ViewportWindow};
+use crate::layout::{DEFAULT_VISIBLE_ROWS, PanelLayout, ViewportWindow};
 use crate::metrics::RenderMetrics;
+use crate::preview::layout_chip_bar;
 use crate::render_helpers::*;
 use crate::shortcuts::{
     KeyAction, extract_copy_text, format_hotkey_display, is_executable_key_action,
 };
-use crate::theme::PlainSurfaceTheme;
+use crate::theme::{PlainSurfaceTheme, ThemeMode};
 pub use crate::types::{
-    DecisionSink, IntentSink, OpenStudioCallback, RefreshCallback, RenderMode, ResidentOptions,
-    ScreenshotResult, ShouldHideHook, SnapshotSource,
+    ClipboardEventSink, DecisionSink, IntentSink, OpenStudioCallback, RefreshCallback, RenderMode,
+    ResidentOptions, ScreenshotResult, ShouldHideHook, SnapshotSource,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelAction {
     Row(usize),
     Decision(usize),
+    Chip(usize),
 }
 
 type RefreshSink = Rc<dyn Fn()>;
@@ -54,9 +58,13 @@ struct RenderState {
     left: Retained<NSView>,
     right: Retained<NSView>,
     footer: Retained<NSView>,
+    search_bg: Retained<NSView>,
+    search_icon: Option<Retained<NSImageView>>,
+    divider: Retained<NSView>,
     search: Retained<NSTextField>,
     hint: Retained<NSTextField>,
     search_focused: Rc<Cell<bool>>,
+    theme_mode: ThemeMode,
     viewport: RefCell<ViewportWindow>,
     icons: RefCell<NativeIconResolver>,
 }
@@ -86,6 +94,7 @@ impl FocusTracker {
         if let Some(frontmost) = workspace.frontmostApplication()
             && frontmost.processIdentifier() != current_pid
         {
+            record_previous_app_pid(frontmost.processIdentifier());
             *self.previous_app.borrow_mut() = Some(frontmost);
         }
     }
@@ -107,7 +116,7 @@ pub fn measure_panel(
         MainThreadMarker::new().ok_or_else(|| "AppKit requires the main thread".to_owned())?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let session = make_session(snapshot, mode, mtm, Rc::new(|_| {}))?;
+    let session = make_session(snapshot, mode, ThemeMode::Auto, mtm, Rc::new(|_| {}))?;
     session.panel.center();
     session.panel.makeKeyAndOrderFront(None);
     session.panel.displayIfNeeded();
@@ -150,7 +159,7 @@ pub fn run_panel_with_source(
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     if let Some(path) = screenshot {
-        let session = make_session(snapshot, mode, mtm, Rc::new(|_| {}))?;
+        let session = make_session(snapshot, mode, ThemeMode::Auto, mtm, Rc::new(|_| {}))?;
         session.panel.center();
         session.panel.makeKeyAndOrderFront(None);
         session.panel.displayIfNeeded();
@@ -166,6 +175,7 @@ pub fn run_panel_with_source(
     let session = build_interactive_session(
         snapshot,
         mode,
+        ThemeMode::Auto,
         source,
         sink,
         decisions,
@@ -213,6 +223,7 @@ pub fn run_resident_panel(
     let session = build_interactive_session(
         snapshot,
         mode,
+        options.theme_mode,
         Some(Arc::clone(&source)),
         Some(Arc::clone(&sink)),
         decisions,
@@ -225,20 +236,28 @@ pub fn run_resident_panel(
     let state_for_toggle = Rc::clone(&session.state);
     let source_for_toggle = Arc::clone(&source);
     let focus_for_toggle = Rc::clone(&focus);
+    let show_panel: Rc<dyn Fn()> = Rc::new(move || {
+        focus_for_toggle.capture_frontmost();
+        position_panel_on_cursor_screen(&panel_for_toggle, PanelLayout::plain_surface(), mtm);
+        refresh_session(&state_for_toggle, &source_for_toggle(), mode, mtm);
+        panel_for_toggle.makeKeyAndOrderFront(None);
+        panel_for_toggle.makeFirstResponder(Some(&state_for_toggle.search));
+        state_for_toggle.search_focused.set(true);
+        state_for_toggle.hint.setHidden(true);
+        panel_for_toggle.displayIfNeeded();
+    });
+
+    let panel_for_hide = session.panel.clone();
+    let state_for_hide = Rc::clone(&session.state);
+    let focus_for_hide = Rc::clone(&focus);
+    let show_for_toggle = Rc::clone(&show_panel);
     let toggle_panel: Rc<dyn Fn()> = Rc::new(move || {
-        if panel_for_toggle.isVisible() {
-            panel_for_toggle.orderOut(None);
-            state_for_toggle.search_focused.set(false);
-            focus_for_toggle.restore_previous();
+        if panel_for_hide.isVisible() {
+            panel_for_hide.orderOut(None);
+            state_for_hide.search_focused.set(false);
+            focus_for_hide.restore_previous();
         } else {
-            focus_for_toggle.capture_frontmost();
-            position_panel_on_cursor_screen(&panel_for_toggle, PanelLayout::plain_surface(), mtm);
-            refresh_session(&state_for_toggle, &source_for_toggle(), mode, mtm);
-            panel_for_toggle.makeKeyAndOrderFront(None);
-            panel_for_toggle.makeFirstResponder(Some(&state_for_toggle.search));
-            state_for_toggle.search_focused.set(true);
-            state_for_toggle.hint.setHidden(true);
-            panel_for_toggle.displayIfNeeded();
+            show_for_toggle();
         }
     });
 
@@ -270,9 +289,42 @@ pub fn run_resident_panel(
     let _status_item: Retained<NSStatusItem> =
         build_status_bar_item(mtm, &hotkey_display, &status_target);
 
+    let secondary_seq = Arc::new(AtomicU64::new(snapshot.sequence.saturating_add(2_000_000)));
     let _hotkey_guard: Option<GlobalHotKey> = if options.enable_hotkey {
         let toggle_for_hotkey = Rc::clone(&toggle_panel);
-        match GlobalHotKey::register(&options.hotkey, Box::new(move || toggle_for_hotkey())) {
+        let secondary = options.secondary_hotkey.as_deref().map(|spec| {
+            let key_value = spec.trim().to_ascii_lowercase();
+            let show_for_secondary = Rc::clone(&show_panel);
+            let state_for_secondary = Rc::clone(&session.state);
+            let source_for_secondary = Arc::clone(&source);
+            let sink_for_secondary = Arc::clone(&sink);
+            let seq_for_secondary = Arc::clone(&secondary_seq);
+            let refresh_cb = make_main_refresh(
+                Rc::new(move || {
+                    refresh_session(&state_for_secondary, &source_for_secondary(), mode, mtm);
+                }),
+                mtm,
+            );
+            let cb: Box<dyn Fn()> = Box::new(move || {
+                show_for_secondary();
+                let next = seq_for_secondary.fetch_add(1, Ordering::AcqRel) + 1;
+                sink_for_secondary(
+                    UiIntent::new(
+                        next,
+                        UiIntentKind::KeyPress {
+                            key: key_value.clone(),
+                        },
+                    ),
+                    Arc::clone(&refresh_cb),
+                );
+            });
+            (spec, cb)
+        });
+        match GlobalHotKey::register_pair(
+            &options.hotkey,
+            Box::new(move || toggle_for_hotkey()),
+            secondary,
+        ) {
             Ok(guard) => Some(guard),
             Err(error) => {
                 eprintln!(
@@ -286,9 +338,21 @@ pub fn run_resident_panel(
         None
     };
 
+    let _clipboard_monitor: Option<ClipboardMonitor> =
+        options.on_clipboard_event.clone().and_then(|sink| {
+            match ClipboardMonitor::start(DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS, sink, mtm) {
+                Ok(monitor) => Some(monitor),
+                Err(error) => {
+                    eprintln!("sparkflow-platform-macos: clipboard monitor unavailable ({error})");
+                    None
+                }
+            }
+        });
+
     // Show the panel immediately on initial resident launch positioned on the active cursor screen.
     toggle_panel();
     app.run();
+    drop(_clipboard_monitor);
     drop(_hotkey_guard);
     drop(_status_item);
     drop(status_target);
@@ -300,6 +364,7 @@ pub fn run_resident_panel(
 fn build_interactive_session(
     snapshot: &UiStateSnapshot,
     mode: RenderMode,
+    theme_mode: ThemeMode,
     source: Option<SnapshotSource>,
     sink: Option<IntentSink>,
     decisions: Option<DecisionSink>,
@@ -309,6 +374,7 @@ fn build_interactive_session(
 ) -> Result<PanelSession, String> {
     let refresh_slot: Rc<RefCell<Option<RefreshCallback>>> = Rc::new(RefCell::new(None));
     let pending_hide_check = Rc::new(Cell::new(false));
+    let source_for_action = source.clone();
     let sink_for_action = sink.clone();
     let decisions_for_action = decisions.clone();
     let refresh_for_action = Rc::clone(&refresh_slot);
@@ -331,6 +397,27 @@ fn build_interactive_session(
                     );
                 }
             }
+            PanelAction::Chip(index) => {
+                if let Some(sink) = &sink_for_action {
+                    let chip_key = source_for_action
+                        .as_ref()
+                        .and_then(|src| {
+                            let snap = src();
+                            let chips = collect_components::<Chip>(&snap.root, |c| match c {
+                                Component::Chip(chip) => Some(chip),
+                                _ => None,
+                            });
+                            chips
+                                .get(index)
+                                .map(|chip| format!("chip:{}", chip.common.id))
+                        })
+                        .unwrap_or_else(|| format!("chip:{index}"));
+                    sink(
+                        UiIntent::new(sequence, UiIntentKind::KeyPress { key: chip_key }),
+                        completion,
+                    );
+                }
+            }
             PanelAction::Decision(index) => {
                 pending_for_action.set(true);
                 if let Some(decisions) = &decisions_for_action {
@@ -350,7 +437,7 @@ fn build_interactive_session(
         }
     });
 
-    let mut session = make_session(snapshot, mode, mtm, action)?;
+    let mut session = make_session(snapshot, mode, theme_mode, mtm, action)?;
 
     let panel_for_resign = session.panel.clone();
     let state_for_resign = Rc::clone(&session.state);
@@ -510,6 +597,7 @@ fn make_main_refresh(refresh: RefreshSink, mtm: MainThreadMarker) -> RefreshCall
 fn make_session(
     snapshot: &UiStateSnapshot,
     mode: RenderMode,
+    theme_mode: ThemeMode,
     mtm: MainThreadMarker,
     action: Rc<dyn Fn(PanelAction)>,
 ) -> Result<PanelSession, String> {
@@ -528,9 +616,8 @@ fn make_session(
     panel.setHasShadow(true);
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
-    if let Some(aqua) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameAqua) } {
-        panel.setAppearance(Some(&aqua));
-    }
+    let theme = resolve_panel_theme(theme_mode, &snapshot.capabilities.theme, mtm);
+    apply_panel_appearance(&panel, theme);
     panel.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary
@@ -540,10 +627,10 @@ fn make_session(
     let content = panel
         .contentView()
         .ok_or_else(|| "AppKit did not provide a content view".to_owned())?;
-    let theme = PlainSurfaceTheme::from_tokens(&snapshot.capabilities.theme);
     style_view(&content, theme.surface, theme.border, 16.0, true);
     content.setAccessibilityLabel(Some(&NSString::from_str("Sparkflow 主面板")));
-    let (search, hint) = render_search_static(&content, snapshot, theme, layout, mtm);
+    let (search_bg, search, hint, search_icon, divider) =
+        render_search_static(&content, snapshot, theme, layout, mtm);
     let left = transparent_container(
         &content,
         NSRect::new(
@@ -573,9 +660,13 @@ fn make_session(
         left,
         right,
         footer,
+        search_bg,
+        search_icon,
+        divider,
         search,
         hint,
         search_focused: Rc::new(Cell::new(false)),
+        theme_mode,
         viewport: RefCell::new(ViewportWindow::default_plain_surface()),
         icons: RefCell::new(NativeIconResolver::new()),
     });
@@ -602,15 +693,41 @@ fn refresh_session(
     state
         .hint
         .setHidden(state.search_focused.get() || !next_query.is_empty());
+    let theme = resolve_panel_theme(state.theme_mode, &snapshot.capabilities.theme, mtm);
+    if let Some(window) = state.content.window() {
+        apply_panel_appearance(&window, theme);
+    }
+    style_view(&state.content, theme.surface, theme.border, 16.0, true);
+    style_view(
+        &state.search_bg,
+        theme.surface_subtle,
+        theme.border,
+        10.0,
+        false,
+    );
+    state.search.setTextColor(Some(&color(theme.text)));
+    state.hint.setTextColor(Some(&color(theme.text_muted)));
+    if let Some(icon) = &state.search_icon {
+        icon.setContentTintColor(Some(&color(theme.text_muted)));
+    }
+    style_view(&state.divider, theme.divider, theme.divider, 0.0, false);
+
     clear_container(&state.left);
     clear_container(&state.right);
     clear_container(&state.footer);
-    let theme = PlainSurfaceTheme::from_tokens(&snapshot.capabilities.theme);
     render_list(state, snapshot, theme, mtm);
     render_right(&state.right, snapshot, theme, mtm);
     render_footer(&state.footer, snapshot, theme, mtm);
     state.content.displayIfNeeded();
 }
+
+type SearchChrome = (
+    Retained<NSView>,
+    Retained<NSTextField>,
+    Retained<NSTextField>,
+    Option<Retained<NSImageView>>,
+    Retained<NSView>,
+);
 
 fn render_search_static(
     content: &NSView,
@@ -618,7 +735,7 @@ fn render_search_static(
     theme: PlainSurfaceTheme,
     layout: PanelLayout,
     mtm: MainThreadMarker,
-) -> (Retained<NSTextField>, Retained<NSTextField>) {
+) -> SearchChrome {
     let background = NSView::initWithFrame(
         NSView::alloc(mtm),
         NSRect::new(
@@ -667,10 +784,11 @@ fn render_search_static(
     hint.setAlignment(NSTextAlignment::Center);
     hint.setHidden(!search_query(snapshot).is_empty());
     content.addSubview(&hint);
-    if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+    let search_icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str("magnifyingglass"),
         Some(&NSString::from_str("搜索图标")),
-    ) {
+    )
+    .map(|image| {
         let view = NSImageView::initWithFrame(
             NSImageView::alloc(mtm),
             NSRect::new(
@@ -683,7 +801,8 @@ fn render_search_static(
         view.setContentTintColor(Some(&color(theme.text_muted)));
         view.setAccessibilityLabel(Some(&NSString::from_str("搜索图标")));
         content.addSubview(&view);
-    }
+        view
+    });
     let divider = NSView::initWithFrame(
         NSView::alloc(mtm),
         NSRect::new(
@@ -694,7 +813,7 @@ fn render_search_static(
     style_view(&divider, theme.divider, theme.divider, 0.0, false);
     divider.setAccessibilityLabel(Some(&NSString::from_str("左栏与右栏分隔线")));
     content.addSubview(&divider);
-    (search, hint)
+    (background, search, hint, search_icon, divider)
 }
 
 fn render_list(
@@ -704,6 +823,21 @@ fn render_list(
     mtm: MainThreadMarker,
 ) {
     let container = &state.left;
+    let chips = collect_components::<Chip>(&snapshot.root, |component| match component {
+        Component::Chip(chip) => Some(chip),
+        _ => None,
+    });
+    let chip_layout = layout_chip_bar(
+        &chips,
+        PanelLayout::plain_surface().left_width,
+        350.0,
+        12.0,
+        DEFAULT_VISIBLE_ROWS,
+    );
+    if !chip_layout.placements.is_empty() {
+        render_chip_bar(container, &chips, &chip_layout, theme, mtm);
+    }
+
     let Some(list) = find_left_list(&snapshot.root) else {
         return;
     };
@@ -721,7 +855,11 @@ fn render_list(
         return;
     }
     let selected = list.selected_index.min(items.len().saturating_sub(1));
-    let visible_range = state.viewport.borrow_mut().sync(items.len(), selected);
+    let mut viewport = state.viewport.borrow_mut();
+    if viewport.max_visible() != chip_layout.max_visible_rows {
+        *viewport = ViewportWindow::new(chip_layout.max_visible_rows);
+    }
+    let visible_range = viewport.sync(items.len(), selected);
     let status = first_status(&snapshot.root);
     let status_row = if snapshot.keyboard.mode == KeyboardMode::PermissionConfirm {
         selected
@@ -729,7 +867,7 @@ fn render_list(
         0
     };
     let mut icons = state.icons.borrow_mut();
-    let mut top = 350.0;
+    let mut top = chip_layout.list_top;
 
     for (visible_row, global_index) in visible_range.enumerate() {
         let title = &items[global_index];
@@ -908,7 +1046,18 @@ fn render_right(
             ));
         }
     }
-    let code_y = if show_metric_primary { 214.0 } else { 292.0 };
+    let mut next_y = if show_metric_primary { 268.0 } else { 370.0 };
+    if let Some(preview) = components.iter().find_map(|component| match component {
+        Component::MediaPreview(value) => Some(value),
+        _ => None,
+    }) {
+        next_y = render_media_preview(container, preview, x, next_y, width, theme, mtm);
+    }
+    let code_y = if show_metric_primary {
+        (next_y - 54.0).min(214.0)
+    } else {
+        (next_y - 54.0).min(292.0)
+    };
     if let Some(code) = components.iter().find_map(|component| match component {
         Component::CodeBlock(value) => Some(value),
         _ => None,
@@ -933,16 +1082,18 @@ fn render_right(
         );
         text.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
         container.addSubview(&text);
+        next_y = code_y - 12.0;
     }
     if let Some(resources) = components.iter().find_map(|component| match component {
         Component::ResourceList(value) => Some(value),
         _ => None,
     }) {
-        let mut y = if show_metric_primary { 188.0 } else { 260.0 };
+        let mut y = next_y.min(if show_metric_primary { 188.0 } else { 260.0 });
         for resource in &resources.resources {
             render_resource(container, resource, x, y, width, theme, mtm);
             y -= 24.0;
         }
+        next_y = y;
     }
     if snapshot.keyboard.mode == KeyboardMode::PermissionConfirm {
         let buttons = components
@@ -981,100 +1132,15 @@ fn render_right(
             x_button += button_width + 10.0;
         }
     }
+    let aux_top = next_y
+        .min(if show_metric_primary { 140.0 } else { 196.0 })
+        .max(84.0);
     render_auxiliary_components(
         container,
         &components,
         theme,
         mtm,
         show_metric_primary,
-        if show_metric_primary { 140.0 } else { 196.0 },
+        aux_top,
     );
-}
-
-fn render_auxiliary_components(
-    container: &NSView,
-    components: &[&Component],
-    theme: PlainSurfaceTheme,
-    mtm: MainThreadMarker,
-    show_metric_primary: bool,
-    top: f64,
-) {
-    let mut entries = Vec::new();
-    for component in components {
-        let text = match component {
-            Component::ActionCard(card) => Some(format!("{} · {}", card.title, card.summary)),
-            Component::Notice(notice) => Some(format!("{} · {}", notice.title, notice.body)),
-            Component::Chip(chip) => Some(chip.text.clone()),
-            Component::MediaPreview(preview) => {
-                Some(format!("{} · {}", preview.mime_type, preview.alt_text))
-            }
-            Component::Form(form) => Some(format!("{} · {}", form.title, form.submit_label)),
-            Component::Field(field) => Some(format!("{}: {}", field.label, field.value)),
-            Component::Progress(progress) => Some(format!(
-                "{} · {:.0}%",
-                progress.label,
-                progress.value * 100.0
-            )),
-            Component::Stream(stream) => {
-                Some(format!("{} · {}", stream.label, stream.lines.join(" · ")))
-            }
-            Component::Metric(metric) if !show_metric_primary => {
-                Some(format!("{} · {}", metric.label, metric.value))
-            }
-            _ => None,
-        };
-        if let Some(text) = text {
-            entries.push(text);
-        }
-    }
-    for (index, text) in entries.iter().enumerate() {
-        let column = index % 2;
-        let row = index / 2;
-        let x = 24.0 + 215.0 * column as f64;
-        let y = top - 20.0 * row as f64;
-        container.addSubview(&label(
-            text,
-            NSRect::new(NSPoint::new(x, y), NSSize::new(205.0, 18.0)),
-            11.0,
-            theme.text_muted,
-            "语义组件",
-            mtm,
-        ));
-    }
-}
-
-fn render_footer(
-    container: &NSView,
-    snapshot: &UiStateSnapshot,
-    theme: PlainSurfaceTheme,
-    mtm: MainThreadMarker,
-) {
-    let line = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            NSSize::new(PanelLayout::plain_surface().width, 1.0),
-        ),
-    );
-    style_view(&line, theme.divider, theme.divider, 0.0, false);
-    container.addSubview(&line);
-    let hint = snapshot
-        .keyboard
-        .hint
-        .entries
-        .iter()
-        .map(|entry| format!("{} {}", entry.key, entry.label))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    container.addSubview(&label(
-        &hint,
-        NSRect::new(
-            NSPoint::new(20.0, 14.0),
-            NSSize::new(PanelLayout::plain_surface().width - 40.0, 16.0),
-        ),
-        11.0,
-        theme.text_muted,
-        "键盘操作提示",
-        mtm,
-    ));
 }

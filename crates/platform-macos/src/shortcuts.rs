@@ -49,8 +49,10 @@ pub const KEY_CODE_N: u16 = 45;
 pub const KEY_CODE_M: u16 = 46;
 pub const KEY_CODE_TAB: u16 = 48;
 pub const KEY_CODE_SPACE: u16 = 49;
+pub const KEY_CODE_DELETE: u16 = 51;
 pub const KEY_CODE_ESCAPE: u16 = 53;
 pub const KEY_CODE_KEYPAD_ENTER: u16 = 76;
+pub const KEY_CODE_FORWARD_DELETE: u16 = 0x75;
 pub const KEY_CODE_LEFT: u16 = 123;
 pub const KEY_CODE_RIGHT: u16 = 124;
 pub const KEY_CODE_DOWN: u16 = 125;
@@ -99,8 +101,25 @@ impl KeyModifiers {
     }
 
     #[must_use]
+    pub const fn option() -> Self {
+        Self {
+            option: true,
+            ..Self::none()
+        }
+    }
+
+    #[must_use]
     pub const fn shift() -> Self {
         Self {
+            shift: true,
+            ..Self::none()
+        }
+    }
+
+    #[must_use]
+    pub const fn command_shift() -> Self {
+        Self {
+            command: true,
             shift: true,
             ..Self::none()
         }
@@ -167,26 +186,56 @@ pub fn classify_key_event(
         return KeyAction::PassThrough;
     }
 
-    // ⌘1–⌘9 instant execution & ⌘C result copy (when no search text is highlighted).
+    // ⌘1–⌘9 instant execution, ⌘C copy, Smart Clipboard filters/preview/reset,
+    // and ⌘Enter Alfred Script Filter v2 mod execution.
     if modifiers.command && !modifiers.control && !modifiers.option && !modifiers.shift {
         if let Some(cmd_key) = cmd_digit_key(key_code) {
             return KeyAction::KeyPress(cmd_key);
         }
-        if key_code == KEY_CODE_C {
-            return if !cursor.focused || cursor.selection_len == 0 {
-                KeyAction::CopySelection
-            } else {
-                KeyAction::PassThrough
-            };
-        }
-        return KeyAction::PassThrough;
+        return match key_code {
+            KEY_CODE_C => {
+                if !cursor.focused || cursor.selection_len == 0 {
+                    KeyAction::CopySelection
+                } else {
+                    KeyAction::PassThrough
+                }
+            }
+            KEY_CODE_F => KeyAction::KeyPress("cmd+f"),
+            KEY_CODE_D => KeyAction::KeyPress("cmd+d"),
+            KEY_CODE_K => KeyAction::KeyPress("cmd+k"),
+            KEY_CODE_P | KEY_CODE_Y => KeyAction::KeyPress("cmd+p"),
+            KEY_CODE_DELETE => KeyAction::KeyPress("cmd+backspace"),
+            KEY_CODE_RETURN | KEY_CODE_KEYPAD_ENTER => KeyAction::KeyPress("cmd+enter"),
+            _ => KeyAction::PassThrough,
+        };
     }
 
-    // Ctrl+P / Ctrl+N row navigation.
+    // ⇧⌘C copies the selected item without dismissing the panel.
+    if modifiers.command && modifiers.shift && !modifiers.control && !modifiers.option {
+        return match key_code {
+            KEY_CODE_C => KeyAction::KeyPress("shift+cmd+c"),
+            _ => KeyAction::PassThrough,
+        };
+    }
+
+    // ⌥Arrow date stepping and ⌥Enter Alfred Script Filter v2 mod execution.
+    if modifiers.option && !modifiers.command && !modifiers.control && !modifiers.shift {
+        return match key_code {
+            KEY_CODE_LEFT => KeyAction::KeyPress("alt+left"),
+            KEY_CODE_RIGHT => KeyAction::KeyPress("alt+right"),
+            KEY_CODE_UP => KeyAction::KeyPress("alt+up"),
+            KEY_CODE_DOWN => KeyAction::KeyPress("alt+down"),
+            KEY_CODE_RETURN | KEY_CODE_KEYPAD_ENTER => KeyAction::KeyPress("alt+enter"),
+            _ => KeyAction::PassThrough,
+        };
+    }
+
+    // Ctrl+P / Ctrl+N row navigation and ⌃Enter Alfred Script Filter v2 mod execution.
     if modifiers.control && !modifiers.command && !modifiers.option && !modifiers.shift {
         return match key_code {
             KEY_CODE_P => KeyAction::KeyPress("up"),
             KEY_CODE_N => KeyAction::KeyPress("down"),
+            KEY_CODE_RETURN | KEY_CODE_KEYPAD_ENTER => KeyAction::KeyPress("ctrl+enter"),
             _ => KeyAction::PassThrough,
         };
     }
@@ -215,6 +264,7 @@ pub fn classify_key_event(
         }
         KEY_CODE_TAB => KeyAction::KeyPress("tab"),
         KEY_CODE_RETURN | KEY_CODE_KEYPAD_ENTER => KeyAction::KeyPress("enter"),
+        KEY_CODE_FORWARD_DELETE => KeyAction::KeyPress("delete"),
         KEY_CODE_ESCAPE => classify_escape(mode, search_is_empty),
         _ => KeyAction::PassThrough,
     }
@@ -259,6 +309,9 @@ pub fn is_executable_key_action(action: KeyAction) -> bool {
         KeyAction::KeyPress(key) => matches!(
             key,
             "enter"
+                | "cmd+enter"
+                | "alt+enter"
+                | "ctrl+enter"
                 | "cmd+1"
                 | "cmd+2"
                 | "cmd+3"
@@ -792,10 +845,93 @@ mod tests {
         assert_eq!(format_hotkey_display("ctrl+space"), "⌃Space");
 
         assert_eq!(format_hotkey_display("cmd+shift+k"), "⇧⌘K");
+        let secondary = parse_hotkey("cmd+shift+v").expect("cmd+shift+v parses");
+        assert_eq!(secondary.key_code, u32::from(KEY_CODE_V));
+        assert_eq!(
+            secondary.carbon_modifiers,
+            CARBON_CMD_KEY | CARBON_SHIFT_KEY
+        );
+        assert_eq!(format_hotkey_display("cmd+shift+v"), "⇧⌘V");
         assert!(parse_hotkey("space").is_err());
         assert!(parse_hotkey("alt+").is_err());
         assert!(parse_hotkey("alt+unknownkey").is_err());
         assert!(parse_hotkey("").is_err());
+    }
+
+    #[test]
+    fn smart_clipboard_and_alfred_mod_shortcuts_respect_ime_guard() {
+        let normal = CursorState {
+            focused: true,
+            text_len: 4,
+            cursor_pos: 4,
+            selection_len: 0,
+            has_marked_text: false,
+        };
+        let ime = CursorState {
+            has_marked_text: true,
+            ..normal
+        };
+        let cases = [
+            (KEY_CODE_F, KeyModifiers::command(), "cmd+f", false),
+            (KEY_CODE_D, KeyModifiers::command(), "cmd+d", false),
+            (KEY_CODE_K, KeyModifiers::command(), "cmd+k", false),
+            (KEY_CODE_P, KeyModifiers::command(), "cmd+p", false),
+            (KEY_CODE_Y, KeyModifiers::command(), "cmd+p", false),
+            (
+                KEY_CODE_C,
+                KeyModifiers::command_shift(),
+                "shift+cmd+c",
+                false,
+            ),
+            (
+                KEY_CODE_DELETE,
+                KeyModifiers::command(),
+                "cmd+backspace",
+                false,
+            ),
+            (
+                KEY_CODE_FORWARD_DELETE,
+                KeyModifiers::none(),
+                "delete",
+                false,
+            ),
+            (KEY_CODE_LEFT, KeyModifiers::option(), "alt+left", false),
+            (KEY_CODE_RIGHT, KeyModifiers::option(), "alt+right", false),
+            (KEY_CODE_UP, KeyModifiers::option(), "alt+up", false),
+            (KEY_CODE_DOWN, KeyModifiers::option(), "alt+down", false),
+            (KEY_CODE_RETURN, KeyModifiers::command(), "cmd+enter", true),
+            (
+                KEY_CODE_KEYPAD_ENTER,
+                KeyModifiers::command(),
+                "cmd+enter",
+                true,
+            ),
+            (KEY_CODE_RETURN, KeyModifiers::option(), "alt+enter", true),
+            (KEY_CODE_RETURN, KeyModifiers::control(), "ctrl+enter", true),
+        ];
+        for (code, mods, expected_key, executable) in cases {
+            let action = classify_key_event(code, mods, normal, KeyboardMode::List, false);
+            assert_eq!(action, KeyAction::KeyPress(expected_key));
+            assert_eq!(is_executable_key_action(action), executable);
+            assert_eq!(
+                classify_key_event(code, mods, ime, KeyboardMode::List, false),
+                KeyAction::PassThrough,
+                "IME composition must block {expected_key}"
+            );
+        }
+        // Standard text-editing Command shortcuts remain untouched.
+        for edit_key in [KEY_CODE_A, KEY_CODE_V, KEY_CODE_X, KEY_CODE_Z] {
+            assert_eq!(
+                classify_key_event(
+                    edit_key,
+                    KeyModifiers::command(),
+                    normal,
+                    KeyboardMode::List,
+                    false
+                ),
+                KeyAction::PassThrough
+            );
+        }
     }
 
     #[test]
