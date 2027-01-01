@@ -99,6 +99,7 @@ fn process_rss_kb() -> Option<u64> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn sample_has_a_process_rss_on_supported_hosts() {
         let sample = sample_memory();
