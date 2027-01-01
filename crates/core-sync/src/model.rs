@@ -20,6 +20,14 @@ pub enum SyncError {
     Decryption,
     #[error("transport error: {0}")]
     Transport(String),
+    #[error("remote endpoint rejected: {0}")]
+    EndpointRejected(String),
+    #[error("offline queue is full")]
+    QueueFull,
+    #[error("conflict record not found: {0}")]
+    ConflictNotFound(String),
+    #[error("unsupported transport operation: {0}")]
+    Unsupported(String),
     #[error("conflict: {0}")]
     Conflict(String),
 }
@@ -344,6 +352,28 @@ pub(crate) fn blacklist_path(value: &str) -> Option<String> {
         .iter()
         .find(|term| lower.contains(**term))
         .map(|term| (*term).to_owned())
+}
+pub(crate) fn transfer_key_is_allowed(value: &str) -> Result<(), SyncError> {
+    if let Some(term) = blacklist_path(value) {
+        return Err(SyncError::Blacklisted(term));
+    }
+    let lower = value.to_ascii_lowercase();
+    if [
+        "keychain",
+        "dpapi",
+        "api_key",
+        "apikey",
+        "api-key",
+        "secret_key",
+        "private_key",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+        || contains_secret(value)
+    {
+        return Err(SyncError::Blacklisted("secret object identifier".into()));
+    }
+    Ok(())
 }
 pub(crate) fn contains_secret(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
