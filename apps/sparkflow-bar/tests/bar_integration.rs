@@ -174,7 +174,7 @@ fn kernel_runtime_merges_warm_alfred_plugin_drops_stale_and_executes_with_hide()
     )
     .expect("open kernel runtime with plugins");
 
-    // 1. Hot-path local results are immediately visible upon SearchChanged.
+    // 1. Hot-path dispatch returns immediately and publishes local results asynchronously via RCU.
     let refreshes = Arc::new(AtomicUsize::new(0));
     let refresh_counter = Arc::clone(&refreshes);
     runtime.dispatch_with_refresh(
@@ -188,17 +188,19 @@ fn kernel_runtime_merges_warm_alfred_plugin_drops_stale_and_executes_with_hide()
             refresh_counter.fetch_add(1, Ordering::AcqRel);
         }),
     );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            runtime.snapshot().sequence >= 1 && refreshes.load(Ordering::Acquire) >= 1
+        }),
+        "async kernel worker should publish sequence 1 and notify refresh"
+    );
     let immediate = runtime.snapshot();
     assert_eq!(immediate.sequence, 1);
     assert!(refreshes.load(Ordering::Acquire) >= 1);
     let local_rows = result_rows(&immediate);
     assert!(
         !local_rows.is_empty(),
-        "hot-path local results should be immediately visible"
-    );
-    assert!(
-        local_rows.iter().all(|(id, _)| !id.starts_with("plugin:")),
-        "initial hot-path snapshot only contains local results"
+        "hot-path local results should be visible"
     );
 
     // 2. Async warm-path plugin results merge after local items and trigger repaint.
@@ -1016,7 +1018,7 @@ fn smart_clipboard_e2e_capture_filter_chips_copy_keep_open_and_delete_next() {
         ActionKind::CopyText { text, .. } if text.contains("diagram.png")
     ));
 
-    // 5. delete physically removes selected item from vault and advances selection to next item.
+    // 5. delete enters explicit irreversible PermissionConfirm (P1-2); Deny preserves record; AllowOnce destroys & selects next.
     runtime.dispatch(UiIntent::new(
         11,
         UiIntentKind::KeyPress {
@@ -1025,21 +1027,64 @@ fn smart_clipboard_e2e_capture_filter_chips_copy_keep_open_and_delete_next() {
     ));
     assert!(
         !runtime.should_hide_after_action(),
-        "delete in Smart Clipboard must keep window open"
+        "delete in Smart Clipboard must keep window open for confirmation"
     );
-    let after_delete = runtime.snapshot();
-    let remaining_rows = result_rows(&after_delete);
-    assert_eq!(remaining_rows.len(), 1);
-    assert_eq!(remaining_rows[0].0, second_id);
-    assert_eq!(after_delete.keyboard.selected_index, 0);
+    assert_eq!(
+        runtime.snapshot().keyboard.mode,
+        sparkflow_ui_protocol::KeyboardMode::PermissionConfirm,
+        "physical clipboard delete must require explicit irreversible confirmation"
+    );
     let deleted_clip_id = first_id.strip_prefix("clipboard:").expect("clip id prefix");
     assert!(
         runtime
             .kernel()
             .clipboard()
             .paste_plain_text(deleted_clip_id)
+            .is_ok(),
+        "unconfirmed delete must not destroy clipboard record"
+    );
+
+    // Reject (decision index 3) preserves record and returns to Smart Clipboard list.
+    runtime.dispatch_decision(3);
+    assert_eq!(result_rows(&runtime.snapshot()).len(), 2);
+    assert!(
+        runtime
+            .kernel()
+            .clipboard()
+            .paste_plain_text(deleted_clip_id)
+            .is_ok(),
+        "rejected delete must preserve clipboard record"
+    );
+
+    // Trigger delete again and explicitly authorize AllowOnce (decision index 0).
+    let next_seq = runtime.snapshot().sequence.saturating_add(1);
+    runtime.dispatch(UiIntent::new(
+        next_seq,
+        UiIntentKind::KeyPress {
+            key: "delete".into(),
+        },
+    ));
+    assert_eq!(
+        runtime.snapshot().keyboard.mode,
+        sparkflow_ui_protocol::KeyboardMode::PermissionConfirm
+    );
+    runtime.dispatch_decision(0);
+    assert!(
+        !runtime.should_hide_after_action(),
+        "confirmed delete in Smart Clipboard must keep window open"
+    );
+    let after_delete = runtime.snapshot();
+    let remaining_rows = result_rows(&after_delete);
+    assert_eq!(remaining_rows.len(), 1);
+    assert_eq!(remaining_rows[0].0, second_id);
+    assert_eq!(after_delete.keyboard.selected_index, 0);
+    assert!(
+        runtime
+            .kernel()
+            .clipboard()
+            .paste_plain_text(deleted_clip_id)
             .is_err(),
-        "deleted clipboard record must be physically destroyed"
+        "confirmed deleted clipboard record must be physically destroyed"
     );
 
     runtime
@@ -1047,6 +1092,98 @@ fn smart_clipboard_e2e_capture_filter_chips_copy_keep_open_and_delete_next() {
         .audit_log()
         .verify_chain()
         .expect("audit hash chain valid after Smart Clipboard operations");
+}
+
+#[test]
+fn real_starter_uuid_generator_and_wasm_unit_converter_execute_end_to_end() {
+    let examples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().and_then(|d| d.parent()).map(Path::to_path_buf));
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let wasm_host_bin = exe_dir
+        .map(|d| d.join(format!("sparkflow-wasm-host{ext}")))
+        .filter(|p| p.is_file());
+
+    let registry = PluginRegistry::scan_with_wasm_host(&examples_dir, wasm_host_bin.as_deref());
+    assert!(
+        registry
+            .plugins()
+            .iter()
+            .any(|p| p.id == "starter.uuid-generator"
+                && p.keyword == "uuid"
+                && matches!(p.kind, sparkflow_bar::plugins::PluginKind::Workflow { .. })),
+        "uuid-generator must scan as executable Workflow plugin: {:?}",
+        registry.warnings()
+    );
+    assert!(
+        registry
+            .plugins()
+            .iter()
+            .any(|p| p.id == "starter.wasm-unit-converter"
+                && p.keyword == "unit"
+                && matches!(p.kind, sparkflow_bar::plugins::PluginKind::Wasm { .. })),
+        "wasm-unit-converter must scan as PluginKind::Wasm (never shadowed by workflow.toml): {:?}",
+        registry.warnings()
+    );
+
+    let data_dir = tempfile::tempdir().expect("isolated data dir");
+    let recorder = Arc::new(RecordingExecutor::new());
+    let bridge = Arc::new(WarmPluginBridge::with_options(registry, 4, None));
+    let runtime = KernelRuntime::open_with_executor_and_bridge(
+        KernelConfig::new(data_dir.path()),
+        Arc::clone(&recorder) as Arc<dyn ActionExecutor>,
+        bridge,
+    )
+    .expect("open kernel runtime");
+
+    // 1. Real starter workflow plugin: uuid-generator produces real RFC-4122 UUIDv4 rows.
+    let python_ok = Command::new("python3")
+        .arg(examples_dir.join("uuid-generator/run.py"))
+        .arg("")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !cfg!(windows) || python_ok {
+        assert!(python_ok, "python3 must run uuid-generator on Unix");
+        runtime.dispatch(UiIntent::new(
+            1,
+            UiIntentKind::SearchChanged {
+                query: "uuid".into(),
+            },
+        ));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                result_rows(&runtime.snapshot()).iter().any(|(id, title)| {
+                    id.starts_with("plugin:starter.uuid-generator:") && title.len() >= 36
+                })
+            }),
+            "uuid-generator workflow plugin must execute and emit real UUIDv4 rows: {:?}",
+            result_rows(&runtime.snapshot())
+        );
+    }
+
+    // 2. Real starter WASM plugin: if sparkflow-wasm-host binary is built alongside test exe,
+    //    verify isolated cross-process execution of `unit 100 km` -> real unit conversion output.
+    if wasm_host_bin.is_some() {
+        runtime.dispatch(UiIntent::new(
+            2,
+            UiIntentKind::SearchChanged {
+                query: "unit 100 km".into(),
+            },
+        ));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                result_rows(&runtime.snapshot()).iter().any(|(id, title)| {
+                    id.starts_with("plugin:starter.wasm-unit-converter:")
+                        && !id.ends_with(":degraded")
+                        && !id.ends_with(":error")
+                        && title.contains("mi")
+                })
+            }),
+            "wasm-unit-converter must execute via real sparkflow-wasm-host: {:?}",
+            result_rows(&runtime.snapshot())
+        );
+    }
 }
 
 #[test]

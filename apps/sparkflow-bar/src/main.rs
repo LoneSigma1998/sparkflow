@@ -5,7 +5,7 @@ use sparkflow_bar::{
     BarRuntime, CliOptions, KernelRuntime, LocalSnapshotRuntime, ThemePreference,
     apply_theme_preference, cli_usage, cli_version, demo_snapshot,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use sparkflow_bar::{ScreenshotMode, spawn_studio_on_demand};
 use sparkflow_core_kernel::KernelConfig;
 
@@ -41,6 +41,38 @@ fn to_clipboard_capture(
     }
 }
 
+#[cfg(target_os = "windows")]
+fn native_win_mode(mode: ScreenshotMode) -> sparkflow_platform_windows::RenderMode {
+    match mode {
+        ScreenshotMode::List => sparkflow_platform_windows::RenderMode::List,
+        ScreenshotMode::Confirm => sparkflow_platform_windows::RenderMode::Confirm,
+        ScreenshotMode::Calc => sparkflow_platform_windows::RenderMode::Calc,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn native_win_theme_mode(theme: ThemePreference) -> sparkflow_platform_windows::ThemeMode {
+    match theme {
+        ThemePreference::Auto => sparkflow_platform_windows::ThemeMode::Auto,
+        ThemePreference::Light => sparkflow_platform_windows::ThemeMode::Light,
+        ThemePreference::Dark => sparkflow_platform_windows::ThemeMode::Dark,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn to_win_clipboard_capture(
+    event: sparkflow_platform_windows::NativeClipboardEvent,
+) -> sparkflow_core_kernel::ClipboardCapture {
+    sparkflow_core_kernel::ClipboardCapture {
+        source_app: event.source_app,
+        source_bundle_id: event.source_bundle_id,
+        text: event.text,
+        media_path: event.media_path.map(PathBuf::from),
+        is_concealed: event.is_concealed,
+        is_transient: event.is_transient,
+    }
+}
+
 fn resolve_dark_mode(theme: ThemePreference) -> bool {
     match theme {
         ThemePreference::Dark => true,
@@ -50,7 +82,11 @@ fn resolve_dark_mode(theme: ThemePreference) -> bool {
             {
                 sparkflow_platform_macos::detect_system_dark_mode()
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            {
+                sparkflow_platform_windows::detect_system_dark_mode()
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
             {
                 false
             }
@@ -211,7 +247,116 @@ fn main() {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let mode = native_win_mode(options.mode);
+        if let Some(path) = options.screenshot.as_deref() {
+            match sparkflow_platform_windows::run_panel_with_theme(
+                &snapshot,
+                mode,
+                Some(path),
+                native_win_theme_mode(options.theme),
+            ) {
+                Ok(result) => println!(
+                    "sparkflow-bar screenshot exported to {} ({} bytes)",
+                    result
+                        .path
+                        .as_deref()
+                        .unwrap_or(path.to_string_lossy().as_ref()),
+                    result.bytes
+                ),
+                Err(error) => {
+                    eprintln!("sparkflow-bar screenshot failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+            if options.measure_rss {
+                print_win_rss_sample();
+            }
+            return;
+        }
+        if options.measure_rss {
+            match sparkflow_platform_windows::measure_panel(&snapshot, mode) {
+                Ok(metrics) => println!(
+                    "working_set_bytes={} render_ms={:.3}",
+                    metrics
+                        .rss_bytes
+                        .map_or_else(|| "unavailable".to_owned(), |value| value.to_string()),
+                    metrics.elapsed.as_secs_f64() * 1000.0
+                ),
+                Err(error) => {
+                    eprintln!("sparkflow-bar RSS measurement failed: {error}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        let event_runtime = Arc::clone(&runtime);
+        let sink: sparkflow_platform_windows::IntentSink = Arc::new(move |intent, completion| {
+            event_runtime.dispatch_with_refresh(intent, completion);
+        });
+        let source: sparkflow_platform_windows::SnapshotSource = {
+            let source_runtime = Arc::clone(&runtime);
+            Arc::new(move || source_runtime.snapshot())
+        };
+        let decision_runtime = Arc::clone(&runtime);
+        let decisions: sparkflow_platform_windows::DecisionSink =
+            Arc::new(move |index, completion| {
+                decision_runtime.dispatch_decision_with_refresh(index, completion);
+            });
+        let studio_data_dir = data_dir.clone();
+        let open_studio: sparkflow_platform_windows::OpenStudioCallback = Arc::new(move || {
+            if let Err(error) = spawn_studio_on_demand(&studio_data_dir) {
+                eprintln!("sparkflow-bar: failed to launch sparkflow-studio: {error}");
+            }
+        });
+        let hide_runtime = Arc::clone(&runtime);
+        let studio_launcher = Arc::clone(&open_studio);
+        let should_hide_hook: sparkflow_platform_windows::ShouldHideHook = Arc::new(move || {
+            if hide_runtime.consume_open_studio_request() {
+                studio_launcher();
+            }
+            if let Some(paste_text) = hide_runtime.consume_paste_to_frontmost_text()
+                && let Err(error) = sparkflow_platform_windows::paste_to_previous_app(&paste_text)
+            {
+                eprintln!("sparkflow-bar: paste_to_previous_app failed: {error}");
+            }
+            hide_runtime.should_hide_after_action()
+        });
+        let secondary_hotkey = if options.no_hotkey {
+            None
+        } else {
+            Some(options.clipboard_hotkey.clone())
+        };
+        let mut resident_options = sparkflow_platform_windows::ResidentOptions::default()
+            .with_hotkey(options.hotkey.clone())
+            .with_secondary_hotkey(secondary_hotkey)
+            .with_enable_hotkey(!options.no_hotkey)
+            .with_theme_mode(native_win_theme_mode(options.theme))
+            .with_open_studio(open_studio)
+            .with_should_hide_hook(should_hide_hook);
+        if let Some(kr) = kernel_runtime {
+            let clipboard_sink: sparkflow_platform_windows::ClipboardEventSink =
+                Arc::new(move |event| {
+                    kr.enqueue_clipboard_capture(to_win_clipboard_capture(event));
+                });
+            resident_options = resident_options.with_clipboard_event_sink(clipboard_sink);
+        }
+
+        if let Err(error) = sparkflow_platform_windows::run_resident_panel(
+            &snapshot,
+            mode,
+            source,
+            sink,
+            Some(decisions),
+            resident_options,
+        ) {
+            eprintln!("sparkflow-bar failed to start resident panel: {error}");
+            std::process::exit(1);
+        }
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let _ = &kernel_runtime;
         if let Some(path) = options.screenshot {
@@ -235,6 +380,15 @@ fn main() {
             );
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn print_win_rss_sample() {
+    println!(
+        "working_set_bytes={}",
+        sparkflow_platform_windows::query_process_working_set_bytes()
+            .map_or_else(|| "unavailable".to_owned(), |value| value.to_string())
+    );
 }
 
 fn default_data_dir() -> PathBuf {

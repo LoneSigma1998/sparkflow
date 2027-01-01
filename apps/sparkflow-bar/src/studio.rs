@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use sparkflow_core_control_plane::{ControlPlaneError, ControlPlaneServer, ControlPlaneService};
 use sparkflow_core_protocol::SessionToken;
 
@@ -64,7 +64,11 @@ impl StudioSessionHandle {
         {
             spawn_unix_session(&binary, bin_dir, data_dir).map(Some)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            spawn_windows_session(&binary, bin_dir, data_dir).map(Some)
+        }
+        #[cfg(all(not(unix), not(windows)))]
         {
             spawn_non_unix_session(&binary, bin_dir, data_dir).map(Some)
         }
@@ -192,7 +196,74 @@ fn spawn_unix_session(
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn spawn_windows_session(
+    binary: &Path,
+    bin_dir: &Path,
+    data_dir: &Path,
+) -> io::Result<StudioSessionHandle> {
+    let pipe_path = PathBuf::from(next_windows_pipe_name());
+    let (token_hex, session_token) = generate_session_token()?;
+    let service = Arc::new(ControlPlaneService::new().map_err(|error| {
+        io::Error::other(format!(
+            "failed to initialize studio control-plane service: {error}"
+        ))
+    })?);
+    let server = Arc::new(
+        ControlPlaneServer::with_service(&pipe_path, session_token, service)
+            .map_err(control_plane_error_to_io)?,
+    );
+
+    let child = spawn_studio_process(binary, bin_dir, data_dir, &pipe_path, token_hex)?;
+    let child_id = child.id();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let running = Arc::new(AtomicBool::new(true));
+
+    let server_for_thread = Arc::clone(&server);
+    let server_shutdown = Arc::clone(&shutdown);
+    let server_thread = match thread::Builder::new()
+        .name(format!("sparkflow-studio-cp-{child_id}"))
+        .spawn(move || run_control_plane_server_shared(&server_for_thread, &server_shutdown))
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            server.stop();
+            terminate_and_reap(child);
+            return Err(error);
+        }
+    };
+
+    let watchdog_server = Arc::clone(&server);
+    let watchdog_shutdown = Arc::clone(&shutdown);
+    let watchdog_running = Arc::clone(&running);
+    let watchdog = match thread::Builder::new()
+        .name(format!("sparkflow-studio-wd-{child_id}"))
+        .spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+            watchdog_shutdown.store(true, Ordering::Release);
+            watchdog_server.stop();
+            let _ = server_thread.join();
+            watchdog_running.store(false, Ordering::Release);
+        }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            shutdown.store(true, Ordering::Release);
+            server.stop();
+            running.store(false, Ordering::Release);
+            return Err(error);
+        }
+    };
+
+    Ok(StudioSessionHandle {
+        socket_path: pipe_path,
+        child_id,
+        running,
+        watchdog: Some(watchdog),
+    })
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn spawn_non_unix_session(
     binary: &Path,
     bin_dir: &Path,
@@ -247,7 +318,7 @@ fn spawn_studio_process(
     spawn_result
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn terminate_and_reap(mut child: Child) {
     let _ = child.kill();
     let _ = child.wait();
@@ -255,6 +326,12 @@ fn terminate_and_reap(mut child: Child) {
 
 #[cfg(unix)]
 fn run_control_plane_server(server: ControlPlaneServer, shutdown: &AtomicBool) {
+    run_control_plane_server_shared(&server, shutdown);
+    drop(server);
+}
+
+#[cfg(any(unix, windows))]
+fn run_control_plane_server_shared(server: &ControlPlaneServer, shutdown: &AtomicBool) {
     while !shutdown.load(Ordering::Acquire) {
         let result = server.serve_once();
         if shutdown.load(Ordering::Acquire) {
@@ -289,7 +366,6 @@ fn run_control_plane_server(server: ControlPlaneServer, shutdown: &AtomicBool) {
             }
         }
     }
-    drop(server);
 }
 
 #[cfg(unix)]
@@ -363,7 +439,7 @@ fn prepare_runtime_dir(data_dir: &Path) -> io::Result<PathBuf> {
     Ok(runtime_dir)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn control_plane_error_to_io(error: ControlPlaneError) -> io::Error {
     match error {
         ControlPlaneError::Io(io_err) => io_err,
@@ -375,10 +451,18 @@ fn control_plane_error_to_io(error: ControlPlaneError) -> io::Error {
     }
 }
 
+#[cfg(not(windows))]
 fn next_session_socket_name() -> String {
     let pid = std::process::id();
     let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("studio-{pid}-{seq}.sock")
+}
+
+#[cfg(windows)]
+fn next_windows_pipe_name() -> String {
+    let pid = std::process::id();
+    let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(r"\\.\pipe\sparkflow-studio-{pid}-{seq}")
 }
 
 fn current_exe_dir() -> Option<PathBuf> {
@@ -753,5 +837,50 @@ mod tests {
             remaining_sockets, 0,
             "detached watchdog must remove per-session socket after Studio exits"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_named_pipe_control_plane_handshakes_rejects_bad_token_and_stops_cleanly() {
+        let pipe_path = PathBuf::from(next_windows_pipe_name());
+        let (token_hex, session_token) = generate_session_token().expect("generate token");
+        let service = Arc::new(ControlPlaneService::new().expect("service"));
+        let server = Arc::new(
+            ControlPlaneServer::with_service(&pipe_path, session_token, service)
+                .expect("bind named pipe control plane"),
+        );
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_bg = Arc::clone(&server);
+        let shutdown_bg = Arc::clone(&shutdown);
+        let server_thread = thread::spawn(move || {
+            run_control_plane_server_shared(&server_bg, &shutdown_bg);
+        });
+
+        // Wrong token must be rejected.
+        let wrong = [0xFF_u8; 32];
+        assert!(
+            sparkflow_core_control_plane::ControlPlaneClient::connect(&pipe_path, &wrong).is_err(),
+            "wrong session token must be rejected over Windows Named Pipe"
+        );
+
+        // Valid 32-byte token decoded from hex must authenticate and serve workflow.list.
+        let mut valid_bytes = [0_u8; 32];
+        for (idx, chunk) in token_hex.as_bytes().chunks_exact(2).enumerate() {
+            let hi = (chunk[0] as char).to_digit(16).expect("hex hi") as u8;
+            let lo = (chunk[1] as char).to_digit(16).expect("hex lo") as u8;
+            valid_bytes[idx] = (hi << 4) | lo;
+        }
+        let mut client =
+            sparkflow_core_control_plane::ControlPlaneClient::connect(&pipe_path, &valid_bytes)
+                .expect("valid session token handshake over Windows Named Pipe");
+        let reply = client
+            .call("workflow.list", br"{}")
+            .expect("workflow.list RPC over Windows Named Pipe");
+        assert_eq!(reply.status_code, 200);
+        drop(client);
+
+        shutdown.store(true, Ordering::Release);
+        server.stop();
+        server_thread.join().expect("server thread stops cleanly");
     }
 }

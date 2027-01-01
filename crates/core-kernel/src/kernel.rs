@@ -1030,7 +1030,9 @@ impl SparkflowKernel {
             ));
         } else {
             let trust = build_trust_binding(&request)?;
-            let binding = trust.grant_binding();
+            let binding = trust
+                .grant_binding()
+                .map_err(|error| KernelError::Snapshot(format!("{error:?}")))?;
             let grant_id = format!("confirm-{sequence}-{}", request.resource);
             {
                 let mut broker = self
