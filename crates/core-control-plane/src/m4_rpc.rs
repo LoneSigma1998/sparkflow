@@ -12,21 +12,67 @@ use sparkflow_core_sync::{
 };
 use sparkflow_core_updater::{
     ReleaseArtifact, ReleaseChannel, ReleaseManifest, SemVer, SignedReleaseManifest,
-    TargetPlatform, UpdateCheckResult, UpdateManager,
+    TargetPlatform, TrustStore, UpdateManager,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 
 static NEXT_RUNTIME_ROOT: AtomicU64 = AtomicU64::new(1);
+
+struct OwnedTempDir {
+    path: PathBuf,
+}
+impl OwnedTempDir {
+    fn new() -> Result<Self, ServiceError> {
+        for _ in 0..128 {
+            let id = NEXT_RUNTIME_ROOT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "sparkflow-control-plane-{}-{id}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    if let Err(error) =
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                    {
+                        let _ = fs::remove_dir_all(&path);
+                        return Err(ServiceError::Runtime(error.to_string()));
+                    }
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(ServiceError::Runtime(error.to_string())),
+            }
+        }
+        Err(ServiceError::Runtime(
+            "unable to allocate control-plane temp directory".into(),
+        ))
+    }
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 struct CatalogPackage {
     source_id: &'static str,
     envelope: SignedPackageEnvelope,
 }
 pub(crate) struct M4State {
+    _temp_root: OwnedTempDir,
     pub(crate) store: Mutex<ExtensionStore>,
     store_keyring: TrustedKeyring,
     catalog: Vec<CatalogPackage>,
@@ -37,11 +83,14 @@ pub(crate) struct M4State {
     updater: Mutex<UpdateManager>,
     updater_candidates: BTreeMap<String, SignedReleaseManifest>,
     updater_artifacts: BTreeMap<String, Vec<u8>>,
+    updater_trust: TrustStore,
+    updater_platform: TargetPlatform,
     updater_previous_version: Mutex<Option<String>>,
 }
 impl M4State {
     pub(crate) fn new(audit: Arc<sparkflow_core_audit::AuditLog>) -> Result<Self, ServiceError> {
-        let root = runtime_root();
+        let temp_root = OwnedTempDir::new()?;
+        let root = temp_root.path().to_path_buf();
         let package_key = SigningKey::from_bytes(&[11_u8; 32]);
         let mut keyring = TrustedKeyring::new();
         keyring.insert("ed25519:sparkflow-fixture", package_key.verifying_key());
@@ -102,6 +151,27 @@ impl M4State {
         candidate_12_manifest.artifact_sha256 = hex::encode(Sha256::digest(&candidate_12_payload));
         let candidate_12 =
             signed_package(&package_key, candidate_12_manifest, candidate_12_payload)?;
+        let window_payload = b"sparkflow window tools v1".to_vec();
+        let window_tools = signed_package(
+            &package_key,
+            PackageManifest {
+                id: "window-tools".into(),
+                name: "Window Tools".into(),
+                version: "1.0.0".into(),
+                publisher_id: "community-tools".into(),
+                canonical_workflow_hash: "sha256:window-tools-v1".into(),
+                dependency_lock_hash: "sha256:window-tools-deps-v1".into(),
+                artifact_sha256: hex::encode(Sha256::digest(&window_payload)),
+                capabilities: vec![CapabilityClaim {
+                    name: "window.manage".into(),
+                    resources: vec!["active-desktop".into()],
+                    effect: EffectClass::Reversible,
+                }],
+                entitlement_product: None,
+                min_core_version: "1.0.0".into(),
+            },
+            window_payload,
+        )?;
         let mut store = ExtensionStore::with_audit_log(root.join("store"), Arc::clone(&audit))
             .map_err(store_error)?;
         store.install(&base, &keyring).map_err(store_error)?;
@@ -128,17 +198,63 @@ impl M4State {
         };
         let signed_release =
             SignedReleaseManifest::sign(release, "ed25519:updater-fixture", &update_key);
+        let beta_bytes = b"sparkflow-core-update-1.2.0-beta.1".to_vec();
+        let beta_version = SemVer::parse("1.2.0-beta.1")
+            .map_err(|error| ServiceError::InvalidPayload(error.to_string()))?;
+        let beta_release = ReleaseManifest {
+            schema_version: 1,
+            version: beta_version,
+            channel: ReleaseChannel::Beta,
+            published_at_unix_ms: now_ms() as i64,
+            min_supported_version: SemVer::new(1, 0, 0),
+            release_notes: "M4 beta control-plane fixture".into(),
+            artifacts: vec![ReleaseArtifact {
+                platform,
+                url: "https://downloads.sparkflow.dev/sparkflow-1.2.0-beta.1.bin".into(),
+                sha256: hex::encode(Sha256::digest(&beta_bytes)),
+                size_bytes: beta_bytes.len() as u64,
+            }],
+        };
+        let signed_beta =
+            SignedReleaseManifest::sign(beta_release, "ed25519:updater-fixture", &update_key);
+        let baseline_bytes = b"sparkflow-core-update-1.0.0".to_vec();
+        let baseline = ReleaseManifest {
+            schema_version: 1,
+            version: SemVer::new(1, 0, 0),
+            channel: ReleaseChannel::Stable,
+            published_at_unix_ms: now_ms() as i64,
+            min_supported_version: SemVer::new(1, 0, 0),
+            release_notes: "M4 baseline".into(),
+            artifacts: vec![ReleaseArtifact {
+                platform,
+                url: "https://downloads.sparkflow.dev/sparkflow-1.0.0.bin".into(),
+                sha256: hex::encode(Sha256::digest(&baseline_bytes)),
+                size_bytes: baseline_bytes.len() as u64,
+            }],
+        };
+        let signed_baseline =
+            SignedReleaseManifest::sign(baseline, "ed25519:updater-fixture", &update_key);
         let mut trusted_updates = HashMap::new();
         trusted_updates.insert("ed25519:updater-fixture".into(), update_key.verifying_key());
-        let updater = UpdateManager::from_parts(
+        let updater_trust = TrustStore::new(trusted_updates);
+        let updater = UpdateManager::with_audit_log(
             root.join("updater"),
             SemVer::new(1, 0, 0),
             ReleaseChannel::Stable,
-            trusted_updates,
-            HashSet::new(),
+            updater_trust.clone(),
+            Arc::clone(&audit),
         )
         .map_err(updater_error)?;
+        fs::write(updater.current_path().join("artifact.bin"), &baseline_bytes)
+            .map_err(|error| ServiceError::Runtime(error.to_string()))?;
+        fs::write(
+            updater.current_path().join("manifest.json"),
+            serde_json::to_vec_pretty(&signed_baseline)
+                .map_err(|error| ServiceError::Runtime(error.to_string()))?,
+        )
+        .map_err(|error| ServiceError::Runtime(error.to_string()))?;
         Ok(Self {
+            _temp_root: temp_root,
             store: Mutex::new(store),
             store_keyring: keyring,
             catalog: vec![
@@ -149,6 +265,10 @@ impl M4State {
                 CatalogPackage {
                     source_id: "official",
                     envelope: candidate,
+                },
+                CatalogPackage {
+                    source_id: "official",
+                    envelope: window_tools,
                 },
             ],
             sources: vec![
@@ -172,8 +292,16 @@ impl M4State {
             sync_transport,
             last_sync_ms: AtomicU64::new(now_ms().saturating_sub(120_000)),
             updater: Mutex::new(updater),
-            updater_candidates: BTreeMap::from([("1.1.0".into(), signed_release)]),
-            updater_artifacts: BTreeMap::from([("1.1.0".into(), update_bytes)]),
+            updater_candidates: BTreeMap::from([
+                ("1.1.0".into(), signed_release),
+                ("1.2.0-beta.1".into(), signed_beta),
+            ]),
+            updater_artifacts: BTreeMap::from([
+                ("1.1.0".into(), update_bytes),
+                ("1.2.0-beta.1".into(), beta_bytes),
+            ]),
+            updater_trust,
+            updater_platform: platform,
             updater_previous_version: Mutex::new(None),
         })
     }
@@ -185,12 +313,6 @@ fn signed_package(
 ) -> Result<SignedPackageEnvelope, ServiceError> {
     SignedPackageEnvelope::sign(manifest, payload, "ed25519:sparkflow-fixture", key)
         .map_err(store_error)
-}
-fn runtime_root() -> PathBuf {
-    let id = NEXT_RUNTIME_ROOT.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir()
-        .join("sparkflow-control-plane")
-        .join(format!("{}-{id}", std::process::id()))
 }
 fn source_json(id: &'static str, name: &'static str, source: RegistrySource) -> Value {
     let (kind, url) = match source {
@@ -279,14 +401,19 @@ impl super::ControlPlaneService {
                 let active = installed
                     .iter()
                     .find(|entry| entry.id == m.id && entry.active);
-                let rollback = installed
+                let history = installed
                     .iter()
-                    .filter(|entry| entry.id == m.id && !entry.active)
-                    .max_by(|a, b| a.version.cmp(&b.version));
+                    .filter(|entry| entry.id == m.id)
+                    .collect::<Vec<_>>();
+                let active_index = history.iter().position(|entry| entry.active);
+                let rollback = active_index
+                    .and_then(|index| index.checked_sub(1))
+                    .and_then(|index| history.get(index))
+                    .map(|entry| entry.version.clone());
                 package_json(
                     &item.envelope,
                     active.map(|entry| entry.version.clone()),
-                    rollback.map(|entry| entry.version.clone()),
+                    rollback,
                     item.envelope.verify(&self.m4.store_keyring).is_ok(),
                 )
             })
@@ -305,7 +432,7 @@ impl super::ControlPlaneService {
             .store
             .lock()
             .map_err(|_| ServiceError::Runtime("store lock poisoned".into()))?;
-        let diff = store.preview_upgrade(&candidate).map_err(store_error)?;
+        let diff = store.preview_candidate(&candidate).map_err(store_error)?;
         let from = store
             .list_installed()
             .map_err(store_error)?
@@ -325,12 +452,28 @@ impl super::ControlPlaneService {
             .get("reapproved_by_user")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if let Some(expected) = input.get("expected_workflow_hash")
+            && expected.as_str() != Some(candidate.manifest.canonical_workflow_hash.as_str())
+        {
+            return Err(ServiceError::Conflict("reapproval_hash_mismatch".into()));
+        }
+        if let Some(expected) = input.get("expected_dependency_lock_hash")
+            && expected.as_str() != Some(candidate.manifest.dependency_lock_hash.as_str())
+        {
+            return Err(ServiceError::Conflict("reapproval_hash_mismatch".into()));
+        }
         let mut store = self
             .m4
             .store
             .lock()
             .map_err(|_| ServiceError::Runtime("store lock poisoned".into()))?;
         let installed = store.list_installed().map_err(store_error)?;
+        let diff = store.preview_candidate(&candidate).map_err(store_error)?;
+        if diff.escalated && !reapproved {
+            return Err(ServiceError::PrivilegeEscalationRequiresReapproval(
+                Box::new(diff),
+            ));
+        }
         let result = if installed.iter().any(|item| item.id == id && item.active) {
             let approval = reapproved.then(|| Reapproval::for_manifest(&candidate.manifest));
             store.upgrade(&candidate, &self.m4.store_keyring, approval.as_ref())
@@ -423,9 +566,14 @@ impl super::ControlPlaneService {
             .sync
             .resolve_conflict(&id, resolution)
             .map_err(sync_error)?;
+        let remaining = self.m4.sync.conflicts().map_err(sync_error)?.len();
+        self.audit_mutation(
+            "sync.resolve_conflict",
+            json!({"conflict_id":id,"choice":choice,"remaining_conflicts":remaining}),
+        )?;
         Ok((
             200,
-            json!({"conflict_id":id,"resolved":true,"remaining_conflicts":self.m4.sync.conflicts().map_err(sync_error)?.len()}),
+            json!({"conflict_id":id,"resolved":true,"remaining_conflicts":remaining}),
         ))
     }
     pub(super) fn m4_sync_trigger(&self) -> Result<(u32, Value), ServiceError> {
@@ -436,39 +584,58 @@ impl super::ControlPlaneService {
             .map_err(sync_error)?;
         let conflicts = self.m4.sync.conflicts().map_err(sync_error)?.len();
         self.m4.last_sync_ms.store(now_ms(), Ordering::Release);
+        self.audit_mutation(
+            "sync.trigger_sync",
+            json!({"pushed":pushed,"pulled":0,"conflict_count":conflicts}),
+        )?;
         Ok((
             200,
             json!({"synced":true,"pushed":pushed,"pulled":0,"conflict_count":conflicts}),
         ))
     }
     pub(super) fn m4_updater_check(&self, input: &Value) -> Result<(u32, Value), ServiceError> {
-        let channel = input
+        let requested_channel = match input
             .get("channel")
             .and_then(Value::as_str)
-            .unwrap_or("stable");
-        if !matches!(channel, "stable" | "beta") {
-            return Err(ServiceError::InvalidPayload(
-                "channel must be stable or beta".into(),
-            ));
-        }
+            .unwrap_or("stable")
+        {
+            "stable" => ReleaseChannel::Stable,
+            "beta" => ReleaseChannel::Beta,
+            _ => {
+                return Err(ServiceError::InvalidPayload(
+                    "channel must be stable or beta".into(),
+                ));
+            }
+        };
         let updater = self
             .m4
             .updater
             .lock()
             .map_err(|_| ServiceError::Runtime("updater lock poisoned".into()))?;
         let candidate = self.m4.updater_candidates.values().find(|item| {
-            item.manifest.channel == updater.channel()
+            item.manifest.channel == requested_channel
                 && item.manifest.version > *updater.current_version()
         });
-        let mut result = json!({"current_version":updater.current_version().to_string(),"channel":release_channel_name(updater.channel()),"update_available":false});
-        if let Some(candidate) = candidate
-            && matches!(
-                updater.check_update(candidate),
-                Ok(UpdateCheckResult::Available(_))
+        let update_available = candidate.is_some_and(|item| {
+            item.validate_for(
+                updater.current_version(),
+                requested_channel,
+                self.m4.updater_platform,
+                &self.m4.updater_trust,
             )
-        {
-            result["update_available"] = json!(true);
-            result["candidate"] = update_candidate_json(candidate);
+            .is_ok()
+        });
+        let mut result = json!({
+            "current_version": updater.current_version().to_string(),
+            "channel": release_channel_name(requested_channel),
+            "update_available": update_available,
+        });
+        if update_available {
+            if let Some(candidate) = candidate {
+                result["candidate"] = update_candidate_json(candidate);
+            }
+        } else {
+            result["candidate"] = Value::Null;
         }
         if let Some(previous) = self
             .m4
@@ -478,6 +645,8 @@ impl super::ControlPlaneService {
             .clone()
         {
             result["previous_version"] = json!(previous);
+        } else {
+            result["previous_version"] = Value::Null;
         }
         Ok((200, result))
     }
@@ -502,6 +671,16 @@ impl super::ControlPlaneService {
             .lock()
             .map_err(|_| ServiceError::Runtime("updater lock poisoned".into()))?;
         let previous = updater.current_version().to_string();
+        if updater.channel() != candidate.manifest.channel {
+            let current_version = updater.current_version().clone();
+            updater
+                .set_policy(
+                    current_version,
+                    candidate.manifest.channel,
+                    self.m4.updater_trust.clone(),
+                )
+                .map_err(updater_error)?;
+        }
         updater
             .stage_update(candidate, artifact)
             .map_err(updater_error)?;
@@ -515,7 +694,6 @@ impl super::ControlPlaneService {
                 *self.m4.updater_previous_version.lock().map_err(|_| {
                     ServiceError::Runtime("updater previous lock poisoned".into())
                 })? = Some(previous);
-                self.audit_mutation("updater.applied", json!({"version":version}))?;
                 Ok((
                     200,
                     json!({"applied":true,"active_version":updater.current_version().to_string(),"auto_rolled_back":false,"message":"update applied"}),
@@ -545,7 +723,6 @@ impl super::ControlPlaneService {
             .lock()
             .map_err(|_| ServiceError::Runtime("updater previous lock poisoned".into()))? =
             Some(from.clone());
-        self.audit_mutation("updater.rollback", json!({"from":from,"to":active}))?;
         Ok((
             200,
             json!({"active_version":active,"rolled_back_from":from}),
@@ -577,7 +754,7 @@ fn preview_json(
     to: &str,
     diff: &PermissionEscalationDiff,
 ) -> Value {
-    json!({"package_id":id,"from_version":from,"to_version":to,"escalated":diff.escalated,"added_capabilities":diff.added_capabilities,"added_resources":diff.added_resources,"elevated_effects":diff.elevated_effects,"requires_reapproval":diff.escalated})
+    json!({"package_id":id,"from_version":from,"to_version":to,"to_workflow_hash":diff.to_workflow_hash,"to_dependency_lock_hash":diff.to_dependency_lock_hash,"escalated":diff.escalated,"added_capabilities":diff.added_capabilities,"added_resources":diff.added_resources,"elevated_effects":diff.elevated_effects,"requires_reapproval":diff.escalated})
 }
 fn conflict_json(record: &ConflictRecord) -> Value {
     let local = record

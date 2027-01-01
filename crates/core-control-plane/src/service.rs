@@ -957,7 +957,13 @@ fn validate_payload_keys(method: &str, input: &Value) -> Result<(), ServiceError
         "store.rollback" => &["package_id"],
         "store.search" => &["query", "source_id"],
         "store.preview_upgrade" => &["package_id", "target_version"],
-        "store.install" => &["package_id", "version", "reapproved_by_user"],
+        "store.install" => &[
+            "package_id",
+            "version",
+            "reapproved_by_user",
+            "expected_workflow_hash",
+            "expected_dependency_lock_hash",
+        ],
         "sync.resolve_conflict" => &["conflict_id", "choice", "merged_json"],
         "updater.check" => &["channel"],
         "updater.stage_and_apply" => &["version"],
@@ -1079,6 +1085,9 @@ fn error_code(error: &ServiceError) -> String {
         }
         ServiceError::Workflow(_) => "workflow_invalid",
         ServiceError::Conflict(reason) if reason == "hash_mismatch" => "hash_mismatch",
+        ServiceError::Conflict(reason) if reason == "reapproval_hash_mismatch" => {
+            "reapproval_hash_mismatch"
+        }
         ServiceError::Conflict(_) => "conflict",
         ServiceError::RateLimited => "rate_limited",
         ServiceError::Audit(_) => "audit_error",

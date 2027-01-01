@@ -234,3 +234,214 @@ fn updater_applies_verified_candidate_and_rolls_back() {
     assert_eq!(body(&rolled_back)["active_version"], "1.0.0");
     assert_eq!(body(&rolled_back)["rolled_back_from"], "1.1.0");
 }
+
+fn audit_count(service: &ControlPlaneService) -> usize {
+    let reply = call(service, "audit.query", json!({"limit":1000}));
+    assert_eq!(reply.status_code, 200);
+    body(&reply)["entries"]
+        .as_array()
+        .expect("audit entries")
+        .len()
+}
+
+#[test]
+fn store_preview_supports_uninstalled_candidates_and_binds_hashes() {
+    let service = ControlPlaneService::default();
+    let preview = call(
+        &service,
+        "store.preview_upgrade",
+        json!({"package_id":"window-tools","target_version":"1.0.0"}),
+    );
+    assert_eq!(preview.status_code, 200);
+    let preview_body = body(&preview);
+    assert!(preview_body["from_version"].is_null());
+    assert_eq!(preview_body["to_workflow_hash"], "sha256:window-tools-v1");
+    assert_eq!(
+        preview_body["to_dependency_lock_hash"],
+        "sha256:window-tools-deps-v1"
+    );
+
+    let mismatch = call(
+        &service,
+        "store.install",
+        json!({
+            "package_id":"window-tools",
+            "version":"1.0.0",
+            "reapproved_by_user":true,
+            "expected_workflow_hash":"tampered",
+            "expected_dependency_lock_hash":preview_body["to_dependency_lock_hash"]
+        }),
+    );
+    assert_eq!(mismatch.status_code, 409);
+    assert_eq!(mismatch.error_code, "reapproval_hash_mismatch");
+
+    let installed = call(
+        &service,
+        "store.install",
+        json!({
+            "package_id":"window-tools",
+            "version":"1.0.0",
+            "reapproved_by_user":true,
+            "expected_workflow_hash":preview_body["to_workflow_hash"],
+            "expected_dependency_lock_hash":preview_body["to_dependency_lock_hash"]
+        }),
+    );
+    assert_eq!(installed.status_code, 200);
+}
+
+#[test]
+fn store_search_reports_no_rollback_after_returning_to_first_version() {
+    let service = ControlPlaneService::default();
+    let preview = body(&call(
+        &service,
+        "store.preview_upgrade",
+        json!({"package_id":"clipboard-notes","target_version":"2.0.0"}),
+    ));
+    let installed = call(
+        &service,
+        "store.install",
+        json!({
+            "package_id":"clipboard-notes",
+            "version":"2.0.0",
+            "reapproved_by_user":true,
+            "expected_workflow_hash":preview["to_workflow_hash"],
+            "expected_dependency_lock_hash":preview["to_dependency_lock_hash"]
+        }),
+    );
+    assert_eq!(installed.status_code, 200);
+    assert_eq!(
+        call(
+            &service,
+            "store.rollback",
+            json!({"package_id":"clipboard-notes"})
+        )
+        .status_code,
+        200
+    );
+    let search = body(&call(
+        &service,
+        "store.search",
+        json!({"query":"clipboard-notes"}),
+    ));
+    for package in search["packages"].as_array().expect("packages") {
+        assert!(package["rollback_version"].is_null());
+    }
+}
+
+#[test]
+fn updater_check_respects_stable_and_beta_channels() {
+    let service = ControlPlaneService::default();
+    let stable = body(&call(
+        &service,
+        "updater.check",
+        json!({"channel":"stable"}),
+    ));
+    assert_eq!(stable["channel"], "stable");
+    assert_eq!(stable["candidate"]["version"], "1.1.0");
+    let beta = body(&call(&service, "updater.check", json!({"channel":"beta"})));
+    assert_eq!(beta["channel"], "beta");
+    assert_eq!(beta["candidate"]["version"], "1.2.0-beta.1");
+    assert_eq!(beta["update_available"], true);
+}
+
+#[test]
+fn updater_rollback_without_previous_is_fail_closed_and_preserves_current() {
+    let service = ControlPlaneService::default();
+    let rollback = call(&service, "updater.rollback", json!({}));
+    assert_eq!(rollback.status_code, 400);
+    assert!(rollback.error_message.contains("no previous version"));
+    let check = body(&call(
+        &service,
+        "updater.check",
+        json!({"channel":"stable"}),
+    ));
+    assert_eq!(check["current_version"], "1.0.0");
+}
+
+#[test]
+fn each_m4_write_advances_shared_audit_chain() {
+    let service = ControlPlaneService::default();
+    let mut previous = audit_count(&service);
+
+    let preview = body(&call(
+        &service,
+        "store.preview_upgrade",
+        json!({"package_id":"clipboard-notes","target_version":"2.0.0"}),
+    ));
+    let installed = call(
+        &service,
+        "store.install",
+        json!({
+            "package_id":"clipboard-notes",
+            "version":"2.0.0",
+            "reapproved_by_user":true,
+            "expected_workflow_hash":preview["to_workflow_hash"],
+            "expected_dependency_lock_hash":preview["to_dependency_lock_hash"]
+        }),
+    );
+    assert_eq!(installed.status_code, 200);
+    let current = audit_count(&service);
+    assert!(current > previous);
+    previous = current;
+
+    assert_eq!(
+        call(
+            &service,
+            "store.rollback",
+            json!({"package_id":"clipboard-notes"})
+        )
+        .status_code,
+        200
+    );
+    let current = audit_count(&service);
+    assert!(current > previous);
+    previous = current;
+
+    let conflict_id = body(&call(&service, "sync.list_conflicts", json!({})))["conflicts"][0]["id"]
+        .as_str()
+        .expect("conflict id")
+        .to_owned();
+    assert_eq!(
+        call(
+            &service,
+            "sync.resolve_conflict",
+            json!({"conflict_id":conflict_id,"choice":"keep_local"})
+        )
+        .status_code,
+        200
+    );
+    let current = audit_count(&service);
+    assert!(current > previous);
+    previous = current;
+
+    assert_eq!(
+        call(&service, "sync.trigger_sync", json!({})).status_code,
+        200
+    );
+    let current = audit_count(&service);
+    assert!(current > previous);
+    previous = current;
+
+    assert_eq!(
+        call(
+            &service,
+            "updater.stage_and_apply",
+            json!({"version":"1.1.0"})
+        )
+        .status_code,
+        200
+    );
+    let current = audit_count(&service);
+    assert!(current > previous);
+    previous = current;
+
+    assert_eq!(
+        call(&service, "updater.rollback", json!({})).status_code,
+        200
+    );
+    let current = audit_count(&service);
+    assert!(current > previous);
+    let verified = call(&service, "audit.verify_chain", json!({}));
+    assert_eq!(verified.status_code, 200);
+    assert_eq!(body(&verified)["valid"], true);
+}
