@@ -106,11 +106,52 @@ impl ClipboardMonitorPolicy {
                 | ClipboardFormat::Password
                 | ClipboardFormat::AuthenticationToken
         );
+        let unknown = matches!(format, ClipboardFormat::Unknown);
         Self {
             exclude_from_monitor_processing: sensitive,
-            can_include_in_history: !sensitive,
-            allow_format: !sensitive,
+            can_include_in_history: !sensitive && !unknown,
+            allow_format: !sensitive && !unknown,
         }
+    }
+
+    /// Evaluates a complete clipboard frame. One sensitive or unknown format
+    /// rejects the entire frame so mixed-format data cannot bypass filtering.
+    #[must_use]
+    pub fn for_frame(formats: &[ClipboardFormat]) -> Self {
+        if formats.is_empty()
+            || formats
+                .iter()
+                .any(|format| !Self::for_format(*format).allow_format)
+        {
+            return Self {
+                exclude_from_monitor_processing: true,
+                can_include_in_history: false,
+                allow_format: false,
+            };
+        }
+        Self {
+            exclude_from_monitor_processing: false,
+            can_include_in_history: true,
+            allow_format: true,
+        }
+    }
+
+    /// Maps registered Win32 clipboard format names into the fail-closed policy.
+    #[must_use]
+    pub fn for_registered_names(names: &[&str]) -> Self {
+        let formats = names
+            .iter()
+            .map(|name| match name.to_ascii_lowercase().as_str() {
+                "excludeclipboardcontentfrommonitorprocessing"
+                | "clipboard viewer ignore"
+                | "password"
+                | "authenticationtoken" => ClipboardFormat::SensitiveText,
+                "canincludeinclipboardhistory" | "text" | "unicode text" => ClipboardFormat::Text,
+                "html" | "image" | "filelist" => ClipboardFormat::Unknown,
+                _ => ClipboardFormat::Unknown,
+            })
+            .collect::<Vec<_>>();
+        Self::for_frame(&formats)
     }
 }
 
@@ -227,6 +268,16 @@ mod tests {
         assert!(p.exclude_from_monitor_processing);
         assert!(!p.can_include_in_history);
         assert!(!p.allow_format);
+        assert!(
+            !ClipboardMonitorPolicy::for_frame(&[ClipboardFormat::Text, ClipboardFormat::Unknown])
+                .allow_format
+        );
+        assert!(
+            ClipboardMonitorPolicy::for_registered_names(&[
+                "ExcludeClipboardContentFromMonitorProcessing"
+            ])
+            .exclude_from_monitor_processing
+        );
     }
     #[test]
     fn focus_recovery_is_four_state() {

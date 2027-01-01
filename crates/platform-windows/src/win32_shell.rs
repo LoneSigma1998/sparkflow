@@ -1,4 +1,5 @@
-//! Minimal native Win32 adapter. All mutable shell state remains outside the render planner.
+//! Minimal native Win32 adapter for a non-activating launcher shell.
+use crate::layout::PixelRect;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Dwm::{
@@ -11,6 +12,7 @@ pub const SHELL_WINDOW_CLASS: &str = "SparkflowWindowsShell";
 pub const WM_IME_STARTCOMPOSITION_MESSAGE: u32 = 0x010D;
 pub const WM_IME_ENDCOMPOSITION_MESSAGE: u32 = 0x010E;
 pub const WM_DPICHANGED_MESSAGE: u32 = 0x02E0;
+pub const VK_PROCESSKEY: u32 = 0xE5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImeCompositionState {
@@ -45,13 +47,32 @@ impl ImeCompositionState {
     }
     #[must_use]
     pub fn should_forward_key(&self, key: ImeKey) -> bool {
-        !(self.composing && matches!(key, ImeKey::Return | ImeKey::Escape))
+        if matches!(key, ImeKey::ProcessKey) {
+            return false;
+        }
+        !(self.composing
+            && matches!(
+                key,
+                ImeKey::Up
+                    | ImeKey::Down
+                    | ImeKey::Left
+                    | ImeKey::Right
+                    | ImeKey::Tab
+                    | ImeKey::Return
+                    | ImeKey::Escape
+            ))
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImeKey {
+    Up,
+    Down,
+    Left,
+    Right,
+    Tab,
     Return,
     Escape,
+    ProcessKey,
     Other,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +95,7 @@ pub struct Win32Shell {
     pub hwnd: HWND,
     pub config: Win32ShellConfig,
     pub ime: ImeCompositionState,
+    pub suggested_rect: Option<PixelRect>,
 }
 impl Win32Shell {
     #[must_use]
@@ -82,13 +104,24 @@ impl Win32Shell {
             hwnd,
             config,
             ime: ImeCompositionState::new(),
+            suggested_rect: None,
         }
     }
     #[must_use]
     pub const fn extended_style() -> u32 {
         SHELL_EXTENDED_STYLE
     }
-    /// Applies the rounded-corner DWM attribute without activating the shell.
+    /// The native Edit receives focus immediately after the non-activating
+    /// shell is shown, which keeps keyboard input out of the dead focus path.
+    #[must_use]
+    pub const fn focus_edit_on_show() -> bool {
+        true
+    }
+    #[must_use]
+    pub fn dpi_scale(&self) -> Option<crate::DpiScale> {
+        crate::DpiScale::from_dpi(self.config.dpi)
+    }
+    /// Applies rounded corners. The Edit control is focused after this call by the host.
     pub fn configure_dwm(hwnd: HWND) -> Result<(), i32> {
         let preference = DWMWCP_ROUND;
         let result = unsafe {
@@ -102,6 +135,14 @@ impl Win32Shell {
         if result == 0 { Ok(()) } else { Err(result) }
     }
     pub fn handle_message(&mut self, message: u32, wparam: usize) -> Option<bool> {
+        self.handle_message_with_lparam(message, wparam, 0)
+    }
+    pub fn handle_message_with_lparam(
+        &mut self,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> Option<bool> {
         match message {
             WM_IME_STARTCOMPOSITION_MESSAGE => {
                 self.ime.start();
@@ -113,22 +154,40 @@ impl Win32Shell {
             }
             WM_DPICHANGED_MESSAGE => {
                 self.config.dpi = (wparam & 0xffff) as u32;
+                if lparam != 0 {
+                    let rect = unsafe { *(lparam as *const [i32; 4]) };
+                    self.suggested_rect = Some(PixelRect::new(
+                        rect[0],
+                        rect[1],
+                        rect[2].saturating_sub(rect[0]),
+                        rect[3].saturating_sub(rect[1]),
+                    ));
+                }
                 Some(true)
             }
             _ => None,
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn ime_does_not_submit_during_composition() {
+    fn ime_blocks_navigation_and_process_key() {
         let mut ime = ImeCompositionState::new();
         ime.start();
-        assert!(!ime.should_forward_key(ImeKey::Return));
-        assert!(!ime.should_forward_key(ImeKey::Escape));
+        for key in [
+            ImeKey::Up,
+            ImeKey::Down,
+            ImeKey::Left,
+            ImeKey::Right,
+            ImeKey::Tab,
+            ImeKey::Return,
+            ImeKey::Escape,
+            ImeKey::ProcessKey,
+        ] {
+            assert!(!ime.should_forward_key(key));
+        }
         ime.end();
         assert!(ime.should_forward_key(ImeKey::Return));
     }

@@ -11,9 +11,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const QUERY_LIMIT: usize = 10;
-const QUERY_SAMPLES: usize = 32;
 const SELECTION_STEPS: usize = 1_000;
 const SEARCH_BUDGET_MS: f64 = 5.0;
+const FULL_SEARCH_BUDGET_MS: f64 = 15.0;
 const SELECTION_BUDGET_MS: f64 = 8.0;
 const KEYBOARD_BUDGET_MS: f64 = 20.0;
 
@@ -48,7 +48,28 @@ struct BenchmarkReport {
     enforce: bool,
     metrics: Vec<BenchmarkMetric>,
     memory: MemoryBaseline,
+    fuzzy_queries_exercised: FuzzyCoverage,
     passed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct FuzzyCoverage {
+    total: usize,
+    cjk: usize,
+    ascii: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum QueryKind {
+    Exact,
+    CjkFuzzy,
+    AsciiFuzzy,
+}
+
+#[derive(Debug, Clone)]
+struct QueryCase {
+    text: String,
+    kind: QueryKind,
 }
 
 fn main() {
@@ -74,18 +95,31 @@ fn run_benchmarks(enforce: bool) -> BenchmarkReport {
     let fixtures = generate_fixtures();
     let hot_items: Vec<_> = fixtures[..5_000].iter().map(to_search_item).collect();
     let all_items: Vec<_> = fixtures.iter().map(to_search_item).collect();
-    let hot_metric = measure_search(
+    let (hot_metric, hot_fuzzy) = measure_search(
         "5k_hot_index_cold_query",
         hot_items,
         &fixtures[..5_000],
         Some(SEARCH_BUDGET_MS),
     );
-    let full_metric = measure_search("50k_mixed_cjk_emoji_cold_query", all_items, &fixtures, None);
+    let (full_metric, full_fuzzy) = measure_search(
+        "50k_mixed_cjk_emoji_cold_query",
+        all_items,
+        &fixtures,
+        Some(FULL_SEARCH_BUDGET_MS),
+    );
     let selection_metric = measure_selection_latency(&fixtures);
     let keyboard_metric = measure_keyboard_latency();
     let memory = memory_baseline();
     let metrics = vec![hot_metric, full_metric, selection_metric, keyboard_metric];
-    let passed = metrics.iter().all(|metric| metric.passed);
+    let fuzzy_queries_exercised = FuzzyCoverage {
+        total: hot_fuzzy.total + full_fuzzy.total,
+        cjk: hot_fuzzy.cjk + full_fuzzy.cjk,
+        ascii: hot_fuzzy.ascii + full_fuzzy.ascii,
+    };
+    let passed = metrics.iter().all(|metric| metric.passed)
+        && fuzzy_queries_exercised.cjk > 0
+        && fuzzy_queries_exercised.ascii > 0
+        && (!enforce || cfg!(not(debug_assertions)));
     BenchmarkReport {
         schema_version: 1,
         runner: "sparkflow-benchmark-runner".to_owned(),
@@ -93,6 +127,7 @@ fn run_benchmarks(enforce: bool) -> BenchmarkReport {
         enforce,
         metrics,
         memory,
+        fuzzy_queries_exercised,
         passed,
     }
 }
@@ -114,59 +149,104 @@ fn measure_search(
     items: Vec<SearchItem>,
     candidates: &[Candidate],
     budget_ms: Option<f64>,
-) -> BenchmarkMetric {
+) -> (BenchmarkMetric, FuzzyCoverage) {
     let engine = SearchEngine::new(items, 64);
     let queries = query_set(candidates);
-    let mut samples = Vec::with_capacity(queries.len() * QUERY_SAMPLES);
-    for repetition in 0..QUERY_SAMPLES {
-        for query in &queries {
-            let started = Instant::now();
-            let response = engine.query(query, QUERY_LIMIT);
-            black_box(response.results.len());
-            samples.push(started.elapsed());
-        }
-        if repetition == 0 {
-            // The first pass is intentionally retained. It observes cold matcher state.
-            black_box(engine.snapshot().generation);
+    let mut samples = Vec::with_capacity(queries.len());
+    let mut fuzzy = FuzzyCoverage {
+        total: 0,
+        cjk: 0,
+        ascii: 0,
+    };
+    for query in &queries {
+        let started = Instant::now();
+        let response = engine.query(&query.text, QUERY_LIMIT);
+        black_box(response.results.len());
+        samples.push(started.elapsed());
+        match query.kind {
+            QueryKind::CjkFuzzy if !response.results.is_empty() => {
+                fuzzy.total += 1;
+                fuzzy.cjk += 1;
+            }
+            QueryKind::AsciiFuzzy if !response.results.is_empty() => {
+                fuzzy.total += 1;
+                fuzzy.ascii += 1;
+            }
+            _ => {}
         }
     }
     let percentile = summarize(&samples);
     let detail = format!(
-        "{} deterministic mixed-language queries × {QUERY_SAMPLES} passes",
+        "{} unique cold mixed-language queries with nucleo fuzzy coverage",
         queries.len()
     );
-    BenchmarkMetric {
-        name: name.to_owned(),
-        percentile,
-        passed: budget_ms.is_none_or(|budget| percentile.p95_ms <= budget),
-        budget_ms,
-        detail,
-    }
+    (
+        BenchmarkMetric {
+            name: name.to_owned(),
+            percentile,
+            passed: budget_ms.is_none_or(|budget| percentile.p95_ms <= budget),
+            budget_ms,
+            detail,
+        },
+        fuzzy,
+    )
 }
 
-fn query_set(candidates: &[Candidate]) -> Vec<String> {
+fn query_set(candidates: &[Candidate]) -> Vec<QueryCase> {
     let mut queries = vec![
-        "workflow".to_owned(),
-        "文件".to_owned(),
-        "日本語".to_owned(),
-        "프로젝트".to_owned(),
-        "🚀".to_owned(),
-        "candidate".to_owned(),
-        "资料 workflow".to_owned(),
-        "carg test".to_owned(),
-        "nonexistent-query".to_owned(),
+        QueryCase {
+            text: "workflow".to_owned(),
+            kind: QueryKind::Exact,
+        },
+        QueryCase {
+            text: "文件 整理".to_owned(),
+            kind: QueryKind::CjkFuzzy,
+        },
+        QueryCase {
+            text: "会議 資料".to_owned(),
+            kind: QueryKind::CjkFuzzy,
+        },
+        QueryCase {
+            text: "한국어 검색".to_owned(),
+            kind: QueryKind::CjkFuzzy,
+        },
+        QueryCase {
+            text: "build rls".to_owned(),
+            kind: QueryKind::AsciiFuzzy,
+        },
+        QueryCase {
+            text: "projct".to_owned(),
+            kind: QueryKind::AsciiFuzzy,
+        },
+        QueryCase {
+            text: "日本語".to_owned(),
+            kind: QueryKind::Exact,
+        },
+        QueryCase {
+            text: "🚀".to_owned(),
+            kind: QueryKind::Exact,
+        },
+        QueryCase {
+            text: "nonexistent-query".to_owned(),
+            kind: QueryKind::Exact,
+        },
     ];
     for candidate in candidates
         .iter()
-        .step_by((candidates.len() / 7).max(1))
-        .take(7)
+        .step_by((candidates.len() / 4).max(1))
+        .take(4)
     {
         let token = candidate
             .title
             .split_whitespace()
             .next()
             .unwrap_or("candidate");
-        queries.push(token.to_owned());
+        if !queries.iter().any(|query| query.text == token) {
+            queries.push(QueryCase {
+                text: token.to_owned(),
+                kind: QueryKind::Exact,
+            });
+        }
     }
     queries
 }
@@ -245,31 +325,31 @@ fn snapshot_limits() -> sparkflow_ui_protocol::UiLimits {
 }
 
 fn measure_keyboard_latency() -> BenchmarkMetric {
-    let mut samples = Vec::with_capacity(2_000);
+    let mut samples = Vec::with_capacity(6_000);
     let mut transitions = 0usize;
-    let mut reducer = KeyboardReducer::new(KeyboardState::new(KeyboardMode::List, 32, 0));
-    for step in 0..2_000 {
-        let key = match step % 7 {
-            0 => Key::Right,
-            1 => Key::Tab,
-            2 => Key::Enter,
-            3 => Key::Escape,
-            4 => Key::Down,
-            5 => Key::Enter,
-            _ => Key::Escape,
-        };
+    let mut visited = [false; 3];
+    for _ in 0..2_000 {
+        let mut list = KeyboardReducer::new(KeyboardState::new(KeyboardMode::List, 32, 0));
         let started = Instant::now();
-        black_box(reducer.dispatch(key));
+        black_box(list.dispatch(Key::Right));
+        visited[0] = list.state().mode == KeyboardMode::PopoverForm;
+        black_box(list.dispatch(Key::Tab));
+        black_box(list.dispatch(Key::Escape));
+        let mut confirm = KeyboardReducer::new(KeyboardState::permission_confirm(3));
+        visited[2] = confirm.state().mode == KeyboardMode::PermissionConfirm;
+        black_box(confirm.dispatch(Key::Tab));
+        black_box(confirm.dispatch(Key::Enter));
+        visited[1] = confirm.state().mode == KeyboardMode::List;
         samples.push(started.elapsed());
-        transitions += 1;
+        transitions += 5;
     }
     let percentile = summarize(&samples);
     BenchmarkMetric {
         name: "keyboard_three_state_and_permission_transition".to_owned(),
         percentile,
         budget_ms: Some(KEYBOARD_BUDGET_MS),
-        passed: percentile.p95_ms <= KEYBOARD_BUDGET_MS,
-        detail: format!("{transitions} reducer transitions"),
+        passed: visited.into_iter().all(|value| value) && percentile.p95_ms <= KEYBOARD_BUDGET_MS,
+        detail: format!("{transitions} transitions across List, PopoverForm, PermissionConfirm"),
     }
 }
 
@@ -288,7 +368,7 @@ fn percentile(values: &[f64], rank: f64) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    let index = ((values.len() - 1) as f64 * rank).ceil() as usize;
+    let index = ((values.len() as f64 * rank).ceil() as usize).saturating_sub(1);
     values[index.min(values.len() - 1)]
 }
 
@@ -367,6 +447,12 @@ fn print_markdown(report: &BenchmarkReport) {
     let memory = report.memory.rss_bytes.map_or_else(
         || "unavailable".to_owned(),
         |bytes| format!("{bytes} bytes"),
+    );
+    println!(
+        "Fuzzy queries exercised: total={} CJK={} ASCII={}",
+        report.fuzzy_queries_exercised.total,
+        report.fuzzy_queries_exercised.cjk,
+        report.fuzzy_queries_exercised.ascii
     );
     println!("\nMemory baseline: {memory} ({})", report.memory.source);
     println!("Overall: {}", if report.passed { "PASS" } else { "FAIL" });

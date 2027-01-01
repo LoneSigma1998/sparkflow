@@ -51,14 +51,33 @@ mod win32_shell {
         }
         #[must_use]
         pub fn should_forward_key(&self, key: ImeKey) -> bool {
-            !(self.composing && matches!(key, ImeKey::Return | ImeKey::Escape))
+            if matches!(key, ImeKey::ProcessKey) {
+                return false;
+            }
+            !(self.composing
+                && matches!(
+                    key,
+                    ImeKey::Up
+                        | ImeKey::Down
+                        | ImeKey::Left
+                        | ImeKey::Right
+                        | ImeKey::Tab
+                        | ImeKey::Return
+                        | ImeKey::Escape
+                ))
         }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ImeKey {
+        Up,
+        Down,
+        Left,
+        Right,
+        Tab,
         Return,
         Escape,
+        ProcessKey,
         Other,
     }
 
@@ -82,12 +101,47 @@ mod win32_shell {
     pub struct Win32Shell {
         pub ime: ImeCompositionState,
         pub config: Win32ShellConfig,
+        pub suggested_rect: Option<crate::PixelRect>,
     }
     impl Win32Shell {
         pub fn new(config: Win32ShellConfig) -> Self {
             Self {
                 ime: ImeCompositionState::new(),
                 config,
+                suggested_rect: None,
+            }
+        }
+        #[must_use]
+        pub const fn focus_edit_on_show() -> bool {
+            true
+        }
+        #[must_use]
+        pub fn dpi_scale(&self) -> Option<crate::DpiScale> {
+            crate::DpiScale::from_dpi(self.config.dpi)
+        }
+        pub fn handle_message(&mut self, message: u32, wparam: usize) -> Option<bool> {
+            self.handle_message_with_lparam(message, wparam, 0)
+        }
+        pub fn handle_message_with_lparam(
+            &mut self,
+            message: u32,
+            wparam: usize,
+            _lparam: isize,
+        ) -> Option<bool> {
+            match message {
+                0x010D => {
+                    self.ime.start();
+                    None
+                }
+                0x010E => {
+                    self.ime.end();
+                    None
+                }
+                0x02E0 => {
+                    self.config.dpi = (wparam & 0xffff) as u32;
+                    Some(true)
+                }
+                _ => None,
             }
         }
     }

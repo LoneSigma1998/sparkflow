@@ -12,7 +12,7 @@ pub struct DpiScale {
 impl DpiScale {
     #[must_use]
     pub const fn from_percent(percent: u32) -> Option<Self> {
-        if matches!(percent, 100 | 125 | 150 | 200) {
+        if percent >= 100 && percent <= 300 {
             Some(Self {
                 numerator: percent,
                 denominator: 100,
@@ -21,6 +21,19 @@ impl DpiScale {
             None
         }
     }
+    /// Converts a Windows effective DPI (96 = 100%) to a rational scale.
+    #[must_use]
+    pub const fn from_dpi(dpi: u32) -> Option<Self> {
+        if dpi >= 96 && dpi <= 288 {
+            Some(Self {
+                numerator: dpi,
+                denominator: 96,
+            })
+        } else {
+            None
+        }
+    }
+
     #[must_use]
     pub const fn standard_100() -> Self {
         Self {
@@ -371,12 +384,27 @@ mod tests {
             }),
             Err(LayoutError::InvalidWindow)
         );
-        assert_eq!(
+        assert!(
             PlainSurfaceLayout::compute(LayoutInput {
-                dpi_percent: 110,
+                dpi_percent: 175,
                 ..LayoutInput::default()
-            }),
-            Err(LayoutError::UnsupportedDpi(110))
+            })
+            .is_ok()
         );
+        assert!(
+            PlainSurfaceLayout::compute(LayoutInput {
+                dpi_percent: 300,
+                ..LayoutInput::default()
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            DpiScale::from_dpi(168),
+            Some(DpiScale {
+                numerator: 168,
+                denominator: 96
+            })
+        );
+        assert!(DpiScale::from_dpi(289).is_none());
     }
 }

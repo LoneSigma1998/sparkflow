@@ -4,6 +4,7 @@ use arc_swap::ArcSwap;
 use lru::LruCache;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::num::NonZeroUsize;
@@ -108,6 +109,46 @@ pub const PLUGIN_TIMEOUT: Duration = Duration::from_millis(120);
 const DEFAULT_PLUGIN_WORKERS: usize = 4;
 const PLUGIN_QUEUE_CAPACITY: usize = 64;
 const MAX_FUZZY_CANDIDATES: usize = 1024;
+
+/// Per-thread scratch for ranking. The score and stamp arrays grow only when a
+/// thread first sees a larger snapshot, then are reused by subsequent queries.
+/// Stamps make clearing proportional to the number of matched rows instead of
+/// the full 50k-item index on every keystroke.
+#[derive(Default)]
+struct SearchScratch {
+    best_scores: Vec<f64>,
+    stamps: Vec<u64>,
+    generation: u64,
+    matched_indices: Vec<usize>,
+    fuzzy_candidates: Vec<usize>,
+}
+
+impl SearchScratch {
+    fn prepare(&mut self, item_count: usize, limit: usize) {
+        if self.best_scores.len() < item_count {
+            self.best_scores.resize(item_count, f64::NEG_INFINITY);
+            self.stamps.resize(item_count, 0);
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.matched_indices.clear();
+        self.matched_indices.reserve(limit.min(item_count));
+        self.fuzzy_candidates.clear();
+    }
+
+    fn update(&mut self, index: usize, score: f64) {
+        if self.stamps[index] != self.generation {
+            self.stamps[index] = self.generation;
+            self.best_scores[index] = score;
+            self.matched_indices.push(index);
+        } else if score > self.best_scores[index] {
+            self.best_scores[index] = score;
+        }
+    }
+}
+
+thread_local! {
+    static SEARCH_SCRATCH: RefCell<SearchScratch> = RefCell::new(SearchScratch::default());
+}
 
 pub trait SearchPlugin: Send + Sync + 'static {
     fn id(&self) -> &str;
@@ -372,6 +413,18 @@ impl SearchEngine {
 }
 
 fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<SearchResult> {
+    SEARCH_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        rank_core_with_scratch(snapshot, query, limit, &mut scratch)
+    })
+}
+
+fn rank_core_with_scratch(
+    snapshot: &SearchIndexSnapshot,
+    query: &str,
+    limit: usize,
+    scratch: &mut SearchScratch,
+) -> Vec<SearchResult> {
     let items = snapshot.items.as_ref();
     let texts = snapshot.normalized_texts.as_ref();
     let frecencies = snapshot.frecencies.as_ref();
@@ -390,6 +443,7 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
             })
             .collect();
     }
+    scratch.prepare(items.len(), limit);
     let query_lower = query.to_lowercase();
     let query_mask = query_lower
         .chars()
@@ -399,8 +453,6 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
         .split_whitespace()
         .map(|token| token.chars().collect())
         .collect();
-    let mut best_scores = vec![f64::NEG_INFINITY; items.len()];
-    let mut matched_indices = Vec::with_capacity(limit.min(items.len()));
     if let Some(indices) = snapshot.exact_postings.get(&query_lower) {
         for &index in indices.iter() {
             let text = &texts[index];
@@ -410,7 +462,7 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
                     + query_lower.len() as f64 / text.len().max(1) as f64
                     + frecencies[index],
             );
-            update_score(&mut best_scores, &mut matched_indices, index, score);
+            scratch.update(index, score);
         }
     }
     let mut substring_matches = 0usize;
@@ -422,11 +474,10 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
         if query_lower.len() > text.len() {
             continue;
         }
+        scratch.fuzzy_candidates.push(index);
         if let Some(position) = text.find(&query_lower) {
             substring_matches += 1;
-            update_score(
-                &mut best_scores,
-                &mut matched_indices,
+            scratch.update(
                 index,
                 substring_score(
                     1.0 / (1.0 + position as f64)
@@ -444,11 +495,9 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
         };
         let pattern = Pattern::parse(&query_lower, case_matching, normalization);
         let mut matcher = Matcher::new(Config::DEFAULT);
-        let mut fuzzy_candidates = Vec::new();
-        for index in 0..items.len() {
-            if query_mask & !snapshot.char_masks[index] != 0 {
-                continue;
-            }
+        let mut fuzzy_count = 0;
+        for candidate_position in 0..scratch.fuzzy_candidates.len() {
+            let index = scratch.fuzzy_candidates[candidate_position];
             let subsequence_match = if query_lower.is_ascii() && texts[index].is_ascii() {
                 let text = &texts[index];
                 query_lower
@@ -463,21 +512,24 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
             if !subsequence_match {
                 continue;
             }
-            fuzzy_candidates.push(index);
+            scratch.fuzzy_candidates[fuzzy_count] = index;
+            fuzzy_count += 1;
         }
-        if fuzzy_candidates.len() > MAX_FUZZY_CANDIDATES {
+        scratch.fuzzy_candidates.truncate(fuzzy_count);
+        if scratch.fuzzy_candidates.len() > MAX_FUZZY_CANDIDATES {
             // Broad fuzzy queries can match nearly every deep path. Keep the
             // expensive Unicode scorer bounded by the highest-frecency rows
             // after all cheap token and bitmap filters have run.
-            fuzzy_candidates.sort_unstable_by(|left, right| {
+            scratch.fuzzy_candidates.sort_unstable_by(|left, right| {
                 frecencies[*right]
                     .partial_cmp(&frecencies[*left])
                     .unwrap_or(Ordering::Equal)
                     .then_with(|| items[*left].id.cmp(&items[*right].id))
             });
-            fuzzy_candidates.truncate(MAX_FUZZY_CANDIDATES);
+            scratch.fuzzy_candidates.truncate(MAX_FUZZY_CANDIDATES);
         }
-        for index in fuzzy_candidates {
+        for candidate_position in 0..scratch.fuzzy_candidates.len() {
+            let index = scratch.fuzzy_candidates[candidate_position];
             let (haystack, _) = if query_lower.is_ascii() && texts[index].is_ascii() {
                 (Utf32Str::Ascii(texts[index].as_bytes()), true)
             } else {
@@ -486,17 +538,15 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
             let Some(raw_fuzzy_score) = pattern.score(haystack, &mut matcher) else {
                 continue;
             };
-            update_score(
-                &mut best_scores,
-                &mut matched_indices,
+            scratch.update(
                 index,
                 fuzzy_score(raw_fuzzy_score as f64 / 100.0 + frecencies[index]),
             );
         }
     }
     let mut heap = BinaryHeap::with_capacity(limit + 1);
-    for index in matched_indices {
-        let score = best_scores[index];
+    for &index in &scratch.matched_indices {
+        let score = scratch.best_scores[index];
         heap.push(ScoredIndex {
             score,
             index,
@@ -645,20 +695,6 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn update_score(
-    best_scores: &mut [f64],
-    matched_indices: &mut Vec<usize>,
-    index: usize,
-    score: f64,
-) {
-    if score > best_scores[index] {
-        if !best_scores[index].is_finite() {
-            matched_indices.push(index);
-        }
-        best_scores[index] = score;
-    }
-}
-
 fn char_bit(ch: char) -> u128 {
     if ch.is_ascii() {
         return 1u128 << (ch as u32);
@@ -703,337 +739,4 @@ fn is_ascii_subsequence(needle: &[u8], haystack: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rcu_snapshot_publishes_derived_data_atomically() {
-        let engine = SearchEngine::new(vec![SearchItem::new("1", "打开终端", "terminal")], 2);
-        let first = engine.query("终端", 10);
-        assert_eq!(first.results.len(), 1);
-        let old_generation = engine.snapshot().generation;
-        assert_eq!(
-            engine.publish(vec![SearchItem::new("2", "文件", "file")]),
-            old_generation + 1
-        );
-        let snapshot = engine.snapshot();
-        assert_eq!(snapshot.items.len(), snapshot.normalized_texts.len());
-        assert!(engine.query("终端", 10).results.is_empty());
-    }
-
-    #[test]
-    fn concurrent_publish_and_query_never_observe_mixed_snapshot() {
-        let engine = Arc::new(SearchEngine::new(
-            vec![SearchItem::new("initial", "initial", "value")],
-            8,
-        ));
-        let publisher = {
-            let engine = Arc::clone(&engine);
-            thread::spawn(move || {
-                for generation in 0..200 {
-                    engine.publish(vec![SearchItem::new(
-                        generation.to_string(),
-                        format!("文件 {generation}"),
-                        "内容",
-                    )]);
-                }
-            })
-        };
-        let readers = (0..4)
-            .map(|_| {
-                let engine = Arc::clone(&engine);
-                thread::spawn(move || {
-                    for _ in 0..500 {
-                        let snapshot = engine.snapshot();
-                        assert_eq!(snapshot.items.len(), snapshot.normalized_texts.len());
-                        assert_eq!(snapshot.items.len(), snapshot.utf32_texts.len());
-                        assert_eq!(snapshot.items.len(), snapshot.frecencies.len());
-                        let _ = engine.query("文件", 5);
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-        publisher.join().unwrap();
-        for reader in readers {
-            reader.join().unwrap();
-        }
-        assert_eq!(engine.snapshot().generation, 200);
-    }
-
-    #[test]
-    fn top_k_is_deterministic_and_bounded() {
-        let mut items = Vec::new();
-        for index in 0..100 {
-            let mut item =
-                SearchItem::new(index.to_string(), format!("alpha {index}"), "candidate");
-            item.use_count = index as u32;
-            items.push(item);
-        }
-        let engine = SearchEngine::new(items, 2);
-        let results = engine.query("alpha", 7).results;
-        assert_eq!(results.len(), 7);
-        assert!(
-            results
-                .windows(2)
-                .all(|pair| pair[0].score >= pair[1].score)
-        );
-    }
-
-    #[test]
-    fn top_k_keeps_highest_frecency_when_matches_exceed_limit() {
-        let mut items = Vec::new();
-        for index in 0..600 {
-            let mut item =
-                SearchItem::new(index.to_string(), format!("alpha {index}"), "candidate");
-            item.use_count = index as u32;
-            items.push(item);
-        }
-        let engine = SearchEngine::new(items, 8);
-        let results = engine.query("alpha", 5).results;
-        assert_eq!(results.len(), 5);
-        assert_eq!(results[0].item.use_count, 599);
-        assert!(
-            results
-                .windows(2)
-                .all(|pair| pair[0].item.use_count >= pair[1].item.use_count)
-        );
-    }
-
-    #[test]
-    fn equal_scores_keep_lexicographically_smallest_ids() {
-        let items = ["c", "a", "b"]
-            .into_iter()
-            .map(|id| {
-                let mut item = SearchItem::new(id, "alpha", "candidate");
-                item.last_used_unix_ms = 1_000_000;
-                item
-            })
-            .collect();
-        let engine = SearchEngine::new(items, 4);
-        let results = engine.query("alpha", 2).results;
-        assert_eq!(
-            results
-                .iter()
-                .map(|result| result.item.id.as_str())
-                .collect::<Vec<_>>(),
-            ["a", "b"]
-        );
-    }
-
-    #[test]
-    fn multi_word_and_mixed_language_queries_keep_all_tokens() {
-        let items = vec![
-            SearchItem::new("sparkflow", "Sparkflow cargo workflow", "build"),
-            SearchItem::new("terminal", "打开终端 terminal", "command"),
-            SearchItem::new("release", "Build release workflow", "pipeline"),
-            SearchItem::new("noise", "unrelated candidate", "other"),
-        ];
-        let engine = SearchEngine::new(items, 4);
-        for (query, expected) in [
-            ("sparkflow cargo", "sparkflow"),
-            ("终端 term", "terminal"),
-            ("release build", "release"),
-        ] {
-            let results = engine.query(query, 10).results;
-            assert!(
-                results.iter().any(|result| result.item.id == expected),
-                "query {query:?} did not return {expected:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn contiguous_substring_outranks_scattered_fuzzy_match() {
-        let items = [
-            ("exact", "My Code Editor"),
-            ("fuzzy", "Cloud Storage Daemon"),
-        ]
-        .into_iter()
-        .map(|(id, title)| {
-            let mut item = SearchItem::new(id, title, "candidate");
-            item.last_used_unix_ms = 1_000_000;
-            item
-        })
-        .collect();
-        let engine = SearchEngine::new(items, 2);
-        let results = engine.query("code", 2).results;
-        assert_eq!(results[0].item.id, "exact");
-    }
-
-    #[test]
-    fn sequence_is_monotonic_and_cache_is_bounded() {
-        let engine = SearchEngine::new(Vec::new(), 2);
-        assert!(engine.query("", 1).sequence < engine.query("", 1).sequence);
-        for key in ["a", "b", "c"] {
-            engine.cache_file_candidates(key, vec![]);
-        }
-        assert!(engine.cached_file_candidates("a").is_none());
-        assert!(engine.cached_file_candidates("b").is_some());
-    }
-
-    #[test]
-    fn plugin_results_are_isolated_and_batch_truncated() {
-        struct Many;
-        impl SearchPlugin for Many {
-            fn id(&self) -> &str {
-                "many"
-            }
-            fn query(&self, _: &str, _: &CancellationToken) -> Result<Vec<SearchResult>, String> {
-                Ok((0..100)
-                    .map(|i| SearchResult {
-                        item: SearchItem::new(i.to_string(), "plugin", "value"),
-                        score: 1.0,
-                        source: ResultSource::Core,
-                    })
-                    .collect())
-            }
-        }
-        let engine = SearchEngine::new(vec![SearchItem::new("1", "core", "x")], 2);
-        let response = engine
-            .query_with_plugins("x", 10, vec![Arc::new(Many)])
-            .collect();
-        assert!(response.results.len() <= 10);
-        assert!(
-            response
-                .results
-                .iter()
-                .all(|r| r.score <= CORE_SCORE_BUDGET)
-        );
-    }
-
-    #[test]
-    fn plugin_collection_waits_for_later_batches_after_empty_result() {
-        struct FastEmpty;
-        impl SearchPlugin for FastEmpty {
-            fn id(&self) -> &str {
-                "fast-empty"
-            }
-            fn query(&self, _: &str, _: &CancellationToken) -> Result<Vec<SearchResult>, String> {
-                Ok(Vec::new())
-            }
-        }
-        struct Normal;
-        impl SearchPlugin for Normal {
-            fn id(&self) -> &str {
-                "normal"
-            }
-            fn query(&self, _: &str, _: &CancellationToken) -> Result<Vec<SearchResult>, String> {
-                thread::sleep(Duration::from_millis(15));
-                Ok(vec![SearchResult {
-                    item: SearchItem::new("normal-result", "normal", "plugin"),
-                    score: 1.0,
-                    source: ResultSource::Core,
-                }])
-            }
-        }
-        let engine = SearchEngine::new(Vec::new(), 2);
-        let response = engine
-            .query_with_plugins("normal", 10, vec![Arc::new(FastEmpty), Arc::new(Normal)])
-            .collect();
-        assert_eq!(response.results.len(), 1);
-        assert_eq!(response.results[0].item.id, "normal-result");
-    }
-
-    #[test]
-    fn crashed_plugin_does_not_fail_query() {
-        struct Crash;
-        impl SearchPlugin for Crash {
-            fn id(&self) -> &str {
-                "crash"
-            }
-            fn query(&self, _: &str, _: &CancellationToken) -> Result<Vec<SearchResult>, String> {
-                panic!("boom")
-            }
-        }
-        let engine = SearchEngine::new(Vec::new(), 2);
-        let response = engine
-            .query_with_plugins("x", 10, vec![Arc::new(Crash)])
-            .collect();
-        assert!(response.results.is_empty());
-    }
-
-    #[test]
-    fn stale_query_is_cancelled_and_dropped() {
-        struct Slow;
-        impl SearchPlugin for Slow {
-            fn id(&self) -> &str {
-                "slow"
-            }
-            fn query(
-                &self,
-                _: &str,
-                cancel: &CancellationToken,
-            ) -> Result<Vec<SearchResult>, String> {
-                for _ in 0..100 {
-                    if cancel.is_cancelled() {
-                        return Ok(Vec::new());
-                    }
-                    thread::sleep(Duration::from_millis(2));
-                }
-                Ok(Vec::new())
-            }
-        }
-        let engine = SearchEngine::new(Vec::new(), 2);
-        let old = engine.query_with_plugins("old", 10, vec![Arc::new(Slow)]);
-        let _new = engine.query("new", 10);
-        assert!(old.collect().results.is_empty());
-    }
-
-    fn fixture_items() -> Vec<SearchItem> {
-        let items: Vec<SearchItem> = sparkflow_fixture_generator::generate_fixtures()
-            .into_iter()
-            .map(|candidate| {
-                let mut item = SearchItem::new(
-                    candidate.id.to_string(),
-                    candidate.title,
-                    candidate.search_text,
-                );
-                item.source = candidate.kind;
-                item.use_count = candidate.frecency.max(0.0) as u32;
-                item
-            })
-            .collect();
-        assert_eq!(items.len(), sparkflow_fixture_generator::FIXTURE_COUNT);
-        items
-    }
-
-    #[test]
-    fn release_real_fixture_cold_queries() {
-        let all_items = fixture_items();
-        let hot_engine = SearchEngine::new(all_items[..5_000].to_vec(), 64);
-        let full_engine = SearchEngine::new(all_items, 64);
-        let queries = [
-            "wrkflw cnddt",
-            "/Projects/wo",
-            "日本語メモ検索",
-            "prjct bld",
-            "zzzz-no-match",
-        ];
-        let measure = |engine: &SearchEngine, label: &str| {
-            for query in queries {
-                let _ = engine.query(query, 20);
-            }
-            let mut timings = Vec::with_capacity(100);
-            for i in 0..100 {
-                let query = queries[i % queries.len()];
-                let start = Instant::now();
-                let _ = engine.query(query, 20);
-                timings.push(start.elapsed());
-            }
-            timings.sort_unstable();
-            let p50 = timings[timings.len() / 2];
-            let p95 = timings[timings.len() * 95 / 100];
-            let p99 = timings[timings.len() * 99 / 100];
-            println!("{label} cold fixture latency p50={p50:?} p95={p95:?} p99={p99:?}");
-            (p50, p95, p99)
-        };
-        let (_, hot_p95, _) = measure(&hot_engine, "5k hot-index");
-        let _ = measure(&full_engine, "50k full-index");
-        if !cfg!(debug_assertions) {
-            assert!(
-                hot_p95 <= Duration::from_millis(5),
-                "5k hot-index p95 exceeded 5ms: {hot_p95:?}"
-            );
-        }
-    }
-}
+mod tests;

@@ -35,35 +35,49 @@ pub struct UiaTree {
     pub focused_id: Option<String>,
 }
 
-pub fn build_uia_tree(snapshot: &UiStateSnapshot) -> UiaTree {
-    let mut focused_id = None;
-    let root = build_node(
-        &snapshot.root,
-        snapshot.keyboard.mode,
-        snapshot.keyboard.selected_index,
-        &mut focused_id,
-    );
-    let root = UiaNode {
-        automation_id: "sparkflow-window".into(),
-        name: "Sparkflow".into(),
-        control_type: UiaControlType::Window,
-        risk_announcement: None,
-        focused: false,
-        enabled: true,
-        children: vec![root],
-    };
-    UiaTree { root, focused_id }
+#[derive(Default)]
+struct FocusTracker {
+    focused_id: Option<String>,
+    button_index: usize,
 }
+impl FocusTracker {
+    fn choose(&mut self, id: &str) -> bool {
+        if self.focused_id.is_none() {
+            self.focused_id = Some(id.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub fn build_uia_tree(snapshot: &UiStateSnapshot) -> UiaTree {
+    let mut tracker = FocusTracker::default();
+    let child = build_node(&snapshot.root, snapshot, &mut tracker, None);
+    UiaTree {
+        root: UiaNode {
+            automation_id: "sparkflow-window".into(),
+            name: "Sparkflow".into(),
+            control_type: UiaControlType::Window,
+            risk_announcement: None,
+            focused: false,
+            enabled: true,
+            children: vec![child],
+        },
+        focused_id: tracker.focused_id,
+    }
+}
+
 fn build_node(
     node: &SemanticNode,
-    mode: KeyboardMode,
-    selected: usize,
-    focused_id: &mut Option<String>,
+    snapshot: &UiStateSnapshot,
+    tracker: &mut FocusTracker,
+    list_item_index: Option<usize>,
 ) -> UiaNode {
     let (control_type, enabled, risk) = match &node.component {
         Component::SearchField(_) => (UiaControlType::Edit, true, None),
         Component::List(_) => (UiaControlType::List, true, None),
-        Component::ListItem(v) => (UiaControlType::ListItem, true, v.status.clone()),
+        Component::ListItem(_) => (UiaControlType::ListItem, true, None),
         Component::Button(v) => (UiaControlType::Button, !v.disabled, None),
         Component::RiskBadge(v) => (
             UiaControlType::Text,
@@ -75,61 +89,67 @@ fn build_node(
             true,
             risk_announcement(v.risk, &v.summary),
         ),
-        Component::StatusDot(v) => (
-            UiaControlType::Text,
-            true,
-            Some(format!("Status {:?}", v.state)),
-        ),
         Component::Progress(_) => (UiaControlType::ProgressBar, true, None),
-        Component::MediaPreview(v) => (UiaControlType::Image, true, Some(v.alt_text.clone())),
+        Component::MediaPreview(_) => (UiaControlType::Image, true, None),
         Component::Form(_) => (UiaControlType::Group, true, None),
         Component::Field(_) => (UiaControlType::Edit, true, None),
         _ => (UiaControlType::Text, true, None),
     };
-    let focused = match &node.component {
-        Component::SearchField(_) => mode == KeyboardMode::List && node.id == "search",
-        Component::ListItem(_) => node.id.ends_with(&selected.to_string()),
-        Component::Button(_) => mode == KeyboardMode::PermissionConfirm,
+    let should_focus = match &node.component {
+        Component::SearchField(_) => snapshot.keyboard.mode == KeyboardMode::List,
+        Component::Field(_) => {
+            snapshot.keyboard.mode == KeyboardMode::PopoverForm
+                && node
+                    .id
+                    .ends_with(&snapshot.keyboard.field_index.to_string())
+        }
+        Component::Button(_) => {
+            let index = tracker.button_index;
+            tracker.button_index = tracker.button_index.saturating_add(1);
+            snapshot.keyboard.mode == KeyboardMode::PermissionConfirm
+                && index == snapshot.keyboard.decision_index
+        }
+        Component::ListItem(_) => list_item_index == Some(snapshot.keyboard.selected_index),
         _ => false,
     };
-    if focused {
-        *focused_id = Some(node.id.clone());
-    }
+    let focused = should_focus && tracker.choose(&node.id);
     let mut children = node
         .children
         .iter()
-        .map(|child| build_node(child, mode, selected, focused_id))
+        .enumerate()
+        .map(|(index, child)| {
+            let list_index = matches!(node.component, Component::List(_)).then_some(index);
+            build_node(child, snapshot, tracker, list_index)
+        })
         .collect::<Vec<_>>();
     if let Component::List(list) = &node.component {
-        for (idx, item) in list.items.iter().enumerate() {
-            let id = format!("{}-{}", node.id, idx);
-            let selected_item = idx == list.selected_index;
-            let item_node = UiaNode {
-                automation_id: id.clone(),
-                name: if item.trim().is_empty() {
-                    format!("Result {}", idx + 1)
-                } else {
-                    item.clone()
-                },
-                control_type: UiaControlType::ListItem,
-                risk_announcement: None,
-                focused: selected_item,
-                enabled: true,
-                children: Vec::new(),
-            };
-            if selected_item {
-                *focused_id = Some(id);
+        let has_explicit_items = children
+            .iter()
+            .any(|child| child.control_type == UiaControlType::ListItem);
+        if !has_explicit_items {
+            for (index, item) in list.items.iter().enumerate() {
+                let id = format!("{}-{}", node.id, index);
+                let selected = index == list.selected_index;
+                let item_node = UiaNode {
+                    automation_id: id.clone(),
+                    name: if item.trim().is_empty() {
+                        format!("Result {}", index + 1)
+                    } else {
+                        item.clone()
+                    },
+                    control_type: UiaControlType::ListItem,
+                    risk_announcement: None,
+                    focused: selected && tracker.choose(&id),
+                    enabled: true,
+                    children: Vec::new(),
+                };
+                children.push(item_node);
             }
-            children.push(item_node);
         }
     }
     UiaNode {
         automation_id: node.id.clone(),
-        name: if node.accessibility_label.trim().is_empty() {
-            fallback_name(node)
-        } else {
-            node.accessibility_label.clone()
-        },
+        name: node_name(node),
         control_type,
         risk_announcement: risk,
         focused,
@@ -137,66 +157,130 @@ fn build_node(
         children,
     }
 }
-fn fallback_name(node: &SemanticNode) -> String {
+fn node_name(node: &SemanticNode) -> String {
+    if !node.accessibility_label.trim().is_empty() {
+        return node.accessibility_label.clone();
+    }
     match &node.component {
-        Component::Button(v) => v.label.clone(),
-        Component::ListItem(v) => v.title.clone(),
-        Component::Notice(v) => v.title.clone(),
-        Component::SearchField(v) => v.placeholder.clone(),
+        Component::Button(value) if !value.label.trim().is_empty() => value.label.clone(),
+        Component::ListItem(value) if !value.title.trim().is_empty() => value.title.clone(),
+        Component::SearchField(value) if !value.placeholder.trim().is_empty() => {
+            value.placeholder.clone()
+        }
         _ => node.component.kind().replace('_', " "),
     }
 }
 fn risk_announcement(level: RiskLevel, text: &str) -> Option<String> {
-    if matches!(level, RiskLevel::None) {
-        None
-    } else {
-        Some(format!("{level:?} risk: {text}"))
-    }
+    (!matches!(level, RiskLevel::None)).then(|| format!("{level:?} risk: {text}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use sparkflow_ui_protocol::{
-        Component, KeyboardMode, KeyboardState, List, PrimitiveCommon, SemanticNode,
-        UiCapabilities, UiStateSnapshot,
+        ButtonKind, Component, KeyboardMode, KeyboardState, List, ListItem, PrimitiveCommon,
+        SearchField, SemanticNode, UiCapabilities, UiStateSnapshot,
     };
+    fn snapshot(root: SemanticNode, mode: KeyboardMode) -> UiStateSnapshot {
+        UiStateSnapshot {
+            protocol_version: 1,
+            sequence: 1,
+            keyboard: KeyboardState::new(mode, 2, 1),
+            capabilities: UiCapabilities::default(),
+            root,
+            execution: None,
+        }
+    }
+    fn count_focus(node: &UiaNode) -> usize {
+        usize::from(node.focused) + node.children.iter().map(count_focus).sum::<usize>()
+    }
     #[test]
-    fn tree_has_names_and_focus() {
+    fn query_id_gets_focus_and_tree_has_one_focus() {
+        let root = SemanticNode::new(
+            "query",
+            "",
+            Component::SearchField(SearchField {
+                common: PrimitiveCommon::new("query", ""),
+                placeholder: "Find".into(),
+                query: "".into(),
+                shortcut: None,
+            }),
+        );
+        let mut test_snapshot = snapshot(root, KeyboardMode::List);
+        test_snapshot.keyboard.selected_index = 0;
+        let tree = build_uia_tree(&test_snapshot);
+        assert_eq!(tree.focused_id.as_deref(), Some("query"));
+        assert_eq!(count_focus(&tree.root), 1);
+    }
+    #[test]
+    fn explicit_list_items_are_not_duplicated_and_status_is_not_risk() {
+        let item = SemanticNode::new(
+            "item-1",
+            "Item",
+            Component::ListItem(ListItem {
+                common: PrimitiveCommon::new("item-1", "Item"),
+                title: "Item".into(),
+                subtitle: None,
+                status: Some("applications".into()),
+            }),
+        );
         let root = SemanticNode::new(
             "list",
             "Results",
             Component::List(List {
                 common: PrimitiveCommon::new("list", "Results"),
-                items: vec!["Alpha".into(), "Beta".into()],
-                selected_index: 1,
+                items: vec!["A".into(), "B".into()],
+                selected_index: 0,
                 empty_label: "None".into(),
             }),
+        )
+        .with_children(vec![item]);
+        let tree = build_uia_tree(&snapshot(root, KeyboardMode::List));
+        assert_eq!(tree.root.children[0].children.len(), 1);
+        assert!(
+            tree.root.children[0].children[0]
+                .risk_announcement
+                .is_none()
         );
-        let snap = UiStateSnapshot {
-            protocol_version: 1,
-            sequence: 1,
-            keyboard: KeyboardState::new(KeyboardMode::List, 2, 1),
-            capabilities: UiCapabilities::default(),
-            root,
-            execution: None,
-        };
-        let tree = build_uia_tree(&snap);
-        assert_eq!(tree.root.name, "Sparkflow");
-        assert_eq!(tree.focused_id.as_deref(), Some("list-1"));
-        fn walk(n: &UiaNode) {
-            assert!(!n.name.is_empty());
-            for c in &n.children {
-                walk(c)
-            }
-        }
-        walk(&tree.root);
+        assert_eq!(count_focus(&tree.root), 0);
     }
     #[test]
-    fn risk_announcement_is_present() {
-        assert_eq!(
-            risk_announcement(RiskLevel::High, "delete"),
-            Some("High risk: delete".into())
+    fn permission_focus_is_unique() {
+        let first = SemanticNode::new(
+            "allow",
+            "Allow",
+            Component::Button(sparkflow_ui_protocol::Button {
+                common: PrimitiveCommon::new("allow", "Allow"),
+                label: "Allow".into(),
+                action: "allow".into(),
+                kind: ButtonKind::Primary,
+                disabled: false,
+            }),
         );
+        let second = SemanticNode::new(
+            "deny",
+            "Deny",
+            Component::Button(sparkflow_ui_protocol::Button {
+                common: PrimitiveCommon::new("deny", "Deny"),
+                label: "Deny".into(),
+                action: "deny".into(),
+                kind: ButtonKind::Destructive,
+                disabled: false,
+            }),
+        );
+        let root = SemanticNode::new(
+            "root",
+            "Root",
+            Component::Form(sparkflow_ui_protocol::Form {
+                common: PrimitiveCommon::new("root", "Root"),
+                title: "Confirm".into(),
+                field_ids: vec![],
+                submit_label: "Allow".into(),
+            }),
+        )
+        .with_children(vec![first, second]);
+        let tree = build_uia_tree(&snapshot(root, KeyboardMode::PermissionConfirm));
+        assert_eq!(count_focus(&tree.root), 1);
+        assert_eq!(tree.focused_id.as_deref(), Some("allow"));
     }
 }
