@@ -77,6 +77,32 @@ where
         self.secure_input_detector = Some(detector);
     }
 
+    /// Registers a hotkey lease and installs it on the OS backend if this is the first lease.
+    pub fn register_hotkey(
+        &mut self,
+        scope: HotkeyScope,
+        hotkey: Hotkey,
+        owner: &str,
+    ) -> Result<u64, ControlError> {
+        let lease = self
+            .hotkeys
+            .register(scope, hotkey, owner)
+            .map_err(|error| ControlError::Request(error.to_string()))?;
+        let id = lease.id();
+        if self
+            .hotkeys
+            .count_for(lease.hotkey())
+            .map_err(|error| ControlError::Request(error.to_string()))?
+            == 1
+            && let Err(error) = self.hotkey_backend.register(lease.hotkey())
+        {
+            let _ = lease.release();
+            return Err(ControlError::Request(error.to_string()));
+        }
+        self.leases.insert(id, lease);
+        Ok(id)
+    }
+
     fn refresh_secure_input(&mut self) {
         if let Some(detector) = self.secure_input_detector.as_ref() {
             self.snippets
@@ -123,22 +149,7 @@ where
                     .get("owner")
                     .and_then(Value::as_str)
                     .ok_or_else(|| ControlError::Request("owner is required".into()))?;
-                let lease = self
-                    .hotkeys
-                    .register(scope, hotkey, owner)
-                    .map_err(|error| ControlError::Request(error.to_string()))?;
-                let id = lease.id();
-                if self
-                    .hotkeys
-                    .count_for(lease.hotkey())
-                    .map_err(|error| ControlError::Request(error.to_string()))?
-                    == 1
-                    && let Err(error) = self.hotkey_backend.register(lease.hotkey())
-                {
-                    let _ = lease.release();
-                    return Err(ControlError::Request(error.to_string()));
-                }
-                self.leases.insert(id, lease);
+                let id = self.register_hotkey(scope, hotkey, owner)?;
                 encode_json(&json!({"lease_id": id}))
             }
             "hotkey.release" => {
