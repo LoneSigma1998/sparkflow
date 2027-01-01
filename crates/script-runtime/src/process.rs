@@ -474,11 +474,15 @@ mod tests {
 
     #[test]
     fn fast_exit_does_not_pay_the_termination_grace_period() {
-        let runner = ScriptProcessRunner::new(RunnerConfig::default());
+        let config = RunnerConfig {
+            grace_period: Duration::from_millis(300),
+            ..RunnerConfig::default()
+        };
+        let runner = ScriptProcessRunner::new(config);
         let mut spec = ProcessSpec::new("/bin/sh");
         spec.args = vec!["-c".into(), "printf ok".into()];
         let started = Instant::now();
         runner.run(&spec, None).expect("script");
-        assert!(started.elapsed() < Duration::from_millis(25));
+        assert!(started.elapsed() < Duration::from_millis(200));
     }
 }
