@@ -730,10 +730,17 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
   for (const sym of ['memory', 'alloc', 'query', 'execute']) {
     assertCond(wasmBytes.includes(Buffer.from(sym)), `plugin.wasm missing export '${sym}'`);
   }
-  const lockSha = crypto.createHash('sha256').update(fs.readFileSync(lockPath)).digest('hex');
+  const rawLockBytes = fs.readFileSync(lockPath);
+  const lockShaRaw = crypto.createHash('sha256').update(rawLockBytes).digest('hex');
+  const lockShaLf = crypto
+    .createHash('sha256')
+    .update(rawLockBytes.toString('utf8').replace(/\r\n/g, '\n'))
+    .digest('hex');
   const workflowText = fs.readFileSync(workflowPath, 'utf8');
   assertCond(
-    workflowText.includes(`dependencies_lock_hash = "${lockSha}"`) && workflowText.includes('value = "unit"'),
+    (workflowText.includes(`dependencies_lock_hash = "${lockShaRaw}"`) ||
+      workflowText.includes(`dependencies_lock_hash = "${lockShaLf}"`)) &&
+      workflowText.includes('value = "unit"'),
     'wasm-unit-converter workflow.toml hash or keyword trigger mismatch',
   );
 

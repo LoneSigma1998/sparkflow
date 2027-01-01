@@ -111,7 +111,7 @@ pub struct QueryResponse {
 pub const PLUGIN_TIMEOUT: Duration = Duration::from_millis(120);
 const DEFAULT_PLUGIN_WORKERS: usize = 4;
 const PLUGIN_QUEUE_CAPACITY: usize = 64;
-const MAX_FUZZY_CANDIDATES: usize = 256;
+const MAX_FUZZY_CANDIDATES: usize = 128;
 
 /// Per-thread scratch for ranking. Buffers grow only when a thread first sees
 /// a larger snapshot or query, then are reused with zero hot-loop allocations.
@@ -688,7 +688,7 @@ fn rank_core_with_scratch(
         }
         scratch.fuzzy_candidates.truncate(fuzzy_count);
 
-        let fuzzy_cap = MAX_FUZZY_CANDIDATES.max(limit.saturating_mul(16));
+        let fuzzy_cap = MAX_FUZZY_CANDIDATES.max(limit.saturating_mul(8));
         if scratch.fuzzy_candidates.len() > fuzzy_cap {
             // Broad fuzzy queries can match nearly every deep path. Keep the
             // expensive Unicode scorer bounded by the highest-frecency rows

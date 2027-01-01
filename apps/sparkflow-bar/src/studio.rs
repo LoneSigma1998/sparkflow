@@ -874,7 +874,7 @@ mod tests {
             sparkflow_core_control_plane::ControlPlaneClient::connect(&pipe_path, &valid_bytes)
                 .expect("valid session token handshake over Windows Named Pipe");
         let reply = client
-            .call("workflow.list", br"{}")
+            .call("req-1", "workflow.list", serde_json::json!({}))
             .expect("workflow.list RPC over Windows Named Pipe");
         assert_eq!(reply.status_code, 200);
         drop(client);
