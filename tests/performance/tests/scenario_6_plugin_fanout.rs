@@ -3,6 +3,7 @@ use sparkflow_core_search::{
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread;
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ impl SearchPlugin for FastPlugin {
 
 struct SlowPlugin {
     cancel_seen: Arc<AtomicBool>,
+    entered: SyncSender<()>,
 }
 
 impl SearchPlugin for SlowPlugin {
@@ -38,6 +40,7 @@ impl SearchPlugin for SlowPlugin {
     }
 
     fn query(&self, _query: &str, cancel: &CancellationToken) -> Result<Vec<SearchResult>, String> {
+        let _ = self.entered.send(());
         for _ in 0..40 {
             if cancel.is_cancelled() {
                 self.cancel_seen.store(true, Ordering::Release);
@@ -73,8 +76,10 @@ fn one_hundred_plugin_fanout_is_bounded_and_drops_stale_batches() {
         100,
     );
     let cancel_seen = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = sync_channel(1);
     let mut plugins: Vec<Arc<dyn SearchPlugin>> = vec![Arc::new(SlowPlugin {
         cancel_seen: Arc::clone(&cancel_seen),
+        entered: entered_tx,
     })];
     plugins.extend(
         (0..98)
@@ -88,6 +93,9 @@ fn one_hundred_plugin_fanout_is_bounded_and_drops_stale_batches() {
     plugins.push(Arc::new(ErrorPlugin));
 
     let stale = engine.query_with_plugins("query", 20, plugins);
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("slow plugin entered query before fresh sequence");
     let fresh = engine.query_with_plugins(
         "query",
         20,
@@ -101,11 +109,11 @@ fn one_hundred_plugin_fanout_is_bounded_and_drops_stale_batches() {
         stale_response.results.is_empty(),
         "stale sequence must be dropped"
     );
-    for _ in 0..20 {
+    for _ in 0..100 {
         if cancel_seen.load(Ordering::Acquire) {
             break;
         }
-        thread::sleep(Duration::from_millis(2));
+        thread::sleep(Duration::from_millis(5));
     }
     assert!(
         cancel_seen.load(Ordering::Acquire),
