@@ -647,3 +647,269 @@ fn post_scan_tampering_of_script_wasm_manifest_and_lock_all_fail_closed() {
     }
     rt.kernel().audit_log().verify_chain().expect("audit valid");
 }
+
+#[test]
+fn frozen_script_executes_private_copy_with_plugin_cwd_and_rejects_oversized_scripts() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let dir = tmp.path().join("frozen-exec");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(dir.join("asset.txt"), "REL_OK").expect("asset");
+
+    #[cfg(unix)]
+    let (interp, file, body) = (
+        "/bin/sh",
+        "run.sh",
+        "#!/bin/sh\nasset=$(cat asset.txt)\nprintf 'FROZEN_V1|exec=%s|asset=%s' \"$0\" \"$asset\"\n",
+    );
+    #[cfg(windows)]
+    let (interp, file, body) = (
+        "cmd",
+        "run.cmd",
+        "@echo off\r\nset /p asset=<asset.txt\r\necho FROZEN_V1^|exec=%~f0^|asset=%asset%\r\n",
+    );
+    let orig_script_path = dir.join(file);
+    fs::write(&orig_script_path, body).expect("script");
+    fs::write(
+        dir.join("plugin.json"),
+        format!(
+            r#"{{"id":"frozen.exec","name":"FrozenExec","keyword":"fe","script":"{file}","interpreter":"{interp}"}}"#
+        ),
+    )
+    .expect("manifest");
+
+    // Oversized script (> 1 MiB) must be rejected fail-closed at scan time.
+    let big_dir = tmp.path().join("oversized-script");
+    fs::create_dir_all(&big_dir).expect("mkdir big");
+    fs::write(big_dir.join(file), vec![b'a'; 1024 * 1024 + 1]).expect("big script");
+    fs::write(
+        big_dir.join("plugin.json"),
+        format!(
+            r#"{{"id":"frozen.big","name":"Big","keyword":"fb","script":"{file}","interpreter":"{interp}"}}"#
+        ),
+    )
+    .expect("big manifest");
+
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    assert_eq!(reg.len(), 1, "warnings: {:?}", reg.warnings());
+    let plugin = reg.plugins()[0].clone();
+    assert_eq!(
+        plugin.trust.integrity.frozen_script_bytes.as_deref(),
+        Some(body.as_bytes())
+    );
+    assert_eq!(
+        plugin.trust.integrity.script_filename.as_deref(),
+        Some(file)
+    );
+    assert!(plugin.trust.resolved_interpreter_path.is_some());
+    assert!(
+        plugin
+            .trust
+            .resolved_interpreter_sha256
+            .as_deref()
+            .is_some_and(|s| s.starts_with("sha256:") && s.len() == 71)
+    );
+
+    let bridge = WarmPluginBridge::with_options(reg, 2, None);
+    let res = bridge
+        .invoke_plugin(
+            &plugin,
+            &PluginInvokeRequest {
+                query: "go".into(),
+                ..Default::default()
+            },
+            None,
+            Duration::from_millis(120),
+        )
+        .expect("invoke frozen script");
+    assert!(res.executed && !res.used_wasm_host);
+    assert!(res.output_text.contains("FROZEN_V1"), "{}", res.output_text);
+    assert!(
+        res.output_text.contains("asset=REL_OK"),
+        "plugin cwd must preserve relative resource access: {}",
+        res.output_text
+    );
+    let exec_path = res
+        .output_text
+        .split("exec=")
+        .nth(1)
+        .and_then(|s| s.split('|').next())
+        .expect("exec path in output")
+        .trim();
+    let canon_orig = fs::canonicalize(&orig_script_path).expect("canon orig");
+    assert_ne!(
+        Path::new(exec_path),
+        canon_orig.as_path(),
+        "interpreter must execute immutable private copy, not mutable plugin disk file"
+    );
+    assert!(
+        !Path::new(exec_path).exists(),
+        "ephemeral private frozen script copy must be deleted after child exit: {exec_path}"
+    );
+
+    // Post-scan tampering of on-disk script still fails closed.
+    fs::write(&orig_script_path, "tampered").expect("tamper");
+    let err = bridge
+        .invoke_plugin(
+            &plugin,
+            &PluginInvokeRequest::default(),
+            None,
+            Duration::from_millis(120),
+        )
+        .expect_err("post-scan tampering must fail closed");
+    assert!(err.to_string().contains("integrity mismatch"), "{err}");
+}
+
+#[test]
+fn declared_dependencies_lock_hash_requires_real_non_symlink_dependency_lock() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let wf_dir = tmp.path().join("declared-without-lock");
+    fs::create_dir_all(&wf_dir).expect("mkdir");
+    #[cfg(unix)]
+    let (interp, file, body) = ("/bin/sh", "run.sh", "#!/bin/sh\necho ok\n");
+    #[cfg(windows)]
+    let (interp, file, body) = ("cmd", "run.cmd", "@echo off\r\necho ok\r\n");
+    fs::write(wf_dir.join(file), body).expect("script");
+    let lock_body = "format = \"sparkflow-dependency-lock-v1\"\npackage = \"declared.lock\"\n";
+    // SHA-256 of `lock_body` is fixed; test missing lock first with any valid 64-hex hash.
+    let fake_hash = "4f57a00037437780f43248057bd1f588be25e1da05d325e6f34c2eb88e4f0ab2";
+    fs::write(
+        wf_dir.join("workflow.toml"),
+        format!(
+            "schema_version = 1\nid = \"declared.lock\"\nname = \"Declared\"\nkeyword = \"dl\"\nsigner = \"tester\"\ndependencies_lock_hash = \"{fake_hash}\"\nscript = \"{file}\"\ninterpreter = \"{interp}\"\n"
+        ),
+    )
+    .expect("wf");
+
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    assert!(
+        reg.is_empty(),
+        "workflow with declared dependencies_lock_hash and missing dependency.lock must fail closed"
+    );
+    assert!(
+        reg.warnings()
+            .iter()
+            .any(|w| w.contains("dependency.lock is missing")),
+        "warnings: {:?}",
+        reg.warnings()
+    );
+
+    #[cfg(unix)]
+    {
+        let real_lock = tmp.path().join("real.lock");
+        fs::write(&real_lock, lock_body).expect("real lock");
+        std::os::unix::fs::symlink(&real_lock, wf_dir.join("dependency.lock")).expect("symlink");
+        let reg_sym = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+        assert!(
+            reg_sym.is_empty(),
+            "symlinked dependency.lock must fail closed"
+        );
+    }
+}
+
+#[test]
+fn starter_script_plugins_bind_controlled_interpreter_path_and_digest_in_trust_metadata() {
+    let ex = examples_plugins_dir();
+    let reg = PluginRegistry::scan_with_wasm_host(&ex, None);
+    let mut uuid = reg
+        .plugins()
+        .iter()
+        .find(|p| p.id == "starter.uuid-generator")
+        .expect("uuid")
+        .clone();
+    let interp_path = uuid
+        .trust
+        .resolved_interpreter_path
+        .clone()
+        .expect("resolved_interpreter_path must be bound");
+    let interp_sha = uuid
+        .trust
+        .resolved_interpreter_sha256
+        .clone()
+        .expect("resolved_interpreter_sha256 must be bound");
+    assert!(interp_path.is_absolute());
+    assert!(interp_sha.starts_with("sha256:") && interp_sha.len() == 71);
+
+    let (_, _, params) = uuid.primary_effect_and_resource();
+    assert_eq!(
+        params["resolved_interpreter_path"].as_str(),
+        Some(interp_path.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        params["resolved_interpreter_sha256"].as_str(),
+        Some(interp_sha.as_str())
+    );
+    let trust = uuid.trust_metadata().expect("trust metadata valid");
+    assert!(
+        String::from_utf8_lossy(&trust.workflow_spec_bytes).contains(&interp_sha),
+        "WorkflowTrustMetadata must bind resolved_interpreter_sha256"
+    );
+
+    // Mutating bound interpreter digest fails closed at integrity verification.
+    uuid.trust.resolved_interpreter_sha256 = Some(format!("sha256:{}", "0".repeat(64)));
+    assert!(verify_plugin_package_integrity(&uuid).is_err());
+
+    // Clearing resolved interpreter fails closed at trust_metadata().
+    uuid.trust.resolved_interpreter_path = None;
+    assert!(uuid.trust_metadata().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn wasm_connect_timeout_evicts_promptly_and_reaps_wedged_host_asynchronously() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().expect("tmp");
+    let pid_file = tmp.path().join("wedged_wasm.pid");
+    let fake_host = tmp.path().join("fake-wedged-wasm-host");
+    fs::write(
+        &fake_host,
+        format!(
+            "#!/bin/sh\ntrap '' TERM\nprintf '%s' \"$$\" > \"{}\"\n/bin/sleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .expect("fake host");
+    fs::set_permissions(&fake_host, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let wdir = copy_starter_plugin("wasm-unit-converter", tmp.path());
+    assert!(wdir.exists());
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), Some(&fake_host));
+    let plugin = reg.plugins()[0].clone();
+    let bridge = WarmPluginBridge::with_options(reg, 2, None);
+
+    let t0 = Instant::now();
+    let err = bridge
+        .invoke_plugin(
+            &plugin,
+            &PluginInvokeRequest {
+                query: "100 km".into(),
+                ..Default::default()
+            },
+            None,
+            Duration::from_millis(120),
+        )
+        .expect_err("wedged wasm host must time out");
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(err, PluginError::TimedOut { timeout_ms } if timeout_ms <= 120),
+        "expected <= 120ms timeout, got {err:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(280),
+        "eviction blocked caller past 120ms cap: {elapsed:?}"
+    );
+
+    if let Ok(raw) = fs::read_to_string(&pid_file)
+        && !raw.trim().is_empty()
+    {
+        let pid_str = raw.trim();
+        let reaped = wait_until(Duration::from_secs(2), || {
+            !Command::new("/bin/kill")
+                .args(["-0", pid_str])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        });
+        assert!(reaped, "wedged wasm host pid {pid_str} was not reaped!");
+    }
+}

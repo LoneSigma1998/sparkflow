@@ -8,7 +8,9 @@ use std::io::Read;
 use std::io::{self, BufRead};
 #[cfg(unix)]
 use std::net::Shutdown;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -22,7 +24,10 @@ use sparkflow_core_protocol::decode_bounded_json;
 use super::{BridgeCore, ExecTask, StdoutJob};
 #[cfg(unix)]
 use super::{ChildPidGuard, host_rpc_bounded, try_lock_until};
-use crate::plugins::plugin_integrity::verify_plugin_package_integrity;
+use crate::plugins::plugin_integrity::plugin_interpreter::FrozenScriptFile;
+use crate::plugins::plugin_integrity::{
+    verify_and_resolve_script_interpreter, verify_plugin_package_integrity,
+};
 use crate::plugins::plugin_invoke::{
     MAX_INVOKE_TIMEOUT_MS, sanitize_invoke_variables, var_env_name,
 };
@@ -55,7 +60,6 @@ pub(super) struct ScriptHostSession;
 
 #[derive(Clone, Copy)]
 pub(super) struct ScriptExecSpec<'a> {
-    pub(super) script_path: &'a Path,
     pub(super) interpreter: &'a str,
     pub(super) args: &'a [String],
 }
@@ -63,19 +67,14 @@ pub(super) struct ScriptExecSpec<'a> {
 pub(super) fn script_spec_for(kind: &PluginKind) -> Option<ScriptExecSpec<'_>> {
     match kind {
         PluginKind::ScriptFilter {
-            script_path,
-            interpreter,
-            args,
-            ..
+            interpreter, args, ..
         } => Some(ScriptExecSpec {
-            script_path: script_path.as_path(),
             interpreter: interpreter.as_str(),
             args: args.as_slice(),
         }),
         PluginKind::Workflow {
             script: Some(s), ..
         } => Some(ScriptExecSpec {
-            script_path: s.script_path.as_path(),
             interpreter: s.interpreter.as_str(),
             args: s.args.as_slice(),
         }),
@@ -130,6 +129,7 @@ pub(super) fn run_script_direct(
         ));
     }
     verify_plugin_package_integrity(&task.0)?;
+    let resolved_interp = verify_and_resolve_script_interpreter(&task.0, spec.interpreter)?;
     let rem_now = || task.3.saturating_duration_since(Instant::now());
     let budget_ms = rem_now()
         .as_millis()
@@ -140,16 +140,21 @@ pub(super) fn run_script_direct(
     if rem_now().is_zero() {
         return Err(timed_out());
     }
+    let frozen_script = FrozenScriptFile::materialize(&task.0)?;
     let reservation = core.reserve_child_slot()?;
-    let mut cmd = Command::new(resolve_interpreter_program(spec.interpreter));
-    cmd.args(interp_args(spec.interpreter, spec.script_path, spec.args))
-        .arg(&task.1)
-        .current_dir(&task.0.root_dir)
-        .env_clear()
-        .envs(sanitized_env(&task.0.id, &task.1))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    let mut cmd = Command::new(&resolved_interp.canonical_path);
+    cmd.args(interp_args(
+        spec.interpreter,
+        frozen_script.path(),
+        spec.args,
+    ))
+    .arg(&task.1)
+    .current_dir(&task.0.root_dir)
+    .env_clear()
+    .envs(sanitized_env(&task.0.id, &task.1))
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -158,10 +163,10 @@ pub(super) fn run_script_direct(
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
     let _pid_guard = core.bind_child_slot(reservation, &mut child)?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| PluginError::Execution("no stdout".into()))?;
+    let Some(stdout) = child.stdout.take() else {
+        kill_process_tree(&mut child);
+        return Err(PluginError::Execution("no stdout".into()));
+    };
     let (out_tx, out_rx) = mpsc::sync_channel(1);
     if drainer.try_send(StdoutJob::All(stdout, out_tx)).is_err() {
         kill_process_tree(&mut child);
@@ -172,8 +177,13 @@ pub(super) fn run_script_direct(
             kill_process_tree(&mut child);
             return Ok(PluginQueryBatch::default());
         }
-        if let Some(status) = child.try_wait()? {
-            break status.success();
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {}
+            Err(err) => {
+                kill_process_tree(&mut child);
+                return Err(err.into());
+            }
         }
         let rem = rem_now();
         if rem.is_zero() {
@@ -182,9 +192,11 @@ pub(super) fn run_script_direct(
         }
         thread::sleep(rem.min(Duration::from_millis(2)));
     };
-    let drain_wait = rem_now()
-        .max(Duration::from_millis(10))
-        .min(Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS));
+    let drain_wait = rem_now().min(Duration::from_millis(10));
+    if drain_wait.is_zero() {
+        kill_pid_tree(child_pid);
+        return Err(timed_out());
+    }
     let bytes = drain_stdout_bounded(
         &out_rx,
         child_pid,
@@ -193,6 +205,7 @@ pub(super) fn run_script_direct(
         timed_out,
     )?;
     drop(_pid_guard);
+    drop(frozen_script);
     if !exited_ok || core.is_stale(task.2) || core.is_shutting_down() {
         return Ok(PluginQueryBatch::default());
     }
@@ -219,6 +232,7 @@ pub(crate) fn invoke_script_plugin(
         ));
     }
     verify_plugin_package_integrity(plugin)?;
+    let resolved_interp = verify_and_resolve_script_interpreter(plugin, spec.interpreter)?;
     let vars = sanitize_invoke_variables(&req.variables)?;
     let query_env = if !req.query.is_empty() {
         req.query.as_str()
@@ -251,9 +265,14 @@ pub(crate) fn invoke_script_plugin(
     if rem_now().is_zero() {
         return Err(timed_out());
     }
+    let frozen_script = FrozenScriptFile::materialize(plugin)?;
     let reservation = core.reserve_child_slot()?;
-    let mut cmd = Command::new(resolve_interpreter_program(spec.interpreter));
-    cmd.args(interp_args(spec.interpreter, spec.script_path, spec.args));
+    let mut cmd = Command::new(&resolved_interp.canonical_path);
+    cmd.args(interp_args(
+        spec.interpreter,
+        frozen_script.path(),
+        spec.args,
+    ));
     if !req.args.is_empty() {
         cmd.args(&req.args);
     } else if !req.arg.is_empty() {
@@ -275,10 +294,10 @@ pub(crate) fn invoke_script_plugin(
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
     let _pid_guard = core.bind_child_slot(reservation, &mut child)?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| PluginError::Execution("no stdout".into()))?;
+    let Some(stdout) = child.stdout.take() else {
+        kill_process_tree(&mut child);
+        return Err(PluginError::Execution("no stdout".into()));
+    };
     let (out_tx, out_rx) = mpsc::sync_channel(1);
     if drainer.try_send(StdoutJob::All(stdout, out_tx)).is_err() {
         kill_process_tree(&mut child);
@@ -289,8 +308,13 @@ pub(crate) fn invoke_script_plugin(
             kill_process_tree(&mut child);
             return Err(PluginError::Execution("plugin bridge shutting down".into()));
         }
-        if let Some(status) = child.try_wait()? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(err) => {
+                kill_process_tree(&mut child);
+                return Err(err.into());
+            }
         }
         let rem = rem_now();
         if rem.is_zero() {
@@ -299,9 +323,11 @@ pub(crate) fn invoke_script_plugin(
         }
         thread::sleep(rem.min(Duration::from_millis(2)));
     };
-    let drain_wait = rem_now()
-        .max(Duration::from_millis(10))
-        .min(Duration::from_millis(MAX_INVOKE_TIMEOUT_MS));
+    let drain_wait = rem_now().min(Duration::from_millis(10));
+    if drain_wait.is_zero() {
+        kill_pid_tree(child_pid);
+        return Err(timed_out());
+    }
     let bytes = drain_stdout_bounded(
         &out_rx,
         child_pid,
@@ -310,6 +336,7 @@ pub(crate) fn invoke_script_plugin(
         timed_out,
     )?;
     drop(_pid_guard);
+    drop(frozen_script);
     if !status.success() {
         return Err(PluginError::Execution(format!(
             "script plugin `{}` exited with {status}",
@@ -331,6 +358,10 @@ pub(super) fn try_script_host(
     if verify_plugin_package_integrity(&task.0).is_err() {
         return Some(PluginQueryBatch::default());
     }
+    let Ok(resolved_interp) = verify_and_resolve_script_interpreter(&task.0, spec.interpreter)
+    else {
+        return Some(PluginQueryBatch::default());
+    };
     let deadline = task
         .3
         .min(Instant::now() + timeout.min(Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS)));
@@ -359,14 +390,17 @@ pub(super) fn try_script_host(
     if rem.is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
         return Some(PluginQueryBatch::default());
     }
+    let Ok(frozen_script) = FrozenScriptFile::materialize(&task.0) else {
+        return Some(PluginQueryBatch::default());
+    };
     let s = guard.as_mut()?;
     s.seq = s.seq.saturating_add(1);
     let ms = rem.as_millis().clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
     let req = serde_json::json!({ "QueryAlfredFilter": {
         "request_id": format!("bar-{}", s.seq),
         "spec": {
-            "program": spec.interpreter,
-            "args": interp_args(spec.interpreter, spec.script_path, spec.args),
+            "program": resolved_interp.canonical_path.to_string_lossy(),
+            "args": interp_args(spec.interpreter, frozen_script.path(), spec.args),
             "env": sanitized_env(&task.0.id, &task.1),
             "query": task.1, "timeout_ms": ms,
             "quarantined": false, "enabled": true, "explicitly_allowed": false
@@ -378,7 +412,9 @@ pub(super) fn try_script_host(
         *guard = None;
         return None;
     }
-    let Ok(resp) = host_rpc_bounded(&mut s.stream, &req, 1024 * 1024) else {
+    let rpc_res = host_rpc_bounded(&mut s.stream, &req, 1024 * 1024);
+    drop(frozen_script);
+    let Ok(resp) = rpc_res else {
         *guard = None;
         return Some(PluginQueryBatch::default());
     };
@@ -414,7 +450,9 @@ fn connect_script_host(
     }
     let reservation = core.reserve_child_slot().ok()?;
     let mut cmd = Command::new(bin);
-    cmd.stdin(Stdio::null())
+    cmd.env_clear()
+        .envs(script_host_env())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
@@ -501,91 +539,27 @@ pub(super) fn interp_args(interp: &str, script: &Path, extra: &[String]) -> Vec<
     args
 }
 
-fn resolve_interpreter_program(interpreter: &str) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let is_valid_exe = |cand: &Path| {
-            std::fs::symlink_metadata(cand)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
-        };
-        let is_wsl_bash_shim = |cand: &Path| {
-            let lower = cand.to_string_lossy().to_ascii_lowercase();
-            lower.ends_with(r"\windows\system32\bash.exe")
-        };
-        let find_on_path = |names: &[&str], skip_wsl: bool| -> Option<PathBuf> {
-            let path_var = std::env::var_os("PATH")?;
-            for name in names {
-                for dir in std::env::split_paths(&path_var) {
-                    let cand = dir.join(name);
-                    if is_valid_exe(&cand) && (!skip_wsl || !is_wsl_bash_shim(&cand)) {
-                        return Some(cand);
-                    }
-                }
-            }
-            None
-        };
-        let find_in_git_for_windows = |rels: &[&str]| -> Option<PathBuf> {
-            let mut roots = vec![PathBuf::from(r"C:\Program Files\Git")];
-            for env_var in ["ProgramFiles", "ProgramFiles(x86)"] {
-                if let Some(pf) = std::env::var_os(env_var) {
-                    let p = PathBuf::from(pf).join("Git");
-                    if !roots.contains(&p) {
-                        roots.push(p);
-                    }
-                }
-            }
-            for root in roots {
-                for rel in rels {
-                    let cand = root.join(rel);
-                    if is_valid_exe(&cand) {
-                        return Some(cand);
-                    }
-                }
-            }
-            None
-        };
-        match interpreter {
-            "/bin/sh" | "sh" => {
-                if let Some(p) = find_on_path(&["sh.exe"], false)
-                    .or_else(|| find_in_git_for_windows(&[r"bin\sh.exe", r"usr\bin\sh.exe"]))
-                    .or_else(|| find_on_path(&["bash.exe"], true))
-                    .or_else(|| find_in_git_for_windows(&[r"bin\bash.exe", r"usr\bin\bash.exe"]))
-                {
-                    return p;
-                }
-            }
-            "bash" => {
-                if let Some(p) = find_on_path(&["bash.exe"], true)
-                    .or_else(|| find_in_git_for_windows(&[r"bin\bash.exe", r"usr\bin\bash.exe"]))
-                    .or_else(|| find_on_path(&["bash.exe"], false))
-                {
-                    return p;
-                }
-            }
-            "python3" => {
-                if let Some(p) = find_on_path(&["python3.exe", "python.exe"], false) {
-                    return p;
-                }
-            }
-            "node" => {
-                if let Some(p) = find_on_path(&["node.exe"], false) {
-                    return p;
-                }
-            }
-            "pwsh" => {
-                if let Some(p) = find_on_path(&["pwsh.exe"], false) {
-                    return p;
-                }
-            }
-            "cmd" => {
-                if let Some(p) = find_on_path(&["cmd.exe"], false) {
-                    return p;
-                }
-            }
-            _ => {}
-        }
-    }
-    PathBuf::from(interpreter)
+/// Returns the strict scrubbed environment allowlist for `sparkflow-script-host`:
+/// controlled `PATH`, `LANG`, `LC_ALL`, and safe `TMPDIR` — zero inherited ambient secrets.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+pub(crate) fn script_host_env() -> BTreeMap<String, String> {
+    let path = if cfg!(target_os = "macos") {
+        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    } else {
+        "/usr/bin:/bin:/usr/local/bin"
+    };
+    let tmpdir = std::fs::canonicalize(std::env::temp_dir())
+        .ok()
+        .filter(|p| p.is_dir())
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .filter(|s| !s.is_empty() && !s.contains('\0') && !s.chars().any(char::is_control))
+        .unwrap_or_else(|| "/tmp".to_owned());
+    BTreeMap::from([
+        ("PATH".into(), path.to_owned()),
+        ("LANG".into(), "C.UTF-8".into()),
+        ("LC_ALL".into(), "C.UTF-8".into()),
+        ("TMPDIR".into(), tmpdir),
+    ])
 }
 
 /// Resolves the `%SystemRoot%`-anchored absolute `System32\taskkill.exe` path
@@ -827,7 +801,13 @@ mod tests {
                     }
                 )
         );
-        let mut warmup = Command::new(resolve_interpreter_program("python3"));
+        let py_bin =
+            crate::plugins::plugin_integrity::plugin_interpreter::resolve_controlled_interpreter(
+                "python3",
+            )
+            .expect("controlled python3")
+            .canonical_path;
+        let mut warmup = Command::new(py_bin);
         warmup.arg(ex.join("uuid-generator/run.py")).arg("warmup");
         if !cfg!(windows) {
             warmup
@@ -983,5 +963,110 @@ mod tests {
             "WarmPluginBridge::drop hung for {:?} after stdout-holding grandchild!",
             drop_start.elapsed()
         );
+    }
+
+    #[test]
+    fn script_host_env_contains_only_strict_allowlist_and_zero_ambient_secrets() {
+        let env = script_host_env();
+        let keys: Vec<&str> = env.keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["LANG", "LC_ALL", "PATH", "TMPDIR"]);
+        assert_eq!(env["LANG"], "C.UTF-8");
+        assert_eq!(env["LC_ALL"], "C.UTF-8");
+        assert!(!env["TMPDIR"].is_empty());
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                env["PATH"],
+                "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            );
+        } else {
+            assert_eq!(env["PATH"], "/usr/bin:/bin:/usr/local/bin");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_script_host_scrubs_ambient_secrets_from_child_environment() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = Command::new(exe)
+            .env("OPENAI_API_KEY", "sk-openai-secret")
+            .env("ANTHROPIC_API_KEY", "sk-ant-secret")
+            .env("AWS_SECRET_ACCESS_KEY", "aws-secret")
+            .env("SPARKFLOW_INTERNAL_TOKEN", "sf-secret")
+            .env("SPARKFLOW_SCRIPT_HOST_ENV_PROBE", "1")
+            .args([
+                "--exact",
+                "plugins::plugin_exec::plugin_script_exec::tests::script_host_env_probe_inner",
+            ])
+            .output()
+            .expect("spawn env probe");
+        assert!(
+            out.status.success(),
+            "probe failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_host_env_probe_inner() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("SPARKFLOW_SCRIPT_HOST_ENV_PROBE").is_none() {
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dump = tmp.path().join("host_env.txt");
+        let fake_host = tmp.path().join("fake-script-host");
+        fs::write(
+            &fake_host,
+            format!("#!/bin/sh\n/usr/bin/env > \"{}\"\nexit 1\n", dump.display()),
+        )
+        .expect("fake host");
+        fs::set_permissions(&fake_host, fs::Permissions::from_mode(0o755)).expect("chmod");
+        // Warm up first-run OS executable verification (e.g. macOS XProtect) before the 120ms query.
+        let _ = Command::new(&fake_host).output();
+        let _ = fs::remove_file(&dump);
+        let dir = tmp.path().join("p1");
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join("run.sh"),
+            "#!/bin/sh\nprintf '{\"items\":[{\"uid\":\"a\",\"title\":\"A\"}]}'\n",
+        )
+        .expect("script");
+        fs::write(
+            dir.join("plugin.json"),
+            r#"{"id":"env.host","name":"EnvHost","keyword":"eh","script":"run.sh","interpreter":"/bin/sh"}"#,
+        )
+        .expect("manifest");
+        let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+        let bridge = WarmPluginBridge::with_options(reg, 2, Some(fake_host));
+        let mut captured = None;
+        for seq in 1..=5_u64 {
+            let _ = bridge.query_sync_bounded("eh hi", seq, Duration::from_millis(120));
+            if let Ok(text) = fs::read_to_string(&dump)
+                && !text.is_empty()
+            {
+                captured = Some(text);
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let captured = captured.expect("env dump written by fake script host");
+        for secret in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "SPARKFLOW_INTERNAL_TOKEN",
+            "sk-openai-secret",
+            "sk-ant-secret",
+        ] {
+            assert!(
+                !captured.contains(secret),
+                "ambient secret `{secret}` leaked to script host: {captured}"
+            );
+        }
+        assert!(captured.contains("LANG=C.UTF-8"), "{captured}");
+        assert!(captured.contains("LC_ALL=C.UTF-8"), "{captured}");
+        assert!(captured.contains("TMPDIR="), "{captured}");
     }
 }

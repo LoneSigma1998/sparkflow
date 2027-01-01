@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+#[cfg(windows)]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::thread;
@@ -26,8 +27,11 @@ use super::plugin_script_exec::kill_process_tree;
 use super::{
     BridgeCore, ChildPidGuard, ExecTask, load_wasm_manifest_raw, simple_rich_item, try_lock_until,
 };
+#[cfg(unix)]
+use crate::plugins::plugin_integrity::create_private_wasm_socket;
+use crate::plugins::plugin_integrity::plugin_interpreter::spawn_bounded_reaper;
 use crate::plugins::plugin_integrity::{
-    build_wasm_wire_manifest_and_hash, verify_plugin_package_integrity,
+    build_wasm_wire_manifest_and_hash, decode_hex_32, verify_plugin_package_integrity,
 };
 use crate::plugins::plugin_invoke::effect_to_wire_str;
 use crate::plugins::{
@@ -39,7 +43,43 @@ const MAX_FRAME: usize = 4 * 1024 * 1024;
 const MAX_INVOKE_PARAMS: usize = 64;
 const SOCK_ENV: &str = "SPARKFLOW_WASM_HOST_SOCKET";
 const TOK_ENV: &str = "SPARKFLOW_WASM_HOST_SESSION_TOKEN";
+#[cfg(windows)]
 static NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Evicts a timed-out/broken `WasmHostSession`: closes/cancels the stream immediately
+/// and offloads process-tree kill + `socket_dir` cleanup to a bounded reaper thread so
+/// the 120ms caller returns immediately while `_pid_guard` stays tracked until reaped.
+fn evict_wasm_session_async(slot: &mut Option<WasmHostSession>) {
+    if let Some(mut session) = slot.take() {
+        close_stream(&mut session.stream);
+        spawn_bounded_reaper("sf-wasm-reap", move || drop(session));
+    }
+}
+
+fn reap_connect_child_async(
+    mut child: Child,
+    pid_guard: ChildPidGuard,
+    #[cfg(unix)] socket_dir: PathBuf,
+) {
+    spawn_bounded_reaper("sf-wasm-reap", move || {
+        kill_process_tree(&mut child);
+        #[cfg(unix)]
+        let _ = std::fs::remove_dir_all(&socket_dir);
+        drop(pid_guard);
+    });
+}
+
+fn is_valid_host_binary(bin: &Path) -> bool {
+    std::fs::symlink_metadata(bin).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+fn try_evict_plugin_slot(core: &BridgeCore, bin: &Path, plugin_id: &str) {
+    if let Some(slot) = core.wasm_session_slot(bin, plugin_id)
+        && let Ok(mut guard) = slot.try_lock()
+    {
+        evict_wasm_session_async(&mut guard);
+    }
+}
 
 #[cfg(unix)]
 type WasmStream = std::os::unix::net::UnixStream;
@@ -119,9 +159,7 @@ pub(super) fn run_wasm_plugin(core: &BridgeCore, task: &ExecTask) -> PluginQuery
     let Some(bin) = host_binary.as_deref() else {
         return wasm_error_batch(&task.0, "missing_host_binary", "未找到 sparkflow-wasm-host");
     };
-    let ok =
-        std::fs::symlink_metadata(bin).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
-    if !ok {
+    if !is_valid_host_binary(bin) {
         return wasm_error_batch(
             &task.0,
             "invalid_host_binary",
@@ -132,11 +170,7 @@ pub(super) fn run_wasm_plugin(core: &BridgeCore, task: &ExecTask) -> PluginQuery
         return PluginQueryBatch::default();
     }
     if let Err(err) = verify_plugin_package_integrity(&task.0) {
-        if let Some(slot) = core.wasm_session_slot(bin, &task.0.id)
-            && let Ok(mut guard) = slot.try_lock()
-        {
-            *guard = None;
-        }
+        try_evict_plugin_slot(core, bin, &task.0.id);
         return wasm_error_batch(&task.0, "integrity_mismatch", &err.to_string());
     }
     // Outer map lock is held strictly for O(1) lookup and released before slot lock or I/O.
@@ -154,14 +188,14 @@ pub(super) fn run_wasm_plugin(core: &BridgeCore, task: &ExecTask) -> PluginQuery
     match exec_query_slot(&mut guard, bin, core, task) {
         Ok(b) => b,
         Err((ph, WasmErr::TimedOut)) => {
-            *guard = None;
+            evict_wasm_session_async(&mut guard);
             PluginQueryBatch {
                 warnings: vec![format!("wasm {ph} timed out (120ms)")],
                 ..Default::default()
             }
         }
         Err((ph, WasmErr::Transport(r))) => {
-            *guard = None;
+            evict_wasm_session_async(&mut guard);
             wasm_error_batch(&task.0, &format!("{ph}_transport_failed"), &r)
         }
         Err((ph, WasmErr::Rejected(r))) => wasm_error_batch(&task.0, &format!("{ph}_rejected"), &r),
@@ -186,7 +220,7 @@ pub(crate) fn invoke_wasm_plugin(
     let bin = host_binary
         .as_deref()
         .ok_or_else(|| PluginError::Execution("sparkflow-wasm-host binary not available".into()))?;
-    if !std::fs::symlink_metadata(bin).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+    if !is_valid_host_binary(bin) {
         return Err(PluginError::Execution(
             "invalid sparkflow-wasm-host binary path".into(),
         ));
@@ -199,11 +233,7 @@ pub(crate) fn invoke_wasm_plugin(
         return Err(PluginError::TimedOut { timeout_ms: rem_ms });
     }
     if let Err(err) = verify_plugin_package_integrity(plugin) {
-        if let Some(slot) = core.wasm_session_slot(bin, &plugin.id)
-            && let Ok(mut guard) = slot.try_lock()
-        {
-            *guard = None;
-        }
+        try_evict_plugin_slot(core, bin, &plugin.id);
         return Err(err);
     }
     let slot = core
@@ -224,11 +254,11 @@ pub(crate) fn invoke_wasm_plugin(
     match outcome {
         Ok(res) => Ok(res),
         Err((_, WasmErr::TimedOut)) => {
-            *guard = None;
+            evict_wasm_session_async(&mut guard);
             Err(PluginError::TimedOut { timeout_ms: rem_ms })
         }
         Err((ph, WasmErr::Transport(msg))) => {
-            *guard = None;
+            evict_wasm_session_async(&mut guard);
             Err(PluginError::Execution(format!(
                 "wasm {ph} transport error: {msg}"
             )))
@@ -366,7 +396,7 @@ impl WasmHostSession {
         let (tok_hex, _) = SessionToken::generate().map_err(|e| tr(e.to_string()))?;
         let tok = decode_hex_32(&tok_hex).ok_or_else(|| tr("bad token".into()))?;
         #[cfg(unix)]
-        let (socket_dir, ep) = create_private_socket().map_err(|e| tr(e.to_string()))?;
+        let (socket_dir, ep) = create_private_wasm_socket().map_err(|e| tr(e.to_string()))?;
         #[cfg(windows)]
         let ep = PathBuf::from(format!(
             r"\\.\pipe\sparkflow-wasm-{}-{}",
@@ -404,19 +434,24 @@ impl WasmHostSession {
             let _ = std::fs::remove_dir_all(&socket_dir);
             tr(e.to_string())
         })?;
-        let clean = |c: &mut Child| {
-            kill_process_tree(c);
-            #[cfg(unix)]
-            let _ = std::fs::remove_dir_all(&socket_dir);
-        };
         let mut stream = loop {
             if core.is_shutting_down() {
-                clean(&mut child);
+                reap_connect_child_async(
+                    child,
+                    pid_guard,
+                    #[cfg(unix)]
+                    socket_dir,
+                );
                 return Err(WasmErr::TimedOut);
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                clean(&mut child);
+                reap_connect_child_async(
+                    child,
+                    pid_guard,
+                    #[cfg(unix)]
+                    socket_dir,
+                );
                 return Err(WasmErr::TimedOut);
             }
             #[cfg(unix)]
@@ -425,12 +460,12 @@ impl WasmHostSession {
                     break s;
                 }
                 if let Ok(Some(st)) = child.try_wait() {
-                    clean(&mut child);
+                    reap_connect_child_async(child, pid_guard, socket_dir);
                     return Err(tr(format!("exited ({st})")));
                 }
                 let rem2 = deadline.saturating_duration_since(Instant::now());
                 if rem2.is_zero() {
-                    clean(&mut child);
+                    reap_connect_child_async(child, pid_guard, socket_dir);
                     return Err(WasmErr::TimedOut);
                 }
                 thread::sleep(rem2.min(Duration::from_millis(3)));
@@ -445,11 +480,11 @@ impl WasmHostSession {
                     Ok(s) => break s,
                     Err(_) => {
                         if let Ok(Some(st)) = child.try_wait() {
-                            clean(&mut child);
+                            reap_connect_child_async(child, pid_guard);
                             return Err(tr(format!("exited ({st})")));
                         }
                         if Instant::now() >= deadline {
-                            clean(&mut child);
+                            reap_connect_child_async(child, pid_guard);
                             return Err(WasmErr::TimedOut);
                         }
                     }
@@ -470,7 +505,12 @@ impl WasmHostSession {
             }),
             Ok(r) => {
                 close_stream(&mut stream);
-                clean(&mut child);
+                reap_connect_child_async(
+                    child,
+                    pid_guard,
+                    #[cfg(unix)]
+                    socket_dir,
+                );
                 Err(WasmErr::Rejected(
                     r.pointer("/Rejected/reason")
                         .and_then(Value::as_str)
@@ -480,7 +520,12 @@ impl WasmHostSession {
             }
             Err(e) => {
                 close_stream(&mut stream);
-                clean(&mut child);
+                reap_connect_child_async(
+                    child,
+                    pid_guard,
+                    #[cfg(unix)]
+                    socket_dir,
+                );
                 Err(e)
             }
         }
@@ -636,7 +681,7 @@ impl WasmHostSession {
             .capabilities
             .is_empty()
         {
-            let mut pairs: Vec<(String, String)> = Vec::new();
+            let mut pairs = Vec::new();
             if !req.query.is_empty() {
                 pairs.push(("query".into(), req.query.clone()));
             }
@@ -651,31 +696,21 @@ impl WasmHostSession {
                     pairs.push((k.clone(), v.clone()));
                 }
             }
-            (
-                "pure.compute".to_owned(),
-                pairs,
-                "pure",
-                false,
-                false,
-                false,
-            )
+            ("pure.compute".into(), pairs, "pure", false, false, false)
         } else {
             let claim = &manifest.capabilities[0];
             let pairs = claim
                 .parameters
                 .iter()
                 .take(MAX_INVOKE_PARAMS)
-                .map(|(k, default_val)| {
-                    let val = req
+                .map(|(k, d)| {
+                    let v = req
                         .variables
                         .get(k)
-                        .cloned()
-                        .or_else(|| (k == "arg" && !req.arg.is_empty()).then(|| req.arg.clone()))
-                        .or_else(|| {
-                            (k == "query" && !req.query.is_empty()).then(|| req.query.clone())
-                        })
-                        .unwrap_or_else(|| default_val.clone());
-                    (k.clone(), val)
+                        .or_else(|| (k == "arg" && !req.arg.is_empty()).then_some(&req.arg))
+                        .or_else(|| (k == "query" && !req.query.is_empty()).then_some(&req.query))
+                        .unwrap_or(d);
+                    (k.clone(), v.clone())
                 })
                 .collect();
             let eff = match primary_effect {
@@ -723,13 +758,12 @@ impl WasmHostSession {
             .map_err(|e| WasmErr::Rejected(format!("malformed invoke events: {e}")))?;
 
         let mut events = Vec::with_capacity(parsed.len());
-        let mut outputs = Vec::new();
-        let mut completed_ok = None;
+        let (mut outputs, mut completed_ok) = (Vec::new(), None);
         for ev in parsed {
             match ev {
                 WireExecutionEvent::Started(id) => events.push(format!("started:{id}")),
-                WireExecutionEvent::Progress(cur, total, msg) => {
-                    events.push(format!("progress:{cur}/{total}:{msg}"));
+                WireExecutionEvent::Progress(c, t, m) => {
+                    events.push(format!("progress:{c}/{t}:{m}"))
                 }
                 WireExecutionEvent::Output(text) => {
                     events.push(text.clone());
@@ -739,10 +773,8 @@ impl WasmHostSession {
                     completed_ok = Some(ok);
                     events.push(format!("completed:{ok}"));
                 }
-                WireExecutionEvent::Failed(reason) => {
-                    return Err(WasmErr::Rejected(format!(
-                        "wasm execution failed: {reason}"
-                    )));
+                WireExecutionEvent::Failed(r) => {
+                    return Err(WasmErr::Rejected(format!("wasm execution failed: {r}")));
                 }
                 WireExecutionEvent::Cancelled => {
                     return Err(WasmErr::Rejected("wasm execution cancelled".into()));
@@ -751,9 +783,9 @@ impl WasmHostSession {
         }
         let output_text = outputs.join("\n");
         let copy_text = non_empty(req.copy_text.as_deref())
-            .map(str::to_owned)
-            .or_else(|| non_empty(Some(&req.arg)).map(str::to_owned))
-            .or_else(|| non_empty(Some(&output_text)).map(str::to_owned));
+            .or_else(|| non_empty(Some(&req.arg)))
+            .or_else(|| non_empty(Some(&output_text)))
+            .map(str::to_owned);
         let message = if output_text.is_empty() {
             format!("已执行 WASM 插件 {}", p.name)
         } else {
@@ -768,35 +800,6 @@ impl WasmHostSession {
             message,
         })
     }
-}
-
-#[cfg(unix)]
-fn create_private_socket() -> io::Result<(PathBuf, PathBuf)> {
-    use std::os::unix::fs::PermissionsExt;
-    let tag = format!(
-        "sfwh-{}-{}",
-        std::process::id(),
-        NONCE.fetch_add(1, Ordering::Relaxed)
-    );
-    let base =
-        std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| PathBuf::from("/tmp"));
-    let cand = base.join(&tag);
-    let dir = if cand.join("h.sock").as_os_str().len() < 96 {
-        cand
-    } else {
-        PathBuf::from("/tmp").join(&tag)
-    };
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    Ok((dir.clone(), dir.join("h.sock")))
-}
-
-fn decode_hex_32(hex: &str) -> Option<Vec<u8>> {
-    (hex.len() == 64 && hex.is_ascii()).then(|| {
-        (0..32)
-            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
-            .collect()
-    })?
 }
 
 #[cfg(test)]
