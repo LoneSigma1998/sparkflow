@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const binaries = {
   macos: ['sparkflow-bar', 'sparkflow-helper', 'sparkflow-wasm-host', 'sparkflow-script-host', 'sparkflow-studio'],
@@ -16,18 +17,18 @@ async function findLayout(input) {
   const absolute = path.resolve(input);
   const macApp = path.join(absolute, 'Sparkflow.app');
   if (await isFile(path.join(macApp, 'Contents', 'Info.plist'))) {
-    return { kind: 'macos', root: absolute, appRoot: macApp, checksum: path.join(absolute, 'checksums.sha256') };
+    return { kind: 'macos', root: absolute, appRoot: macApp, checksum: path.join(absolute, 'checksums.sha256'), metadata: path.join(macApp, 'Contents', 'Resources', 'release-metadata.json'), signature: path.join(macApp, 'Contents', 'Resources', 'release-signature.json') };
   }
   if (path.basename(absolute) === 'Sparkflow.app' && await isFile(path.join(absolute, 'Contents', 'Info.plist'))) {
     const root = path.dirname(absolute);
-    return { kind: 'macos', root, appRoot: absolute, checksum: path.join(root, 'checksums.sha256') };
+    return { kind: 'macos', root, appRoot: absolute, checksum: path.join(root, 'checksums.sha256'), metadata: path.join(absolute, 'Contents', 'Resources', 'release-metadata.json'), signature: path.join(absolute, 'Contents', 'Resources', 'release-signature.json') };
   }
   if (await isFile(path.join(absolute, 'bin', 'sparkflow-bar.exe'))) {
-    return { kind: 'windows', root: absolute, checksum: path.join(absolute, 'checksums.sha256') };
+    return { kind: 'windows', root: absolute, checksum: path.join(absolute, 'checksums.sha256'), metadata: path.join(absolute, 'release-metadata.json'), signature: path.join(absolute, 'release-signature.json') };
   }
   const windowsRoot = path.join(absolute, 'Sparkflow-windows-x64');
   if (await isFile(path.join(windowsRoot, 'bin', 'sparkflow-bar.exe'))) {
-    return { kind: 'windows', root: windowsRoot, checksum: path.join(windowsRoot, 'checksums.sha256') };
+    return { kind: 'windows', root: windowsRoot, checksum: path.join(windowsRoot, 'checksums.sha256'), metadata: path.join(windowsRoot, 'release-metadata.json'), signature: path.join(windowsRoot, 'release-signature.json') };
   }
   fail(`unrecognized release layout: ${absolute}`);
 }
@@ -74,11 +75,52 @@ async function verifyChecksums(layout) {
   }
   if (expected.size === 0) fail('checksums.sha256 is empty');
   for (const file of await collectFiles(layout.root)) {
-    if (path.resolve(file) === path.resolve(layout.checksum)) continue;
+    if (path.resolve(file) === path.resolve(layout.checksum) || path.resolve(file) === path.resolve(layout.signature)) continue;
     const relative = path.relative(layout.root, file).split(path.sep).join('/');
     if (!expected.has(relative)) fail(`file is not covered by checksums.sha256: ${relative}`);
   }
+  const required = layout.kind === 'macos'
+    ? [...binaries.macos.map((name) => path.posix.join('Sparkflow.app', 'Contents', 'MacOS', name)), 'Sparkflow.app/Contents/Resources/release-metadata.json']
+    : [...binaries.windows.map((name) => path.posix.join('bin', name)), 'release-metadata.json'];
+  for (const relative of required) {
+    if (!expected.has(relative)) fail(`required checksum entry is missing: ${relative}`);
+  }
   return expected;
+}
+async function verifyMetadata(layout) {
+  if (!(await isFile(layout.metadata))) fail(`missing release-metadata.json: ${layout.metadata}`);
+  let metadata;
+  try { metadata = JSON.parse(await fs.readFile(layout.metadata, 'utf8')); } catch { fail('release-metadata.json is not valid JSON'); }
+  const expectedPlatform = layout.kind === 'macos' ? 'macos' : 'windows';
+  if (metadata?.product !== 'Sparkflow' || metadata?.platform !== expectedPlatform || typeof metadata?.version !== 'string' || !/^\d+\.\d+\.\d+(?:[.-][0-9A-Za-z.-]+)?$/.test(metadata.version)) fail('release-metadata.json has invalid product, platform, or version');
+  const expectedBinaries = layout.kind === 'macos' ? binaries.macos : binaries.windows;
+  if (!Array.isArray(metadata.binaries) || metadata.binaries.length !== expectedBinaries.length || metadata.binaries.some((name, index) => name !== expectedBinaries[index])) fail('release-metadata.json has an invalid binary list');
+}
+async function verifySignature(layout, requireSignature) {
+  const present = await isFile(layout.signature);
+  if (!present && !requireSignature) return;
+  if (!present) fail(`missing required release-signature.json: ${layout.signature}`);
+  let envelope;
+  try { envelope = JSON.parse(await fs.readFile(layout.signature, 'utf8')); } catch { fail('release-signature.json is not valid JSON'); }
+  const manifest = envelope?.manifest;
+  const requiredManifestFields = ['id', 'name', 'version', 'publisher_id', 'canonical_workflow_hash', 'dependency_lock_hash', 'artifact_sha256', 'min_core_version'];
+  const hasManifestFields = manifest && typeof manifest === 'object'
+    && requiredManifestFields.every((field) => typeof manifest[field] === 'string' && manifest[field].trim())
+    && Array.isArray(manifest.capabilities)
+    && Object.prototype.hasOwnProperty.call(manifest, 'entitlement_product');
+  const hashesValid = hasManifestFields
+    && ['canonical_workflow_hash', 'dependency_lock_hash', 'artifact_sha256'].every((field) => /^[0-9a-f]{64}$/i.test(manifest[field]));
+  const payloadValid = Array.isArray(envelope?.payload_bytes)
+    && envelope.payload_bytes.length > 0
+    && envelope.payload_bytes.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255);
+  const payloadHash = payloadValid
+    ? createHash('sha256').update(Buffer.from(envelope.payload_bytes)).digest('hex')
+    : '';
+  if (!envelope || typeof envelope.signer_key_id !== 'string' || !envelope.signer_key_id.trim()
+    || typeof envelope.signature_hex !== 'string' || !/^[0-9a-f]{128}$/i.test(envelope.signature_hex)
+    || !hasManifestFields || !hashesValid || !payloadValid || payloadHash !== manifest.artifact_sha256.toLowerCase()) {
+    fail('release-signature.json is incomplete');
+  }
 }
 async function verifyMac(layout) {
   const infoPath = path.join(layout.appRoot, 'Contents', 'Info.plist');
@@ -103,21 +145,24 @@ async function verifyWindows(layout) {
     if (!(await isFile(path.join(layout.root, 'bin', binary)))) fail(`missing Windows binary: ${binary}`);
   }
 }
-export async function verifyReleaseLayout(input) {
+export async function verifyReleaseLayout(input, options = {}) {
   const layout = await findLayout(input);
   if (layout.kind === 'macos') await verifyMac(layout); else await verifyWindows(layout);
+  await verifyMetadata(layout);
   await verifyChecksums(layout);
+  await verifySignature(layout, Boolean(options.requireSignature));
   return layout;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
   const input = process.argv.slice(2).find((arg) => !arg.startsWith('-'));
+  const requireSignature = process.argv.includes('--require-signature');
   if (!input) {
     console.error('Usage: verify-release-layout.mjs RELEASE_DIR');
     process.exitCode = 2;
   } else {
     try {
-      const layout = await verifyReleaseLayout(input);
+      const layout = await verifyReleaseLayout(input, { requireSignature });
       console.log(`Verified ${layout.kind} release layout at ${layout.root}`);
     } catch (error) {
       console.error(`Release layout verification failed: ${error.message}`);

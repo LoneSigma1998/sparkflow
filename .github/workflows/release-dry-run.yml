@@ -4,13 +4,24 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - "apps/**"
+      - "crates/**"
       - "tools/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "scripts/packaging/**"
       - ".github/workflows/release-dry-run.yml"
   push:
     branches:
       - main
+    tags:
+      - "v*"
     paths:
+      - "apps/**"
+      - "crates/**"
+      - "tools/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "scripts/packaging/**"
       - ".github/workflows/release-dry-run.yml"
 
@@ -83,9 +94,10 @@ jobs:
             -BinDir target/release `
             -OutDir dist-release `
             -Version $env:RELEASE_VERSION `
+            -Signer target/release/sparkflow-package-signer.exe `
             -DryRun
       - name: Verify release layout and checksums
         shell: bash
         run: |
           set -euo pipefail
-          node scripts/packaging/verify-release-layout.mjs dist-release
+          node scripts/packaging/verify-release-layout.mjs --require-signature dist-release
