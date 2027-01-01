@@ -43,7 +43,9 @@ define_class!(
         #[unsafe(method(buttonPressed:))]
         fn button_pressed(&self, sender: &NSButton) {
             let tag = sender.tag();
-            if tag >= 100 {
+            if tag >= 1000 {
+                (self.ivars().action)(PanelAction::Chip((tag - 1000) as usize));
+            } else if tag >= 100 {
                 (self.ivars().action)(PanelAction::Decision((tag - 100) as usize));
             } else if tag >= 0 {
                 (self.ivars().action)(PanelAction::Row(tag as usize));

@@ -1,17 +1,27 @@
 //! Sparkflow macOS Plain Surface platform primitives.
 //!
 //! Geometry, viewport scrolling, icon path/cache logic, shortcut arbitration,
-//! theme parsing, resident options, and metrics are pure Rust and remain
-//! testable on non-macOS hosts. The AppKit + Carbon HIToolbox shell is enabled
-//! only when this crate is built for macOS.
+//! theme parsing, clipboard sensitivity classification, chip/media layout
+//! validation, resident options, and metrics are pure Rust and remain testable
+//! on non-macOS hosts. The AppKit + Carbon HIToolbox shell is enabled only
+//! when this crate is built for macOS.
 
+pub mod clipboard_monitor;
 pub mod icons;
 pub mod layout;
 pub mod metrics;
+pub mod preview;
 pub mod shortcuts;
 pub mod theme;
 pub mod types;
 
+#[cfg(target_os = "macos")]
+pub use clipboard_monitor::ClipboardMonitor;
+pub use clipboard_monitor::{
+    DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS, MAX_CLIPBOARD_TEXT_BYTES, NativeClipboardEvent,
+    build_clipboard_event, is_password_manager_bundle, is_sensitive_pasteboard_types,
+    paste_to_previous_app,
+};
 pub use icons::{
     BoundedIconCache, ICON_CACHE_CAPACITY, IconDescriptor, extract_candidate_path,
     extract_existing_path, fallback_symbol, resolve_icon_descriptor,
@@ -21,14 +31,21 @@ pub use layout::{
     panel_origin_for_screen, select_screen_for_cursor,
 };
 pub use metrics::{MemorySample, RenderMetrics, measure_render, sample_memory};
+pub use preview::{
+    ChipBarLayout, ChipPlacement, MAX_MEDIA_PREVIEW_BYTES, MediaPreviewTarget, layout_chip_bar,
+    validate_local_image_source,
+};
 pub use shortcuts::{
     CursorState, HotkeySpec, KeyAction, KeyModifiers, classify_escape, classify_key_event,
     extract_copy_text, format_hotkey_display, parse_hotkey,
 };
-pub use theme::{PlainSurfaceTheme, RgbColor};
+pub use theme::{
+    PlainSurfaceTheme, RgbColor, ThemeMode, detect_system_dark_mode, resolve_theme,
+    resolve_theme_with_system,
+};
 pub use types::{
-    DecisionSink, IntentSink, OpenStudioCallback, RefreshCallback, RenderMode, ResidentOptions,
-    ScreenshotResult, ShouldHideHook, SnapshotSource,
+    ClipboardEventSink, DecisionSink, IntentSink, OpenStudioCallback, RefreshCallback, RenderMode,
+    ResidentOptions, ScreenshotResult, ShouldHideHook, SnapshotSource,
 };
 
 #[cfg(target_os = "macos")]

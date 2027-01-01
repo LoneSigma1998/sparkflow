@@ -1,9 +1,23 @@
-//! Cross-platform Plain Surface theme values.
+//! Cross-platform Plain Surface theme values and automatic macOS appearance
+//! resolution (`ThemeMode::{Auto, Light, Dark}` + Obsidian Dark palette).
 //!
-//! The AppKit renderer consumes these values, while the parser and defaults stay
-//! platform independent so they can be tested on every build host.
+//! The AppKit renderer consumes these values, while the parser, polarity guard,
+//! and defaults stay platform independent so they can be tested on every host.
 
 use sparkflow_ui_protocol::ThemeTokens;
+
+/// Theme mode for the Plain Surface shell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThemeMode {
+    /// Follow the host OS appearance (`NSApplication.effectiveAppearance` /
+    /// `.GlobalPreferences` `AppleInterfaceStyle == "Dark"` on macOS).
+    #[default]
+    Auto,
+    /// Force the crisp Plain Surface light theme.
+    Light,
+    /// Force the Obsidian Dark theme.
+    Dark,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgbColor {
@@ -54,6 +68,13 @@ impl RgbColor {
             255
         };
         Some(Self::rgba(red, green, blue, alpha))
+    }
+
+    /// Returns whether this color has dark perceived luminance (BT.601 luma < 128).
+    #[must_use]
+    pub const fn is_dark(self) -> bool {
+        let luma = (self.red as u32) * 299 + (self.green as u32) * 587 + (self.blue as u32) * 114;
+        luma < 128_000
     }
 }
 
@@ -107,6 +128,30 @@ impl PlainSurfaceTheme {
         }
     }
 
+    /// Obsidian Dark high-contrast palette tuned for macOS Dark Aqua.
+    #[must_use]
+    pub const fn obsidian_dark() -> Self {
+        Self {
+            surface: RgbColor::rgb(0x15, 0x17, 0x1D),
+            surface_subtle: RgbColor::rgb(0x1E, 0x20, 0x28),
+            text: RgbColor::rgb(0xF1, 0xF5, 0xF9),
+            text_muted: RgbColor::rgb(0x9C, 0xA3, 0xAF),
+            accent: RgbColor::rgb(0x3B, 0x82, 0xF6),
+            risk: RgbColor::rgb(0xF5, 0x9E, 0x0B),
+            success: RgbColor::rgb(0x34, 0xD3, 0x99),
+            border: RgbColor::rgba(0xFF, 0xFF, 0xFF, 0x1F),
+            divider: RgbColor::rgba(0xFF, 0xFF, 0xFF, 0x14),
+            selected: RgbColor::rgb(0x25, 0x28, 0x34),
+            risk_surface: RgbColor::rgba(0xF5, 0x9E, 0x0B, 0x24),
+        }
+    }
+
+    /// Returns whether this theme uses a dark surface polarity.
+    #[must_use]
+    pub const fn is_dark(self) -> bool {
+        self.surface.is_dark()
+    }
+
     #[must_use]
     pub fn from_tokens(tokens: &ThemeTokens) -> Self {
         let fallback = Self::light();
@@ -124,6 +169,144 @@ impl PlainSurfaceTheme {
             risk_surface: fallback.risk_surface,
         }
     }
+}
+
+/// Detects whether macOS currently prefers Dark Mode via `.GlobalPreferences`
+/// (`AppleInterfaceStyle == "Dark"`). Always returns `false` on non-macOS hosts.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn detect_system_dark_mode() -> bool {
+    use objc2_foundation::{NSString, NSUserDefaults};
+
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = NSString::from_str("AppleInterfaceStyle");
+    defaults
+        .stringForKey(&key)
+        .is_some_and(|style| style.to_string().eq_ignore_ascii_case("Dark"))
+}
+
+/// Detects whether the host OS prefers Dark Mode (stubbed to `false` off macOS).
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub const fn detect_system_dark_mode() -> bool {
+    false
+}
+
+/// Resolves the active [`PlainSurfaceTheme`] for `mode` and protocol `tokens`
+/// using an explicit `system_is_dark` signal.
+///
+/// Prevents dark/light polarity bleed (for example, default light protocol
+/// tokens will never turn an Obsidian Dark surface white or text illegible).
+#[must_use]
+pub fn resolve_theme_with_system(
+    mode: ThemeMode,
+    tokens: &ThemeTokens,
+    system_is_dark: bool,
+) -> PlainSurfaceTheme {
+    let use_dark = match mode {
+        ThemeMode::Auto => system_is_dark,
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+    };
+    let default_tokens = ThemeTokens::default();
+    let base = if use_dark {
+        PlainSurfaceTheme::obsidian_dark()
+    } else {
+        PlainSurfaceTheme::light()
+    };
+
+    let custom_or = |raw: &str, default_raw: &str, fallback: RgbColor| -> RgbColor {
+        if raw == default_raw {
+            return fallback;
+        }
+        RgbColor::from_hex(raw).unwrap_or(fallback)
+    };
+
+    let surface_candidate = custom_or(
+        &tokens.colors.surface.value,
+        &default_tokens.colors.surface.value,
+        base.surface,
+    );
+    let surface_matches_polarity = surface_candidate.is_dark() == use_dark;
+    let surface = if surface_matches_polarity {
+        surface_candidate
+    } else {
+        base.surface
+    };
+
+    let surface_subtle_candidate = custom_or(
+        &tokens.colors.surface_subtle.value,
+        &default_tokens.colors.surface_subtle.value,
+        base.surface_subtle,
+    );
+    let surface_subtle = if surface_subtle_candidate.is_dark() == use_dark {
+        surface_subtle_candidate
+    } else {
+        base.surface_subtle
+    };
+
+    let text_candidate = custom_or(
+        &tokens.colors.text.value,
+        &default_tokens.colors.text.value,
+        base.text,
+    );
+    let text = if text_candidate.is_dark() != use_dark {
+        text_candidate
+    } else {
+        base.text
+    };
+
+    let text_muted = if surface_matches_polarity {
+        custom_or(
+            &tokens.colors.text_muted.value,
+            &default_tokens.colors.text_muted.value,
+            base.text_muted,
+        )
+    } else {
+        base.text_muted
+    };
+
+    let border = if surface_matches_polarity {
+        custom_or(
+            &tokens.colors.border.value,
+            &default_tokens.colors.border.value,
+            base.border,
+        )
+    } else {
+        base.border
+    };
+
+    PlainSurfaceTheme {
+        surface,
+        surface_subtle,
+        text,
+        text_muted,
+        accent: custom_or(
+            &tokens.colors.accent.value,
+            &default_tokens.colors.accent.value,
+            base.accent,
+        ),
+        risk: custom_or(
+            &tokens.colors.risk.value,
+            &default_tokens.colors.risk.value,
+            base.risk,
+        ),
+        success: custom_or(
+            &tokens.colors.success.value,
+            &default_tokens.colors.success.value,
+            base.success,
+        ),
+        border,
+        divider: base.divider,
+        selected: base.selected,
+        risk_surface: base.risk_surface,
+    }
+}
+
+/// Resolves the active [`PlainSurfaceTheme`] against live system appearance.
+#[must_use]
+pub fn resolve_theme(mode: ThemeMode, tokens: &ThemeTokens) -> PlainSurfaceTheme {
+    resolve_theme_with_system(mode, tokens, detect_system_dark_mode())
 }
 
 fn parse_or(value: &str, fallback: RgbColor) -> RgbColor {
@@ -144,6 +327,10 @@ mod tests {
             RgbColor::from_hex("#10203040"),
             Some(RgbColor::rgba(16, 32, 48, 64))
         );
+        assert_eq!(
+            RgbColor::from_hex("#FFFFFF1F"),
+            Some(RgbColor::rgba(255, 255, 255, 31))
+        );
         assert_eq!(RgbColor::from_hex("rgb(1,2,3)"), None);
     }
 
@@ -153,6 +340,63 @@ mod tests {
         assert_eq!(theme.surface, RgbColor::rgb(250, 251, 252));
         assert_eq!(theme.border, RgbColor::rgb(226, 232, 240));
         assert_eq!(theme.selected, RgbColor::rgb(238, 242, 246));
+        assert!(!theme.is_dark());
+    }
+
+    #[test]
+    fn obsidian_dark_palette_matches_exact_spec() {
+        let theme = PlainSurfaceTheme::obsidian_dark();
+        assert_eq!(theme.surface, RgbColor::from_hex("#15171D").unwrap());
+        assert_eq!(theme.surface_subtle, RgbColor::from_hex("#1E2028").unwrap());
+        assert_eq!(theme.selected, RgbColor::from_hex("#252834").unwrap());
+        assert_eq!(theme.border, RgbColor::from_hex("#FFFFFF1F").unwrap());
+        assert_eq!(theme.text, RgbColor::from_hex("#F1F5F9").unwrap());
+        assert_eq!(theme.text_muted, RgbColor::from_hex("#9CA3AF").unwrap());
+        assert_eq!(theme.accent, RgbColor::from_hex("#3B82F6").unwrap());
+        assert_eq!(theme.risk, RgbColor::from_hex("#F59E0B").unwrap());
+        assert!(theme.is_dark());
+    }
+
+    #[test]
+    fn resolve_theme_handles_auto_light_dark_without_polarity_bleed() {
+        let defaults = ThemeTokens::default();
+        assert_eq!(
+            resolve_theme_with_system(ThemeMode::Light, &defaults, true),
+            PlainSurfaceTheme::light()
+        );
+        assert_eq!(
+            resolve_theme_with_system(ThemeMode::Dark, &defaults, false),
+            PlainSurfaceTheme::obsidian_dark()
+        );
+        assert_eq!(
+            resolve_theme_with_system(ThemeMode::Auto, &defaults, false),
+            PlainSurfaceTheme::light()
+        );
+        assert_eq!(
+            resolve_theme_with_system(ThemeMode::Auto, &defaults, true),
+            PlainSurfaceTheme::obsidian_dark()
+        );
+
+        // Custom light tokens must not wash out Obsidian Dark surface or text.
+        let mut mixed = ThemeTokens::default();
+        mixed.colors.surface.value = "#F8FAFC".into();
+        mixed.colors.text.value = "#0B0E14".into();
+        mixed.colors.accent.value = "#8B5CF6".into();
+        let dark_resolved = resolve_theme_with_system(ThemeMode::Dark, &mixed, false);
+        assert_eq!(
+            dark_resolved.surface,
+            PlainSurfaceTheme::obsidian_dark().surface
+        );
+        assert_eq!(dark_resolved.text, PlainSurfaceTheme::obsidian_dark().text);
+        assert_eq!(dark_resolved.accent, RgbColor::from_hex("#8B5CF6").unwrap());
+
+        // Custom dark tokens must not make Light mode unreadable.
+        let mut dark_tokens = ThemeTokens::default();
+        dark_tokens.colors.surface.value = "#101218".into();
+        dark_tokens.colors.text.value = "#F9FAFB".into();
+        let light_resolved = resolve_theme_with_system(ThemeMode::Light, &dark_tokens, true);
+        assert_eq!(light_resolved.surface, PlainSurfaceTheme::light().surface);
+        assert_eq!(light_resolved.text, PlainSurfaceTheme::light().text);
     }
 
     #[test]
