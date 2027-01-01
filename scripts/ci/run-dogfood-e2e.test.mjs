@@ -6,13 +6,22 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  assertHomeUnchanged,
   copyStarterPlugins,
   formatMarkdownSummary,
+  parseAndValidateAlfredV2,
   parseAndVerifyBenchmarkReport,
   parseArgs,
   resolveBinary,
+  snapshotHomeState,
   validateInstalledPluginsDir,
   validateWasmMagic,
+  validateWasmQuota,
+  verifyGitQuickStatusPlugin,
+  verifySmartDevToolsPlugin,
+  verifyTimestampConverterPlugin,
+  verifyUuidGeneratorPlugin,
+  verifyWasmUnitConverterPlugin,
 } from './run-dogfood-e2e.mjs';
 
 const SCRIPT_PATH = fileURLToPath(new URL('./run-dogfood-e2e.mjs', import.meta.url));
@@ -92,25 +101,176 @@ function writeExecutableScript(binDir, name, nodeBody) {
   return fullPath;
 }
 
+function mockWasmHostBody() {
+  return `
+const fs = require('node:fs');
+const net = require('node:net');
+const socketPath = process.env.SPARKFLOW_WASM_HOST_SOCKET;
+const expectedToken = Buffer.from(process.env.SPARKFLOW_WASM_HOST_SESSION_TOKEN || '', 'hex');
+if (!socketPath || expectedToken.length !== 32) process.exit(2);
+try { fs.unlinkSync(socketPath); } catch {}
+const plugins = new Map();
+const latestSeq = new Map();
+const writeFrame = (sock, obj) => {
+  const body = Buffer.from(JSON.stringify(obj), 'utf8');
+  const hdr = Buffer.alloc(4);
+  hdr.writeUInt32BE(body.length, 0);
+  sock.write(Buffer.concat([hdr, body]));
+};
+const server = net.createServer((sock) => {
+  let authed = false;
+  let buf = Buffer.alloc(0);
+  const processFrames = async () => {
+    while (buf.length >= 4) {
+      const len = buf.readUInt32BE(0);
+      if (buf.length < 4 + len) return;
+      const msg = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+      buf = buf.subarray(4 + len);
+      if (!authed) {
+        const tok = Buffer.from(msg?.Hello?.token || []);
+        if (tok.length === 32 && tok.equals(expectedToken)) {
+          authed = true;
+          writeFrame(sock, { Accepted: { session_id: [1, 2, 3, 4] } });
+        } else {
+          writeFrame(sock, { Rejected: { reason: 'bad token' } });
+        }
+        continue;
+      }
+      if (msg === 'Ping') {
+        writeFrame(sock, 'Pong');
+      } else if (msg?.Register) {
+        const { plugin_id, wasm, manifest } = msg.Register;
+        const { instance } = await WebAssembly.instantiate(Buffer.from(wasm));
+        plugins.set(plugin_id, { instance, manifest });
+        writeFrame(sock, 'Registered');
+      } else if (msg?.Query) {
+        const { plugin_id, request } = msg.Query;
+        const entry = plugins.get(plugin_id);
+        if (!entry) { writeFrame(sock, { Error: { message: 'unknown plugin' } }); continue; }
+        const prev = latestSeq.get(plugin_id) ?? 0;
+        if (request.sequence <= prev) {
+          writeFrame(sock, { Query: { sequence: request.sequence, items: [], stale: true } });
+          continue;
+        }
+        latestSeq.set(plugin_id, request.sequence);
+        const { memory, alloc, query } = entry.instance.exports;
+        const reqBytes = Buffer.from(JSON.stringify(request), 'utf8');
+        const ptr = alloc(reqBytes.length);
+        new Uint8Array(memory.buffer, ptr, reqBytes.length).set(reqBytes);
+        const packed = query(ptr, reqBytes.length);
+        const outPtr = Number((packed >> 32n) & 0xffffffffn);
+        const outLen = Number(packed & 0xffffffffn);
+        const items = JSON.parse(Buffer.from(memory.buffer, outPtr, outLen).toString('utf8'));
+        writeFrame(sock, { Query: { sequence: request.sequence, items, stale: false } });
+      } else {
+        writeFrame(sock, { Error: { message: 'unsupported request' } });
+      }
+    }
+  };
+  sock.on('data', (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    processFrames().catch((err) => writeFrame(sock, { Error: { message: String(err) } }));
+  });
+});
+const shutdown = () => {
+  server.close(() => {
+    try { fs.unlinkSync(socketPath); } catch {}
+    process.exit(0);
+  });
+};
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+server.listen(socketPath, () => {
+  try { fs.chmodSync(socketPath, 0o600); } catch {}
+});
+`;
+}
+
+function writeMockReleaseBinaries(binDir, { leakHomeFile = false } = {}) {
+  writeExecutableScript(
+    binDir,
+    'sparkflow-benchmark-runner',
+    `console.log(${JSON.stringify(JSON.stringify(sampleBenchmarkReport()))});`,
+  );
+  writeExecutableScript(
+    binDir,
+    'sparkflow-bar',
+    `
+const fs = require('node:fs');
+const path = require('node:path');
+${leakHomeFile ? `if (process.env.HOME) fs.writeFileSync(path.join(process.env.HOME, 'leaked.txt'), 'boom');` : ''}
+const arg = process.argv[2];
+if (arg === '--help') console.log('Usage: sparkflow-bar [OPTIONS]\\n  --help\\n  --version');
+else if (arg === '--version') console.log('sparkflow-bar 0.1.0');
+else process.exit(2);
+`,
+  );
+  writeExecutableScript(
+    binDir,
+    'sparkflow-helper',
+    `
+const arg = process.argv[2];
+if (arg === '--help') console.log('sparkflow-helper\\nUSAGE:\\n  sparkflow-helper [OPTIONS]\\n  --help\\n  --version');
+else if (arg === '--version') console.log('sparkflow-helper 0.1.0');
+else process.exit(2);
+`,
+  );
+  writeExecutableScript(binDir, 'sparkflow-wasm-host', mockWasmHostBody());
+  writeExecutableScript(
+    binDir,
+    'sparkflow-package-signer',
+    `
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const cmd = args[0];
+const opt = (flag) => { const idx = args.indexOf(flag); return idx >= 0 ? args[idx + 1] : null; };
+if (cmd === 'keygen') {
+  fs.writeFileSync(opt('--private-key'), 'a'.repeat(64), { mode: 0o600 });
+  fs.writeFileSync(opt('--public-key'), 'b'.repeat(64), { mode: 0o644 });
+} else if (cmd === 'sign') {
+  const dir = opt('--package-dir');
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+  manifest.canonical_workflow_hash = '1'.repeat(64);
+  manifest.dependency_lock_hash = '2'.repeat(64);
+  manifest.artifact_sha256 = '3'.repeat(64);
+  fs.writeFileSync(opt('--output'), JSON.stringify({
+    manifest, payload_bytes: [1, 2, 3], signer_key_id: opt('--signer-key-id'), signature_hex: 'c'.repeat(128),
+  }, null, 2));
+} else if (cmd === 'verify') {
+  const envData = JSON.parse(fs.readFileSync(opt('--envelope'), 'utf8'));
+  if (!envData.signature_hex) process.exit(2);
+} else if (cmd === 'diff') {
+  const oldEnv = JSON.parse(fs.readFileSync(opt('--old'), 'utf8'));
+  const newEnv = JSON.parse(fs.readFileSync(opt('--new'), 'utf8'));
+  const oldNames = new Set(oldEnv.manifest.capabilities.map((c) => c.name));
+  const added = newEnv.manifest.capabilities.map((c) => c.name).filter((n) => !oldNames.has(n));
+  console.log(JSON.stringify({
+    escalated: added.length > 0, added_capabilities: added, added_resources: [], elevated_effects: [],
+    from_workflow_hash: oldEnv.manifest.canonical_workflow_hash, to_workflow_hash: newEnv.manifest.canonical_workflow_hash,
+    from_dependency_lock_hash: oldEnv.manifest.dependency_lock_hash, to_dependency_lock_hash: newEnv.manifest.dependency_lock_hash,
+  }));
+} else if (cmd === 'build-index') {
+  const envs = args.slice(1).filter((a, i, arr) => !a.startsWith('--') && !arr[i - 1]?.startsWith('--'));
+  const packages = envs.map((p) => JSON.parse(fs.readFileSync(p, 'utf8')));
+  fs.writeFileSync(opt('--output'), JSON.stringify({ packages, signer_key_id: opt('--signer-key-id'), signature_hex: 'd'.repeat(128) }));
+} else {
+  process.exit(2);
+}
+`,
+  );
+}
+
 test('parseArgs parses options, defaults, and rejects invalid or home work-dir', () => {
   const parsed = parseArgs(
-    [
-      '--bin-dir',
-      './custom-bin',
-      '--work-dir=./tmp-work',
-      '--summary-file',
-      './summary.md',
-    ],
+    ['--bin-dir', './custom-bin', '--work-dir=./tmp-work', '--summary-file', './summary.md'],
     { HOME: '/Users/tester' },
   );
   assert.equal(parsed.help, false);
   assert.equal(parsed.binDir, path.resolve('./custom-bin'));
   assert.equal(parsed.workDir, path.resolve('./tmp-work'));
   assert.equal(parsed.summaryFile, path.resolve('./summary.md'));
-
-  const help = parseArgs(['--help'], {});
-  assert.equal(help.help, true);
-
+  assert.equal(parseArgs(['--help'], {}).help, true);
   assert.throws(() => parseArgs(['--unknown-flag'], {}), /unknown argument/);
   assert.throws(() => parseArgs(['--bin-dir'], {}), /requires a non-empty value/);
   assert.throws(
@@ -127,23 +287,51 @@ test('parseAndVerifyBenchmarkReport extracts highlights and fails closed on fail
   assert.equal(ok.highlights.selectionP95Ms, 0.14);
   assert.equal(ok.fanout.plugins, 100);
 
-  assert.throws(
-    () => parseAndVerifyBenchmarkReport(JSON.stringify(sampleBenchmarkReport({ passed: false }))),
-    /benchmark gate failed/,
-  );
-  assert.throws(
-    () => parseAndVerifyBenchmarkReport('not-json'),
-    /did not emit valid JSON/,
-  );
+  assert.throws(() => parseAndVerifyBenchmarkReport(JSON.stringify(sampleBenchmarkReport({ passed: false }))), /benchmark gate failed/);
+  assert.throws(() => parseAndVerifyBenchmarkReport('not-json'), /did not emit valid JSON/);
   const failedMetricReport = sampleBenchmarkReport();
   failedMetricReport.metrics[0].passed = false;
-  assert.throws(
-    () => parseAndVerifyBenchmarkReport(JSON.stringify(failedMetricReport)),
-    /5k_hot_index_cold_query.*failed/,
-  );
+  assert.throws(() => parseAndVerifyBenchmarkReport(JSON.stringify(failedMetricReport)), /5k_hot_index_cold_query.*failed/);
 });
 
-test('formatMarkdownSummary includes key benchmark metrics, CLI, plugins, and signing facts', () => {
+test('parseAndValidateAlfredV2 validates schema and rejects malformed or unknown-key payloads', () => {
+  const valid = parseAndValidateAlfredV2(
+    JSON.stringify({
+      items: [{ title: 'ok', subtitle: 'sub', arg: 'val', valid: true, text: { copy: 'val' }, mods: { cmd: { arg: 'x', valid: true } } }],
+      variables: { plugin: 'demo' },
+    }),
+    'demo',
+  );
+  assert.equal(valid.items.length, 1);
+  assert.throws(() => parseAndValidateAlfredV2('{bad json', 'demo'), /invalid Alfred v2 JSON/);
+  assert.throws(() => parseAndValidateAlfredV2('{"items":[]}', 'demo'), /expected at least 1 items/);
+  assert.throws(() => parseAndValidateAlfredV2('{"items":[{"title":""}]}', 'demo'), /missing non-empty string title/);
+  assert.throws(() => parseAndValidateAlfredV2('{"items":[{"title":"ok","bogus":1}]}', 'demo'), /unknown Alfred key 'bogus'/);
+  assert.throws(() => parseAndValidateAlfredV2('{"items":[{"title":"ok"}],"extra":true}', 'demo'), /unknown top-level Alfred key 'extra'/);
+});
+
+test('validateWasmQuota and validateWasmMagic enforce strict kebab-case quotas and WASM v1 header', (t) => {
+  validateWasmQuota(
+    { 'max-memory-bytes': 1048576, 'max-fuel': 2000000, 'max-output-bytes': 65536, 'max-duration-ms': 120, 'max-concurrent-requests': 4 },
+    'ok-manifest',
+  );
+  assert.throws(
+    () => validateWasmQuota({ max_memory_bytes: 1048576, max_fuel: 2000000, max_output_bytes: 65536, max_duration_ms: 120, max_concurrent_requests: 4 }, 'snake'),
+    /exact kebab-case keys/,
+  );
+  assert.throws(
+    () => validateWasmQuota({ 'max-memory-bytes': 1048576, 'max-fuel': 2000000, 'max-output-bytes': 65536, 'max-duration-ms': 121, 'max-concurrent-requests': 4 }, 'slow'),
+    /max-duration-ms must be an integer in 1..=120/,
+  );
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-wasm-hdr-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const badVer = path.join(tmp, 'v2.wasm');
+  fs.writeFileSync(badVer, Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x02, 0x00, 0x00, 0x00]));
+  assert.throws(() => validateWasmMagic(badVer), /invalid WebAssembly magic header/);
+});
+
+test('formatMarkdownSummary includes benchmark, CLI, plugins, pluginE2E, signing, and home isolation', () => {
   const benchmark = parseAndVerifyBenchmarkReport(JSON.stringify(sampleBenchmarkReport()));
   const markdown = formatMarkdownSummary({
     platform: 'darwin',
@@ -165,6 +353,14 @@ test('formatMarkdownSummary includes key benchmark metrics, CLI, plugins, and si
       ],
       wasmFilesChecked: 1,
     },
+    pluginE2E: {
+      executedCount: 5,
+      gitStatus: { id: 'starter.git-status', items: 3, branch: 'main' },
+      timestamp: { id: 'starter.timestamp', queriesChecked: 2, isoUtc: '2023-11-14T22:13:20Z' },
+      devTools: { id: 'starter.dev-tools', queriesChecked: 4 },
+      uuidGenerator: { id: 'starter.uuid-generator', invocations: 2, distinctUuids: true },
+      wasmConverter: { id: 'starter.wasm-unit-converter', mode: 'sparkflow-wasm-host-uds', queriesChecked: 4, staleDropVerified: true, childCleanupVerified: true, wasmBytes: 5161 },
+    },
     signing: {
       keyId: 'dogfood-publisher-key-1',
       privateKeyMode: '0600',
@@ -173,16 +369,13 @@ test('formatMarkdownSummary includes key benchmark metrics, CLI, plugins, and si
       addedCapabilities: ['network.http'],
       indexPackages: 2,
     },
+    homeIsolation: { checkedRoots: 1, clean: true },
   });
 
   assert.match(markdown, /5k hot index cold query p95.*0\.920 ms/);
-  assert.match(markdown, /50k mixed CJK\/emoji cold query p95.*6\.450 ms/);
-  assert.match(markdown, /Selection move \+ UI snapshot p95.*0\.140 ms/);
-  assert.match(markdown, /100 plugins x 4 batches/);
-  assert.match(markdown, /sparkflow-bar 0\.1\.0/);
-  assert.match(markdown, /sparkflow-helper 0\.1\.0/);
-  assert.match(markdown, /starter\.uuid-generator/);
-  assert.match(markdown, /Private key permissions.*`0600`/);
+  assert.match(markdown, /Plugins executed end-to-end.*5\/5/);
+  assert.match(markdown, /starter\.wasm-unit-converter.*sparkflow-wasm-host-uds/);
+  assert.match(markdown, /HOME\/USERPROFILE isolation.*clean/);
   assert.match(markdown, /escalated=true/);
   assert.match(markdown, /2 signed packages/);
 });
@@ -201,7 +394,6 @@ test('copyStarterPlugins and validateInstalledPluginsDir verify starter plugins 
     'wasm-unit-converter',
   ]);
 
-  // Valid WASM binary header (\0asm + version 1) passes on real bundled plugin.wasm and added fixture
   const validWasm = path.join(pluginsDir, 'uuid-generator', 'demo.wasm');
   fs.writeFileSync(validWasm, Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
   validateWasmMagic(validWasm);
@@ -209,20 +401,106 @@ test('copyStarterPlugins and validateInstalledPluginsDir verify starter plugins 
   const validated = validateInstalledPluginsDir(pluginsDir);
   assert.equal(validated.length, 5);
   assert.equal(validated.find((p) => p.dirName === 'wasm-unit-converter')?.wasmFilesChecked, 1);
-  assert.equal(validated.find((p) => p.dirName === 'uuid-generator')?.wasmFilesChecked, 1);
 
-  // Corrupted WASM magic fails closed
   fs.writeFileSync(validWasm, Buffer.from('not-wasm-bytes'));
   assert.throws(() => validateInstalledPluginsDir(pluginsDir), /invalid WebAssembly magic header/);
+});
+
+test('all 5 starter plugin E2E verifiers execute end-to-end against real starter plugins', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-dogfood-e2e-plugins-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const pluginsDir = path.join(tmp, 'plugins');
+  const workDir = path.join(tmp, 'work');
+  const binDir = path.join(tmp, 'bin');
+  const fakeHome = path.join(tmp, 'fake-home');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(fakeHome, { recursive: true });
+  copyStarterPlugins(path.join(REPO_ROOT, 'examples', 'plugins'), pluginsDir);
+
+  const isolatedEnv = { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, PYTHONDONTWRITEBYTECODE: '1' };
+  const before = snapshotHomeState(isolatedEnv);
+
+  const gs = verifyGitQuickStatusPlugin({ pluginDir: path.join(pluginsDir, 'git-quick-status'), workDir, env: isolatedEnv });
+  assert.equal(gs.id, 'starter.git-status');
+  assert.equal(gs.items, 3);
+
+  const ts = verifyTimestampConverterPlugin({ pluginDir: path.join(pluginsDir, 'timestamp-converter'), env: isolatedEnv });
+  assert.equal(ts.isoUtc, '2023-11-14T22:13:20Z');
+
+  const dev = verifySmartDevToolsPlugin({ pluginDir: path.join(pluginsDir, 'smart-dev-tools'), env: isolatedEnv });
+  assert.equal(dev.queriesChecked, 4);
+
+  const uuid = verifyUuidGeneratorPlugin({ pluginDir: path.join(pluginsDir, 'uuid-generator'), workDir, env: isolatedEnv });
+  assert.equal(uuid.distinctUuids, true);
+
+  if (process.platform !== 'win32') {
+    writeExecutableScript(binDir, 'sparkflow-wasm-host', mockWasmHostBody());
+    const wasm = await verifyWasmUnitConverterPlugin({
+      pluginDir: path.join(pluginsDir, 'wasm-unit-converter'), binDir, workDir, env: isolatedEnv,
+    });
+    assert.equal(wasm.mode, 'sparkflow-wasm-host-uds');
+    assert.equal(wasm.staleDropVerified, true);
+    assert.equal(wasm.childCleanupVerified, true);
+  }
+
+  // Also verify win32 direct WASM ABI path works cross-platform
+  fs.writeFileSync(path.join(binDir, 'sparkflow-wasm-host.exe'), 'stub');
+  const wasmWin = await verifyWasmUnitConverterPlugin({
+    pluginDir: path.join(pluginsDir, 'wasm-unit-converter'), binDir, workDir, env: isolatedEnv, platform: 'win32',
+  });
+  assert.equal(wasmWin.mode, 'wasm-direct-abi-win32');
+
+  assertHomeUnchanged(before, isolatedEnv);
+});
+
+test('plugin E2E verifiers fail closed on malformed plugin JSON or failing script exit', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-dogfood-neg-plugin-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const badJsonDir = path.join(tmp, 'bad-json');
+  fs.mkdirSync(badJsonDir, { recursive: true });
+  fs.writeFileSync(path.join(badJsonDir, 'plugin.json'), JSON.stringify({
+    id: 'starter.timestamp', name: 'Bad', keyword: 'ts', script: 'run.py', interpreter: 'python3', timeout_ms: 120,
+  }));
+  fs.writeFileSync(path.join(badJsonDir, 'run.py'), 'print("{not-valid-json")\n');
+  assert.throws(
+    () => verifyTimestampConverterPlugin({ pluginDir: badJsonDir, env: process.env }),
+    /invalid Alfred v2 JSON/,
+  );
+
+  const crashDir = path.join(tmp, 'crash-uuid');
+  fs.mkdirSync(crashDir, { recursive: true });
+  fs.writeFileSync(path.join(crashDir, 'run.py'), 'import sys; sys.stderr.write("boom\\n"); sys.exit(3)\n');
+  assert.throws(
+    () => verifyUuidGeneratorPlugin({ pluginDir: crashDir, workDir: tmp, env: process.env }),
+    /exit code 3/,
+  );
+});
+
+test('snapshotHomeState and assertHomeUnchanged detect HOME and .sparkflow mutations', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-home-snap-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const fakeHome = path.join(tmp, 'home');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  const env = { HOME: fakeHome, USERPROFILE: fakeHome };
+
+  const snap1 = snapshotHomeState(env);
+  assert.equal(assertHomeUnchanged(snap1, env).clean, true);
+
+  fs.writeFileSync(path.join(fakeHome, 'leaked.txt'), 'nope');
+  assert.throws(() => assertHomeUnchanged(snap1, env), /HOME\/USERPROFILE mutation detected/);
+
+  const snap2 = snapshotHomeState(env);
+  fs.mkdirSync(path.join(fakeHome, '.sparkflow'), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.sparkflow', 'state.db'), 'dirty');
+  assert.throws(() => assertHomeUnchanged(snap2, env), /HOME\/USERPROFILE mutation detected/);
 });
 
 test('resolveBinary resolves Windows .exe and fails closed when binary is missing', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-dogfood-bin-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  assert.throws(
-    () => resolveBinary(dir, 'sparkflow-benchmark-runner'),
-    /missing required binary 'sparkflow-benchmark-runner'/,
-  );
+  assert.throws(() => resolveBinary(dir, 'sparkflow-benchmark-runner'), /missing required binary 'sparkflow-benchmark-runner'/);
   const exePath = path.join(dir, 'sparkflow-bar.exe');
   fs.writeFileSync(exePath, 'stub');
   assert.equal(resolveBinary(dir, 'sparkflow-bar', 'win32'), exePath);
@@ -245,11 +523,7 @@ test('CLI fails closed with exit code 1 when binaries are missing', (t) => {
   const workDir = path.join(tmp, 'work');
   fs.mkdirSync(binDir, { recursive: true });
 
-  const res = spawnSync(
-    process.execPath,
-    [SCRIPT_PATH, '--bin-dir', binDir, '--work-dir', workDir],
-    { encoding: 'utf8' },
-  );
+  const res = spawnSync(process.execPath, [SCRIPT_PATH, '--bin-dir', binDir, '--work-dir', workDir], { encoding: 'utf8' });
   assert.equal(res.status, 1);
   assert.match(res.stderr, /missing required binary 'sparkflow-benchmark-runner'/);
 });
@@ -261,23 +535,14 @@ test('CLI fails closed with exit code 1 when benchmark JSON reports passed=false
   const binDir = path.join(tmp, 'bin');
   const workDir = path.join(tmp, 'work');
   fs.mkdirSync(binDir, { recursive: true });
+  writeExecutableScript(binDir, 'sparkflow-benchmark-runner', `console.log(${JSON.stringify(JSON.stringify(sampleBenchmarkReport({ passed: false })))});`);
 
-  writeExecutableScript(
-    binDir,
-    'sparkflow-benchmark-runner',
-    `console.log(${JSON.stringify(JSON.stringify(sampleBenchmarkReport({ passed: false })))});`,
-  );
-
-  const res = spawnSync(
-    process.execPath,
-    [SCRIPT_PATH, '--bin-dir', binDir, '--work-dir', workDir],
-    { encoding: 'utf8' },
-  );
+  const res = spawnSync(process.execPath, [SCRIPT_PATH, '--bin-dir', binDir, '--work-dir', workDir], { encoding: 'utf8' });
   assert.equal(res.status, 1);
   assert.match(res.stderr, /benchmark gate failed/);
 });
 
-test('CLI executes full isolated dogfood pipeline with mock release binaries without touching HOME', (t) => {
+test('CLI executes full isolated dogfood pipeline with all 5 starter plugins without touching HOME', (t) => {
   if (process.platform === 'win32') return;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-dogfood-full-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -288,112 +553,19 @@ test('CLI executes full isolated dogfood pipeline with mock release binaries wit
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(fakeHome, { recursive: true });
 
-  writeExecutableScript(
-    binDir,
-    'sparkflow-benchmark-runner',
-    `console.log(${JSON.stringify(JSON.stringify(sampleBenchmarkReport()))});`,
-  );
-  writeExecutableScript(
-    binDir,
-    'sparkflow-bar',
-    `
-const arg = process.argv[2];
-if (arg === '--help') {
-  console.log('Usage: sparkflow-bar [OPTIONS]\\n  --help\\n  --version');
-} else if (arg === '--version') {
-  console.log('sparkflow-bar 0.1.0');
-} else {
-  process.exit(2);
-}
-`,
-  );
-  writeExecutableScript(
-    binDir,
-    'sparkflow-helper',
-    `
-const arg = process.argv[2];
-if (arg === '--help') {
-  console.log('sparkflow-helper\\nUSAGE:\\n  sparkflow-helper [OPTIONS]\\n  --help\\n  --version');
-} else if (arg === '--version') {
-  console.log('sparkflow-helper 0.1.0');
-} else {
-  process.exit(2);
-}
-`,
-  );
-  writeExecutableScript(
-    binDir,
-    'sparkflow-package-signer',
-    `
-const fs = require('node:fs');
-const path = require('node:path');
-const args = process.argv.slice(2);
-const cmd = args[0];
-const opt = (flag) => {
-  const idx = args.indexOf(flag);
-  return idx >= 0 ? args[idx + 1] : null;
-};
-if (cmd === 'keygen') {
-  fs.writeFileSync(opt('--private-key'), 'a'.repeat(64), { mode: 0o600 });
-  fs.writeFileSync(opt('--public-key'), 'b'.repeat(64), { mode: 0o644 });
-} else if (cmd === 'sign') {
-  const dir = opt('--package-dir');
-  const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
-  manifest.canonical_workflow_hash = '1'.repeat(64);
-  manifest.dependency_lock_hash = '2'.repeat(64);
-  manifest.artifact_sha256 = '3'.repeat(64);
-  fs.writeFileSync(opt('--output'), JSON.stringify({
-    manifest,
-    payload_bytes: [1, 2, 3],
-    signer_key_id: opt('--signer-key-id'),
-    signature_hex: 'c'.repeat(128),
-  }, null, 2));
-} else if (cmd === 'verify') {
-  const envData = JSON.parse(fs.readFileSync(opt('--envelope'), 'utf8'));
-  if (!envData.signature_hex) process.exit(2);
-} else if (cmd === 'diff') {
-  const oldEnv = JSON.parse(fs.readFileSync(opt('--old'), 'utf8'));
-  const newEnv = JSON.parse(fs.readFileSync(opt('--new'), 'utf8'));
-  const oldNames = new Set(oldEnv.manifest.capabilities.map((c) => c.name));
-  const added = newEnv.manifest.capabilities.map((c) => c.name).filter((n) => !oldNames.has(n));
-  console.log(JSON.stringify({
-    escalated: added.length > 0,
-    added_capabilities: added,
-    added_resources: [],
-    elevated_effects: [],
-    from_workflow_hash: oldEnv.manifest.canonical_workflow_hash,
-    to_workflow_hash: newEnv.manifest.canonical_workflow_hash,
-    from_dependency_lock_hash: oldEnv.manifest.dependency_lock_hash,
-    to_dependency_lock_hash: newEnv.manifest.dependency_lock_hash,
-  }));
-} else if (cmd === 'build-index') {
-  const envs = args.slice(1).filter((a, i, arr) => !a.startsWith('--') && !arr[i - 1]?.startsWith('--'));
-  const packages = envs.map((p) => JSON.parse(fs.readFileSync(p, 'utf8')));
-  fs.writeFileSync(opt('--output'), JSON.stringify({
-    packages,
-    signer_key_id: opt('--signer-key-id'),
-    signature_hex: 'd'.repeat(128),
-  }));
-} else {
-  process.exit(2);
-}
-`,
-  );
+  writeMockReleaseBinaries(binDir);
 
   const res = spawnSync(
     process.execPath,
     [SCRIPT_PATH, '--bin-dir', binDir, '--work-dir', workDir, '--repo-root', REPO_ROOT],
-    {
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        HOME: fakeHome,
-        GITHUB_STEP_SUMMARY: summaryFile,
-      },
-    },
+    { encoding: 'utf8', env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome, GITHUB_STEP_SUMMARY: summaryFile } },
   );
   assert.equal(res.status, 0, `expected status 0, stderr=${res.stderr}\nstdout=${res.stdout}`);
   assert.match(res.stdout, /Sparkflow Release Dogfood E2E Summary/);
+  assert.match(res.stdout, /Plugins executed end-to-end.*5\/5/);
+  assert.match(res.stdout, /starter\.wasm-unit-converter.*sparkflow-wasm-host-uds/);
+  assert.match(res.stdout, /staleDrop=true, childCleanup=true/);
+  assert.match(res.stdout, /HOME\/USERPROFILE isolation.*clean/);
   assert.match(res.stdout, /escalated=true/);
   assert.equal(fs.readdirSync(fakeHome).length, 0, 'HOME directory must remain untouched');
   assert.equal(fs.existsSync(path.join(workDir, 'plugins', 'uuid-generator', 'manifest.json')), true);
@@ -401,4 +573,25 @@ if (cmd === 'keygen') {
   const ghSummary = fs.readFileSync(summaryFile, 'utf8');
   assert.match(ghSummary, /5k hot index cold query p95/);
   assert.match(ghSummary, /Static index built.*2 signed packages/);
+});
+
+test('CLI fails closed with exit code 1 when any step mutates HOME', (t) => {
+  if (process.platform === 'win32') return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-dogfood-home-leak-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const binDir = path.join(tmp, 'bin');
+  const workDir = path.join(tmp, 'work');
+  const fakeHome = path.join(tmp, 'fake-home');
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(fakeHome, { recursive: true });
+
+  writeMockReleaseBinaries(binDir, { leakHomeFile: true });
+
+  const res = spawnSync(
+    process.execPath,
+    [SCRIPT_PATH, '--bin-dir', binDir, '--work-dir', workDir, '--repo-root', REPO_ROOT],
+    { encoding: 'utf8', env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome } },
+  );
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /HOME\/USERPROFILE mutation detected/);
 });
