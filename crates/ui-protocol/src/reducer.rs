@@ -245,14 +245,14 @@ fn reduce_permission(
             KeyboardAction::FocusDecision { index }
         }
         Key::Enter => {
-            if current.decision_index == 0 {
+            if current.decision_index.saturating_add(1) == current.decision_count {
                 next.mode = KeyboardMode::List;
-                KeyboardAction::Confirm {
+                KeyboardAction::Reject {
                     decision_index: current.decision_index,
                 }
             } else {
                 next.mode = KeyboardMode::List;
-                KeyboardAction::Reject {
+                KeyboardAction::Confirm {
                     decision_index: current.decision_index,
                 }
             }

@@ -310,7 +310,7 @@ impl CapabilityBroker {
         &mut self,
         grant_id: &str,
         grant: Grant,
-        _request: &AuthorizationRequest,
+        request: &AuthorizationRequest,
         now: u64,
     ) -> AuthorizationDecision {
         match grant.kind {
@@ -332,7 +332,10 @@ impl CapabilityBroker {
                 binding,
                 binding_digest,
             } => {
-                if binding.digest() != binding_digest {
+                if binding.digest() != binding_digest
+                    || binding.dependency_lock_hash != request.dependency_lock_hash
+                    || !binding.grant_binding().matches(request)
+                {
                     return AuthorizationDecision::Denied(DenialReason::BindingMismatch);
                 }
                 AuthorizationDecision::Allowed
@@ -482,9 +485,54 @@ mod tests {
 
     #[test]
     fn path_scope_rejects_traversal_and_drive_prefixes() {
-        for bad in ["/tmp/../x", "/tmp/./x", "/tmp//x", "/tmp/a\0b", "C:../x"] {
+        for bad in [
+            "/tmp/../x",
+            "/tmp/./x",
+            "/tmp//x",
+            "/tmp/a\0b",
+            "C:../x",
+            "https://api.example.test/../secret",
+        ] {
             assert!(ResourceScope::exact([bad]).is_err(), "accepted {bad:?}");
         }
         assert!(ResourceScope::exact(["/tmp/a"]).is_ok());
+        assert!(ResourceScope::exact(["https://api.example.test/v1"]).is_ok());
+        assert!(ResourceScope::exact(["mcp://gateway.example.test/tools"]).is_ok());
+    }
+
+    #[test]
+    fn scoped_trust_rejects_dependency_lock_tampering() {
+        let mut broker = broker();
+        let request = request(EffectClass::Irreversible);
+        let binding = TrustBinding {
+            workflow_hash: request.workflow_hash.clone(),
+            dependency_lock_hash: "deps-SAFE-111".into(),
+            signer: request.signer.clone(),
+            capability: request.capability.clone(),
+            scope: ResourceScope::exact([request.resource.clone()]).expect("scope"),
+            policy_version: request.policy_version.clone(),
+        };
+        broker
+            .grant_scoped_trust("trust", binding)
+            .expect("trust grant");
+
+        assert_eq!(
+            broker.authorize("trust", &request, 0),
+            AuthorizationDecision::Denied(DenialReason::BindingMismatch)
+        );
+
+        let mut safe = request;
+        safe.dependency_lock_hash = "deps-SAFE-111".into();
+        assert_eq!(
+            broker.authorize("trust", &safe, 0),
+            AuthorizationDecision::Allowed
+        );
+
+        let mut trojan = safe;
+        trojan.dependency_lock_hash = "deps-TROJAN-999".into();
+        assert_eq!(
+            broker.authorize("trust", &trojan, 0),
+            AuthorizationDecision::Denied(DenialReason::BindingMismatch)
+        );
     }
 }

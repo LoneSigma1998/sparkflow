@@ -173,6 +173,25 @@ mod tests {
             KeyboardAction::Reject { decision_index: 0 }
         );
         assert_eq!(confirm.reduce(Key::Enter).state.mode, KeyboardMode::List);
+
+        let four_decisions = KeyboardState::permission_confirm(4);
+        let second = four_decisions.reduce(Key::Tab).state;
+        assert_eq!(
+            second.reduce(Key::Enter).action,
+            KeyboardAction::Confirm { decision_index: 1 }
+        );
+        let fourth = four_decisions
+            .reduce(Key::Tab)
+            .state
+            .reduce(Key::Tab)
+            .state
+            .reduce(Key::Tab)
+            .state;
+        assert_eq!(
+            fourth.reduce(Key::Enter).action,
+            KeyboardAction::Reject { decision_index: 3 }
+        );
+
         let rejected = confirm.reduce(Key::Tab).state.reduce(Key::Enter);
         assert_eq!(
             rejected.action,

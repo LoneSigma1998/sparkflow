@@ -251,15 +251,44 @@ fn validate_resources(resources: &[String]) -> Result<(), ScopeError> {
         if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
             return Err(ScopeError::DrivePrefix);
         }
-        let segments = resource.split(['/', '\\']).collect::<Vec<_>>();
-        let start = usize::from(resource.starts_with('/') || resource.starts_with('\\'));
-        for (index, segment) in segments.iter().enumerate() {
-            if *segment == "." || *segment == ".." {
+        if let Some((scheme, remainder)) = resource.split_once("://")
+            && scheme.len() >= 2
+            && scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+            && scheme
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic())
+        {
+            let (authority, path) = remainder
+                .split_once('/')
+                .map_or((remainder, None), |(authority, path)| {
+                    (authority, Some(path))
+                });
+            if authority.is_empty() || authority.contains("..") || authority.contains('\\') {
                 return Err(ScopeError::PathTraversal);
             }
-            if segment.is_empty() && index >= start {
-                return Err(ScopeError::EmptySegment);
+            if let Some(path) = path {
+                validate_path_segments(path, false)?;
             }
+        } else {
+            validate_path_segments(resource, true)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_path_segments(path: &str, allow_leading_separator: bool) -> Result<(), ScopeError> {
+    let segments = path.split(['/', '\\']).collect::<Vec<_>>();
+    let start =
+        usize::from(allow_leading_separator && (path.starts_with('/') || path.starts_with('\\')));
+    for (index, segment) in segments.iter().enumerate() {
+        if *segment == "." || *segment == ".." {
+            return Err(ScopeError::PathTraversal);
+        }
+        if segment.is_empty() && index >= start {
+            return Err(ScopeError::EmptySegment);
         }
     }
     Ok(())
