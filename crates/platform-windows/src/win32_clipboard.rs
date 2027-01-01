@@ -836,6 +836,7 @@ mod tests {
     #[test]
     fn privacy_concealed_transient_and_password_manager_entries_are_dropped() {
         let (processed_tx, processed_rx) = mpsc::channel::<u32>();
+        let (delivered_tx, delivered_rx) = mpsc::channel::<()>();
         let emitted = Arc::new(Mutex::new(Vec::<NativeClipboardEvent>::new()));
         let emitted_for_sink = Arc::clone(&emitted);
 
@@ -901,6 +902,7 @@ mod tests {
             },
             Arc::new(move |event| {
                 emitted_for_sink.lock().expect("lock").push(event);
+                let _ = delivered_tx.send(());
             }),
         )
         .expect("spawn Windows clipboard worker");
@@ -915,6 +917,9 @@ mod tests {
                 .expect("worker processed tick");
             assert_eq!(done, seq);
         }
+        delivered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker delivered non-sensitive seq 7");
 
         // Joining on drop guarantees all callback deliveries have completed.
         drop(worker);

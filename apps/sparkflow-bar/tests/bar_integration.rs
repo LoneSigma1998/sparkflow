@@ -839,7 +839,29 @@ fn all_five_starter_plugins_select_and_enter_execute_with_real_side_effects_and_
         }
     };
 
-    search_select(&rt, &mut seq, "gs", |id, _| {
+    let git_repo = tempfile::tempdir().unwrap();
+    fs::write(git_repo.path().join("README.md"), "sparkflow\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "ci@sparkflow.dev"][..],
+        &["config", "user.name", "Sparkflow CI"][..],
+        &["add", "README.md"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(git_repo.path())
+                .status()
+                .is_ok_and(|s| s.success()),
+            "git {args:?} failed"
+        );
+    }
+    let gs_query = format!(
+        "gs {}",
+        git_repo.path().to_string_lossy().replace('\\', "/")
+    );
+    search_select(&rt, &mut seq, &gs_query, |id, _| {
         id.starts_with("plugin:starter.git-status:") && !id.ends_with(".error")
     });
     send_key(&rt, &mut seq, "Enter");

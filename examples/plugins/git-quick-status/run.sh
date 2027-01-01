@@ -73,9 +73,9 @@ elif ! command -v git >/dev/null 2>&1; then
 fi
 
 raw=$(
-  "$GIT" -C "$target_dir" status --porcelain=v1 -b 2>/dev/null &
+  "$GIT" -C "$target_dir" --no-optional-locks status --porcelain=v1 -b 2>/dev/null &
   p1=$!
-  "$GIT" -C "$target_dir" log -1 --format='@SF_COMMIT@%h	%H	%s' 2>/dev/null &
+  "$GIT" -C "$target_dir" --no-optional-locks log -1 --format='@SF_COMMIT@%h	%H	%s' 2>/dev/null &
   p2=$!
   wait "$p1" 2>/dev/null || true
   wait "$p2" 2>/dev/null || true

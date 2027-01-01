@@ -824,6 +824,7 @@ mod tests {
         use std::time::Duration;
 
         let (processed_tx, processed_rx) = mpsc::channel::<isize>();
+        let (delivered_tx, delivered_rx) = mpsc::channel::<()>();
         let emitted = Arc::new(Mutex::new(Vec::<NativeClipboardEvent>::new()));
         let emitted_for_sink = Arc::clone(&emitted);
 
@@ -872,6 +873,7 @@ mod tests {
             },
             Arc::new(move |event| {
                 emitted_for_sink.lock().expect("lock").push(event);
+                let _ = delivered_tx.send(());
             }),
         )
         .expect("spawn clipboard worker");
@@ -886,6 +888,9 @@ mod tests {
                 .expect("worker processed tick");
             assert_eq!(done, tick);
         }
+        delivered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker delivered non-sensitive tick 5");
 
         // Joining the worker ensures all callback deliveries have completed.
         drop(worker);
