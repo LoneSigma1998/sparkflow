@@ -176,10 +176,26 @@ pub(super) fn remove_stale_socket(_path: &Path) -> Result<(), HostError> {
 }
 
 #[cfg(unix)]
+pub(crate) fn build_process_spec(
+    spec: &ScriptSpec,
+    authorized: &AuthorizedExecutionSpec,
+) -> ProcessSpec {
+    let mut process = ProcessSpec::new(authorized.resolved_program.clone());
+    process.args = spec.args.clone();
+    if let Some(query) = &spec.query {
+        process.args.push(query.clone());
+    }
+    process.env = spec.env.clone();
+    process
+}
+
+#[cfg(unix)]
 pub(super) fn execute(
     spec: &ScriptSpec,
+    authorized: &AuthorizedExecutionSpec,
     default_timeout: Duration,
     max_output: usize,
+    controlled_path: &str,
     cancellation: Option<&CancellationToken>,
 ) -> Result<ScriptOutput, HostError> {
     let timeout = spec
@@ -187,16 +203,13 @@ pub(super) fn execute(
         .map(Duration::from_millis)
         .unwrap_or(default_timeout)
         .min(default_timeout);
-    let mut process = ProcessSpec::new(spec.program.clone());
-    process.args = spec.args.clone();
-    if let Some(query) = &spec.query {
-        process.args.push(query.clone());
-    }
-    process.env = spec.env.clone();
+    let process = build_process_spec(spec, authorized);
     let runner = ScriptProcessRunner::new(RunnerConfig {
         timeout,
         max_stdout_bytes: max_output,
         max_stderr_bytes: max_output,
+        controlled_path: controlled_path.to_owned(),
+        require_absolute_program: true,
         ..RunnerConfig::default()
     });
     let output = runner

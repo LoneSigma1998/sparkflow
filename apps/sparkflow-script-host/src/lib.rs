@@ -16,10 +16,11 @@ use sparkflow_core_capability::{
 };
 #[cfg(unix)]
 use sparkflow_core_protocol::SessionToken;
+use sparkflow_script_runtime::default_controlled_path;
 #[cfg(unix)]
 use sparkflow_script_runtime::{
     AlfredLimits, AlfredResponse, CancellationToken, FrameMode, PersistentJsonRpcWorker,
-    ProcessSpec, RunnerConfig, ScriptProcessRunner, parse_alfred_filter,
+    PersistentWorkerConfig, ProcessSpec, RunnerConfig, ScriptProcessRunner, parse_alfred_filter,
 };
 use std::collections::BTreeMap;
 #[cfg(unix)]
@@ -51,8 +52,10 @@ use helpers::{
 };
 #[cfg(unix)]
 pub use trust::{
-    DEFAULT_LOCAL_SIGNER, DEFAULT_POLICY_VERSION, SCRIPT_EXECUTE_CAPABILITY,
-    build_script_authorization_request, build_script_trust_binding,
+    AuthorizedExecutionSpec, DEFAULT_LOCAL_SIGNER, DEFAULT_POLICY_VERSION,
+    SCRIPT_EXECUTE_CAPABILITY, build_authorized_execution_spec,
+    build_authorized_execution_spec_with_path, build_script_authorization_request,
+    build_script_trust_binding, resolve_controlled_program,
 };
 #[cfg(unix)]
 use trust::{broker_for_binding, trust_binding_from_request};
@@ -107,6 +110,7 @@ pub struct HostConfig {
     pub max_frame_bytes: usize,
     pub max_output_bytes: usize,
     pub timeout: Duration,
+    pub controlled_path: String,
 }
 
 impl Default for HostConfig {
@@ -116,6 +120,7 @@ impl Default for HostConfig {
             max_frame_bytes: MAX_FRAME_BYTES,
             max_output_bytes: MAX_OUTPUT_BYTES,
             timeout: QUERY_TIMEOUT,
+            controlled_path: default_controlled_path(),
         }
     }
 }
@@ -269,6 +274,11 @@ impl ScriptHostServer {
         }
         if config.max_output_bytes == 0 {
             return Err(HostError::Protocol("invalid output limit".into()));
+        }
+        if config.controlled_path.trim().is_empty() {
+            return Err(HostError::Protocol(
+                "controlled_path must not be empty".into(),
+            ));
         }
         let parent = config.parent_dir.clone().unwrap_or_else(|| {
             std::env::temp_dir().join(format!(
@@ -480,8 +490,10 @@ impl ScriptHostServer {
         };
         let output = match execute(
             &spec,
+            &authorized,
             self.config.timeout,
             self.config.max_output_bytes,
+            &self.config.controlled_path,
             Some(&token),
         ) {
             Ok(output) => output,
@@ -509,12 +521,12 @@ impl ScriptHostServer {
         };
         let audit_payload = serde_json::json!({
             "request_id": request_id,
-            "program": spec.program,
-            "workflow_hash": authorized.workflow_hash,
-            "dependency_lock_hash": authorized.dependency_lock_hash,
-            "signer": authorized.signer,
-            "resource": authorized.resource,
-            "policy_version": authorized.policy_version,
+            "program": authorized.resolved_program.to_string_lossy(),
+            "workflow_hash": authorized.request.workflow_hash,
+            "dependency_lock_hash": authorized.request.dependency_lock_hash,
+            "signer": authorized.request.signer,
+            "resource": authorized.request.resource,
+            "policy_version": authorized.request.policy_version,
             "timed_out": output.timed_out,
             "status": output.status,
         });
@@ -549,38 +561,47 @@ impl ScriptHostServer {
             Ok(token) => token,
             Err(response) => return response,
         };
-        let binding_digest = trust_binding_from_request(&authorized)
+        let binding_digest = trust_binding_from_request(&authorized.request)
             .ok()
             .map(|binding| binding.digest());
-        let fingerprint =
-            match serde_json::to_string(&(&spec.program, &spec.args, &spec.env, binding_digest)) {
-                Ok(value) => value,
-                Err(error) => {
-                    self.end_request(&request_id);
-                    return Response::Error {
-                        request_id: Some(request_id),
-                        message: error.to_string(),
-                    };
-                }
-            };
+        let resolved_program_str = authorized.resolved_program.to_string_lossy().into_owned();
+        let fingerprint = match serde_json::to_string(&(
+            &resolved_program_str,
+            &spec.args,
+            &spec.env,
+            binding_digest,
+        )) {
+            Ok(value) => value,
+            Err(error) => {
+                self.end_request(&request_id);
+                return Response::Error {
+                    request_id: Some(request_id),
+                    message: error.to_string(),
+                };
+            }
+        };
         let worker = match self.take_worker(&worker_id, &fingerprint) {
             Ok(Some(worker)) => worker,
-            Ok(None) => match PersistentJsonRpcWorker::spawn_with_env(
-                &spec.program,
-                &spec.args,
-                FrameMode::Ndjson,
-                self.config.max_frame_bytes,
-                &spec.env,
-            ) {
-                Ok(worker) => worker,
-                Err(error) => {
-                    self.end_request(&request_id);
-                    return Response::Error {
-                        request_id: Some(request_id),
-                        message: error.to_string(),
-                    };
+            Ok(None) => {
+                let worker_config = PersistentWorkerConfig {
+                    program: resolved_program_str.clone(),
+                    args: spec.args.clone(),
+                    mode: FrameMode::Ndjson,
+                    max_frame_bytes: self.config.max_frame_bytes,
+                    controlled_path: self.config.controlled_path.clone(),
+                    require_absolute_program: true,
+                };
+                match PersistentJsonRpcWorker::spawn_config_with_env(worker_config, &spec.env) {
+                    Ok(worker) => worker,
+                    Err(error) => {
+                        self.end_request(&request_id);
+                        return Response::Error {
+                            request_id: Some(request_id),
+                            message: error.to_string(),
+                        };
+                    }
                 }
-            },
+            }
             Err(error) => {
                 self.end_request(&request_id);
                 return Response::Error {
@@ -618,8 +639,11 @@ impl ScriptHostServer {
         };
         self.return_worker(worker_id.clone(), fingerprint, worker);
         if let Ok(state) = self.state.lock() {
-            let audit_payload =
-                serde_json::json!({"request_id": request_id, "worker_id": worker_id});
+            let audit_payload = serde_json::json!({
+                "request_id": request_id,
+                "worker_id": worker_id,
+                "program": resolved_program_str,
+            });
             let _ = state.audit.append("script_worker_query", &audit_payload);
         }
         Response::Result {
@@ -682,11 +706,24 @@ impl ScriptHostServer {
     }
 
     #[cfg(unix)]
+    pub fn build_authorized_execution(
+        &self,
+        spec: &ScriptSpec,
+    ) -> Result<AuthorizedExecutionSpec, HostError> {
+        build_authorized_execution_spec_with_path(
+            spec,
+            self.config.timeout,
+            &self.config.controlled_path,
+        )
+    }
+
+    #[cfg(unix)]
     pub fn build_authorization_request(
         &self,
         spec: &ScriptSpec,
     ) -> Result<AuthorizationRequest, HostError> {
-        build_script_authorization_request(spec, self.config.timeout)
+        self.build_authorized_execution(spec)
+            .map(|authorized| authorized.request)
     }
 
     #[cfg(unix)]
@@ -774,9 +811,10 @@ impl ScriptHostServer {
     }
 
     #[cfg(unix)]
-    pub fn authorize_spec(&self, spec: &ScriptSpec) -> Result<AuthorizationRequest, HostError> {
+    pub fn authorize_spec(&self, spec: &ScriptSpec) -> Result<AuthorizedExecutionSpec, HostError> {
         Self::reject_client_trust_claims(spec)?;
-        let request = self.build_authorization_request(spec)?;
+        let authorized = self.build_authorized_execution(spec)?;
+        let request = &authorized.request;
         if let Some(raw_grant_id) = spec.grant_id.as_deref() {
             let grant_id = Self::validate_grant_id(raw_grant_id.to_owned())?;
             let mut state = self
@@ -787,26 +825,26 @@ impl ScriptHostServer {
                 let Some(broker) = state.grant_brokers.get_mut(&grant_id) else {
                     return Err(HostError::CapabilityDenied("unknown grant".into()));
                 };
-                let decision = broker.authorize(&grant_id, &request, now_ms());
+                let decision = broker.authorize(&grant_id, request, now_ms());
                 if broker.list_grants().is_empty() {
                     state.grant_brokers.remove(&grant_id);
                 }
                 decision
             };
             return match decision {
-                AuthorizationDecision::Allowed => Ok(request),
+                AuthorizationDecision::Allowed => Ok(authorized),
                 other => Err(HostError::CapabilityDenied(format!("{other:?}"))),
             };
         }
 
-        let binding = trust_binding_from_request(&request)?;
+        let binding = trust_binding_from_request(request)?;
         let grant_id = format!("oneshot:{}", binding.digest());
         let mut broker = broker_for_binding(&binding, DEFAULT_POLICY_VERSION);
         broker
-            .grant_allow_once_for(grant_id.clone(), &request)
+            .grant_allow_once_for(grant_id.clone(), request)
             .map_err(|error| HostError::CapabilityDenied(error.to_string()))?;
-        match broker.authorize(&grant_id, &request, now_ms()) {
-            AuthorizationDecision::Allowed => Ok(request),
+        match broker.authorize(&grant_id, request, now_ms()) {
+            AuthorizationDecision::Allowed => Ok(authorized),
             decision => Err(HostError::CapabilityDenied(format!("{decision:?}"))),
         }
     }
@@ -869,7 +907,7 @@ impl ScriptHostServer {
     }
 
     #[cfg(unix)]
-    fn authorize(&self, spec: &ScriptSpec) -> Result<AuthorizationRequest, HostError> {
+    fn authorize(&self, spec: &ScriptSpec) -> Result<AuthorizedExecutionSpec, HostError> {
         self.authorize_spec(spec)
     }
 

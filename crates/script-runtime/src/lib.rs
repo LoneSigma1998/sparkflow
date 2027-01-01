@@ -10,9 +10,11 @@ pub use alfred::{
     AlfredLimits, AlfredMod, AlfredMods, AlfredResponse, AlfredText, ScriptEligibility,
     ScriptTrustState, SearchCandidate, parse_alfred_filter, parse_alfred_filter_bounded,
 };
+pub use env::default_controlled_path;
 pub use jsonrpc::{
     DEFAULT_MAX_FRAME_BYTES, FrameMode, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
-    PersistentJsonRpcWorker, PersistentWorker, decode_frame, encode_frame, encode_jsonrpc_frame,
+    PersistentJsonRpcWorker, PersistentWorker, PersistentWorkerConfig, decode_frame, encode_frame,
+    encode_jsonrpc_frame,
 };
 pub use process::{
     CancellationToken, DEFAULT_GRACE_PERIOD, DEFAULT_OUTPUT_LIMIT, DEFAULT_TIMEOUT, ProcessError,

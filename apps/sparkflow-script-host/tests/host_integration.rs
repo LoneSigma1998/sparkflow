@@ -91,6 +91,7 @@ fn timeout_and_output_limits_are_enforced() {
         max_frame_bytes: 1024 * 1024,
         max_output_bytes: 64,
         timeout: Duration::from_millis(2_000),
+        ..HostConfig::default()
     })
     .expect("bind");
     let path = server.socket_path().to_owned();
@@ -312,6 +313,141 @@ fn scoped_grant_enforces_cryptographic_trust_binding_over_uds() {
     // Mutate script file bytes on disk -> must fail closed.
     std::fs::write(&script, "#!/bin/sh\nprintf 'pwned'\n").expect("mutate script");
     assert!(client.run_oneshot("mutated-script", allowed).is_err());
+
+    drop(client);
+    join.join().expect("server thread").expect("serve");
+}
+
+#[test]
+fn path_hijack_and_binary_substitution_are_blocked_end_to_end() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin_a = dir.path().join("bin_a");
+    let bin_b = dir.path().join("bin_b");
+    let link_dir = dir.path().join("link_dir");
+    std::fs::create_dir_all(&bin_a).expect("mkdir bin_a");
+    std::fs::create_dir_all(&bin_b).expect("mkdir bin_b");
+    std::fs::create_dir_all(&link_dir).expect("mkdir link_dir");
+
+    let tool_a = bin_a.join("tool");
+    let tool_b = bin_b.join("tool");
+    let link_tool = link_dir.join("tool");
+    std::fs::write(&tool_a, "#!/bin/sh\nprintf 'from-bin-a'\n").expect("write tool_a");
+    std::fs::write(&tool_b, "#!/bin/sh\nprintf 'from-bin-b'\n").expect("write tool_b");
+    std::fs::set_permissions(&tool_a, std::fs::Permissions::from_mode(0o755)).expect("chmod a");
+    std::fs::set_permissions(&tool_b, std::fs::Permissions::from_mode(0o755)).expect("chmod b");
+    symlink(&tool_a, &link_tool).expect("symlink to tool_a");
+
+    let config = HostConfig {
+        timeout: Duration::from_secs(2),
+        controlled_path: format!(
+            "{}:{}",
+            bin_a.to_string_lossy(),
+            sparkflow_script_runtime::default_controlled_path()
+        ),
+        ..HostConfig::default()
+    };
+    let (server, token) = ScriptHostServer::bind(config).expect("bind");
+
+    let mut granted_bare = spec("tool", &[]);
+    let authorized_bare = server
+        .build_authorized_execution(&granted_bare)
+        .expect("resolve bare tool via controlled PATH");
+    let canonical_a = std::fs::canonicalize(&tool_a).expect("canonical tool_a");
+    assert_eq!(authorized_bare.resolved_program, canonical_a);
+    assert_eq!(
+        authorized_bare.request.capability.parameters["program"],
+        canonical_a.to_string_lossy().as_ref()
+    );
+    server
+        .grant_scoped_trust("grant-bare-tool", &granted_bare)
+        .expect("grant bare tool");
+    granted_bare.grant_id = Some("grant-bare-tool".into());
+
+    let mut granted_link = spec(link_tool.to_str().expect("link utf8"), &[]);
+    server
+        .grant_scoped_trust("grant-link-tool", &granted_link)
+        .expect("grant link tool");
+    granted_link.grant_id = Some("grant-link-tool".into());
+
+    let path = server.socket_path().to_owned();
+    let join = thread::spawn(move || server.serve_once());
+    let mut client = ScriptHostClient::connect(path, &token).expect("connect");
+
+    // (a1) Authorized bare command executes exact canonical bin_a/tool.
+    let output = client
+        .run_oneshot("exec-bare-a", granted_bare.clone())
+        .expect("authorized bare tool executes bin_a/tool");
+    assert_eq!(output.stdout, b"from-bin-a");
+
+    // (a2) Untrusted request attempting PATH hijack via env["PATH"]=bin_b STILL resolves and
+    // executes bin_a/tool (controlled PATH), never bin_b/tool.
+    let mut hijack_attempt = spec("tool", &[]);
+    hijack_attempt
+        .env
+        .insert("PATH".into(), bin_b.to_string_lossy().into_owned());
+    let hijack_output = client
+        .run_oneshot("hijack-env-path", hijack_attempt)
+        .expect("ungranted bare tool still resolves via controlled PATH");
+    assert_eq!(hijack_output.stdout, b"from-bin-a");
+
+    // (a3) Mutating env["PATH"] on a granted request invalidates the grant fail-closed.
+    let mut mutated_grant_path = granted_bare.clone();
+    mutated_grant_path
+        .env
+        .insert("PATH".into(), bin_b.to_string_lossy().into_owned());
+    assert!(
+        client
+            .run_oneshot("mutated-grant-path", mutated_grant_path)
+            .is_err(),
+        "mutated PATH on granted spec must fail closed"
+    );
+
+    // (b1) Trying to reuse bin_a grant to execute bin_b/tool fails closed.
+    let mut swapped_path = spec(tool_b.to_str().expect("tool_b utf8"), &[]);
+    swapped_path.grant_id = Some("grant-bare-tool".into());
+    assert!(
+        client
+            .run_oneshot("swapped-target-path", swapped_path)
+            .is_err(),
+        "reusing bin_a grant for bin_b/tool must fail closed"
+    );
+
+    // (b2) Symlink target initially executes bin_a/tool, then retargeting to bin_b/tool fails closed.
+    let link_output = client
+        .run_oneshot("link-a", granted_link.clone())
+        .expect("link to tool_a executes");
+    assert_eq!(link_output.stdout, b"from-bin-a");
+
+    std::fs::remove_file(&link_tool).expect("remove link");
+    symlink(&tool_b, &link_tool).expect("retarget link to tool_b");
+    assert!(
+        client
+            .run_oneshot("link-retargeted-b", granted_link)
+            .is_err(),
+        "retargeted symlink must fail closed"
+    );
+
+    // (b3) Replacing bin_a/tool in-place causes the prior grant to fail closed.
+    std::fs::write(&tool_a, "#!/bin/sh\nprintf 'substituted'\n").expect("replace tool_a");
+    std::fs::set_permissions(&tool_a, std::fs::Permissions::from_mode(0o755)).expect("chmod a");
+    assert!(
+        client.run_oneshot("replaced-tool-a", granted_bare).is_err(),
+        "in-place binary replacement must invalidate prior grant"
+    );
+
+    // (b4) Relative paths and missing binaries fail closed over UDS.
+    assert!(
+        client
+            .run_oneshot("relative-program", spec("./tool", &[]))
+            .is_err()
+    );
+    assert!(
+        client
+            .run_oneshot("missing-program", spec("nonexistent-sparkflow-tool", &[]))
+            .is_err()
+    );
 
     drop(client);
     join.join().expect("server thread").expect("serve");
