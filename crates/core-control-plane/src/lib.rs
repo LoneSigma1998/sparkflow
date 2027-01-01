@@ -1,14 +1,17 @@
 //! Versioned Protobuf control-plane server and client over authenticated local IPC.
 //!
 //! The crate intentionally exposes no TCP or HTTP transport. Unix builds use a
-//! hardened Unix domain socket, while protocol tests can use any `Read + Write`
-//! stream through the generic frame helpers.
+//! hardened Unix domain socket, Windows builds use a local-only Named Pipe
+//! (`PIPE_REJECT_REMOTE_CLIENTS` + `FILE_FLAG_FIRST_PIPE_INSTANCE`), and
+//! protocol tests can use any `Read + Write` stream through the generic frame
+//! helpers.
 
 mod service;
 mod session;
 mod transport;
 #[cfg(unix)]
 mod unix;
+mod windows_pipe;
 
 pub use service::{
     AiAuthoringService, ControlPlaneService, CoreAiAuthoringService, MAX_CONCURRENT_EXECUTIONS,
@@ -17,6 +20,11 @@ pub use service::{
 pub use transport::{
     ControlPlaneClient, ControlPlaneConfig, ControlPlaneError, ControlPlaneServer,
     GenericControlPlaneServer, MAX_CONNECTIONS, MAX_FRAME_BYTES, read_frame, write_frame,
+};
+#[cfg(windows)]
+pub use windows_pipe::NamedPipeStream;
+pub use windows_pipe::{
+    MAX_WINDOWS_PIPE_NAME_LEN, WINDOWS_PIPE_PREFIX, validate_windows_pipe_name,
 };
 
 pub const CRATE_NAME: &str = "sparkflow-core-control-plane";
@@ -376,6 +384,66 @@ mod tests {
         assert_eq!(call("studio.close", serde_json::json!({})).status_code, 200);
     }
 
+    #[test]
+    fn windows_pipe_name_validation_enforces_local_sparkflow_allowlist() {
+        use std::path::Path;
+
+        for valid in [
+            r"\\.\pipe\sparkflow-studio-1234-1",
+            r"\\.\pipe\sparkflow-studio-1234-1.sock",
+            r"\\.\pipe\sparkflow-test_01.pipe",
+            r"\\.\pipe\sparkflow-A9_z-0",
+        ] {
+            let validated =
+                validate_windows_pipe_name(Path::new(valid)).expect("valid sparkflow pipe name");
+            assert_eq!(validated, valid);
+        }
+
+        let max_suffix_len = MAX_WINDOWS_PIPE_NAME_LEN - WINDOWS_PIPE_PREFIX.len();
+        let exact_max = format!("{WINDOWS_PIPE_PREFIX}{}", "a".repeat(max_suffix_len));
+        assert!(validate_windows_pipe_name(Path::new(&exact_max)).is_ok());
+
+        let too_long = format!("{WINDOWS_PIPE_PREFIX}{}", "a".repeat(max_suffix_len + 1));
+        assert!(matches!(
+            validate_windows_pipe_name(Path::new(&too_long)),
+            Err(ControlPlaneError::UnsafeSocketPath)
+        ));
+
+        for invalid in [
+            "",
+            r"\\.\pipe\sparkflow-",
+            r"\\.\pipe\other-service",
+            r"\\remote-host\pipe\sparkflow-studio-1",
+            r"\\?\pipe\sparkflow-studio-1",
+            "//./pipe/sparkflow-studio-1",
+            r"\\.\pipe\sparkflow-../escape",
+            r"\\.\pipe\sparkflow-a..b",
+            r"\\.\pipe\sparkflow-a\b",
+            r"\\.\pipe\sparkflow-a/b",
+            r"\\.\pipe\sparkflow-.hidden",
+            r"\\.\pipe\sparkflow-trailing.",
+            r"\\.\pipe\sparkflow-wild*",
+            r"\\.\pipe\sparkflow-has space",
+            r"\\.\pipe\sparkflow-colon:1",
+            "\\\\.\\pipe\\sparkflow-nul\0byte",
+            r"C:\Temp\sparkflow-studio.sock",
+        ] {
+            assert!(
+                matches!(
+                    validate_windows_pipe_name(Path::new(invalid)),
+                    Err(ControlPlaneError::UnsafeSocketPath)
+                ),
+                "pipe name must be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_plane_server_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ControlPlaneServer>();
+    }
+
     #[cfg(unix)]
     mod unix_tests {
         use super::*;
@@ -503,6 +571,219 @@ mod tests {
             wait_for_socket(&thread_path);
             assert!(ControlPlaneClient::connect(&path, token_bytes).is_err());
             join.join().expect("server thread").expect("server result");
+        }
+
+        #[test]
+        fn uds_server_stop_unblocks_serve_cleanly() {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let path = socket_path(&temp);
+            let token_bytes = [11_u8; 32];
+            let validator =
+                SessionToken::from_plaintext_with_expiry(&token_bytes, u64::MAX).expect("token");
+            let server =
+                std::sync::Arc::new(ControlPlaneServer::bind(&path, validator).expect("bind"));
+            assert_eq!(server.socket_path(), path.as_path());
+            assert_eq!(server.endpoint(), path.as_path());
+            let server_thread = std::sync::Arc::clone(&server);
+            let join = std::thread::spawn(move || server_thread.serve());
+            wait_for_socket(&path);
+            let mut client = ControlPlaneClient::connect(&path, token_bytes).expect("connect");
+            let reply = client
+                .call("stop-1", "workflow.list", json!({}))
+                .expect("list");
+            assert_eq!(reply.status_code, 200);
+            drop(client);
+            server.stop();
+            assert!(server.is_stopped());
+            join.join().expect("server thread").expect("clean stop");
+        }
+    }
+
+    #[cfg(windows)]
+    mod windows_tests {
+        use super::*;
+        use serde_json::json;
+        use sparkflow_core_protocol::SessionToken;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        static PIPE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+        fn unique_pipe_path(label: &str) -> PathBuf {
+            let pid = std::process::id();
+            let seq = PIPE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            PathBuf::from(format!(r"\\.\pipe\sparkflow-test-{label}-{pid}-{seq}"))
+        }
+
+        fn workflow_payload() -> serde_json::Value {
+            json!({
+                "id": "wf.win.test",
+                "workflow_toml": "schema_version = 1\nid = 'wf.win.test'\nname = 'WinTest'\n\n[[nodes]]\nid = 'start'\nkind = 'start'\n\n[[nodes]]\nid = 'end'\nkind = 'end'\n\n[[edges]]\nfrom = 'start'\nto = 'end'\n",
+                "layout_json": "{\"schema_version\":1,\"workflow_id\":\"wf.win.test\",\"nodes\":[{\"id\":\"start\",\"x\":0,\"y\":0},{\"id\":\"end\",\"x\":100,\"y\":0}]}"
+            })
+        }
+
+        #[test]
+        fn named_pipe_handshake_routes_rpcs_and_rotates_session() {
+            let pipe_path = unique_pipe_path("rpc");
+            let token_bytes = [9_u8; 32];
+            let validator =
+                SessionToken::from_plaintext_with_expiry(&token_bytes, u64::MAX).expect("token");
+            let server = ControlPlaneServer::bind(&pipe_path, validator).expect("bind pipe");
+            assert_eq!(server.path(), pipe_path.as_path());
+            assert_eq!(server.socket_path(), pipe_path.as_path());
+            assert_eq!(server.endpoint(), pipe_path.as_path());
+            let join = std::thread::spawn(move || server.serve_connections(2));
+
+            let mut client =
+                ControlPlaneClient::connect(&pipe_path, token_bytes).expect("handshake");
+            let first_session = client.session_id().to_vec();
+            let list = client.call("1", "workflow.list", json!({})).expect("list");
+            assert_eq!(list.status_code, 200);
+            let saved = client
+                .call("2", "workflow.save", workflow_payload())
+                .expect("save");
+            assert_eq!(saved.status_code, 200);
+            let execute_events = client
+                .execute_request(sparkflow_core_protocol::ExecuteRequest {
+                    envelope: Some(sparkflow_core_protocol::ControlPlaneRpcEnvelope {
+                        request_id: "stream-win-1".into(),
+                        version: None,
+                        session_id: Vec::new(),
+                        session_token: Vec::new(),
+                        method: "workflow.execute".into(),
+                        payload: serde_json::to_vec(&json!({"id":"wf.win.test"})).expect("payload"),
+                        limit: None,
+                    }),
+                    workflow_id: "wf.win.test".into(),
+                    canonical_workflow_hash: Vec::new(),
+                    dry_run: true,
+                })
+                .expect("execute stream");
+            assert!(execute_events.len() >= 2);
+            assert!(matches!(
+                execute_events.last().and_then(|event| event.event.as_ref()),
+                Some(sparkflow_core_protocol::execution_event::Event::Completed(completed))
+                    if completed.success
+            ));
+            drop(client);
+
+            let mut reconnected = ControlPlaneClient::connect(&pipe_path, first_session)
+                .expect("session rotation reconnect");
+            let got = reconnected
+                .call("3", "workflow.get", json!({"id":"wf.win.test"}))
+                .expect("get");
+            assert_eq!(got.status_code, 200);
+            drop(reconnected);
+
+            join.join().expect("server thread").expect("server result");
+        }
+
+        #[test]
+        fn named_pipe_supports_std_open_options_client_like_studio_bridge() {
+            let pipe_path = unique_pipe_path("openopts");
+            let token_bytes = [0x5a_u8; 32];
+            let validator =
+                SessionToken::from_plaintext_with_expiry(&token_bytes, u64::MAX).expect("token");
+            let server = ControlPlaneServer::bind(&pipe_path, validator).expect("bind pipe");
+            let join = std::thread::spawn(move || server.serve_connections(1));
+
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe_path)
+                .expect("open named pipe with OpenOptions");
+            let mut client =
+                ControlPlaneClient::from_stream(file, token_bytes).expect("studio handshake");
+            let list = client
+                .call("bridge-1", "workflow.list", json!({}))
+                .expect("list via OpenOptions");
+            assert_eq!(list.status_code, 200);
+            drop(client);
+
+            join.join().expect("server thread").expect("server result");
+        }
+
+        #[test]
+        fn named_pipe_rejects_invalid_token_replay_and_expired_token() {
+            let pipe_path = unique_pipe_path("auth");
+            let token_bytes = [3_u8; 32];
+            let validator =
+                SessionToken::from_plaintext_with_expiry(&token_bytes, u64::MAX).expect("token");
+            let server = ControlPlaneServer::bind(&pipe_path, validator).expect("bind pipe");
+            let join = std::thread::spawn(move || server.serve_connections(3));
+
+            let client =
+                ControlPlaneClient::connect(&pipe_path, token_bytes).expect("first handshake");
+            drop(client);
+            assert!(ControlPlaneClient::connect(&pipe_path, [4_u8; 32]).is_err());
+            assert!(ControlPlaneClient::connect(&pipe_path, token_bytes).is_err());
+            join.join().expect("server thread").expect("server result");
+
+            let expired_pipe = unique_pipe_path("expired");
+            let expired_token = [6_u8; 32];
+            let expired_validator =
+                SessionToken::from_plaintext_with_expiry(&expired_token, 1).expect("token");
+            let expired_server =
+                ControlPlaneServer::bind(&expired_pipe, expired_validator).expect("bind pipe");
+            let expired_join = std::thread::spawn(move || expired_server.serve_connections(1));
+            assert!(ControlPlaneClient::connect(&expired_pipe, expired_token).is_err());
+            expired_join
+                .join()
+                .expect("expired server thread")
+                .expect("expired server result");
+        }
+
+        #[test]
+        fn named_pipe_prevents_squatting_and_rejects_unsafe_names() {
+            let unsafe_token =
+                SessionToken::from_plaintext_with_expiry(&[1_u8; 32], u64::MAX).expect("token");
+            assert!(matches!(
+                ControlPlaneServer::bind(r"\\remote\pipe\sparkflow-evil", unsafe_token),
+                Err(ControlPlaneError::UnsafeSocketPath)
+            ));
+
+            let pipe_path = unique_pipe_path("squat");
+            let first_token =
+                SessionToken::from_plaintext_with_expiry(&[2_u8; 32], u64::MAX).expect("token");
+            let second_token =
+                SessionToken::from_plaintext_with_expiry(&[7_u8; 32], u64::MAX).expect("token");
+            let first = ControlPlaneServer::bind(&pipe_path, first_token).expect("first bind");
+            assert!(
+                ControlPlaneServer::bind(&pipe_path, second_token).is_err(),
+                "second bind on active pipe name must fail (FILE_FLAG_FIRST_PIPE_INSTANCE)"
+            );
+            drop(first);
+        }
+
+        #[test]
+        fn named_pipe_server_stop_and_teardown_are_prompt() {
+            let pipe_path = unique_pipe_path("stop");
+            let token_bytes = [8_u8; 32];
+            let validator =
+                SessionToken::from_plaintext_with_expiry(&token_bytes, u64::MAX).expect("token");
+            let server =
+                Arc::new(ControlPlaneServer::bind(&pipe_path, validator).expect("bind pipe"));
+            let server_thread = Arc::clone(&server);
+            let join = std::thread::spawn(move || server_thread.serve());
+
+            let mut client = ControlPlaneClient::connect(&pipe_path, token_bytes).expect("connect");
+            let reply = client
+                .call("stop-win-1", "workflow.list", json!({}))
+                .expect("list");
+            assert_eq!(reply.status_code, 200);
+            drop(client);
+
+            server.stop();
+            assert!(server.is_stopped());
+            join.join().expect("server thread").expect("clean stop");
+            drop(server);
+
+            // After full teardown, no lingering pipe instance should accept connections.
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(ControlPlaneClient::connect(&pipe_path, token_bytes).is_err());
         }
     }
 }

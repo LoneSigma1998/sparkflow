@@ -6,11 +6,12 @@ use sparkflow_core_protocol::{
 };
 use std::io::{self, Read, Write};
 use std::path::Path;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(unix)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(any(unix, windows))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -21,13 +22,15 @@ use crate::session::{SESSION_BYTES, SessionStore};
 use crate::unix::{
     prepare_socket_parent, prepare_socket_path, set_socket_permissions, verify_peer_uid,
 };
+#[cfg(windows)]
+use crate::windows_pipe::{NamedPipeStream, WindowsPipeListener};
 
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CONNECTIONS: usize = 8;
 const FRAME_PREFIX_BYTES: usize = 4;
 const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(300);
 const FRAME_DEADLINE: Duration = Duration::from_secs(2);
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn session_matches(candidate: &[u8], expected: &[u8]) -> bool {
@@ -157,9 +160,9 @@ pub enum ControlPlaneError {
     HandshakeRejected(String),
     #[error("session authentication failed")]
     Authentication,
-    #[error("unsafe Unix socket path")]
+    #[error("unsafe control-plane socket or pipe path")]
     UnsafeSocketPath,
-    #[error("Unix sockets are unavailable on this platform")]
+    #[error("local control-plane IPC transport is unavailable on this platform")]
     UnsupportedPlatform,
     #[error("service error: {0}")]
     Service(String),
@@ -332,17 +335,32 @@ fn read_exact<R: Read>(
     Ok(())
 }
 
+#[cfg(any(unix, windows))]
+struct ActiveConnectionGuard {
+    active_connections: Arc<AtomicUsize>,
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.active_connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct ControlPlaneServer {
     #[cfg(unix)]
     listener: std::os::unix::net::UnixListener,
-    #[cfg(unix)]
+    #[cfg(windows)]
+    listener: WindowsPipeListener,
+    #[cfg(any(unix, windows))]
     path: PathBuf,
     config: ControlPlaneConfig,
     launch_token: Arc<SessionToken>,
     sessions: Arc<SessionStore>,
     service: Arc<ControlPlaneService>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     active_connections: Arc<AtomicUsize>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for ControlPlaneServer {
@@ -355,12 +373,14 @@ impl std::fmt::Debug for ControlPlaneServer {
 }
 
 impl ControlPlaneServer {
-    #[cfg(unix)]
     pub fn new(path: impl AsRef<Path>, token: SessionToken) -> Result<Self, ControlPlaneError> {
         Self::with_service(path, token, Arc::new(ControlPlaneService::default()))
     }
 
-    #[cfg(unix)]
+    pub fn bind(path: impl AsRef<Path>, token: SessionToken) -> Result<Self, ControlPlaneError> {
+        Self::new(path, token)
+    }
+
     pub fn with_service(
         path: impl AsRef<Path>,
         token: SessionToken,
@@ -369,41 +389,70 @@ impl ControlPlaneServer {
         Self::bind_with_config(path, token, service, ControlPlaneConfig::default())
     }
 
-    #[cfg(unix)]
     pub fn bind_with_config(
         path: impl AsRef<Path>,
         token: SessionToken,
         service: Arc<ControlPlaneService>,
         config: ControlPlaneConfig,
     ) -> Result<Self, ControlPlaneError> {
-        config.validate()?;
-        let path = path.as_ref().to_path_buf();
-        prepare_socket_parent(
-            path.parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new(".")),
-        )?;
-        prepare_socket_path(&path)?;
-        let listener = std::os::unix::net::UnixListener::bind(&path)?;
-        set_socket_permissions(&path)?;
-        Ok(Self {
-            listener,
-            path,
-            config: config.clone(),
-            launch_token: Arc::new(token),
-            sessions: Arc::new(SessionStore::new(config.session_ttl)),
-            service,
-            active_connections: Arc::new(AtomicUsize::new(0)),
-        })
+        #[cfg(unix)]
+        {
+            config.validate()?;
+            let path = path.as_ref().to_path_buf();
+            prepare_socket_parent(
+                path.parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new(".")),
+            )?;
+            prepare_socket_path(&path)?;
+            let listener = std::os::unix::net::UnixListener::bind(&path)?;
+            set_socket_permissions(&path)?;
+            Ok(Self {
+                listener,
+                path,
+                config: config.clone(),
+                launch_token: Arc::new(token),
+                sessions: Arc::new(SessionStore::new(config.session_ttl)),
+                service,
+                active_connections: Arc::new(AtomicUsize::new(0)),
+                stopped: Arc::new(AtomicBool::new(false)),
+            })
+        }
+        #[cfg(windows)]
+        {
+            config.validate()?;
+            let path = path.as_ref().to_path_buf();
+            let listener = WindowsPipeListener::bind(&path)?;
+            Ok(Self {
+                listener,
+                path,
+                config: config.clone(),
+                launch_token: Arc::new(token),
+                sessions: Arc::new(SessionStore::new(config.session_ttl)),
+                service,
+                active_connections: Arc::new(AtomicUsize::new(0)),
+                stopped: Arc::new(AtomicBool::new(false)),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (path, token, service, config);
+            Err(ControlPlaneError::UnsupportedPlatform)
+        }
     }
 
-    #[cfg(not(unix))]
-    pub fn new(_path: impl AsRef<Path>, _token: SessionToken) -> Result<Self, ControlPlaneError> {
-        Err(ControlPlaneError::UnsupportedPlatform)
-    }
-
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn socket_path(&self) -> &Path {
+        &self.path
+    }
+
+    #[cfg(any(unix, windows))]
+    pub fn endpoint(&self) -> &Path {
         &self.path
     }
 
@@ -411,52 +460,160 @@ impl ControlPlaneServer {
         &self.service
     }
 
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        #[cfg(unix)]
+        {
+            if let Ok(stream) = std::os::unix::net::UnixStream::connect(&self.path) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        #[cfg(windows)]
+        {
+            self.listener.stop();
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
     pub fn serve_once(&self) -> Result<(), ControlPlaneError> {
         #[cfg(unix)]
         {
+            if self.stopped.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let (stream, _) = self.listener.accept()?;
+            if self.stopped.load(Ordering::Acquire) {
+                return Ok(());
+            }
             self.serve_unix_stream(stream)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if self.stopped.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let Some(stream) = self.listener.accept()? else {
+                return Ok(());
+            };
+            if self.stopped.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            self.serve_pipe_stream(stream)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Err(ControlPlaneError::UnsupportedPlatform)
         }
     }
 
-    #[cfg(unix)]
+    pub fn serve_connection(&self) -> Result<(), ControlPlaneError> {
+        self.serve_once()
+    }
+
     pub fn serve_connections(&self, count: usize) -> Result<(), ControlPlaneError> {
-        for _ in 0..count {
-            let (stream, _) = self.listener.accept()?;
-            match self.serve_unix_stream(stream) {
-                Ok(())
-                | Err(ControlPlaneError::TruncatedLength)
-                | Err(ControlPlaneError::TruncatedFrame { .. })
-                | Err(ControlPlaneError::HandshakeRejected(_)) => {}
-                Err(error) => return Err(error),
+        #[cfg(unix)]
+        {
+            for _ in 0..count {
+                if self.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let (stream, _) = self.listener.accept()?;
+                if self.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                match self.serve_unix_stream(stream) {
+                    Ok(())
+                    | Err(ControlPlaneError::TruncatedLength)
+                    | Err(ControlPlaneError::TruncatedFrame { .. })
+                    | Err(ControlPlaneError::HandshakeRejected(_)) => {}
+                    Err(error) => return Err(error),
+                }
             }
+            Ok(())
         }
-        Ok(())
+        #[cfg(windows)]
+        {
+            for _ in 0..count {
+                if self.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(stream) = self.listener.accept()? else {
+                    break;
+                };
+                if self.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                match self.serve_pipe_stream(stream) {
+                    Ok(())
+                    | Err(ControlPlaneError::TruncatedLength)
+                    | Err(ControlPlaneError::TruncatedFrame { .. })
+                    | Err(ControlPlaneError::HandshakeRejected(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = count;
+            Err(ControlPlaneError::UnsupportedPlatform)
+        }
     }
 
     pub fn serve(&self) -> Result<(), ControlPlaneError> {
         #[cfg(unix)]
         {
             for accepted in self.listener.incoming() {
+                if self.stopped.load(Ordering::Acquire) {
+                    break;
+                }
                 let stream = accepted?;
+                if self.stopped.load(Ordering::Acquire) {
+                    break;
+                }
                 if self.active_connections.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
                     self.active_connections.fetch_sub(1, Ordering::AcqRel);
                     continue;
                 }
-                let active = Arc::clone(&self.active_connections);
+                let guard = ActiveConnectionGuard {
+                    active_connections: Arc::clone(&self.active_connections),
+                };
                 let this = self.clone_handle();
                 std::thread::spawn(move || {
+                    let _guard = guard;
                     let _ = this.serve_unix_stream(stream);
-                    active.fetch_sub(1, Ordering::AcqRel);
                 });
             }
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            while !self.stopped.load(Ordering::Acquire) {
+                let Some(stream) = self.listener.accept()? else {
+                    break;
+                };
+                if self.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                if self.active_connections.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                    self.active_connections.fetch_sub(1, Ordering::AcqRel);
+                    continue;
+                }
+                let guard = ActiveConnectionGuard {
+                    active_connections: Arc::clone(&self.active_connections),
+                };
+                let this = self.clone_handle();
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    let _ = this.serve_pipe_stream(stream);
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Err(ControlPlaneError::UnsupportedPlatform)
         }
@@ -468,6 +625,11 @@ impl ControlPlaneServer {
         stream: std::os::unix::net::UnixStream,
     ) -> Result<(), ControlPlaneError> {
         self.clone_handle().serve_unix_stream(stream)
+    }
+
+    #[cfg(windows)]
+    fn serve_pipe_stream(&self, stream: NamedPipeStream) -> Result<(), ControlPlaneError> {
+        self.clone_handle().serve_pipe_stream(stream)
     }
 
     fn clone_handle(&self) -> ServerHandle {
@@ -528,8 +690,20 @@ impl ServerHandle {
     ) -> Result<(), ControlPlaneError> {
         verify_peer_uid(&stream)?;
         stream.set_read_timeout(Some(FRAME_TIMEOUT))?;
+        stream.set_write_timeout(Some(FRAME_TIMEOUT))?;
         let result = self.serve_stream(&mut stream);
         let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
+        result
+    }
+
+    #[cfg(windows)]
+    fn serve_pipe_stream(&self, mut stream: NamedPipeStream) -> Result<(), ControlPlaneError> {
+        stream.set_read_timeout(Some(FRAME_TIMEOUT));
+        stream.set_write_timeout(Some(FRAME_TIMEOUT));
+        let result = self.serve_stream(&mut stream);
+        stream.set_read_timeout(None);
+        stream.set_write_timeout(None);
         result
     }
 
@@ -900,8 +1074,26 @@ impl ControlPlaneClient<std::os::unix::net::UnixStream> {
     ) -> Result<Self, ControlPlaneError> {
         let stream = std::os::unix::net::UnixStream::connect(path)?;
         stream.set_read_timeout(Some(FRAME_TIMEOUT))?;
+        stream.set_write_timeout(Some(FRAME_TIMEOUT))?;
         let client = Self::from_stream(stream, token)?;
         client.stream.set_read_timeout(None)?;
+        client.stream.set_write_timeout(None)?;
+        Ok(client)
+    }
+}
+
+#[cfg(windows)]
+impl ControlPlaneClient<NamedPipeStream> {
+    pub fn connect(
+        path: impl AsRef<Path>,
+        token: impl AsRef<[u8]>,
+    ) -> Result<Self, ControlPlaneError> {
+        let mut stream = NamedPipeStream::connect(path)?;
+        stream.set_read_timeout(Some(FRAME_TIMEOUT));
+        stream.set_write_timeout(Some(FRAME_TIMEOUT));
+        let mut client = Self::from_stream(stream, token)?;
+        client.stream.set_read_timeout(None);
+        client.stream.set_write_timeout(None);
         Ok(client)
     }
 }
@@ -916,5 +1108,13 @@ impl Drop for ControlPlaneServer {
         {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ControlPlaneServer {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        self.listener.stop();
     }
 }
