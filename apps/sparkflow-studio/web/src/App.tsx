@@ -1,6 +1,7 @@
 import {useEffect, useMemo, useState} from 'react';
 import {Icon} from './components/icons';
 import {createControlPlane, SparkflowBridge} from './bridge/controlPlane';
+import {mapWorkflowEvents} from './bridge/viewAdapters';
 import {AiAuthoringView} from './views/AiAuthoringView';
 import {GovernanceCenterView} from './views/GovernanceCenterView';
 import {ThemeEditorView} from './views/ThemeEditorView';
@@ -21,21 +22,20 @@ function parseWorkflowLayout(toml: string, layoutJson: string) {
   const edges = layout.edges?.filter((edge) => edge.source && edge.target).map((edge) => ({id: edge.id ?? `edge-${edge.source}-${edge.target}`, source: edge.source!, target: edge.target!})) ?? nodes.slice(1).map((node, index) => ({id: `edge-${nodes[index].id}-${node.id}`, source: nodes[index].id, target: node.id}));
   return {nodes, edges};
 }
-function adaptBridge(rpc: SparkflowBridge): ViewBridge {
+export function adaptBridge(rpc: SparkflowBridge): ViewBridge {
   let draftId = '';
   const call = (method: any, params: any) => rpc.call(method, params);
-  const mapEvents = (result: any) => ({execution_id: result.execution_id, events: result.events.map((event: any) => ({nodeId: event.node_id, state: event.status === 'succeeded' || event.status === 'simulated' ? 'success' : event.status === 'cancelled' ? 'cancelled' : 'running', durationMs: event.duration_ms, permission: 'allowed'}))});
   return {
     workflow: {
       get: async (id: string) => { const result = await call('workflow.get', {id}); return {id: result.id, name: 'Clipboard to Notes', toml: result.workflow_toml, workflowToml: result.workflow_toml, layoutJson: result.layout_json, layout: parseWorkflowLayout(result.workflow_toml, result.layout_json)}; },
       save: (doc: any) => { const layout = {schema_version: 1, workflow_id: doc.id, nodes: doc.layout.nodes.map((node: any) => ({id: node.id, x: node.position.x, y: node.position.y}))}; return call('workflow.save', {id: doc.id, workflow_toml: doc.toml, layout_json: JSON.stringify(layout)}); },
       validate: (payload: any) => call('workflow.validate', payload),
-      simulate: async (id: string) => mapEvents(await call('workflow.execute', {id, dry_run: true})),
-      execute: async (id: string) => mapEvents(await call('workflow.execute', {id})),
+      simulate: async (id: string) => mapWorkflowEvents(await call('workflow.execute', {id, dry_run: true})),
+      execute: async (id: string) => mapWorkflowEvents(await call('workflow.execute', {id})),
       cancel: (executionId: string) => call('workflow.cancel', {execution_id: executionId}),
     },
     ai: {
-      draft: async (input: any) => { const result = await call('ai.draft', {...input, target_platform: input.platform === 'Windows' ? 'windows' : 'macos'}); draftId = result.draft_id; return result; },
+      draft: async (input: any) => { const {platform, ...rest} = input; const result = await call('ai.draft', {...rest, target_platform: platform === 'Windows' ? 'windows' : 'macos'}); draftId = result.draft_id; return result; },
       typecheck: () => call('ai.typecheck', {draft_id: draftId}),
       permission_diff: () => call('ai.permission_diff', {draft_id: draftId}),
       simulate: () => call('ai.simulate', {draft_id: draftId}),
@@ -54,8 +54,8 @@ function adaptBridge(rpc: SparkflowBridge): ViewBridge {
     },
     hotkey: {check_conflicts: async (scope: string, hotkey: string) => ({conflicts: (await call('hotkey.check_conflicts', {scope, hotkey})).conflicts.map((lease: any) => `${lease.owner}: ${lease.hotkey}`)})},
     theme: {
-      get_tokens: async () => { const result = await call('theme.get_tokens', {}); const make = (tokens: any) => ({background: tokens.colors.background ?? '#F9F9FB', surface: tokens.colors.surface, border: tokens.colors.border ?? '#E5E6EB', text: tokens.colors.text, muted: tokens.colors.muted ?? '#6B7280', accent: tokens.colors.accent, danger: tokens.colors.danger, radius: tokens.radii.card}); return {light: make(result.tokens), dark: make({...result.tokens, colors: {...result.tokens.colors, background: '#18181B', surface: '#242428'}})}; },
-      set_tokens: async (tokens: any, mode: 'light' | 'dark' = 'light') => { const palette = tokens[mode]; return call('theme.set_tokens', {mode, tokens: {colors: {surface: palette.surface, text: palette.text, accent: palette.accent, danger: palette.danger, background: palette.background, border: palette.border, muted: palette.muted}, typography: {family: 'Inter', size: 14, weight: 500}, radii: {window: palette.radius, card: palette.radius, control: 6}, spacing: {xs: 4, sm: 8, md: 12, lg: 20}, density: 'comfortable'}}); },
+      get_tokens: async () => { const result = await call('theme.get_tokens', {}); const make = (tokens: any) => ({background: tokens.colors.surface_subtle.value, surface: tokens.colors.surface.value, border: tokens.colors.border.value, text: tokens.colors.text.value, muted: tokens.colors.text_muted.value, accent: tokens.colors.accent.value, danger: tokens.colors.risk.value, radius: tokens.radii.card}); const light = make(result.tokens); const dark = {...light, background: '#18181B', surface: '#242428', text: '#F4F4F5', muted: '#A1A1AA', accent: '#60A5FA', danger: '#F87171'}; return result.mode === 'dark' ? {light: {...dark, background: '#F9F9FB', surface: '#FFFFFF', text: '#18181B', muted: '#6B7280', accent: '#2563EB', danger: '#DC2626'}, dark} : {light, dark}; },
+      set_tokens: async (tokens: any, mode: 'light' | 'dark' = 'light') => { const palette = tokens[mode]; return call('theme.set_tokens', {mode, tokens: {colors: {surface: {value: palette.surface}, surface_subtle: {value: palette.background}, text: {value: palette.text}, text_muted: {value: palette.muted}, accent: {value: palette.accent}, risk: {value: palette.danger}, success: {value: '#15803D'}, border: {value: palette.border}}, typography: {family: 'Inter', body_size: 14, caption_size: 12, heading_size: 16, body_weight: 'medium', heading_weight: 'semibold'}, radii: {window: palette.radius, card: palette.radius, control: 6}, spacing: {x_small: 4, small: 8, medium: 12, large: 16, x_large: 24}, density: 'comfortable'}}); },
     },
   };
 }

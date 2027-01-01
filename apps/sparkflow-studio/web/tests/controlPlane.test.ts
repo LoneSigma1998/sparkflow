@@ -3,8 +3,8 @@ import {createMemoryControlPlane} from '../src/bridge/controlPlane';
 
 const workflow = {
   id: 'clipboard-to-notes',
-  toml: `schema_version = 1\nid = "clipboard-to-notes"\nname = "Clipboard to Notes"\n\n[[nodes]]\nid = "start"\nkind = "start"\neffect = "pure"\n\n[[nodes]]\nid = "normalize"\nkind = "action"\neffect = "reversible"\n\n[[nodes]]\nid = "save"\nkind = "write_file"\neffect = "compensable"\ncompensation = "remove_file"\n\n[[edges]]\nfrom = "start"\nto = "normalize"\n\n[[edges]]\nfrom = "normalize"\nto = "save"\n`,
-  layout: JSON.stringify({schema_version: 1, workflow_id: 'clipboard-to-notes', nodes: [{id: 'start', x: 0, y: 0}, {id: 'normalize', x: 200, y: 0}, {id: 'save', x: 400, y: 0}]}),
+  toml: `schema_version = 1\nid = "clipboard-to-notes"\nname = "Clipboard to Notes"\n\n[[nodes]]\nid = "start"\nkind = "start"\neffect = "pure"\n\n[[nodes]]\nid = "transform"\nkind = "transform"\neffect = "pure"\n\n[[nodes]]\nid = "write"\nkind = "write_file"\neffect = "reversible"\ncapabilities = [{ name = "filesystem.write" }]\nresources = [{ kind = "filesystem", resource = "/tmp/notes.md" }]\n\n[[nodes]]\nid = "done"\nkind = "end"\neffect = "pure"\n\n[[edges]]\nfrom = "start"\nto = "transform"\n\n[[edges]]\nfrom = "transform"\nto = "write"\n\n[[edges]]\nfrom = "write"\nto = "done"\n`,
+  layout: JSON.stringify({schema_version: 1, workflow_id: 'clipboard-to-notes', nodes: [{id: 'start', x: 0, y: 0}, {id: 'transform', x: 200, y: 0}, {id: 'write', x: 400, y: 0}, {id: 'done', x: 600, y: 0}]}),
 };
 
 describe('strict snake_case control plane', () => {
@@ -90,8 +90,11 @@ describe('strict snake_case control plane', () => {
     expect((await bridge.call('audit.verify_chain', {}))).toEqual(expect.objectContaining({valid: true, count: expect.any(Number)}));
     expect((await bridge.call('audit.export_jsonl', {})).jsonl).toContain('studio.open');
     const theme = await bridge.call('theme.get_tokens', {});
-    expect(theme.tokens.colors.surface).toBe('#FFFFFF');
+    expect(theme.tokens.colors.surface).toEqual({value: '#FFFFFF'});
+    expect(Object.keys(theme.tokens.colors)).toEqual(['surface', 'surface_subtle', 'text', 'text_muted', 'accent', 'risk', 'success', 'border']);
+    expect(theme.tokens.typography).toEqual(expect.objectContaining({body_size: 14, caption_size: 12, heading_size: 16, body_weight: 'medium', heading_weight: 'semibold'}));
     expect((await bridge.call('theme.set_tokens', {mode: 'dark', tokens: theme.tokens})).saved).toBe(true);
+    await expect(bridge.call('theme.set_tokens', {tokens: {...theme.tokens, colors: {...theme.tokens.colors, surface: '#FFFFFF'}}} as never)).rejects.toThrow(/invalid color token/);
     expect((await bridge.call('hotkey.list_leases', {})).leases[0]).toHaveProperty('lease_id');
     expect((await bridge.call('hotkey.check_conflicts', {scope: 'global', hotkey: '⌘⇧S'})).has_conflicts).toBe(true);
   });
@@ -99,7 +102,17 @@ describe('strict snake_case control plane', () => {
   it('supports platform rewrite and studio close', async () => {
     const bridge = createMemoryControlPlane();
     const rewrite = await bridge.call('ai.rewrite_platform', {workflow_toml: workflow.toml, layout_json: workflow.layout, target_platform: 'windows'});
-    expect(rewrite.changes[0]).toEqual(expect.objectContaining({node_id: 'save', reason: expect.any(String)}));
+    expect(rewrite.changes[0]).toEqual(expect.any(String));
+    expect(rewrite.permission_diff).toEqual(expect.objectContaining({capabilities: expect.any(Array), highest_risk: expect.any(String)}));
     expect(await bridge.call('studio.close', {})).toEqual({closed: true});
+  });
+
+  it('resets an active draft to Draft after platform rewrite', async () => {
+    const bridge = createMemoryControlPlane();
+    const draft = await bridge.call('ai.draft', {prompt: 'Rewrite notes', target_platform: 'macos'});
+    await bridge.call('ai.typecheck', {draft_id: draft.draft_id});
+    const rewrite = await bridge.call('ai.rewrite_platform', {draft_id: draft.draft_id, target_platform: 'windows'});
+    expect(rewrite.changes.every((change) => typeof change === 'string')).toBe(true);
+    expect((await bridge.call('ai.typecheck', {draft_id: draft.draft_id})).stage).toBe('TypeCheck');
   });
 });

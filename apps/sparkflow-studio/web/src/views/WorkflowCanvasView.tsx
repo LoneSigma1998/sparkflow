@@ -13,19 +13,19 @@ export interface WorkflowBridgeLike {workflow?: {get?: (id: string) => Promise<u
 export interface TraceEvent {nodeId: string; state: ExecutionState; durationMs?: number; permission?: WorkflowNodeData['permission']; message?: string}
 
 const fallbackNodes: Node<WorkflowNodeData>[] = [
-  {id: 'trigger', position: {x: 60, y: 80}, data: {label: 'Capture selection', type: 'trigger', risk: 'pure'}},
+  {id: 'start', position: {x: 60, y: 80}, data: {label: 'Start', type: 'start', risk: 'pure'}},
   {id: 'transform', position: {x: 300, y: 80}, data: {label: 'Transform text', type: 'transform', risk: 'pure'}},
   {id: 'write', position: {x: 540, y: 80}, data: {label: 'Write to workspace', type: 'write', risk: 'reversible', permission: 'review'}},
-  {id: 'notify', position: {x: 780, y: 80}, data: {label: 'Notify complete', type: 'notify', risk: 'compensable'}},
+  {id: 'done', position: {x: 780, y: 80}, data: {label: 'Done', type: 'end', risk: 'pure'}},
 ];
-const fallbackEdges: Edge[] = [{id: 'e-trigger-transform', source: 'trigger', target: 'transform'}, {id: 'e-transform-write', source: 'transform', target: 'write'}, {id: 'e-write-notify', source: 'write', target: 'notify'}];
+const fallbackEdges: Edge[] = [{id: 'e-start-transform', source: 'start', target: 'transform'}, {id: 'e-transform-write', source: 'transform', target: 'write'}, {id: 'e-write-done', source: 'write', target: 'done'}];
 const fallbackToml = `schema_version = 1
 id = "clipboard-to-notes"
 name = "Selection to workspace"
 description = "Normalize the selected text and save it locally."
 
 [[nodes]]
-id = "trigger"
+id = "start"
 kind = "start"
 effect = "pure"
 
@@ -38,14 +38,16 @@ effect = "pure"
 id = "write"
 kind = "write_file"
 effect = "reversible"
+capabilities = [{ name = "filesystem.write" }]
+resources = [{ kind = "filesystem", resource = "/tmp/notes.md" }]
 
 [[nodes]]
-id = "notify"
-kind = "notify"
-effect = "compensable"
+id = "done"
+kind = "end"
+effect = "pure"
 
 [[edges]]
-from = "trigger"
+from = "start"
 to = "transform"
 
 [[edges]]
@@ -54,7 +56,7 @@ to = "write"
 
 [[edges]]
 from = "write"
-to = "notify"
+to = "done"
 `;
 function normalizeNodes(raw: unknown): Node<WorkflowNodeData>[] {
   if (!Array.isArray(raw)) return fallbackNodes;
@@ -81,7 +83,7 @@ export function WorkflowCanvasView({bridge, workflowId = 'clipboard-to-notes'}: 
   const [nodes, setNodes, onNodesChange] = useNodesState<Node<WorkflowNodeData>>(fallbackNodes.map(n => ({...n, type: 'workflow'})));
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(fallbackEdges);
   const [toml, setToml] = useState(fallbackToml);
-  const [layoutJson, setLayoutJson] = useState(() => JSON.stringify({nodes: fallbackNodes, edges: fallbackEdges}, null, 2));
+  const [layoutJson, setLayoutJson] = useState(() => JSON.stringify({schema_version: 1, workflow_id: 'clipboard-to-notes', nodes: fallbackNodes.map((node) => ({id: node.id, x: node.position.x, y: node.position.y}))}, null, 2));
   const [trace, setTrace] = useState<TraceEvent[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [busy, setBusy] = useState<'simulate' | 'execute' | 'cancel' | null>(null);
@@ -94,7 +96,7 @@ export function WorkflowCanvasView({bridge, workflowId = 'clipboard-to-notes'}: 
   const save = async () => { const doc: WorkflowDocument = {id: workflowId, name: 'Selection to workspace', toml, layout: {nodes, edges}}; await bridge?.workflow?.save?.(doc); setLayoutJson(JSON.stringify({schema_version: 1, workflow_id: workflowId, nodes: nodes.map((node) => ({id: node.id, x: node.position.x, y: node.position.y})), ...(edges.length ? {edges} : {})}, null, 2)); setMessage('Workflow saved'); };
   const applyLayoutSource = () => { try { const parsed = JSON.parse(layoutJson) as {nodes?: unknown; edges?: Edge[]}; const nextNodes = normalizeNodes(parsed.nodes); setNodes(nextNodes); if (Array.isArray(parsed.edges)) setEdges(parsed.edges); setMessage('Layout applied to canvas'); } catch { setMessage('layout.json is invalid'); } };
   const applyTomlSource = () => { const matches = [...toml.matchAll(/\[\[nodes\]\][\s\S]*?^id\s*=\s*"([^"]+)"[\s\S]*?^kind\s*=\s*"([^"]+)"[\s\S]*?^effect\s*=\s*"([^"]+)"/gm)]; if (!matches.length) { setMessage('workflow.toml has no valid nodes'); return; } const nextNodes = matches.map((match, index) => { const current = nodes.find((node) => node.id === match[1]); return {id: match[1], type: 'workflow', position: current?.position ?? {x: 80 + index * 220, y: 100}, data: {label: match[1], type: match[2], risk: match[3] as WorkflowRisk}}; }); const nextEdges = [...toml.matchAll(/\[\[edges\]\][\s\S]*?^from\s*=\s*"([^"]+)"[\s\S]*?^to\s*=\s*"([^"]+)"/gm)].map((match) => ({id: `edge-${match[1]}-${match[2]}`, source: match[1], target: match[2]})); setNodes(nextNodes); setEdges(nextEdges); setLayoutJson(JSON.stringify({schema_version: 1, workflow_id: workflowId, nodes: nextNodes.map((node) => ({id: node.id, x: node.position.x, y: node.position.y})), ...(nextEdges.length ? {edges: nextEdges} : {})}, null, 2)); setMessage('workflow.toml applied to canvas'); };
-  const run = async (kind: 'simulate' | 'execute') => { setBusy(kind); setMessage(kind === 'simulate' ? 'Simulating without side effects' : 'Executing with scoped permissions'); setTrace(nodes.map(node => ({nodeId: node.id, state: 'queued', permission: node.data.permission ?? 'allowed'}))); try { const raw = await bridge?.workflow?.[kind]?.(workflowId); const result = raw as {execution_id?: string; events?: Array<{nodeId?: string; status?: string; state?: ExecutionState; durationMs?: number; permission?: WorkflowNodeData['permission']}>} | undefined; setExecutionId(result?.execution_id ?? ''); const events: TraceEvent[] = result?.events?.map(event => ({nodeId: event.nodeId ?? '', state: event.state ?? (event.status === 'succeeded' ? 'success' : event.status === 'cancelled' ? 'cancelled' : event.status === 'failed' ? 'failed' : 'running'), durationMs: event.durationMs, permission: event.permission})) ?? nodes.map((node, index) => ({nodeId: node.id, state: 'success' as ExecutionState, durationMs: 12 + index * 8, permission: node.data.permission ?? 'allowed'})); setTrace(events); setNodes(current => current.map(node => ({...node, data: {...node.data, state: events.find((event: TraceEvent) => event.nodeId === node.id)?.state ?? 'idle'}}))); setMessage(kind === 'simulate' ? 'Dry run complete' : 'Execution complete'); } catch { setMessage('Control plane unavailable'); } finally { setBusy(null); } };
+  const run = async (kind: 'simulate' | 'execute') => { setBusy(kind); setMessage(kind === 'simulate' ? 'Simulating without side effects' : 'Executing with scoped permissions'); setTrace(nodes.map(node => ({nodeId: node.id, state: 'queued', permission: node.data.permission ?? 'allowed'}))); try { const raw = await bridge?.workflow?.[kind]?.(workflowId); const result = raw as {execution_id?: string; events?: Array<{nodeId?: string; status?: string; state?: ExecutionState; durationMs?: number; permission?: WorkflowNodeData['permission']}>} | undefined; setExecutionId(result?.execution_id ?? ''); const events: TraceEvent[] = result?.events?.map(event => ({nodeId: event.nodeId ?? '', state: event.state ?? (event.status === 'completed' || event.status === 'succeeded' || event.status === 'simulated' ? 'success' : event.status === 'failed' || event.status === 'rejected' ? 'failed' : event.status === 'cancelled' ? 'cancelled' : 'running'), durationMs: event.durationMs, permission: event.permission})) ?? nodes.map((node, index) => ({nodeId: node.id, state: 'success' as ExecutionState, durationMs: 12 + index * 8, permission: node.data.permission ?? 'allowed'})); const lastEventByNode = new Map(events.map(event => [event.nodeId, event])); setTrace(events); setNodes(current => current.map(node => ({...node, data: {...node.data, state: lastEventByNode.get(node.id)?.state ?? 'idle'}}))); setMessage(kind === 'simulate' ? 'Dry run complete' : 'Execution complete'); } catch { setMessage('Control plane unavailable'); } finally { setBusy(null); } };
   const cancel = async () => { setBusy('cancel'); if (!executionId) { setMessage('No execution to cancel'); setBusy(null); return; } await bridge?.workflow?.cancel?.(executionId); setTrace(current => current.map(event => ({...event, state: 'cancelled'}))); setMessage('Execution cancelled'); setBusy(null); };
   const traceById = useMemo(() => new Map(trace.map(event => [event.nodeId, event])), [trace]);
   const flowAvailable = typeof window !== 'undefined' && typeof ResizeObserver !== 'undefined';
