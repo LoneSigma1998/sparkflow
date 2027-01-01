@@ -1,10 +1,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 use arc_swap::ArcSwap;
-use sparkflow_core_kernel::{KernelConfig, KernelError, SparkflowKernel};
+use sparkflow_core_kernel::{KernelConfig, KernelError, PermissionChoice, SparkflowKernel};
 
 use sparkflow_ui_protocol::{
     Component, Key, KeyboardMode, SemanticNode, ThemeTokens, UiIntent, UiIntentKind,
@@ -24,17 +22,26 @@ pub trait BarRuntime: Send + Sync {
 
     /// Returns the token-only theme used by the current snapshot.
     fn theme(&self) -> ThemeTokens;
+
+    /// Dispatches one of the four permission choices exposed by confirmation cards.
+    fn dispatch_decision(&self, index: usize) {
+        self.dispatch(UiIntent::new(
+            self.snapshot().sequence.saturating_add(1),
+            UiIntentKind::PermissionDecision {
+                allowed: index != 3,
+            },
+        ));
+    }
 }
 
 /// Production adapter for the in-process hot-path kernel.
 ///
-/// The native shell only performs an atomic snapshot load. Intents are sent to
-/// one bounded worker so SQLite, audit and capability work never runs on the UI
-/// thread. A full queue drops the newest intent and lets the next key event
-/// refresh the state, preserving the bounded hot path.
+/// The native shell only performs an atomic snapshot load. The kernel publishes
+/// an immutable snapshot synchronously so event callbacks can repaint without a
+/// polling timer or a stale intermediate view.
 pub struct KernelRuntime {
     kernel: Arc<SparkflowKernel>,
-    intents: SyncSender<UiIntent>,
+    next_sequence: AtomicU64,
 }
 
 impl std::fmt::Debug for KernelRuntime {
@@ -49,22 +56,31 @@ impl std::fmt::Debug for KernelRuntime {
 impl KernelRuntime {
     pub fn open(config: KernelConfig) -> Result<Self, KernelError> {
         let kernel = Arc::new(SparkflowKernel::open(config)?);
-        let (intents, receiver) = sync_channel::<UiIntent>(64);
-        let worker_kernel = Arc::clone(&kernel);
-        thread::Builder::new()
-            .name("sparkflow-kernel-intents".into())
-            .spawn(move || {
-                while let Ok(intent) = receiver.recv() {
-                    let _ = worker_kernel.dispatch(intent);
-                }
-            })
-            .map_err(KernelError::Io)?;
-        Ok(Self { kernel, intents })
+        let initial_sequence = kernel.snapshot().sequence;
+        Ok(Self {
+            kernel,
+            next_sequence: AtomicU64::new(initial_sequence),
+        })
     }
 
     #[must_use]
     pub fn kernel(&self) -> Arc<SparkflowKernel> {
         Arc::clone(&self.kernel)
+    }
+
+    fn sequence(&self, requested: u64) -> u64 {
+        let current = self.next_sequence.load(Ordering::Acquire);
+        let next = requested.max(current.saturating_add(1));
+        self.next_sequence.store(next, Ordering::Release);
+        next
+    }
+
+    fn selected_workflow_id(snapshot: &UiStateSnapshot) -> String {
+        let mut rows = Vec::new();
+        collect_list_items(&snapshot.root, &mut rows);
+        rows.get(snapshot.keyboard.selected_index)
+            .map(|(_, id)| id.clone())
+            .unwrap_or_else(|| "daily_workflow".into())
     }
 }
 
@@ -74,11 +90,69 @@ impl BarRuntime for KernelRuntime {
     }
 
     fn dispatch(&self, intent: UiIntent) {
-        let _ = self.intents.try_send(intent);
+        let snapshot = self.kernel.snapshot();
+        let sequence = self.sequence(intent.sequence);
+        match intent.kind {
+            UiIntentKind::KeyPress { ref key }
+                if key.eq_ignore_ascii_case("enter")
+                    && snapshot.keyboard.mode == KeyboardMode::List =>
+            {
+                let _ = self.kernel.dispatch(UiIntent::new(
+                    sequence,
+                    UiIntentKind::Execute {
+                        workflow_id: Self::selected_workflow_id(&snapshot),
+                    },
+                ));
+            }
+            UiIntentKind::KeyPress { ref key }
+                if key.eq_ignore_ascii_case("enter")
+                    && snapshot.keyboard.mode == KeyboardMode::PermissionConfirm =>
+            {
+                let _ = self
+                    .kernel
+                    .confirm_pending(sequence, decision_choice(snapshot.keyboard.decision_index));
+            }
+            UiIntentKind::KeyPress { ref key }
+                if key.eq_ignore_ascii_case("escape")
+                    && snapshot.keyboard.mode == KeyboardMode::PermissionConfirm =>
+            {
+                let _ = self
+                    .kernel
+                    .confirm_pending(sequence, PermissionChoice::Reject);
+            }
+            kind => {
+                let _ = self.kernel.dispatch(UiIntent::new(sequence, kind));
+            }
+        }
+    }
+
+    fn dispatch_decision(&self, index: usize) {
+        let sequence = self.sequence(self.snapshot().sequence.saturating_add(1));
+        let _ = self
+            .kernel
+            .confirm_pending(sequence, decision_choice(index));
     }
 
     fn theme(&self) -> ThemeTokens {
         self.kernel.theme()
+    }
+}
+
+fn decision_choice(index: usize) -> PermissionChoice {
+    match index {
+        0 => PermissionChoice::AllowOnce,
+        1 => PermissionChoice::SessionTtl,
+        2 => PermissionChoice::ScopedTrust,
+        _ => PermissionChoice::Reject,
+    }
+}
+
+fn collect_list_items(node: &SemanticNode, rows: &mut Vec<(String, String)>) {
+    if let Component::ListItem(item) = &node.component {
+        rows.push((item.title.clone(), node.id.clone()));
+    }
+    for child in &node.children {
+        collect_list_items(child, rows);
     }
 }
 
@@ -182,6 +256,15 @@ impl BarRuntime for LocalSnapshotRuntime {
         self.update_snapshot(&intent);
     }
 
+    fn dispatch_decision(&self, index: usize) {
+        self.dispatch(UiIntent::new(
+            self.snapshot().sequence.saturating_add(1),
+            UiIntentKind::PermissionDecision {
+                allowed: index != 3,
+            },
+        ));
+    }
+
     fn theme(&self) -> ThemeTokens {
         self.snapshot().capabilities.theme.clone()
     }
@@ -210,12 +293,13 @@ fn parse_key(value: &str) -> Option<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ScreenshotMode;
     use crate::demo::demo_snapshot;
     use sparkflow_ui_protocol::KeyboardState;
 
     #[test]
     fn stale_intents_do_not_replace_snapshot() {
-        let runtime = LocalSnapshotRuntime::new(demo_snapshot());
+        let runtime = LocalSnapshotRuntime::new(demo_snapshot(ScreenshotMode::List));
         runtime.dispatch(UiIntent::new(
             2,
             UiIntentKind::SearchChanged {
@@ -234,7 +318,7 @@ mod tests {
 
     #[test]
     fn search_intent_updates_nested_search_component() {
-        let runtime = LocalSnapshotRuntime::new(demo_snapshot());
+        let runtime = LocalSnapshotRuntime::new(demo_snapshot(ScreenshotMode::List));
         runtime.dispatch(UiIntent::new(
             1,
             UiIntentKind::SearchChanged {
@@ -256,7 +340,7 @@ mod tests {
 
     #[test]
     fn keyboard_intents_use_protocol_reducer() {
-        let mut snapshot = demo_snapshot();
+        let mut snapshot = demo_snapshot(ScreenshotMode::List);
         snapshot.keyboard = KeyboardState::new(KeyboardMode::List, 4, 0);
         let runtime = LocalSnapshotRuntime::new(snapshot);
         runtime.dispatch(UiIntent::new(
@@ -284,14 +368,17 @@ mod tests {
                 query: "sqrt(9)".into(),
             },
         ));
-        for _ in 0..100 {
-            if runtime.snapshot().sequence == 1 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert_eq!(runtime.snapshot().sequence, 1);
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.sequence, 1);
+        assert_eq!(find_metric(&snapshot.root), Some("3"));
         drop(runtime);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    fn find_metric(node: &SemanticNode) -> Option<&str> {
+        if let Component::Metric(metric) = &node.component {
+            return Some(metric.value.as_str());
+        }
+        node.children.iter().find_map(find_metric)
     }
 }
