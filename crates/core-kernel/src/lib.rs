@@ -8,13 +8,18 @@ use sparkflow_core_protocol as _;
 mod apps_and_system;
 mod calculator;
 mod clipboard;
+mod executor;
 mod files;
 mod kernel;
 mod kernel_helpers;
+mod search_modes;
 mod snippets;
 mod ui;
 mod universal_actions;
 mod web_search;
+
+#[cfg(test)]
+mod tests_m6;
 
 pub use apps_and_system::{
     AppEntry, AppScanner, CommandResult, EffectLevel, SystemCommand, app_search_items,
@@ -26,14 +31,24 @@ pub use calculator::{
 pub use clipboard::{
     ClipboardError, ClipboardOutcome, ClipboardRecord, ClipboardVault, clipboard_entry_from_core,
 };
-pub use files::{FileBuffer, FileEntry, FileError, FileManager, file_search_items};
+pub use executor::{
+    ActionError, ActionExecutor, ActionKind, ActionRequest, CommandSpec, ExecutionEffect,
+    ExecutionOutcome, NoopExecutor, OsActionExecutor, RecordedAction, RecordingExecutor,
+    TargetPlatform, build_command_spec, build_command_spec_for_platform, validate_https_url,
+    validate_path,
+};
+pub use files::{
+    DirectoryBrowseResult, DirectoryEntry, FileBuffer, FileEntry, FileError, FileManager,
+    MAX_DIR_BROWSE_ITEMS, browse_directory_query, directory_search_items, file_search_items,
+    is_path_navigation_query,
+};
 pub use kernel::{KernelConfig, KernelError, KernelEvent, PermissionChoice, SparkflowKernel};
 pub use snippets::{
     ExpandedSnippet, Snippet, SnippetStore, expand_snippet, snippet_search_items, snippets_from_map,
 };
 pub use universal_actions::{
-    ActionCatalog, ActionOrigin, FocusStatus, ResourceKind, UniversalAction, built_in_actions,
-    focus_notice, universal_search_items,
+    ActionCatalog, ActionOrigin, ContextualAction, FocusStatus, ResourceKind, UniversalAction,
+    built_in_actions, contextual_actions_for_item, focus_notice, universal_search_items,
 };
 pub use web_search::{WebSearch, WebSearchItem, WebSearchSource, web_search_items};
 

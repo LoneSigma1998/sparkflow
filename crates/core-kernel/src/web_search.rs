@@ -38,9 +38,25 @@ impl WebSearch {
                     title: "GitHub".into(),
                 },
                 WebSearchSource {
+                    prefix: "wiki".into(),
+                    template_url: "https://en.wikipedia.org/wiki/Special:Search?search={query}"
+                        .into(),
+                    title: "Wikipedia".into(),
+                },
+                WebSearchSource {
                     prefix: "mdn".into(),
                     template_url: "https://developer.mozilla.org/en-US/search?q={query}".into(),
                     title: "MDN".into(),
+                },
+                WebSearchSource {
+                    prefix: "npm".into(),
+                    template_url: "https://www.npmjs.com/search?q={query}".into(),
+                    title: "npm".into(),
+                },
+                WebSearchSource {
+                    prefix: "crates".into(),
+                    template_url: "https://crates.io/search?q={query}".into(),
+                    title: "crates.io".into(),
                 },
                 WebSearchSource {
                     prefix: "ddg".into(),
@@ -61,13 +77,15 @@ impl WebSearch {
         let input = input.trim();
         let (prefix, query) = input
             .split_once(' ')
-            .map_or(("", input), |(p, q)| (p, q.trim()));
+            .map_or((String::new(), input), |(p, q)| {
+                (p.to_ascii_lowercase(), q.trim())
+            });
         let mut output = if prefix.is_empty() {
             Vec::new()
         } else {
             self.sources
                 .iter()
-                .filter(|s| s.prefix == prefix)
+                .filter(|s| s.prefix.eq_ignore_ascii_case(&prefix))
                 .map(|s| WebSearchItem {
                     source: s.prefix.clone(),
                     query: query.to_owned(),
@@ -87,6 +105,24 @@ impl WebSearch {
             });
         }
         output
+    }
+
+    pub fn match_shortcut(&self, input: &str) -> Vec<WebSearchItem> {
+        let input = input.trim();
+        let Some((prefix, query)) = input.split_once(' ') else {
+            return Vec::new();
+        };
+        let query = query.trim();
+        self.sources
+            .iter()
+            .filter(|source| source.prefix.eq_ignore_ascii_case(prefix))
+            .map(|source| WebSearchItem {
+                source: source.prefix.clone(),
+                query: query.to_owned(),
+                url: source.template_url.replace("{query}", &url_encode(query)),
+                fallback: false,
+            })
+            .collect()
     }
     pub fn sources(&self) -> &[WebSearchSource] {
         &self.sources
@@ -110,9 +146,25 @@ pub fn web_search_items(items: &[WebSearchItem]) -> Vec<sparkflow_core_search::S
     items
         .iter()
         .map(|item| {
+            let label = match item.source.as_str() {
+                "g" => "Google",
+                "gh" => "GitHub",
+                "wiki" => "Wikipedia",
+                "mdn" => "MDN",
+                "npm" => "npm",
+                "crates" => "crates.io",
+                "ddg" => "DuckDuckGo",
+                "fallback" => "Web",
+                other => other,
+            };
+            let title = if item.query.is_empty() {
+                format!("打开 {label}")
+            } else {
+                format!("在 {label} 中搜索 {}", item.query)
+            };
             let mut row = sparkflow_core_search::SearchItem::new(
-                format!("web:{}:{}", item.source, item.query),
-                format!("Search {}", item.source),
+                format!("web:{}", item.url),
+                title,
                 item.url.clone(),
             );
             row.source = "web".into();

@@ -2,11 +2,18 @@
 //! and sends intents.  SQLite, filesystem discovery, and clipboard persistence
 //! stay behind bounded worker or database APIs.
 
+use crate::executor::{ActionExecutor, ExecutionOutcome, NoopExecutor, OsActionExecutor};
+use crate::files::is_path_navigation_query;
 use crate::kernel_helpers::{
-    authorization_request, parse_key, permission_choice, snapshot_for, unix_seconds,
+    authorization_request, build_action_request, find_system_command, parse_key,
+    parse_quick_select_index, permission_choice, snapshot_for, unix_seconds,
 };
+use crate::search_modes::{FrecencyTable, evaluate_search, studio_search_item};
+use crate::universal_actions::{ContextualAction, contextual_actions_for_item};
 use crate::{
-    apps_and_system::{AppScanner, app_search_items, default_app_roots, system_search_items},
+    apps_and_system::{
+        AppScanner, SystemCommand, app_search_items, default_app_roots, system_search_items,
+    },
     calculator::Calculator,
     clipboard::ClipboardVault,
     files::{FileBuffer, FileManager},
@@ -24,9 +31,9 @@ use sparkflow_core_capability::{
 use sparkflow_core_index::{BlobStore, DatabaseSet};
 use sparkflow_core_search::{SearchEngine, SearchItem};
 use sparkflow_ui_protocol::{
-    ChipTone, Component, IntentSequencer, KeyboardMode, KeyboardReducer, KeyboardState, Notice,
-    NoticeTone, PrimitiveCommon, SemanticNode, ThemeTokens, UiIntent, UiIntentKind, UiLimits,
-    UiStateSnapshot, validate_snapshot,
+    ChipTone, Component, IntentSequencer, KeyboardAction, KeyboardMode, KeyboardReducer,
+    KeyboardState, Notice, NoticeTone, PrimitiveCommon, SemanticNode, ThemeTokens, UiIntent,
+    UiIntentKind, UiLimits, UiStateSnapshot, validate_snapshot,
 };
 use std::{
     collections::HashMap,
@@ -52,12 +59,25 @@ pub struct KernelConfig {
     pub file_buffer_ttl: Duration,
     pub dark_mode: bool,
     pub seal_key: Option<Vec<u8>>,
+    /// Guardrail: defaults to `false` so unit/integration tests calling `KernelConfig::new`
+    /// never trigger real OS side effects (locking screen, opening browsers/apps, etc.).
+    /// Interactive desktop launches should use `KernelConfig::interactive(data_dir)` or set `true`.
+    pub execute_os_actions: bool,
 }
 
 impl KernelConfig {
     pub fn new(data_dir: impl AsRef<Path>) -> Self {
         Self {
             data_dir: data_dir.as_ref().to_path_buf(),
+            ..Self::default()
+        }
+    }
+
+    /// Production configuration enabling real parameterized OS action execution.
+    pub fn interactive(data_dir: impl AsRef<Path>) -> Self {
+        Self {
+            data_dir: data_dir.as_ref().to_path_buf(),
+            execute_os_actions: true,
             ..Self::default()
         }
     }
@@ -83,6 +103,7 @@ impl Default for KernelConfig {
             file_buffer_ttl: Duration::from_secs(900),
             dark_mode: false,
             seal_key: None,
+            execute_os_actions: false,
         }
     }
 }
@@ -101,6 +122,8 @@ pub enum KernelError {
     Clipboard(#[from] crate::clipboard::ClipboardError),
     #[error("file: {0}")]
     File(#[from] crate::files::FileError),
+    #[error("action: {0}")]
+    Action(#[from] crate::executor::ActionError),
     #[error("UI snapshot failed validation: {0}")]
     Snapshot(String),
     #[error("kernel state lock poisoned")]
@@ -123,18 +146,33 @@ pub enum PermissionChoice {
     Reject,
 }
 
+struct PendingExecution {
+    workflow_id: String,
+    request: AuthorizationRequest,
+}
+
+struct PopoverSession {
+    target: SearchItem,
+    actions: Vec<ContextualAction>,
+    return_selected_index: usize,
+}
+
 struct MutableState {
     sequencer: IntentSequencer,
     reducer: KeyboardReducer,
-    pending: Option<AuthorizationRequest>,
+    pending: Option<PendingExecution>,
+    popover: Option<PopoverSession>,
     current_items: Vec<SearchItem>,
     active_grants: HashMap<String, String>,
+    frecency: FrecencyTable,
+    last_outcome: Option<ExecutionOutcome>,
 }
 
 pub struct SparkflowKernel {
     config: KernelConfig,
     state: Arc<ArcSwap<UiStateSnapshot>>,
     mutable: Arc<Mutex<MutableState>>,
+    executor: Arc<dyn ActionExecutor>,
     pub(crate) database: Arc<DatabaseSet>,
     pub(crate) audit: Arc<AuditLog>,
     pub(crate) blobs: Arc<BlobStore>,
@@ -154,12 +192,25 @@ impl std::fmt::Debug for SparkflowKernel {
         formatter
             .debug_struct("SparkflowKernel")
             .field("data_dir", &self.config.data_dir)
+            .field("execute_os_actions", &self.config.execute_os_actions)
             .finish_non_exhaustive()
     }
 }
 
 impl SparkflowKernel {
     pub fn open(config: KernelConfig) -> Result<Self, KernelError> {
+        let executor: Arc<dyn ActionExecutor> = if config.execute_os_actions {
+            Arc::new(OsActionExecutor::new())
+        } else {
+            Arc::new(NoopExecutor)
+        };
+        Self::open_with_executor(config, executor)
+    }
+
+    pub fn open_with_executor(
+        config: KernelConfig,
+        executor: Arc<dyn ActionExecutor>,
+    ) -> Result<Self, KernelError> {
         std::fs::create_dir_all(&config.data_dir)?;
         let database = Arc::new(DatabaseSet::open(&config.data_dir)?);
         let audit_path = database.database_path(sparkflow_core_index::DatabaseKind::Audit);
@@ -171,7 +222,10 @@ impl SparkflowKernel {
             config.data_dir.join("blobs"),
             config.blob_key,
         )?);
-        let initial_items = system_search_items();
+        let frecency = FrecencyTable::load(&database);
+        let mut initial_items = system_search_items();
+        initial_items.push(studio_search_item());
+        frecency.apply_to_items(&mut initial_items);
         let search = Arc::new(SearchEngine::new(initial_items.clone(), 256));
         let files = Arc::new(FileManager::new(
             Arc::clone(&database),
@@ -211,7 +265,7 @@ impl SparkflowKernel {
         } else {
             ThemeTokens::default()
         };
-        let keyboard = KeyboardState::new(KeyboardMode::List, 1, 0);
+        let keyboard = KeyboardState::new(KeyboardMode::List, initial_items.len().max(1), 0);
         let initial = snapshot_for(0, keyboard.clone(), &theme, "", &initial_items);
         validate_snapshot(&initial, &UiLimits::default())
             .map_err(|error| KernelError::Snapshot(error.to_string()))?;
@@ -222,9 +276,13 @@ impl SparkflowKernel {
                 sequencer: IntentSequencer::new(),
                 reducer: KeyboardReducer::new(keyboard),
                 pending: None,
+                popover: None,
                 current_items: initial_items,
                 active_grants: HashMap::new(),
+                frecency,
+                last_outcome: None,
             })),
+            executor,
             database,
             audit,
             blobs,
@@ -251,27 +309,31 @@ impl SparkflowKernel {
             .name("sparkflow-app-discovery".into())
             .spawn(move || {
                 let mut items = system_search_items();
+                items.push(studio_search_item());
                 items.extend(app_search_items(&scanner.scan()));
-                search_for_scan.publish(items.clone());
-                if let Ok(mut mutable) = mutable_for_scan.lock()
-                    && mutable.sequencer.latest_sequence() == 0
-                {
-                    mutable.current_items = items.clone();
-                    mutable.reducer = KeyboardReducer::new(KeyboardState::new(
-                        KeyboardMode::List,
-                        items.len().max(1),
-                        0,
-                    ));
-                    let snapshot = snapshot_for(
-                        0,
-                        mutable.reducer.state().clone(),
-                        &theme_for_scan,
-                        "",
-                        &mutable.current_items,
-                    );
-                    if validate_snapshot(&snapshot, &UiLimits::default()).is_ok() {
-                        state_for_scan.store(Arc::new(snapshot));
+                if let Ok(mut mutable) = mutable_for_scan.lock() {
+                    mutable.frecency.apply_to_items(&mut items);
+                    search_for_scan.publish(items.clone());
+                    if mutable.sequencer.latest_sequence() == 0 {
+                        mutable.current_items = items.clone();
+                        mutable.reducer = KeyboardReducer::new(KeyboardState::new(
+                            KeyboardMode::List,
+                            items.len().max(1),
+                            0,
+                        ));
+                        let snapshot = snapshot_for(
+                            0,
+                            mutable.reducer.state().clone(),
+                            &theme_for_scan,
+                            "",
+                            &mutable.current_items,
+                        );
+                        if validate_snapshot(&snapshot, &UiLimits::default()).is_ok() {
+                            state_for_scan.store(Arc::new(snapshot));
+                        }
                     }
+                } else {
+                    search_for_scan.publish(items);
                 }
             });
         if !config.file_roots.is_empty() {
@@ -295,6 +357,13 @@ impl SparkflowKernel {
 
     pub fn snapshot(&self) -> Arc<UiStateSnapshot> {
         self.state.load_full()
+    }
+
+    pub fn last_outcome(&self) -> Option<ExecutionOutcome> {
+        self.mutable
+            .lock()
+            .ok()
+            .and_then(|guard| guard.last_outcome.clone())
     }
 
     pub fn theme(&self) -> ThemeTokens {
@@ -445,73 +514,14 @@ impl SparkflowKernel {
             });
         }
         let sequence = intent.sequence;
+        mutable.last_outcome = None;
         let action = match &intent.kind {
             UiIntentKind::SearchChanged { query } => {
-                let mut results = self.search.query(query, 24).results;
-                if let Some(candidates) = self.search.cached_file_candidates("recent") {
-                    let query_lower = query.trim().to_ascii_lowercase();
-                    let mut seen = results
-                        .iter()
-                        .map(|result| result.item.id.clone())
-                        .collect::<std::collections::HashSet<_>>();
-                    for item in candidates.iter() {
-                        let matches = query_lower.is_empty()
-                            || item.title.to_ascii_lowercase().contains(&query_lower)
-                            || item.content.to_ascii_lowercase().contains(&query_lower);
-                        if matches && seen.insert(item.id.clone()) && results.len() < 24 {
-                            results.push(sparkflow_core_search::SearchResult {
-                                item: item.clone(),
-                                score: 0.0,
-                                source: sparkflow_core_search::ResultSource::Core,
-                            });
-                        }
-                    }
-                }
-                if results.is_empty()
-                    && let Ok(web) = self.web_search.lock()
-                {
-                    results.extend(
-                        crate::web_search::web_search_items(&web.search(query, false))
-                            .into_iter()
-                            .map(|item| sparkflow_core_search::SearchResult {
-                                item,
-                                score: 0.0,
-                                source: sparkflow_core_search::ResultSource::Core,
-                            }),
-                    );
-                }
-                mutable.current_items = results.into_iter().map(|row| row.item).collect();
-                mutable.reducer = KeyboardReducer::new(
-                    KeyboardState::new(KeyboardMode::List, mutable.current_items.len().max(1), 0)
-                        .with_search_query(query),
-                );
+                self.apply_search_locked(&mut mutable, query)?;
                 "search_changed".to_owned()
             }
             UiIntentKind::KeyPress { key } => {
-                let keyboard_action = mutable.reducer.dispatch(parse_key(key));
-                match keyboard_action {
-                    sparkflow_ui_protocol::KeyboardAction::Execute => {
-                        let id = mutable
-                            .current_items
-                            .get(mutable.reducer.state().selected_index)
-                            .map(|item| item.id.clone())
-                            .unwrap_or_default();
-                        self.execute_locked(&mut mutable, sequence, &id)?
-                    }
-                    sparkflow_ui_protocol::KeyboardAction::Confirm { decision_index } => self
-                        .complete_permission_locked(
-                            &mut mutable,
-                            sequence,
-                            permission_choice(decision_index),
-                        )?,
-                    sparkflow_ui_protocol::KeyboardAction::Reject { .. } => self
-                        .complete_permission_locked(
-                            &mut mutable,
-                            sequence,
-                            PermissionChoice::Reject,
-                        )?,
-                    _ => format!("{keyboard_action:?}"),
-                }
+                self.handle_key_press_locked(&mut mutable, sequence, key)?
             }
             UiIntentKind::PermissionDecision { allowed } => self.complete_permission_locked(
                 &mut mutable,
@@ -527,21 +537,34 @@ impl SparkflowKernel {
             }
             UiIntentKind::Select { index } => {
                 let mut keyboard = mutable.reducer.state().clone();
-                keyboard.selected_index = (*index).min(keyboard.item_count.saturating_sub(1));
+                if keyboard.mode == KeyboardMode::PopoverForm {
+                    keyboard.field_index = (*index).min(keyboard.field_count.saturating_sub(1));
+                } else {
+                    keyboard.selected_index = (*index).min(keyboard.item_count.saturating_sub(1));
+                }
                 mutable.reducer = KeyboardReducer::new(keyboard);
                 "select".into()
             }
             UiIntentKind::Dismiss => {
                 mutable.pending = None;
+                mutable.popover = None;
                 mutable.reducer = KeyboardReducer::new(KeyboardState::new(
                     KeyboardMode::List,
                     mutable.current_items.len().max(1),
                     0,
                 ));
+                mutable.last_outcome = Some(ExecutionOutcome {
+                    executed: false,
+                    should_hide_panel: true,
+                    open_studio: false,
+                    message: "已关闭面板".into(),
+                });
                 "dismiss".into()
             }
-            UiIntentKind::OpenPopover { .. } => "open_popover".into(),
-            UiIntentKind::OpenStudio { .. } => "open_studio".into(),
+            UiIntentKind::OpenPopover { .. } => self.open_popover_locked(&mut mutable),
+            UiIntentKind::OpenStudio { .. } => {
+                self.execute_locked(&mut mutable, sequence, "studio:open")?
+            }
             UiIntentKind::CancelExecution { execution_id } => {
                 self.audit.append_value(
                     "kernel.cancel",
@@ -550,26 +573,239 @@ impl SparkflowKernel {
                 "cancel".into()
             }
         };
-        let query = mutable.reducer.state().search_query.clone();
-        let next = if mutable.pending.is_some()
-            && mutable.reducer.state().mode == KeyboardMode::PermissionConfirm
-        {
-            crate::ui::confirmation_snapshot(
-                sequence,
-                mutable.reducer.state().clone(),
-                &self.theme,
-                mutable.pending.as_ref(),
-            )
-        } else {
-            snapshot_for(
-                sequence,
-                mutable.reducer.state().clone(),
-                &self.theme,
-                &query,
-                &mutable.current_items,
-            )
-        };
+        let next = self.build_snapshot_locked(&mutable, sequence);
         self.publish(next, sequence, action)
+    }
+
+    fn apply_search_locked(
+        &self,
+        mutable: &mut MutableState,
+        query: &str,
+    ) -> Result<(), KernelError> {
+        let snippets = self
+            .snippets
+            .lock()
+            .map_err(|_| KernelError::Poisoned)?
+            .clone();
+        let web = self
+            .web_search
+            .lock()
+            .map_err(|_| KernelError::Poisoned)?
+            .clone();
+        mutable.popover = None;
+        mutable.pending = None;
+        mutable.current_items = evaluate_search(
+            query,
+            &self.search,
+            &self.clipboard,
+            &snippets,
+            &web,
+            self.calculator,
+        );
+        mutable.reducer = KeyboardReducer::new(
+            KeyboardState::new(KeyboardMode::List, mutable.current_items.len().max(1), 0)
+                .with_search_query(query),
+        );
+        Ok(())
+    }
+
+    fn handle_key_press_locked(
+        &self,
+        mutable: &mut MutableState,
+        sequence: u64,
+        key: &str,
+    ) -> Result<String, KernelError> {
+        if mutable.reducer.state().mode == KeyboardMode::List
+            && let Some(index) = parse_quick_select_index(key)
+        {
+            if index >= mutable.current_items.len() {
+                return Ok("quick_select_noop".into());
+            }
+            let mut keyboard = mutable.reducer.state().clone();
+            keyboard.selected_index = index;
+            mutable.reducer = KeyboardReducer::new(keyboard);
+            return self.execute_selected_list_item_locked(mutable, sequence);
+        }
+
+        let current_mode = mutable.reducer.state().mode;
+        let parsed = parse_key(key);
+
+        // In List mode, handle Tab (directory path completion vs Universal Actions popover)
+        // and Right (Universal Actions popover) before delegating to the pure reducer.
+        if current_mode == KeyboardMode::List {
+            if parsed == sparkflow_ui_protocol::Key::Tab {
+                if self.try_complete_directory_locked(mutable)? {
+                    return Ok("complete_path".into());
+                }
+                return Ok(self.open_popover_locked(mutable));
+            }
+            if parsed == sparkflow_ui_protocol::Key::Right {
+                return Ok(self.open_popover_locked(mutable));
+            }
+        }
+
+        let keyboard_action = mutable.reducer.dispatch(parsed);
+        match keyboard_action {
+            KeyboardAction::Execute => self.execute_selected_list_item_locked(mutable, sequence),
+            KeyboardAction::OpenStudio => self.execute_locked(mutable, sequence, "studio:open"),
+            KeyboardAction::SubmitForm => self.submit_popover_locked(mutable, sequence),
+            KeyboardAction::Close => {
+                if current_mode == KeyboardMode::PopoverForm {
+                    if let Some(session) = mutable.popover.take() {
+                        let query = mutable.reducer.state().search_query.clone();
+                        mutable.reducer = KeyboardReducer::new(
+                            KeyboardState::new(
+                                KeyboardMode::List,
+                                mutable.current_items.len().max(1),
+                                session.return_selected_index,
+                            )
+                            .with_search_query(query),
+                        );
+                    }
+                    mutable.last_outcome =
+                        Some(ExecutionOutcome::keep_open(false, "已返回搜索结果列表"));
+                    Ok("close_popover".into())
+                } else {
+                    mutable.last_outcome = Some(ExecutionOutcome {
+                        executed: false,
+                        should_hide_panel: true,
+                        open_studio: false,
+                        message: "已隐藏面板".into(),
+                    });
+                    Ok("close".into())
+                }
+            }
+            KeyboardAction::ClearSearch => {
+                self.apply_search_locked(mutable, "")?;
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, "已清空搜索词"));
+                Ok("clear_search".into())
+            }
+            KeyboardAction::Confirm { decision_index } => self.complete_permission_locked(
+                mutable,
+                sequence,
+                permission_choice(decision_index),
+            ),
+            KeyboardAction::Reject { .. } => {
+                self.complete_permission_locked(mutable, sequence, PermissionChoice::Reject)
+            }
+            other => Ok(format!("{other:?}")),
+        }
+    }
+
+    fn execute_selected_list_item_locked(
+        &self,
+        mutable: &mut MutableState,
+        sequence: u64,
+    ) -> Result<String, KernelError> {
+        let selected_index = mutable.reducer.state().selected_index;
+        let Some(item) = mutable.current_items.get(selected_index).cloned() else {
+            return Ok("execute:empty".into());
+        };
+        let query = mutable.reducer.state().search_query.clone();
+        if is_path_navigation_query(&query)
+            && let Some(path) = item.id.strip_prefix("file:")
+            && (item.source == "directory" || Path::new(path).is_dir())
+        {
+            let next_query = format_directory_query(path);
+            self.apply_search_locked(mutable, &next_query)?;
+            mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                true,
+                format!("已进入目录 {next_query}"),
+            ));
+            return Ok(format!("navigate:{next_query}"));
+        }
+        self.execute_locked(mutable, sequence, &item.id)
+    }
+
+    fn try_complete_directory_locked(
+        &self,
+        mutable: &mut MutableState,
+    ) -> Result<bool, KernelError> {
+        let query = mutable.reducer.state().search_query.clone();
+        if !is_path_navigation_query(&query) {
+            return Ok(false);
+        }
+        let selected_index = mutable.reducer.state().selected_index;
+        let Some(item) = mutable.current_items.get(selected_index).cloned() else {
+            return Ok(false);
+        };
+        let Some(path) = item.id.strip_prefix("file:") else {
+            return Ok(false);
+        };
+        if item.source != "directory" && !Path::new(path).is_dir() {
+            return Ok(false);
+        }
+        let completed = format_directory_query(path);
+        self.apply_search_locked(mutable, &completed)?;
+        mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+            false,
+            format!("已补全目录路径 {completed}"),
+        ));
+        Ok(true)
+    }
+
+    fn open_popover_locked(&self, mutable: &mut MutableState) -> String {
+        let selected_index = mutable.reducer.state().selected_index;
+        let Some(target) = mutable.current_items.get(selected_index).cloned() else {
+            return "open_popover_empty".into();
+        };
+        let actions = contextual_actions_for_item(&target);
+        if actions.is_empty() {
+            return "open_popover_empty".into();
+        }
+        let query = mutable.reducer.state().search_query.clone();
+        let count = actions.len();
+        mutable.popover = Some(PopoverSession {
+            target,
+            actions,
+            return_selected_index: selected_index,
+        });
+        mutable.reducer =
+            KeyboardReducer::new(KeyboardState::popover_form(count).with_search_query(query));
+        mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+            false,
+            "已打开 Universal Actions",
+        ));
+        "open_popover".into()
+    }
+
+    fn submit_popover_locked(
+        &self,
+        mutable: &mut MutableState,
+        sequence: u64,
+    ) -> Result<String, KernelError> {
+        let Some(session) = mutable.popover.take() else {
+            return Ok("popover_empty".into());
+        };
+        let action_index = mutable
+            .reducer
+            .state()
+            .field_index
+            .min(session.actions.len().saturating_sub(1));
+        let chosen = session.actions[action_index].clone();
+        let query = mutable.reducer.state().search_query.clone();
+        mutable.reducer = KeyboardReducer::new(
+            KeyboardState::new(
+                KeyboardMode::List,
+                mutable.current_items.len().max(1),
+                session.return_selected_index,
+            )
+            .with_search_query(query),
+        );
+        if let Some(path) = chosen.workflow_id.strip_prefix("file:buffer:") {
+            let path_buf = PathBuf::from(path);
+            let _buffer = self
+                .files
+                .open_buffer(std::slice::from_ref(&path_buf), self.config.file_buffer_ttl)?;
+            self.audit
+                .append_value("kernel.file_buffer", serde_json::json!({ "path": path }))?;
+            mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                true,
+                format!("已加入只读文件缓冲区 {path}"),
+            ));
+            return Ok(format!("file_buffer:{path}"));
+        }
+        self.execute_locked(mutable, sequence, &chosen.workflow_id)
     }
 
     fn execute_locked(
@@ -578,12 +814,39 @@ impl SparkflowKernel {
         _sequence: u64,
         workflow_id: &str,
     ) -> Result<String, KernelError> {
+        if let Some(cmd) = find_system_command(workflow_id) {
+            match cmd {
+                SystemCommand::OpenClipboardHistory => {
+                    self.apply_search_locked(mutable, "cb ")?;
+                    self.audit.append_value(
+                        "kernel.execute",
+                        serde_json::json!({ "workflow_id": cmd.id() }),
+                    )?;
+                    mutable.last_outcome =
+                        Some(ExecutionOutcome::keep_open(true, "已切换到剪贴板历史"));
+                    return Ok(format!("execute:{}", cmd.id()));
+                }
+                SystemCommand::OpenSnippets => {
+                    self.apply_search_locked(mutable, "sn ")?;
+                    self.audit.append_value(
+                        "kernel.execute",
+                        serde_json::json!({ "workflow_id": cmd.id() }),
+                    )?;
+                    mutable.last_outcome =
+                        Some(ExecutionOutcome::keep_open(true, "已切换到 Snippets"));
+                    return Ok(format!("execute:{}", cmd.id()));
+                }
+                _ => {}
+            }
+        }
+
         let request = authorization_request(workflow_id);
         let grant_id = mutable
             .active_grants
-            .get(workflow_id)
+            .get(&request.resource)
+            .or_else(|| mutable.active_grants.get(workflow_id))
             .cloned()
-            .unwrap_or_else(|| format!("active:{workflow_id}"));
+            .unwrap_or_else(|| format!("active:{}", request.resource));
         let decision = self
             .capabilities
             .lock()
@@ -591,6 +854,7 @@ impl SparkflowKernel {
             .authorize(&grant_id, &request, unix_seconds());
         match decision {
             AuthorizationDecision::Allowed => {
+                self.run_authorized_action_locked(mutable, workflow_id)?;
                 self.audit.append_value(
                     "kernel.execute",
                     serde_json::json!({ "workflow_id": workflow_id }),
@@ -599,10 +863,17 @@ impl SparkflowKernel {
             }
             AuthorizationDecision::RequiresConfirmation { .. } => {
                 let query = mutable.reducer.state().search_query.clone();
-                mutable.pending = Some(request);
+                mutable.pending = Some(PendingExecution {
+                    workflow_id: workflow_id.to_owned(),
+                    request,
+                });
                 mutable.reducer = KeyboardReducer::new(
                     KeyboardState::permission_confirm(4).with_search_query(query),
                 );
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                    false,
+                    format!("需要确认高风险动作 {workflow_id}"),
+                ));
                 Ok(format!("confirm:{workflow_id}"))
             }
             AuthorizationDecision::Denied(reason) => Err(KernelError::Snapshot(format!(
@@ -611,17 +882,51 @@ impl SparkflowKernel {
         }
     }
 
+    fn run_authorized_action_locked(
+        &self,
+        mutable: &mut MutableState,
+        workflow_id: &str,
+    ) -> Result<(), KernelError> {
+        let snippets = self
+            .snippets
+            .lock()
+            .map_err(|_| KernelError::Poisoned)?
+            .clone();
+        let action_request = build_action_request(
+            workflow_id,
+            &mutable.current_items,
+            &self.clipboard,
+            &snippets,
+        )?;
+        let outcome = self.executor.execute(&action_request)?;
+        mutable.last_outcome = Some(outcome);
+        self.record_frecency_locked(mutable, workflow_id);
+        Ok(())
+    }
+
+    fn record_frecency_locked(&self, mutable: &mut MutableState, workflow_id: &str) {
+        if workflow_id.is_empty() || workflow_id.starts_with("calc:") {
+            return;
+        }
+        mutable.frecency.record(&self.database, workflow_id);
+        let mut items = self.search.snapshot().items.to_vec();
+        mutable.frecency.apply_to_items(&mut items);
+        self.search.publish(items);
+    }
+
     fn complete_permission_locked(
         &self,
         mutable: &mut MutableState,
         sequence: u64,
         choice: PermissionChoice,
     ) -> Result<String, KernelError> {
-        let Some(request) = mutable.pending.take() else {
+        let Some(pending) = mutable.pending.take() else {
             return Err(KernelError::Snapshot(
                 "no pending permission request".into(),
             ));
         };
+        let request = pending.request;
+        let workflow_id = pending.workflow_id;
         let action = request.resource.clone();
         if matches!(choice, PermissionChoice::Reject) {
             let _broker_decision = self
@@ -637,54 +942,61 @@ impl SparkflowKernel {
                 "capability.rejected",
                 serde_json::json!({ "action": action }),
             )?;
+            mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                false,
+                format!("已拒绝动作 {workflow_id}"),
+            ));
         } else {
             let binding = request
                 .grant_binding()
                 .map_err(|error| KernelError::Snapshot(format!("invalid grant: {error:?}")))?;
             let grant_id = format!("confirm-{sequence}-{}", request.resource);
-            let mut broker = self
-                .capabilities
-                .lock()
-                .map_err(|_| KernelError::Poisoned)?;
-            match choice {
-                PermissionChoice::AllowOnce => {
-                    broker.grant_allow_once_bound(grant_id.clone(), binding)
+            {
+                let mut broker = self
+                    .capabilities
+                    .lock()
+                    .map_err(|_| KernelError::Poisoned)?;
+                match choice {
+                    PermissionChoice::AllowOnce => {
+                        broker.grant_allow_once_bound(grant_id.clone(), binding)
+                    }
+                    PermissionChoice::SessionTtl => broker.grant_session_ttl_bound(
+                        grant_id.clone(),
+                        unix_seconds().saturating_add(900),
+                        unix_seconds(),
+                        binding,
+                    ),
+                    PermissionChoice::ScopedTrust => {
+                        let trust = TrustBinding {
+                            workflow_hash: request.workflow_hash.clone(),
+                            dependency_lock_hash: request.dependency_lock_hash.clone(),
+                            signer: request.signer.clone(),
+                            capability: request.capability.clone(),
+                            scope: ResourceScope::exact([request.resource.clone()]).map_err(
+                                |error| KernelError::Snapshot(format!("invalid scope: {error:?}")),
+                            )?,
+                            policy_version: request.policy_version.clone(),
+                        };
+                        broker.grant_scoped_trust(grant_id.clone(), trust)
+                    }
+                    PermissionChoice::Reject => Ok(()),
                 }
-                PermissionChoice::SessionTtl => broker.grant_session_ttl_bound(
-                    grant_id.clone(),
-                    unix_seconds().saturating_add(900),
-                    unix_seconds(),
-                    binding,
-                ),
-                PermissionChoice::ScopedTrust => {
-                    let trust = TrustBinding {
-                        workflow_hash: request.workflow_hash.clone(),
-                        dependency_lock_hash: request.dependency_lock_hash.clone(),
-                        signer: request.signer.clone(),
-                        capability: request.capability.clone(),
-                        scope: ResourceScope::exact([request.resource.clone()]).map_err(
-                            |error| KernelError::Snapshot(format!("invalid scope: {error:?}")),
-                        )?,
-                        policy_version: request.policy_version.clone(),
-                    };
-                    broker.grant_scoped_trust(grant_id.clone(), trust)
+                .map_err(|error| KernelError::Snapshot(error.to_string()))?;
+                if !matches!(
+                    broker.authorize(&grant_id, &request, unix_seconds()),
+                    AuthorizationDecision::Allowed
+                ) {
+                    return Err(KernelError::Snapshot(
+                        "capability authorization failed".into(),
+                    ));
                 }
-                PermissionChoice::Reject => Ok(()),
-            }
-            .map_err(|error| KernelError::Snapshot(error.to_string()))?;
-            if !matches!(
-                broker.authorize(&grant_id, &request, unix_seconds()),
-                AuthorizationDecision::Allowed
-            ) {
-                return Err(KernelError::Snapshot(
-                    "capability authorization failed".into(),
-                ));
             }
             if !matches!(choice, PermissionChoice::AllowOnce) {
                 mutable
                     .active_grants
                     .insert(request.resource.clone(), grant_id);
             }
+            self.run_authorized_action_locked(mutable, &workflow_id)?;
             self.audit.append_value(
                 "capability.allowed",
                 serde_json::json!({ "action": action, "choice": format!("{choice:?}") }),
@@ -717,15 +1029,42 @@ impl SparkflowKernel {
             .sequencer
             .accept(&UiIntent::new(sequence, UiIntentKind::Dismiss));
         let action = self.complete_permission_locked(&mut mutable, sequence, choice)?;
-        let query = mutable.reducer.state().search_query.clone();
-        let next = snapshot_for(
+        let next = self.build_snapshot_locked(&mutable, sequence);
+        self.publish(next, sequence, action)
+    }
+
+    fn build_snapshot_locked(&self, mutable: &MutableState, sequence: u64) -> UiStateSnapshot {
+        let keyboard = mutable.reducer.state().clone();
+        let query = keyboard.search_query.clone();
+        if let Some(pending) = mutable.pending.as_ref()
+            && keyboard.mode == KeyboardMode::PermissionConfirm
+        {
+            return crate::ui::confirmation_snapshot(
+                sequence,
+                keyboard,
+                &self.theme,
+                Some(&pending.request),
+            );
+        }
+        if let Some(popover) = mutable.popover.as_ref()
+            && keyboard.mode == KeyboardMode::PopoverForm
+        {
+            return crate::ui::popover_snapshot(
+                sequence,
+                keyboard,
+                &self.theme,
+                &query,
+                &popover.target,
+                &popover.actions,
+            );
+        }
+        snapshot_for(
             sequence,
-            mutable.reducer.state().clone(),
+            keyboard,
             &self.theme,
             &query,
             &mutable.current_items,
-        );
-        self.publish(next, sequence, action)
+        )
     }
 
     fn publish(
@@ -738,5 +1077,13 @@ impl SparkflowKernel {
             .map_err(|error| KernelError::Snapshot(error.to_string()))?;
         self.state.store(Arc::new(snapshot));
         Ok(KernelEvent::Accepted { sequence, action })
+    }
+}
+
+fn format_directory_query(path: &str) -> String {
+    if path.ends_with('/') {
+        path.to_owned()
+    } else {
+        format!("{path}/")
     }
 }

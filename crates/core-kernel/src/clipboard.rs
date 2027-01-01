@@ -185,6 +185,43 @@ impl ClipboardVault {
             })
             .collect())
     }
+    pub fn search_with_preview(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(ClipboardRecord, Option<String>)>, ClipboardError> {
+        let needle = query.trim().to_ascii_lowercase();
+        let scan_limit = self.max_entries.min(256).max(limit.max(1));
+        let records = self.search("", scan_limit)?;
+        let mut results = Vec::new();
+        for record in records {
+            let text = self.paste_plain_text(&record.id).ok();
+            let matches = needle.is_empty()
+                || record.source_app.to_ascii_lowercase().contains(&needle)
+                || record.content_type.to_ascii_lowercase().contains(&needle)
+                || text
+                    .as_deref()
+                    .is_some_and(|value| value.to_ascii_lowercase().contains(&needle));
+            if matches {
+                results.push((record, text));
+                if results.len() >= limit.max(1) {
+                    break;
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    pub fn latest_plain_text(&self) -> Option<String> {
+        let records = self.search("", 8).ok()?;
+        for record in records {
+            if let Ok(text) = self.paste_plain_text(&record.id) {
+                return Some(text);
+            }
+        }
+        None
+    }
+
     pub fn pin(&self, id: &str) -> Result<(), ClipboardError> {
         let mut pinned = self.pinned.lock().map_err(|_| ClipboardError::Poisoned)?;
         pinned.insert(id.to_owned());
