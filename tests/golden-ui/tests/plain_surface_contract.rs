@@ -310,6 +310,8 @@ fn voiceover_and_uia_accessibility_contracts_cover_interactive_nodes() {
             .filter(|node| is_interactive(&node.component))
             .collect::<Vec<_>>();
         assert!(!interactive.is_empty());
+        let list_item_indices = collect_list_item_indices(&snapshot.root);
+        let mut selected_rows = 0;
         for node in interactive {
             assert!(
                 voiceover_role(&node.component).is_some(),
@@ -326,7 +328,8 @@ fn voiceover_and_uia_accessibility_contracts_cover_interactive_nodes() {
                 .common()
                 .expect("interactive primitive has common metadata");
             assert!(!common.accessibility_label.trim().is_empty());
-            let state = accessibility_state(node, &snapshot);
+            let state =
+                accessibility_state(node, &snapshot, list_item_indices.get(&node.id).copied());
             assert!(state.expanded.is_some(), "{} lacks expanded state", node.id);
             assert!(
                 state.value.is_some() || state.selected.is_some(),
@@ -349,7 +352,16 @@ fn voiceover_and_uia_accessibility_contracts_cover_interactive_nodes() {
                     | UiaControlType::Button
                     | UiaControlType::Group
             ));
+            if matches!(node.component, Component::ListItem(_)) && state.selected == Some(true) {
+                selected_rows += 1;
+            }
         }
+        assert_eq!(
+            selected_rows,
+            1,
+            "scene {} must have exactly one selected list row",
+            scene.name()
+        );
         assert_focus_path(&uia.root, uia.focused_id.as_deref(), scene);
     }
 }
@@ -361,7 +373,11 @@ struct AccessibilityState {
     expanded: Option<bool>,
 }
 
-fn accessibility_state(node: &SemanticNode, snapshot: &UiStateSnapshot) -> AccessibilityState {
+fn accessibility_state(
+    node: &SemanticNode,
+    snapshot: &UiStateSnapshot,
+    list_item_index: Option<usize>,
+) -> AccessibilityState {
     match &node.component {
         Component::SearchField(field) => AccessibilityState {
             value: Some(field.query.clone()),
@@ -375,7 +391,7 @@ fn accessibility_state(node: &SemanticNode, snapshot: &UiStateSnapshot) -> Acces
         },
         Component::ListItem(row) => AccessibilityState {
             value: row.subtitle.clone().or_else(|| Some(row.title.clone())),
-            selected: Some(row.title == snapshot.keyboard.selected_index.to_string()),
+            selected: Some(list_item_index == Some(snapshot.keyboard.selected_index)),
             expanded: Some(false),
         },
         Component::Button(button) => AccessibilityState {
@@ -398,6 +414,27 @@ fn accessibility_state(node: &SemanticNode, snapshot: &UiStateSnapshot) -> Acces
             selected: Some(false),
             expanded: Some(false),
         },
+    }
+}
+
+fn collect_list_item_indices(root: &SemanticNode) -> BTreeMap<String, usize> {
+    let mut indices = BTreeMap::new();
+    let mut next_index = 0;
+    collect_list_item_indices_inner(root, &mut next_index, &mut indices);
+    indices
+}
+
+fn collect_list_item_indices_inner(
+    node: &SemanticNode,
+    next_index: &mut usize,
+    indices: &mut BTreeMap<String, usize>,
+) {
+    if matches!(node.component, Component::ListItem(_)) {
+        indices.insert(node.id.clone(), *next_index);
+        *next_index += 1;
+    }
+    for child in &node.children {
+        collect_list_item_indices_inner(child, next_index, indices);
     }
 }
 

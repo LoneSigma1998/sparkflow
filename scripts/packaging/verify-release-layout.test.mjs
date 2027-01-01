@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { verifyReleaseLayout } from './verify-release-layout.mjs';
@@ -30,13 +31,14 @@ async function makeMac(root) {
   await fs.mkdir(path.join(app, 'Resources'), { recursive: true });
   await fs.writeFile(path.join(app, 'Info.plist'), `<?xml version="1.0"?><plist><dict><key>CFBundleIdentifier</key><string>com.sparkflow.desktop</string><key>CFBundleShortVersionString</key><string>1.2.3</string><key>CFBundleExecutable</key><string>sparkflow-bar</string></dict></plist>`);
   for (const name of ['sparkflow-bar', 'sparkflow-helper', 'sparkflow-wasm-host', 'sparkflow-script-host', 'sparkflow-studio']) await fs.writeFile(path.join(app, 'MacOS', name), `binary-${name}`);
-  await fs.writeFile(path.join(app, 'Resources', 'release-metadata.json'), '{"platform":"macos"}');
+  await fs.writeFile(path.join(app, 'Resources', 'release-metadata.json'), JSON.stringify({ product: 'Sparkflow', platform: 'macos', architecture: 'universal', version: '1.2.3', binaries: ['sparkflow-bar', 'sparkflow-helper', 'sparkflow-wasm-host', 'sparkflow-script-host', 'sparkflow-studio'], dry_run: true }));
   await writeChecksums(root);
 }
 async function makeWindows(root) {
   await fs.mkdir(path.join(root, 'bin'), { recursive: true });
   for (const name of ['sparkflow-bar.exe', 'sparkflow-helper.exe', 'sparkflow-wasm-host.exe', 'sparkflow-script-host.exe', 'sparkflow-studio.exe']) await fs.writeFile(path.join(root, 'bin', name), `binary-${name}`);
   await fs.writeFile(path.join(root, 'AppxManifest.xml'), '<Package><Identity Name="Sparkflow" Publisher="CN=Sparkflow" Version="1.2.3.0"/><Applications><Application Id="Sparkflow" Executable="bin\\sparkflow-bar.exe" /></Applications></Package>');
+  await fs.writeFile(path.join(root, 'release-metadata.json'), JSON.stringify({ product: 'Sparkflow', platform: 'windows', architecture: 'x64', version: '1.2.3', appx_version: '1.2.3.0', binaries: ['sparkflow-bar.exe', 'sparkflow-helper.exe', 'sparkflow-wasm-host.exe', 'sparkflow-script-host.exe', 'sparkflow-studio.exe'], dry_run: true }));
   await fs.writeFile(path.join(root, 'sparkflow.iss'), '#define MyAppVersion "1.2.3"');
   await writeChecksums(root);
 }
@@ -80,4 +82,14 @@ test('rejects missing required binaries before checksum acceptance', async (t) =
   await makeWindows(root);
   await fs.rm(path.join(root, 'bin', 'sparkflow-studio.exe'));
   await assert.rejects(() => verifyReleaseLayout(root), /missing Windows binary/);
+});
+
+test('CLI returns exit code 1 and reports a broken layout', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'sparkflow-cli-broken-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const script = path.resolve('scripts/packaging/verify-release-layout.mjs');
+  const result = spawnSync(process.execPath, [script, root], { encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Release layout verification failed/);
+  assert.match(result.stderr, /unrecognized release layout/);
 });

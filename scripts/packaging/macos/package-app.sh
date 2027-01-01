@@ -31,7 +31,8 @@ done
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || { echo "invalid semver: $VERSION" >&2; exit 2; }
 [[ -d "$BIN_DIR" ]] || { echo "binary directory does not exist: $BIN_DIR" >&2; exit 1; }
 
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+OUT_DIR="${OUT_DIR%/}"
+[[ -n "$OUT_DIR" ]] || OUT_DIR="/"
 mkdir -p "$OUT_DIR"
 APP="$OUT_DIR/Sparkflow.app"
 rm -rf "$APP"
@@ -75,16 +76,32 @@ cat > "$APP/Contents/Resources/release-metadata.json" <<EOF
 }
 EOF
 
+# Checksums are rooted at --out-dir, excluding the checksum file itself.
+CHECKSUMS="$OUT_DIR/checksums.sha256"
+TMP_CHECKSUMS="$CHECKSUMS.tmp.$$"
+: > "$TMP_CHECKSUMS"
+while IFS= read -r file; do
+  rel=${file#"$OUT_DIR"/}
+  [[ "$rel" == "checksums.sha256" || "$rel" == "checksums.sha256.tmp."* ]] && continue
+  digest=$(shasum -a 256 "$file" | awk '{print $1}')
+  printf '%s  %s\n' "$digest" "$rel" >> "$TMP_CHECKSUMS"
+done < <(find "$OUT_DIR" -type f -print | LC_ALL=C sort)
+sort -k2,2 "$TMP_CHECKSUMS" > "$CHECKSUMS"
+rm -f "$TMP_CHECKSUMS"
+
 if [[ -n "$SIGNER" ]]; then
   [[ -x "$SIGNER" ]] || { echo "signer is not executable: $SIGNER" >&2; exit 1; }
   SIGNING_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sparkflow-package-signing.XXXXXX")
   KEY_DIR=""
+  ENVELOPE="${TMPDIR:-/tmp}/sparkflow-release-signature.$$.json"
   cleanup_signing() {
     rm -rf "$SIGNING_DIR"
     [[ -z "$KEY_DIR" ]] || rm -rf "$KEY_DIR"
+    rm -f "$ENVELOPE"
   }
   trap cleanup_signing EXIT
   cp "$APP/Contents/Resources/release-metadata.json" "$SIGNING_DIR/release-metadata.json"
+  cp "$CHECKSUMS" "$SIGNING_DIR/checksums.sha256"
   cat > "$SIGNING_DIR/manifest.json" <<EOF
 {"id":"sparkflow-desktop","name":"Sparkflow Desktop","version":"$VERSION","publisher_id":"sparkflow","canonical_workflow_hash":"","dependency_lock_hash":"","artifact_sha256":"","capabilities":[],"entitlement_product":null,"min_core_version":"$VERSION"}
 EOF
@@ -107,24 +124,10 @@ EOF
     }
     [[ -f "$PRIVATE_KEY" && -f "$PUBLIC_KEY" ]] || { echo "configured signing key files are missing" >&2; exit 1; }
   fi
-  ENVELOPE="$APP/Contents/Resources/release-signature.json"
   "$SIGNER" sign "$SIGNING_DIR" "$PRIVATE_KEY" "ed25519:sparkflow-release" "$ENVELOPE"
   "$SIGNER" verify "$ENVELOPE" "$SIGNING_DIR" "$PUBLIC_KEY"
-  printf '%s\n' 'ed25519:sparkflow-release' > "$APP/Contents/Resources/signer-key-id.txt"
+  cp "$ENVELOPE" "$APP/Contents/Resources/release-signature.json"
 fi
-
-# Checksums are rooted at --out-dir, excluding the checksum file itself.
-CHECKSUMS="$OUT_DIR/checksums.sha256"
-TMP_CHECKSUMS="$CHECKSUMS.tmp.$$"
-: > "$TMP_CHECKSUMS"
-while IFS= read -r file; do
-  rel=${file#"$OUT_DIR"/}
-  [[ "$rel" == "checksums.sha256" || "$rel" == "checksums.sha256.tmp."* ]] && continue
-  digest=$(shasum -a 256 "$file" | awk '{print $1}')
-  printf '%s  %s\n' "$digest" "$rel" >> "$TMP_CHECKSUMS"
-done < <(find "$OUT_DIR" -type f -print | LC_ALL=C sort)
-sort -k2,2 "$TMP_CHECKSUMS" > "$CHECKSUMS"
-rm -f "$TMP_CHECKSUMS"
 
 if [[ "$CREATE_DMG" -eq 1 ]]; then
   command -v hdiutil >/dev/null 2>&1 || { echo "--create-dmg requires hdiutil on macOS" >&2; exit 1; }

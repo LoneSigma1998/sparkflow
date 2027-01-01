@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory = $true)] [string] $BinDir,
     [Parameter(Mandatory = $true)] [string] $OutDir,
     [Parameter(Mandatory = $true)] [string] $Version,
+    [string] $Signer,
     [switch] $DryRun
 )
 
@@ -37,8 +38,12 @@ foreach ($name in $binaryNames) {
     Copy-Item -LiteralPath $source -Destination (Join-Path $packageRoot "bin/$name") -Force
 }
 
-$parts = $Version -split '\.'
-$appxVersion = "$($parts[0]).$($parts[1]).$($parts[2]).0"
+$coreVersion = $Version -replace '[-+].*$', ''
+$coreParts = $coreVersion -split '\.'
+if ($coreParts.Count -ne 3) {
+    throw "Version must contain three numeric core components: $Version"
+}
+$appxVersion = "$($coreParts[0]).$($coreParts[1]).$($coreParts[2]).0"
 $escapedVersion = [System.Security.SecurityElement]::Escape($Version)
 $appxManifest = @"
 <?xml version="1.0" encoding="utf-8"?>
@@ -111,5 +116,56 @@ Get-ChildItem -LiteralPath $packageRoot -File -Recurse | Sort-Object FullName | 
     $lines += "$hash  $relative"
 }
 Set-Content -LiteralPath $checksumPath -Value ($lines -join [Environment]::NewLine) -Encoding ascii
+
+if ($Signer) {
+    if (-not (Test-Path -LiteralPath $Signer -PathType Leaf)) {
+        throw "Signer executable does not exist: $Signer"
+    }
+    $signingDir = Join-Path ([IO.Path]::GetTempPath()) ("sparkflow-package-signing-{0}" -f ([guid]::NewGuid().ToString('N')))
+    $keyDir = $null
+    $signatureTmp = Join-Path ([IO.Path]::GetTempPath()) ("sparkflow-release-signature-{0}.json" -f ([guid]::NewGuid().ToString('N')))
+    try {
+        New-Item -ItemType Directory -Path $signingDir -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $packageRoot 'release-metadata.json') -Destination (Join-Path $signingDir 'release-metadata.json')
+        Copy-Item -LiteralPath $checksumPath -Destination (Join-Path $signingDir 'checksums.sha256')
+        $manifest = [ordered]@{
+            id = 'sparkflow-desktop'
+            name = 'Sparkflow Desktop'
+            version = $Version
+            publisher_id = 'sparkflow'
+            canonical_workflow_hash = ''
+            dependency_lock_hash = ''
+            artifact_sha256 = ''
+            capabilities = @()
+            entitlement_product = $null
+            min_core_version = $Version
+        }
+        $manifest | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $signingDir 'manifest.json') -Encoding utf8
+        "[workflow]`nname = `"sparkflow-desktop`"`nversion = `"$Version`"`n" | Set-Content -LiteralPath (Join-Path $signingDir 'workflow.toml') -Encoding utf8
+        "sparkflow-release = `"$Version`"`n" | Set-Content -LiteralPath (Join-Path $signingDir 'dependency.lock') -Encoding utf8
+
+        $privateKey = $env:SPARKFLOW_PACKAGE_SIGNING_KEY
+        $publicKey = $env:SPARKFLOW_PACKAGE_SIGNING_PUBLIC_KEY
+        if ($DryRun) {
+            $keyDir = Join-Path ([IO.Path]::GetTempPath()) ("sparkflow-package-signing-key-{0}" -f ([guid]::NewGuid().ToString('N')))
+            New-Item -ItemType Directory -Path $keyDir -Force | Out-Null
+            $privateKey = Join-Path $keyDir 'private.key'
+            $publicKey = Join-Path $keyDir 'public.key'
+            & $Signer keygen $privateKey $publicKey
+            if ($LASTEXITCODE -ne 0) { throw "Signer key generation failed with exit code $LASTEXITCODE" }
+        } elseif (-not $privateKey -or -not $publicKey) {
+            throw 'Non-dry-run signing requires SPARKFLOW_PACKAGE_SIGNING_KEY and SPARKFLOW_PACKAGE_SIGNING_PUBLIC_KEY'
+        }
+        & $Signer sign $signingDir $privateKey 'ed25519:sparkflow-release' $signatureTmp
+        if ($LASTEXITCODE -ne 0) { throw "Signer signing failed with exit code $LASTEXITCODE" }
+        & $Signer verify $signatureTmp $signingDir $publicKey
+        if ($LASTEXITCODE -ne 0) { throw "Signer verification failed with exit code $LASTEXITCODE" }
+        Copy-Item -LiteralPath $signatureTmp -Destination (Join-Path $packageRoot 'release-signature.json') -Force
+    } finally {
+        if (Test-Path -LiteralPath $signingDir) { Remove-Item -LiteralPath $signingDir -Recurse -Force }
+        if ($keyDir -and (Test-Path -LiteralPath $keyDir)) { Remove-Item -LiteralPath $keyDir -Recurse -Force }
+        if (Test-Path -LiteralPath $signatureTmp) { Remove-Item -LiteralPath $signatureTmp -Force }
+    }
+}
 
 Write-Output "Packaged $packageRoot"
