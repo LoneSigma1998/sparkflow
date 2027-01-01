@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -71,6 +73,30 @@ fn to_win_clipboard_capture(
         is_concealed: event.is_concealed,
         is_transient: event.is_transient,
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn resolved_secondary_hotkey(options: &CliOptions) -> Option<String> {
+    if options.no_hotkey {
+        None
+    } else {
+        Some(options.clipboard_hotkey.clone())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn build_win_resident_options(
+    options: &CliOptions,
+    open_studio: sparkflow_platform_windows::OpenStudioCallback,
+    should_hide_hook: sparkflow_platform_windows::ShouldHideHook,
+) -> sparkflow_platform_windows::ResidentOptions {
+    sparkflow_platform_windows::ResidentOptions::default()
+        .with_hotkey(options.hotkey.clone())
+        .with_secondary_hotkey(resolved_secondary_hotkey(options))
+        .with_enable_hotkey(!options.no_hotkey)
+        .with_theme_mode(native_win_theme_mode(options.theme))
+        .with_open_studio(open_studio)
+        .with_should_hide_hook(should_hide_hook)
 }
 
 fn resolve_dark_mode(theme: ThemePreference) -> bool {
@@ -214,11 +240,7 @@ fn main() {
             }
             hide_runtime.should_hide_after_action()
         });
-        let secondary_hotkey = if options.no_hotkey {
-            None
-        } else {
-            Some(options.clipboard_hotkey.clone())
-        };
+        let secondary_hotkey = resolved_secondary_hotkey(&options);
         let mut resident_options = sparkflow_platform_macos::ResidentOptions::default()
             .with_hotkey(options.hotkey.clone())
             .with_secondary_hotkey(secondary_hotkey)
@@ -323,18 +345,8 @@ fn main() {
             }
             hide_runtime.should_hide_after_action()
         });
-        let secondary_hotkey = if options.no_hotkey {
-            None
-        } else {
-            Some(options.clipboard_hotkey.clone())
-        };
-        let mut resident_options = sparkflow_platform_windows::ResidentOptions::default()
-            .with_hotkey(options.hotkey.clone())
-            .with_secondary_hotkey(secondary_hotkey)
-            .with_enable_hotkey(!options.no_hotkey)
-            .with_theme_mode(native_win_theme_mode(options.theme))
-            .with_open_studio(open_studio)
-            .with_should_hide_hook(should_hide_hook);
+        let mut resident_options =
+            build_win_resident_options(&options, open_studio, should_hide_hook);
         if let Some(kr) = kernel_runtime {
             let clipboard_sink: sparkflow_platform_windows::ClipboardEventSink =
                 Arc::new(move |event| {
@@ -438,4 +450,58 @@ fn print_metrics(memory: sparkflow_platform_macos::MemorySample, elapsed: std::t
             .map_or_else(|| "unavailable".to_owned(), |value| value.to_string()),
         elapsed.as_secs_f64() * 1000.0
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolved_secondary_hotkey_matches_platform_default_and_respects_no_hotkey() {
+        let defaults = CliOptions::default();
+        let secondary = resolved_secondary_hotkey(&defaults);
+
+        #[cfg(target_os = "windows")]
+        assert_eq!(secondary.as_deref(), Some("ctrl+shift+v"));
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(secondary.as_deref(), Some("cmd+shift+v"));
+
+        let disabled = CliOptions::parse(["--no-hotkey"]).expect("valid --no-hotkey");
+        assert_eq!(resolved_secondary_hotkey(&disabled), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_default_resident_options_use_ctrl_shift_v_not_win_shift_v() {
+        let defaults = CliOptions::default();
+        let resident = build_win_resident_options(&defaults, Arc::new(|| {}), Arc::new(|| false));
+        assert_eq!(resident.hotkey, "alt+space");
+        assert_eq!(resident.secondary_hotkey.as_deref(), Some("ctrl+shift+v"));
+        assert!(resident.enable_hotkey);
+
+        let parsed = sparkflow_platform_windows::parse_hotkey(
+            resident
+                .secondary_hotkey
+                .as_deref()
+                .expect("secondary hotkey present"),
+        )
+        .expect("default Windows clipboard hotkey must parse");
+        assert_eq!(
+            parsed.modifiers,
+            sparkflow_platform_windows::hotkey_mod::CONTROL
+                | sparkflow_platform_windows::hotkey_mod::SHIFT
+                | sparkflow_platform_windows::hotkey_mod::NOREPEAT
+        );
+        assert_eq!(
+            parsed.modifiers & sparkflow_platform_windows::hotkey_mod::WIN,
+            0
+        );
+        assert_eq!(parsed.vk, u32::from(b'V'));
+
+        let disabled = CliOptions::parse(["--no-hotkey"]).expect("valid --no-hotkey");
+        let disabled_resident =
+            build_win_resident_options(&disabled, Arc::new(|| {}), Arc::new(|| false));
+        assert_eq!(disabled_resident.secondary_hotkey, None);
+        assert!(!disabled_resident.enable_hotkey);
+    }
 }

@@ -704,6 +704,36 @@ mod tests {
     }
 
     #[test]
+    fn default_secondary_hotkey_parses_to_ctrl_shift_v_not_win() {
+        let defaults = ResidentOptions::default();
+        let secondary = defaults
+            .secondary_hotkey
+            .as_deref()
+            .expect("default secondary hotkey should be configured");
+        assert_eq!(secondary, "ctrl+shift+v");
+
+        let parsed_default = parse_hotkey(secondary).expect("ctrl+shift+v must parse");
+        assert_eq!(
+            parsed_default.modifiers,
+            hotkey_mod::CONTROL | hotkey_mod::SHIFT | hotkey_mod::NOREPEAT
+        );
+        assert_eq!(
+            parsed_default.modifiers & hotkey_mod::WIN,
+            0,
+            "Windows default Smart Clipboard hotkey must never map to MOD_WIN"
+        );
+        assert_eq!(parsed_default.vk, u32::from(b'V'));
+
+        let explicit_win = parse_hotkey("win+shift+v").expect("win+shift+v must parse");
+        assert_eq!(
+            explicit_win.modifiers,
+            hotkey_mod::WIN | hotkey_mod::SHIFT | hotkey_mod::NOREPEAT
+        );
+        assert_eq!(explicit_win.modifiers & hotkey_mod::CONTROL, 0);
+        assert_eq!(explicit_win.vk, u32::from(b'V'));
+    }
+
+    #[test]
     fn hotkey_parser_parses_windows_specs_and_rejects_invalid_ones() {
         let toggle = parse_hotkey("alt+space").expect("alt+space");
         assert_eq!(toggle.modifiers, hotkey_mod::ALT | hotkey_mod::NOREPEAT);

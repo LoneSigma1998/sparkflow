@@ -23,9 +23,13 @@ pub use studio::{STUDIO_TOKEN_ENV, spawn_studio_from_dir, spawn_studio_on_demand
 
 use std::path::PathBuf;
 
-/// Default global hotkey combination for resident launcher activation (`⌥Space`).
+/// Default global hotkey combination for resident launcher activation (`⌥Space` / `Alt+Space`).
 pub const DEFAULT_HOTKEY: &str = "alt+space";
-/// Default secondary global hotkey to open Smart Clipboard (`⇧⌘V`).
+/// Default secondary global hotkey to open Smart Clipboard (`Ctrl+Shift+V` on Windows).
+#[cfg(target_os = "windows")]
+pub const DEFAULT_CLIPBOARD_HOTKEY: &str = "ctrl+shift+v";
+/// Default secondary global hotkey to open Smart Clipboard (`⇧⌘V` on macOS).
+#[cfg(not(target_os = "windows"))]
 pub const DEFAULT_CLIPBOARD_HOTKEY: &str = "cmd+shift+v";
 
 /// Screenshot scenes supported by the native shell command line entry point.
@@ -133,7 +137,7 @@ Options:\n\
       --resident                  Run as resident menu bar launcher (default in interactive macOS mode)\n\
       --no-hotkey                 Disable global hotkey registration\n\
       --hotkey <combo>            Global hotkey combination (default: alt+space)\n\
-      --clipboard-hotkey <combo>  Smart Clipboard global hotkey (default: cmd+shift+v)\n\
+      --clipboard-hotkey <combo>  Smart Clipboard global hotkey (default: cmd+shift+v on macOS, ctrl+shift+v on Windows)\n\
       --theme <auto|light|dark>   Appearance theme override (default: auto)\n\
       --plugins-dir <path>        Plugin directory to scan (default: <data-dir>/plugins)\n\
       --data-dir <path>           Sparkflow data directory (default: $SPARKFLOW_DATA_DIR or ~/.sparkflow)\n\
@@ -296,6 +300,7 @@ fn parse_hotkey_value(flag: &str, raw: &str) -> Result<String, String> {
             token.as_str(),
             "cmd"
                 | "command"
+                | "win"
                 | "super"
                 | "meta"
                 | "⌘"
@@ -316,7 +321,7 @@ fn parse_hotkey_value(flag: &str, raw: &str) -> Result<String, String> {
     }
     if !has_modifier || key_count != 1 {
         return Err(format!(
-            "invalid {flag} combination `{trimmed}`; expected modifier+key (e.g. cmd+shift+v)"
+            "invalid {flag} combination `{trimmed}`; expected modifier+key (e.g. {DEFAULT_CLIPBOARD_HOTKEY})"
         ));
     }
     Ok(trimmed.to_owned())
@@ -332,6 +337,37 @@ fn parse_path_value(flag: &str, raw: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn default_clipboard_hotkey_is_platform_specific() {
+        let defaults = CliOptions::parse(std::iter::empty::<&str>()).expect("empty args");
+        assert_eq!(defaults.hotkey, "alt+space");
+        assert_eq!(defaults.clipboard_hotkey, DEFAULT_CLIPBOARD_HOTKEY);
+
+        #[cfg(target_os = "windows")]
+        assert_eq!(defaults.clipboard_hotkey, "ctrl+shift+v");
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(defaults.clipboard_hotkey, "cmd+shift+v");
+
+        let usage = cli_usage();
+        assert!(usage.contains("cmd+shift+v on macOS"));
+        assert!(usage.contains("ctrl+shift+v on Windows"));
+    }
+
+    #[test]
+    fn explicit_clipboard_hotkey_overrides_platform_default() {
+        let ctrl_override = CliOptions::parse(["--clipboard-hotkey", "ctrl+shift+v"])
+            .expect("explicit ctrl+shift+v");
+        assert_eq!(ctrl_override.clipboard_hotkey, "ctrl+shift+v");
+
+        let cmd_override =
+            CliOptions::parse(["--clipboard-hotkey=cmd+shift+v"]).expect("explicit cmd+shift+v");
+        assert_eq!(cmd_override.clipboard_hotkey, "cmd+shift+v");
+
+        let win_override =
+            CliOptions::parse(["--clipboard-hotkey", "win+shift+v"]).expect("explicit win+shift+v");
+        assert_eq!(win_override.clipboard_hotkey, "win+shift+v");
+    }
 
     #[test]
     fn parses_screenshot_and_mode() {
