@@ -1397,7 +1397,6 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "getrandom 0.3.4",
- "rusqlite",
  "serde",
  "serde_json",
  "sparkflow-core-audit",
@@ -1466,6 +1465,7 @@ dependencies = [
 name = "sparkflow-helper"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "prost",
  "serde",
  "serde_json",
@@ -1478,6 +1478,7 @@ dependencies = [
 name = "sparkflow-platform-macos"
 version = "0.1.0"
 dependencies = [
+ "block2",
  "mach2",
  "objc2",
  "objc2-app-kit",
