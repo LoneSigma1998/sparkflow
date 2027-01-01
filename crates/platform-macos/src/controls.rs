@@ -20,7 +20,7 @@ use objc2_foundation::NSNotification;
 use sparkflow_ui_protocol::{UiIntent, UiIntentKind};
 
 use crate::appkit::PanelAction;
-use crate::events::IntentSink;
+use crate::events::{IntentSink, RefreshCallback};
 use crate::events::{search_intent, should_ignore_search_text};
 
 pub struct PanelIvars {
@@ -56,7 +56,7 @@ pub struct SearchDelegateIvars {
     pub sink: IntentSink,
     pub sequence: Arc<AtomicU64>,
     pub hint_visibility: Rc<dyn Fn(bool)>,
-    pub refresh: Rc<dyn Fn()>,
+    pub completion: RefreshCallback,
     pub focused: Rc<Cell<bool>>,
 }
 
@@ -100,10 +100,12 @@ define_class!(
                 return;
             }
             let sequence = self.ivars().sequence.fetch_add(1, Ordering::AcqRel) + 1;
-            (self.ivars().sink)(search_intent(sequence, query));
+            (self.ivars().sink)(
+                search_intent(sequence, query),
+                Arc::clone(&self.ivars().completion),
+            );
             self.ivars().focused.set(true);
             (self.ivars().hint_visibility)(true);
-            (self.ivars().refresh)();
         }
 
         #[unsafe(method(control:textView:doCommandBySelector:))]
@@ -133,11 +135,10 @@ define_class!(
             };
             if let Some(key) = key {
                 let sequence = self.ivars().sequence.fetch_add(1, Ordering::AcqRel) + 1;
-                (self.ivars().sink)(UiIntent::new(
-                    sequence,
-                    UiIntentKind::KeyPress { key: key.into() },
-                ));
-                (self.ivars().refresh)();
+                (self.ivars().sink)(
+                    UiIntent::new(sequence, UiIntentKind::KeyPress { key: key.into() }),
+                    Arc::clone(&self.ivars().completion),
+                );
                 return true.into();
             }
             false
@@ -168,7 +169,7 @@ impl SearchDelegate {
         sink: IntentSink,
         sequence: Arc<AtomicU64>,
         hint_visibility: Rc<dyn Fn(bool)>,
-        refresh: Rc<dyn Fn()>,
+        completion: RefreshCallback,
         focused: Rc<Cell<bool>>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(SearchDelegateIvars {
@@ -176,7 +177,7 @@ impl SearchDelegate {
             sink,
             sequence,
             hint_visibility,
-            refresh,
+            completion,
             focused,
         });
         // SAFETY: NSObject's designated initializer is used for this delegate.

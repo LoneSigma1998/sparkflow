@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
 use arc_swap::ArcSwap;
 use sparkflow_core_kernel::{KernelConfig, KernelError, PermissionChoice, SparkflowKernel};
@@ -20,6 +22,13 @@ pub trait BarRuntime: Send + Sync {
     /// Sends an intent to the runtime.  Stale sequence numbers are ignored.
     fn dispatch(&self, intent: UiIntent);
 
+    /// Dispatches an intent and invokes `completion` after asynchronous work has published
+    /// its snapshot. Native shells use this hook to schedule a main-thread repaint.
+    fn dispatch_with_refresh(&self, intent: UiIntent, completion: RuntimeCompletion) {
+        self.dispatch(intent);
+        completion();
+    }
+
     /// Returns the token-only theme used by the current snapshot.
     fn theme(&self) -> ThemeTokens;
 
@@ -32,16 +41,35 @@ pub trait BarRuntime: Send + Sync {
             },
         ));
     }
+
+    /// Dispatches a permission choice and invokes `completion` after the decision is settled.
+    fn dispatch_decision_with_refresh(&self, index: usize, completion: RuntimeCompletion) {
+        self.dispatch_decision(index);
+        completion();
+    }
 }
+
+pub type RuntimeCompletion = Arc<dyn Fn() + Send + Sync + 'static>;
 
 /// Production adapter for the in-process hot-path kernel.
 ///
-/// The native shell only performs an atomic snapshot load. The kernel publishes
-/// an immutable snapshot synchronously so event callbacks can repaint without a
-/// polling timer or a stale intermediate view.
+/// The native shell only performs an atomic snapshot load. Pure reducer/search
+/// transitions stay synchronous, while audit-bearing work is isolated on one
+/// bounded worker and reports completion through a shell-owned callback.
 pub struct KernelRuntime {
     kernel: Arc<SparkflowKernel>,
+    work: SyncSender<KernelWork>,
     next_sequence: AtomicU64,
+}
+
+struct KernelWork {
+    operation: KernelOperation,
+    completion: RuntimeCompletion,
+}
+
+enum KernelOperation {
+    Intent(UiIntent),
+    Confirm(PermissionChoice, u64),
 }
 
 impl std::fmt::Debug for KernelRuntime {
@@ -57,8 +85,27 @@ impl KernelRuntime {
     pub fn open(config: KernelConfig) -> Result<Self, KernelError> {
         let kernel = Arc::new(SparkflowKernel::open(config)?);
         let initial_sequence = kernel.snapshot().sequence;
+        let (work, receiver) = sync_channel::<KernelWork>(64);
+        let worker_kernel = Arc::clone(&kernel);
+        thread::Builder::new()
+            .name("sparkflow-kernel-audit-worker".into())
+            .spawn(move || {
+                while let Ok(work) = receiver.recv() {
+                    match work.operation {
+                        KernelOperation::Intent(intent) => {
+                            let _ = worker_kernel.dispatch(intent);
+                        }
+                        KernelOperation::Confirm(choice, sequence) => {
+                            let _ = worker_kernel.confirm_pending(sequence, choice);
+                        }
+                    }
+                    (work.completion)();
+                }
+            })
+            .map_err(KernelError::Io)?;
         Ok(Self {
             kernel,
+            work,
             next_sequence: AtomicU64::new(initial_sequence),
         })
     }
@@ -90,6 +137,10 @@ impl BarRuntime for KernelRuntime {
     }
 
     fn dispatch(&self, intent: UiIntent) {
+        self.dispatch_with_refresh(intent, Arc::new(|| {}));
+    }
+
+    fn dispatch_with_refresh(&self, intent: UiIntent, completion: RuntimeCompletion) {
         let snapshot = self.kernel.snapshot();
         let sequence = self.sequence(intent.sequence);
         match intent.kind {
@@ -97,44 +148,83 @@ impl BarRuntime for KernelRuntime {
                 if key.eq_ignore_ascii_case("enter")
                     && snapshot.keyboard.mode == KeyboardMode::List =>
             {
-                let _ = self.kernel.dispatch(UiIntent::new(
-                    sequence,
-                    UiIntentKind::Execute {
-                        workflow_id: Self::selected_workflow_id(&snapshot),
-                    },
-                ));
+                self.enqueue(
+                    KernelOperation::Intent(UiIntent::new(
+                        sequence,
+                        UiIntentKind::Execute {
+                            workflow_id: Self::selected_workflow_id(&snapshot),
+                        },
+                    )),
+                    completion,
+                );
             }
             UiIntentKind::KeyPress { ref key }
                 if key.eq_ignore_ascii_case("enter")
                     && snapshot.keyboard.mode == KeyboardMode::PermissionConfirm =>
             {
-                let _ = self
-                    .kernel
-                    .confirm_pending(sequence, decision_choice(snapshot.keyboard.decision_index));
+                self.enqueue(
+                    KernelOperation::Confirm(
+                        decision_choice(snapshot.keyboard.decision_index),
+                        sequence,
+                    ),
+                    completion,
+                );
             }
             UiIntentKind::KeyPress { ref key }
                 if key.eq_ignore_ascii_case("escape")
                     && snapshot.keyboard.mode == KeyboardMode::PermissionConfirm =>
             {
-                let _ = self
-                    .kernel
-                    .confirm_pending(sequence, PermissionChoice::Reject);
+                self.enqueue(
+                    KernelOperation::Confirm(PermissionChoice::Reject, sequence),
+                    completion,
+                );
+            }
+            UiIntentKind::PermissionDecision { .. }
+            | UiIntentKind::CancelExecution { .. }
+            | UiIntentKind::Execute { .. } => {
+                self.enqueue(
+                    KernelOperation::Intent(UiIntent::new(sequence, intent.kind)),
+                    completion,
+                );
             }
             kind => {
                 let _ = self.kernel.dispatch(UiIntent::new(sequence, kind));
+                completion();
             }
         }
     }
 
     fn dispatch_decision(&self, index: usize) {
+        self.dispatch_decision_with_refresh(index, Arc::new(|| {}));
+    }
+
+    fn dispatch_decision_with_refresh(&self, index: usize, completion: RuntimeCompletion) {
         let sequence = self.sequence(self.snapshot().sequence.saturating_add(1));
-        let _ = self
-            .kernel
-            .confirm_pending(sequence, decision_choice(index));
+        self.enqueue(
+            KernelOperation::Confirm(decision_choice(index), sequence),
+            completion,
+        );
     }
 
     fn theme(&self) -> ThemeTokens {
         self.kernel.theme()
+    }
+}
+
+impl KernelRuntime {
+    fn enqueue(&self, operation: KernelOperation, completion: RuntimeCompletion) {
+        if let Err(error) = self.work.try_send(KernelWork {
+            operation,
+            completion,
+        }) {
+            // The bounded queue is fail-fast. Still wake the shell so it can observe the
+            // unchanged snapshot and remain responsive to the next user action.
+            let work = match error {
+                std::sync::mpsc::TrySendError::Full(work)
+                | std::sync::mpsc::TrySendError::Disconnected(work) => work,
+            };
+            (work.completion)();
+        }
     }
 }
 
@@ -222,6 +312,13 @@ impl LocalSnapshotRuntime {
                 if let Some(key) = parse_key(key) {
                     let transition = snapshot.keyboard.reduce(key);
                     snapshot.keyboard = transition.state;
+                    let query = snapshot.keyboard.search_query.clone();
+                    let mut apply = |component: &mut Component| {
+                        if let Component::SearchField(field) = component {
+                            field.query = query.clone();
+                        }
+                    };
+                    update_tree(&mut snapshot.root, &mut apply);
                 }
             }
             UiIntentKind::PermissionDecision { allowed } => {
@@ -351,6 +448,26 @@ mod tests {
     }
 
     #[test]
+    fn local_escape_clears_keyboard_and_search_field_queries() {
+        let runtime = LocalSnapshotRuntime::new(demo_snapshot(ScreenshotMode::List));
+        runtime.dispatch(UiIntent::new(
+            1,
+            UiIntentKind::SearchChanged {
+                query: "clipboard".into(),
+            },
+        ));
+        runtime.dispatch(UiIntent::new(
+            2,
+            UiIntentKind::KeyPress {
+                key: "escape".into(),
+            },
+        ));
+        let snapshot = runtime.snapshot();
+        assert!(snapshot.keyboard.search_query.is_empty());
+        assert_eq!(find_search_query(&snapshot.root), Some(""));
+    }
+
+    #[test]
     fn kernel_runtime_uses_the_real_kernel_snapshot() {
         let data_dir = std::env::temp_dir().join(format!(
             "sparkflow-bar-kernel-runtime-{}",
@@ -375,10 +492,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    #[test]
+    fn audit_work_is_async_and_calls_completion_after_publish() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let data_dir =
+            std::env::temp_dir().join(format!("sparkflow-bar-kernel-async-{}", std::process::id()));
+        let runtime = KernelRuntime::open(KernelConfig::new(&data_dir)).expect("kernel opens");
+        let completed = Arc::new(AtomicBool::new(false));
+        let marker = Arc::clone(&completed);
+        runtime.dispatch_with_refresh(
+            UiIntent::new(
+                1,
+                UiIntentKind::Execute {
+                    workflow_id: "system.empty_trash".into(),
+                },
+            ),
+            Arc::new(move || marker.store(true, Ordering::Release)),
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline
+            && (!completed.load(Ordering::Acquire)
+                || runtime.snapshot().keyboard.mode != KeyboardMode::PermissionConfirm)
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(completed.load(Ordering::Acquire));
+        assert_eq!(
+            runtime.snapshot().keyboard.mode,
+            KeyboardMode::PermissionConfirm
+        );
+        drop(runtime);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     fn find_metric(node: &SemanticNode) -> Option<&str> {
         if let Component::Metric(metric) = &node.component {
             return Some(metric.value.as_str());
         }
         node.children.iter().find_map(find_metric)
+    }
+
+    fn find_search_query(node: &SemanticNode) -> Option<&str> {
+        if let Component::SearchField(search) = &node.component {
+            return Some(search.query.as_str());
+        }
+        node.children.iter().find_map(find_search_query)
     }
 }

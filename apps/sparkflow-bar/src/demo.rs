@@ -35,7 +35,7 @@ pub fn demo_snapshot(mode: crate::ScreenshotMode) -> UiStateSnapshot {
             "低风险",
             "open -a Mail && open ~/Documents/Daily.md",
             "最近结果",
-            "—",
+            "",
             None,
         ),
         crate::ScreenshotMode::Calc => (
