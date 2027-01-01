@@ -1,32 +1,23 @@
 use super::{CapabilityAuthorization, CoreEffectClass};
-#[cfg(unix)]
-use std::time::{SystemTime, UNIX_EPOCH};
-
-#[cfg(unix)]
 use getrandom::fill as random_fill;
-#[cfg(unix)]
 use sha2::{Digest, Sha256};
-#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
-#[cfg(unix)]
 pub(crate) const SESSION_TTL_MS: u64 = 2 * 60 * 1000;
 
-#[cfg(unix)]
 #[derive(Clone, Debug)]
 pub(crate) struct SessionCredential {
     digest: [u8; 32],
     expires_at_ms: u64,
 }
 
-#[cfg(unix)]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SessionError {
     #[error("session entropy unavailable")]
     Entropy,
 }
 
-#[cfg(unix)]
 pub(crate) fn generate_session(now_ms: u64) -> Result<(Vec<u8>, SessionCredential), SessionError> {
     let mut token = [0_u8; 32];
     random_fill(&mut token).map_err(|_| SessionError::Entropy)?;
@@ -37,7 +28,6 @@ pub(crate) fn generate_session(now_ms: u64) -> Result<(Vec<u8>, SessionCredentia
     Ok((token.to_vec(), credential))
 }
 
-#[cfg(unix)]
 impl SessionCredential {
     pub(crate) fn matches(&self, candidate: &[u8], now_ms: u64) -> bool {
         if now_ms >= self.expires_at_ms || candidate.len() != self.digest.len() {
@@ -56,15 +46,27 @@ impl Default for CapabilityAuthorization {
             sensitive: false,
             batch: false,
             cross_boundary_write: false,
+            resource: None,
+            dependency_lock_hash: None,
+            policy_version: None,
         }
     }
 }
 
-#[cfg(unix)]
 pub(super) fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| {
             duration.as_millis().try_into().unwrap_or(u64::MAX)
         })
+}
+
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
 }
