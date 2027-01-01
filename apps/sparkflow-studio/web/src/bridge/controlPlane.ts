@@ -1,124 +1,166 @@
-/** Typed, transport-free Studio control-plane bridge and offline mock. */
-export type RiskLevel = "pure" | "reversible" | "compensable" | "irreversible";
-export type ExecutionStatus = "pending" | "running" | "succeeded" | "failed" | "cancelled";
-export type AiStage = "Draft" | "TypeCheck" | "PermissionReview" | "Simulated" | "LocalInstall" | "Rejected" | "Failed";
-export interface WorkflowNode { id: string; label: string; type: string; risk: RiskLevel; position: { x: number; y: number }; durationMs?: number }
-export interface WorkflowEdge { id: string; source: string; target: string }
-export interface WorkflowRecord { id: string; name: string; description: string; enabled: boolean; risk: RiskLevel; updatedAt: string; workflowToml: string; layoutJson: string; nodes: WorkflowNode[]; edges: WorkflowEdge[] }
-export interface ExecutionEvent { sequence: number; executionId: string; nodeId?: string; status: ExecutionStatus; message: string; durationMs?: number; permission?: "granted" | "required" | "denied"; timestamp: string }
-export interface ValidationResult { valid: boolean; errors: string[]; warnings: string[] }
-export interface SimulationResult { executionId: string; events: ExecutionEvent[]; sideEffects: string[]; durationMs: number; success: boolean }
-export interface PermissionDiff { capability: string; resourceScope: string; sideEffect: RiskLevel; confirmationRequired: boolean; change: "added" | "removed" | "unchanged" }
-export interface AiDraftResult { draftId: string; stage: AiStage; workflow: WorkflowRecord; summary: string }
-export interface AiTypecheckResult { draftId: string; stage: AiStage; valid: boolean; errors: string[]; warnings: string[] }
-export interface AiPermissionDiffResult { draftId: string; stage: AiStage; diff: PermissionDiff[] }
-export interface AiSimulationResult { draftId: string; stage: AiStage; result: SimulationResult }
-export interface AiInstallResult { draftId: string; stage: AiStage; workflowId: string; installedAt: string }
-export interface PlatformRewriteResult { draftId: string; sourcePlatform: "macOS" | "Windows"; targetPlatform: "macOS" | "Windows"; source: string; target: string; changes: string[] }
-export interface TrustGrant { id: string; workflowId: string; capability: string; resourceScope: string; trust: "Scoped Trust" | "Session TTL"; expiresAt: string; createdAt: string }
-export interface HotkeyLease { id: string; scope: string; hotkey: string; owner: string; active: boolean }
-export interface HotkeyConflict { conflict: boolean; leases: HotkeyLease[]; message: string }
-export interface AuditEntry { id: string; at: string; action: string; actor: string; summary: string; hash: string; previousHash: string }
-export interface AuditQueryResult { entries: AuditEntry[]; total: number }
-export interface ChainVerificationResult { valid: boolean; checked: number; firstInvalidId?: string; message: string }
-export interface ThemePalette { background: string; surface: string; border: string; text: string; mutedText: string; accent: string; danger: string; radius: number }
-export interface ThemeTokens { light: ThemePalette; dark: ThemePalette }
+/** Strict snake_case control-plane contract and stateful offline implementation. */
+export type Platform = 'macos' | 'windows';
+export type WorkflowEffect = 'pure' | 'reversible' | 'compensable' | 'irreversible';
+export type AiStage = 'Draft' | 'TypeCheck' | 'PermissionReview' | 'Simulated' | 'LocalInstall';
+export interface WorkflowSummary { id: string; name: string; description: string; content_hash: string; updated_at_ms: number }
+export interface WorkflowGetResult { id: string; workflow_toml: string; layout_json: string; content_hash: string }
+export interface WorkflowSaveResult { id: string; content_hash: string; valid: true }
+export interface WorkflowValidateResult { valid: boolean; content_hash?: string; errors: string[] }
+export interface WorkflowStep { node_id: string; kind: string; effect: WorkflowEffect; required_capabilities: string[]; status: string }
+export interface WorkflowSimulateResult { content_hash: string; steps: WorkflowStep[]; required_permissions: string[]; warnings: string[] }
+export interface WorkflowExecutionEvent { sequence: number; node_id?: string; status: string; duration_ms?: number; message?: string }
+export interface WorkflowExecuteResult { execution_id: string; outcome: string; events: WorkflowExecutionEvent[]; audit_hash?: string }
+export interface AiDraftResult { draft_id: string; stage: 'Draft'; workflow_toml: string; layout_json: string; ui_json?: string; summary: string }
+export interface AiTypecheckResult { draft_id: string; stage: 'TypeCheck'; valid: true; canonical_hash: string; workflow_id: string }
+export interface PermissionCapability { capability: string; resources: string[]; effect: WorkflowEffect; requires_confirmation: boolean }
+export interface AiPermissionDiffResult { draft_id: string; stage: 'PermissionReview'; canonical_hash: string; capabilities: PermissionCapability[]; highest_effect: WorkflowEffect; requires_confirmation: boolean }
+export interface AiSimulateResult { draft_id: string; stage: 'Simulated'; canonical_hash: string; steps: WorkflowStep[]; warnings: string[] }
+export interface AiInstallResult { draft_id: string; stage: 'LocalInstall'; workflow_id: string; canonical_hash: string; installed_at_unix_ms: number }
+export interface PlatformChange { node_id: string; from: string; to: string; reason: string }
+export interface AiRewriteResult { workflow_toml: string; layout_json: string; changes: PlatformChange[]; permission_diff: PermissionCapability[]; warnings: string[] }
+export interface Grant { id: string; capability: string; resources: string[]; kind: 'Scoped Trust' | 'Session TTL'; workflow_hash: string; signer: string; policy_version: string; expires_at?: number }
+export interface GrantListResult { grants: Grant[]; kill_switch_active: boolean }
+export interface AuditEntry { id: string; timestamp_ms: number; actor: string; action: string; resource: string; outcome: string; hash: string }
+export interface AuditQueryResult { entries: AuditEntry[]; chain_valid: boolean }
+export interface ThemeTokens { colors: { surface: string; text: string; accent: string; danger: string; background?: string; border?: string; muted?: string }; typography: { family: string; size: number; weight: number }; radii: { window: number; card: number; control: number }; spacing: { xs: number; sm: number; md: number; lg: number }; density: 'compact' | 'comfortable' | 'spacious' }
+export interface ThemeGetResult { mode: 'light' | 'dark'; tokens: ThemeTokens }
+export interface ThemeSetResult { saved: true; mode: 'light' | 'dark'; tokens: ThemeTokens }
+export interface HotkeyLease { lease_id: string; scope: string; hotkey: string; owner: string }
+export interface HotkeyListResult { leases: HotkeyLease[] }
+export interface HotkeyConflictResult { has_conflicts: boolean; conflicts: HotkeyLease[] }
+
 export interface UiRpcMap {
-  "workflow.list": { params?: { query?: string }; result: WorkflowRecord[] }; "workflow.get": { params: { workflowId: string }; result: WorkflowRecord }; "workflow.save": { params: { workflow: WorkflowRecord }; result: WorkflowRecord }; "workflow.validate": { params: { workflow: WorkflowRecord }; result: ValidationResult }; "workflow.simulate": { params: { workflowId: string }; result: SimulationResult }; "workflow.execute": { params: { workflowId: string }; result: SimulationResult }; "workflow.cancel": { params: { executionId: string; reason?: string }; result: { cancelled: boolean } };
-  "ai.draft": { params: { prompt: string; provider: string; platform: "macOS" | "Windows" }; result: AiDraftResult }; "ai.typecheck": { params: { draftId: string }; result: AiTypecheckResult }; "ai.permission_diff": { params: { draftId: string }; result: AiPermissionDiffResult }; "ai.simulate": { params: { draftId: string }; result: AiSimulationResult }; "ai.install": { params: { draftId: string }; result: AiInstallResult }; "ai.rewrite_platform": { params: { draftId: string; sourcePlatform: "macOS" | "Windows"; targetPlatform: "macOS" | "Windows" }; result: PlatformRewriteResult };
-  "capability.list_grants": { params?: undefined; result: TrustGrant[] }; "capability.revoke": { params: { grantId: string }; result: { revoked: boolean } }; "capability.kill_switch": { params: { confirmation: string }; result: { revoked: number; active: boolean } }; "audit.query": { params?: { action?: string; limit?: number }; result: AuditQueryResult }; "audit.verify_chain": { params?: undefined; result: ChainVerificationResult }; "audit.export_jsonl": { params?: undefined; result: string }; "theme.get_tokens": { params?: undefined; result: ThemeTokens }; "theme.set_tokens": { params: { tokens: ThemeTokens }; result: ThemeTokens }; "hotkey.list_leases": { params?: undefined; result: HotkeyLease[] }; "hotkey.check_conflicts": { params: { scope: string; hotkey: string }; result: HotkeyConflict }; "studio.close": { params?: undefined; result: { closed: boolean } };
+  'workflow.list': { params: { query?: string }; result: { workflows: WorkflowSummary[] } };
+  'workflow.get': { params: { id: string }; result: WorkflowGetResult };
+  'workflow.save': { params: { id: string; workflow_toml: string; layout_json: string }; result: WorkflowSaveResult };
+  'workflow.validate': { params: { workflow_toml: string; layout_json: string }; result: WorkflowValidateResult };
+  'workflow.simulate': { params: { id?: string; workflow_toml?: string; layout_json?: string; inputs?: Record<string, unknown> }; result: WorkflowSimulateResult };
+  'workflow.execute': { params: { id?: string; workflow_toml?: string; layout_json?: string; inputs?: Record<string, unknown>; dry_run?: boolean }; result: WorkflowExecuteResult };
+  'workflow.cancel': { params: { execution_id: string; reason?: string }; result: { execution_id: string; cancelled: boolean } };
+  'ai.draft': { params: { prompt: string; provider?: string; model?: string; target_platform?: Platform; context?: Record<string, unknown> }; result: AiDraftResult };
+  'ai.typecheck': { params: { draft_id: string }; result: AiTypecheckResult };
+  'ai.permission_diff': { params: { draft_id: string }; result: AiPermissionDiffResult };
+  'ai.simulate': { params: { draft_id: string; inputs?: Record<string, unknown> }; result: AiSimulateResult };
+  'ai.install': { params: { draft_id: string; approved_by_user: true }; result: AiInstallResult };
+  'ai.rewrite_platform': { params: { draft_id?: string; workflow_toml?: string; layout_json?: string; target_platform: Platform }; result: AiRewriteResult };
+  'capability.list_grants': { params: Record<string, never>; result: GrantListResult };
+  'capability.revoke': { params: { grant_id: string }; result: { grant_id: string; revoked: true } };
+  'capability.kill_switch': { params: { reason: string }; result: { kill_switch_active: true; revoked_count: number; audit_hash: string } };
+  'audit.query': { params: { limit?: number; action_filter?: string }; result: AuditQueryResult };
+  'audit.verify_chain': { params: Record<string, never>; result: { valid: boolean; count: number } };
+  'audit.export_jsonl': { params: { limit?: number }; result: { jsonl: string } };
+  'theme.get_tokens': { params: Record<string, never>; result: ThemeGetResult };
+  'theme.set_tokens': { params: { mode?: 'light' | 'dark'; tokens: ThemeTokens }; result: ThemeSetResult };
+  'hotkey.list_leases': { params: Record<string, never>; result: HotkeyListResult };
+  'hotkey.check_conflicts': { params: { scope: string; hotkey: string }; result: HotkeyConflictResult };
+  'studio.close': { params: Record<string, never>; result: { closed: true } };
 }
-export type RpcMethod = keyof UiRpcMap; export type RpcParams<M extends RpcMethod> = UiRpcMap[M]["params"]; export type RpcResult<M extends RpcMethod> = UiRpcMap[M]["result"];
-export interface SparkflowBridge { call<M extends RpcMethod>(method: M, params?: RpcParams<M>): Promise<RpcResult<M>> }
-declare global { interface Window { __SPARKFLOW_BRIDGE__?: SparkflowBridge | { call: (method: string, params?: unknown) => Promise<unknown>; invoke?: (method: string, params?: unknown) => Promise<unknown> } } }
-const now = (): string => new Date().toISOString(); const makeId = (prefix: string): string => `${prefix}-${Math.random().toString(36).slice(2, 10)}`; const clone = <T>(value: T): T => structuredClone(value);
-export const plainSurfaceTokens: ThemeTokens = { light: { background: "#F9F9FB", surface: "#FFFFFF", border: "#E5E6EB", text: "#18181B", mutedText: "#6B7280", accent: "#2563EB", danger: "#DC2626", radius: 8 }, dark: { background: "#18181B", surface: "#27272A", border: "#3F3F46", text: "#FAFAFA", mutedText: "#A1A1AA", accent: "#60A5FA", danger: "#F87171", radius: 8 } };
-const hash = (text: string): string => { let value = 2166136261; for (const char of text) value = Math.imul(value ^ char.charCodeAt(0), 16777619); return `fnv1a-${(value >>> 0).toString(16).padStart(8, "0")}` };
-const sampleWorkflow = (): WorkflowRecord => { const nodes: WorkflowNode[] = [{ id: "trigger", label: "Capture selection", type: "trigger", risk: "pure", position: { x: 48, y: 110 }, durationMs: 18 }, { id: "transform", label: "Normalize text", type: "transform", risk: "reversible", position: { x: 300, y: 110 }, durationMs: 42 }, { id: "save", label: "Save to notes", type: "write", risk: "compensable", position: { x: 552, y: 110 }, durationMs: 76 }]; return { id: "clipboard-to-notes", name: "Clipboard to Notes", description: "Normalize the current selection and save it to local notes.", enabled: true, risk: "compensable", updatedAt: now(), workflowToml: '[workflow]\nid = "clipboard-to-notes"\nname = "Clipboard to Notes"\n', layoutJson: JSON.stringify({ nodes: nodes.map(({ id, position }) => ({ id, position })) }, null, 2), nodes, edges: [{ id: "edge-1", source: "trigger", target: "transform" }, { id: "edge-2", source: "transform", target: "save" }] } };
+export type RpcMethod = keyof UiRpcMap;
+export type RpcParams<M extends RpcMethod> = UiRpcMap[M]['params'];
+export type RpcResult<M extends RpcMethod> = UiRpcMap[M]['result'];
+export interface SparkflowBridge { call<M extends RpcMethod>(method: M, params: RpcParams<M>): Promise<RpcResult<M>> }
+declare global { interface Window { __SPARKFLOW_BRIDGE__?: { call: (method: string, params: unknown) => Promise<unknown>; invoke?: (method: string, params: unknown) => Promise<unknown> } } }
+const now = (): number => Date.now();
+const makeId = (prefix: string): string => `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+const clone = <T>(value: T): T => structuredClone(value);
+const hash = (text: string): string => { let value = 2166136261; for (const char of text) value = Math.imul(value ^ char.charCodeAt(0), 16777619); return `fnv1a-${(value >>> 0).toString(16).padStart(8, '0')}` };
+const color = (value: string): boolean => /^#[0-9A-Fa-f]{6}$/.test(value);
+const seedToml = `schema_version = 1
+id = "clipboard-to-notes"
+name = "Clipboard to Notes"
+description = "Normalize the current selection and save it to local notes."
+
+[[nodes]]
+id = "start"
+kind = "start"
+effect = "pure"
+
+[[nodes]]
+id = "normalize"
+kind = "action"
+effect = "reversible"
+
+[[nodes]]
+id = "save"
+kind = "write_file"
+effect = "compensable"
+compensation = "remove_file"
+
+[[edges]]
+from = "start"
+to = "normalize"
+
+[[edges]]
+from = "normalize"
+to = "save"
+`;
+const seedLayout = JSON.stringify({schema_version: 1, workflow_id: 'clipboard-to-notes', nodes: [{id: 'start', x: 48, y: 110}, {id: 'normalize', x: 300, y: 110}, {id: 'save', x: 552, y: 110}]});
+const plainTokens: ThemeTokens = {colors: {surface: '#FFFFFF', text: '#18181B', accent: '#2563EB', danger: '#DC2626', background: '#F9F9FB', border: '#E5E6EB', muted: '#6B7280'}, typography: {family: 'Inter', size: 14, weight: 500}, radii: {window: 12, card: 8, control: 6}, spacing: {xs: 4, sm: 8, md: 12, lg: 20}, density: 'comfortable'};
+interface Stored { id: string; name: string; description: string; workflow_toml: string; layout_json: string; content_hash: string; updated_at_ms: number; nodes: Array<{id: string; kind: string; effect: WorkflowEffect; capabilities: string[]}> }
+interface Draft { draft_id: string; workflow_id: string; workflow_toml: string; layout_json: string; stage: AiStage; canonical_hash: string }
+function field(source: string, name: string): string { return source.match(new RegExp(`^${name}\\s*=\\s*"([^"]*)"`, 'm'))?.[1] ?? ''; }
+function parseStored(id: string, workflow_toml: string, layout_json: string): Stored {
+  if (!/^schema_version\s*=\s*1/m.test(workflow_toml)) throw new Error('schema_version must be 1');
+  const workflowId = field(workflow_toml, 'id');
+  if (!workflowId || workflowId !== id) throw new Error('workflow id mismatch');
+  const layout = JSON.parse(layout_json) as {schema_version?: number; workflow_id?: string; nodes?: Array<{id?: string}>};
+  if (layout.schema_version !== 1 || layout.workflow_id !== workflowId || !Array.isArray(layout.nodes)) throw new Error('invalid layout.json');
+  const nodes = workflow_toml.split('[[nodes]]').slice(1).map((block) => ({id: field(block, 'id'), kind: field(block, 'kind'), effect: (field(block, 'effect') || 'pure') as WorkflowEffect, capabilities: []})).filter((node) => node.id);
+  if (!nodes.length || new Set(nodes.map((node) => node.id)).size !== nodes.length) throw new Error('workflow nodes are invalid');
+  if (nodes.some((node) => !new Set(layout.nodes!.map((item) => item.id)).has(node.id))) throw new Error('layout node mismatch');
+  const content_hash = hash(`${workflow_toml}\n${layout_json}`);
+  return {id: workflowId, name: field(workflow_toml, 'name'), description: field(workflow_toml, 'description'), workflow_toml, layout_json, content_hash, updated_at_ms: now(), nodes};
+}
+const seedStored = (): Stored => parseStored('clipboard-to-notes', seedToml, seedLayout);
 
 export class MemoryControlPlane implements SparkflowBridge {
-  private workflows = new Map<string, WorkflowRecord>();
-  private executions = new Map<string, { status: ExecutionStatus; workflowId: string }>();
-  private drafts = new Map<string, { prompt: string; provider: string; platform: "macOS" | "Windows"; workflow: WorkflowRecord; stage: AiStage }>();
-  private grants: TrustGrant[] = [];
+  private workflows = new Map<string, Stored>([[seedStored().id, seedStored()]]);
+  private drafts = new Map<string, Draft>();
+  private executions = new Map<string, 'running' | 'cancelled' | 'completed'>();
+  private grants: Grant[] = [{id: 'grant-notes', capability: 'filesystem.write', resources: ['~/Notes/**'], kind: 'Scoped Trust', workflow_hash: seedStored().content_hash, signer: 'sparkflow.local', policy_version: 'v1', expires_at: now() + 86_400_000}, {id: 'grant-clipboard', capability: 'clipboard.read', resources: ['active-selection'], kind: 'Session TTL', workflow_hash: seedStored().content_hash, signer: 'sparkflow.local', policy_version: 'v1', expires_at: now() + 3_600_000}];
+  private killSwitch = false;
   private audit: AuditEntry[] = [];
-  private tokens = clone(plainSurfaceTokens);
-  private leases: HotkeyLease[] = [{ id: "lease-studio", scope: "global", hotkey: "⌘⇧S", owner: "Sparkflow Studio", active: true }, { id: "lease-search", scope: "workspace", hotkey: "⌘K", owner: "Kettu", active: true }];
-  constructor(seed: WorkflowRecord[] = [sampleWorkflow()]) {
-    seed.forEach((workflow) => this.workflows.set(workflow.id, clone(workflow)));
-    this.grants = [{ id: "grant-notes", workflowId: "clipboard-to-notes", capability: "files.write", resourceScope: "~/Notes/**", trust: "Scoped Trust", expiresAt: new Date(Date.now() + 86400000).toISOString(), createdAt: now() }, { id: "grant-clipboard", workflowId: "clipboard-to-notes", capability: "clipboard.read", resourceScope: "active-selection", trust: "Session TTL", expiresAt: new Date(Date.now() + 3600000).toISOString(), createdAt: now() }];
-    this.appendAudit("studio.open", "Studio opened in offline memory mode");
-  }
-  async call<M extends RpcMethod>(method: M, params?: RpcParams<M>): Promise<RpcResult<M>> { await Promise.resolve(); return this.dispatch(method, params) as RpcResult<M> }
+  private tokens = clone(plainTokens);
+  private themeMode: 'light' | 'dark' = 'light';
+  private leases: HotkeyLease[] = [{lease_id: 'lease-studio', scope: 'global', hotkey: '⌘⇧S', owner: 'Sparkflow Studio'}, {lease_id: 'lease-search', scope: 'workspace', hotkey: '⌘K', owner: 'Kettu'}];
+  constructor() { this.appendAudit('studio.open', 'offline-memory'); }
+  async call<M extends RpcMethod>(method: M, params: RpcParams<M>): Promise<RpcResult<M>> { return this.dispatch(method, params) as RpcResult<M> }
+  private storedFromInput(input: {id?: string; workflow_toml?: string; layout_json?: string}): Stored { if (input.workflow_toml || input.layout_json) return parseStored(input.id ?? field(input.workflow_toml ?? '', 'id'), input.workflow_toml ?? '', input.layout_json ?? ''); const stored = this.workflows.get(input.id ?? ''); if (!stored) throw new Error('Workflow not found'); return clone(stored); }
+  private steps(stored: Stored): WorkflowStep[] { return stored.nodes.map((node) => ({node_id: node.id, kind: node.kind, effect: node.effect, required_capabilities: node.capabilities, status: 'succeeded'})); }
   private dispatch(method: RpcMethod, params: unknown): unknown {
     switch (method) {
-      case "workflow.list": { const query = (params as { query?: string } | undefined)?.query?.toLowerCase().trim() ?? ""; return [...this.workflows.values()].filter((w) => !query || `${w.name} ${w.description}`.toLowerCase().includes(query)).map(clone) }
-      case "workflow.get": { const workflow = this.workflows.get((params as { workflowId: string }).workflowId); if (!workflow) throw new Error("Workflow not found"); return clone(workflow) }
-      case "workflow.save": { const workflow = clone((params as { workflow: WorkflowRecord }).workflow); workflow.updatedAt = now(); this.workflows.set(workflow.id, workflow); this.appendAudit("workflow.save", `Saved ${workflow.name}`); return clone(workflow) }
-      case "workflow.validate": return this.validate((params as { workflow: WorkflowRecord }).workflow);
-      case "workflow.simulate": return this.run((params as { workflowId: string }).workflowId, true);
-      case "workflow.execute": return this.run((params as { workflowId: string }).workflowId, false);
-      case "workflow.cancel": { const { executionId, reason } = params as { executionId: string; reason?: string }; const execution = this.executions.get(executionId); if (!execution) return { cancelled: false }; execution.status = "cancelled"; this.appendAudit("workflow.cancel", `${executionId}: ${reason ?? "cancelled"}`); return { cancelled: true } }
-      case "ai.draft": return this.draft(params as UiRpcMap["ai.draft"]["params"]);
-      case "ai.typecheck": return this.aiTypecheck((params as { draftId: string }).draftId);
-      case "ai.permission_diff": return this.permissionDiff((params as { draftId: string }).draftId);
-      case "ai.simulate": return this.aiSimulate((params as { draftId: string }).draftId);
-      case "ai.install": return this.aiInstall((params as { draftId: string }).draftId);
-      case "ai.rewrite_platform": return this.rewrite(params as UiRpcMap["ai.rewrite_platform"]["params"]);
-      case "capability.list_grants": return clone(this.grants);
-      case "capability.revoke": { const grantId = (params as { grantId: string }).grantId; const before = this.grants.length; this.grants = this.grants.filter((grant) => grant.id !== grantId); const revoked = before !== this.grants.length; if (revoked) this.appendAudit("capability.revoke", `Revoked ${grantId}`); return { revoked } }
-      case "capability.kill_switch": { if ((params as { confirmation: string }).confirmation !== "REVOKE ALL") throw new Error("Kill switch requires explicit confirmation"); const revoked = this.grants.length; this.grants = []; this.appendAudit("capability.kill_switch", `Revoked ${revoked} grants`); return { revoked, active: true } }
-      case "audit.query": { const query = params as { action?: string; limit?: number } | undefined; const entries = this.audit.filter((entry) => !query?.action || entry.action === query.action).slice(-(query?.limit ?? 100)).reverse(); return { entries: clone(entries), total: entries.length } }
-      case "audit.verify_chain": return this.verifyChain();
-      case "audit.export_jsonl": return this.audit.map((entry) => JSON.stringify(entry)).join("\n");
-      case "theme.get_tokens": return clone(this.tokens);
-      case "theme.set_tokens": { const tokens = clone((params as { tokens: ThemeTokens }).tokens); this.assertTokens(tokens); this.tokens = tokens; this.appendAudit("theme.set_tokens", "Updated semantic theme tokens"); return clone(tokens) }
-      case "hotkey.list_leases": return clone(this.leases);
-      case "hotkey.check_conflicts": { const { scope, hotkey } = params as { scope: string; hotkey: string }; const leases = this.leases.filter((lease) => lease.active && lease.hotkey.toLowerCase() === hotkey.toLowerCase() && (lease.scope === scope || lease.scope === "global" || scope === "global")); return { conflict: leases.length > 0, leases: clone(leases), message: leases.length ? `Conflicts with ${leases.map((lease) => lease.owner).join(", ")}` : "No conflicts found" } }
-      case "studio.close": this.appendAudit("studio.close", "Studio requested close"); return { closed: true };
-      default: throw new Error(`Unsupported RPC method ${String(method)}`);
+      case 'workflow.list': { const query = (params as {query?: string}).query?.toLowerCase() ?? ''; const workflows = [...this.workflows.values()].filter((item) => !query || `${item.name} ${item.description}`.toLowerCase().includes(query)).map((item) => ({id: item.id, name: item.name, description: item.description, content_hash: item.content_hash, updated_at_ms: item.updated_at_ms})); return {workflows}; }
+      case 'workflow.get': { const item = this.storedFromInput(params as {id: string}); return {id: item.id, workflow_toml: item.workflow_toml, layout_json: item.layout_json, content_hash: item.content_hash}; }
+      case 'workflow.save': { const input = params as UiRpcMap['workflow.save']['params']; const item = parseStored(input.id, input.workflow_toml, input.layout_json); this.workflows.set(item.id, item); this.appendAudit('workflow.save', item.id); return {id: item.id, content_hash: item.content_hash, valid: true}; }
+      case 'workflow.validate': { const input = params as UiRpcMap['workflow.validate']['params']; try { const item = parseStored(field(input.workflow_toml, 'id'), input.workflow_toml, input.layout_json); return {valid: true, content_hash: item.content_hash, errors: []}; } catch (error) { return {valid: false, errors: [error instanceof Error ? error.message : 'invalid workflow']}; } }
+      case 'workflow.simulate': { const item = this.storedFromInput(params as UiRpcMap['workflow.simulate']['params']); return {content_hash: item.content_hash, steps: this.steps(item), required_permissions: [...new Set(item.nodes.flatMap((node) => node.capabilities))], warnings: item.nodes.some((node) => node.effect === 'irreversible') ? ['Irreversible effects require confirmation'] : []}; }
+      case 'workflow.execute': { const input = params as UiRpcMap['workflow.execute']['params']; const item = this.storedFromInput(input); const execution_id = makeId('execution'); this.executions.set(execution_id, 'running'); const events = this.steps(item).map((step, index) => ({sequence: index + 1, node_id: step.node_id, status: input.dry_run ? 'simulated' : 'succeeded', duration_ms: 12 + index * 8, message: `${input.dry_run ? 'Simulated' : 'Executed'} ${step.kind}`})); this.executions.set(execution_id, 'completed'); this.appendAudit('workflow.execute', execution_id); return {execution_id, outcome: input.dry_run ? 'dry_run' : 'completed', events, audit_hash: this.audit.at(-1)?.hash}; }
+      case 'workflow.cancel': { const input = params as UiRpcMap['workflow.cancel']['params']; const known = this.executions.has(input.execution_id); if (known) this.executions.set(input.execution_id, 'cancelled'); this.appendAudit('workflow.cancel', input.execution_id); return {execution_id: input.execution_id, cancelled: known}; }
+      case 'ai.draft': { const input = params as UiRpcMap['ai.draft']['params']; const workflow_id = makeId('ai-workflow'); const draft_id = makeId('draft'); const workflow_toml = seedToml.replaceAll('clipboard-to-notes', workflow_id).replace('Clipboard to Notes', input.prompt.trim().slice(0, 72) || 'AI workflow'); const layout_json = seedLayout.replaceAll('clipboard-to-notes', workflow_id); const draft: Draft = {draft_id, workflow_id, workflow_toml, layout_json, stage: 'Draft', canonical_hash: hash(`${workflow_toml}\n${layout_json}`)}; this.drafts.set(draft_id, draft); return {draft_id, stage: 'Draft', workflow_toml, layout_json, summary: `Drafted locally with ${input.provider ?? 'local'} for ${input.target_platform ?? 'macos'}`}; }
+      case 'ai.typecheck': { const draft = this.requireDraft((params as {draft_id: string}).draft_id, 'Draft'); draft.stage = 'TypeCheck'; return {draft_id: draft.draft_id, stage: 'TypeCheck', valid: true, canonical_hash: draft.canonical_hash, workflow_id: draft.workflow_id}; }
+      case 'ai.permission_diff': { const draft = this.requireDraft((params as {draft_id: string}).draft_id, 'TypeCheck'); draft.stage = 'PermissionReview'; const capabilities = [{capability: 'clipboard.read', resources: ['active-selection'], effect: 'pure' as const, requires_confirmation: false}, {capability: 'filesystem.write', resources: ['~/Notes/**'], effect: 'compensable' as const, requires_confirmation: true}]; return {draft_id: draft.draft_id, stage: 'PermissionReview', canonical_hash: draft.canonical_hash, capabilities, highest_effect: 'compensable', requires_confirmation: true}; }
+      case 'ai.simulate': { const draft = this.requireDraft((params as {draft_id: string}).draft_id, 'PermissionReview'); draft.stage = 'Simulated'; const item = parseStored(draft.workflow_id, draft.workflow_toml, draft.layout_json); return {draft_id: draft.draft_id, stage: 'Simulated', canonical_hash: draft.canonical_hash, steps: this.steps(item), warnings: []}; }
+      case 'ai.install': { const input = params as UiRpcMap['ai.install']['params']; const draft = this.requireDraft(input.draft_id, 'Simulated'); if (input.approved_by_user !== true) throw new Error('approved_by_user is required'); draft.stage = 'LocalInstall'; this.workflows.set(draft.workflow_id, parseStored(draft.workflow_id, draft.workflow_toml, draft.layout_json)); return {draft_id: draft.draft_id, stage: 'LocalInstall', workflow_id: draft.workflow_id, canonical_hash: draft.canonical_hash, installed_at_unix_ms: now()}; }
+      case 'ai.rewrite_platform': { const input = params as UiRpcMap['ai.rewrite_platform']['params']; const draft = input.draft_id ? this.drafts.get(input.draft_id) : undefined; const workflow_toml = input.workflow_toml ?? draft?.workflow_toml ?? seedToml; const layout_json = input.layout_json ?? draft?.layout_json ?? seedLayout; const from = input.target_platform === 'macos' ? 'Windows command' : 'macOS command'; const to = input.target_platform === 'macos' ? 'macOS command' : 'Windows command'; return {workflow_toml, layout_json, changes: [{node_id: 'save', from, to, reason: 'Mapped platform-specific local file command'}], permission_diff: [{capability: 'filesystem.write', resources: ['~/Notes/**'], effect: 'compensable', requires_confirmation: true}], warnings: []}; }
+      case 'capability.list_grants': return {grants: clone(this.grants), kill_switch_active: this.killSwitch};
+      case 'capability.revoke': { const input = params as {grant_id: string}; this.grants = this.grants.filter((grant) => grant.id !== input.grant_id); this.appendAudit('capability.revoke', input.grant_id); return {grant_id: input.grant_id, revoked: true}; }
+      case 'capability.kill_switch': { const input = params as {reason: string}; if (!input.reason.trim()) throw new Error('reason is required'); const revoked_count = this.grants.length; this.grants = []; this.killSwitch = true; this.appendAudit('capability.kill_switch', input.reason); return {kill_switch_active: true, revoked_count, audit_hash: this.audit.at(-1)!.hash}; }
+      case 'audit.query': { const input = params as {limit?: number; action_filter?: string}; const entries = this.audit.filter((entry) => !input.action_filter || entry.action === input.action_filter).slice(-(input.limit ?? 100)).reverse(); return {entries: clone(entries), chain_valid: this.verify().valid}; }
+      case 'audit.verify_chain': return this.verify();
+      case 'audit.export_jsonl': { const input = params as {limit?: number}; return {jsonl: this.audit.slice(-(input.limit ?? 100)).map((entry) => JSON.stringify(entry)).join('\n')}; }
+      case 'theme.get_tokens': return {mode: this.themeMode, tokens: clone(this.tokens)};
+      case 'theme.set_tokens': { const input = params as UiRpcMap['theme.set_tokens']['params']; this.assertTokens(input.tokens); this.tokens = clone(input.tokens); this.themeMode = input.mode ?? this.themeMode; this.appendAudit('theme.set_tokens', this.themeMode); return {saved: true, mode: this.themeMode, tokens: clone(this.tokens)}; }
+      case 'hotkey.list_leases': return {leases: clone(this.leases)};
+      case 'hotkey.check_conflicts': { const input = params as {scope: string; hotkey: string}; const conflicts = this.leases.filter((lease) => lease.scope === input.scope && lease.hotkey.toLowerCase() === input.hotkey.toLowerCase()); return {has_conflicts: conflicts.length > 0, conflicts: clone(conflicts)}; }
+      case 'studio.close': this.appendAudit('studio.close', 'closed'); return {closed: true};
     }
   }
-  private validate(workflow: WorkflowRecord): ValidationResult {
-    const errors: string[] = []; const warnings: string[] = [];
-    if (!workflow.id || !workflow.name) errors.push("Workflow id and name are required");
-    if (!workflow.nodes.length) errors.push("At least one node is required");
-    const ids = new Set<string>(); workflow.nodes.forEach((node) => { if (ids.has(node.id)) errors.push(`Duplicate node id: ${node.id}`); ids.add(node.id) });
-    workflow.edges.forEach((edge) => { if (!ids.has(edge.source) || !ids.has(edge.target)) errors.push(`Edge references unknown node: ${edge.id}`) });
-    if (workflow.nodes.some((node) => node.risk === "irreversible")) warnings.push("Irreversible side effects require confirmation");
-    return { valid: errors.length === 0, errors, warnings };
-  }
-  private run(workflowId: string, dryRun: boolean): SimulationResult {
-    const workflow = this.workflows.get(workflowId); if (!workflow) throw new Error("Workflow not found");
-    const validation = this.validate(workflow); if (!validation.valid) throw new Error(validation.errors.join("; "));
-    const executionId = makeId(dryRun ? "simulation" : "execution"); this.executions.set(executionId, { status: "running", workflowId }); const started = Date.now();
-    const events = workflow.nodes.map((node, index): ExecutionEvent => ({ sequence: index + 1, executionId, nodeId: node.id, status: "succeeded", message: `${dryRun ? "Simulated" : "Executed"} ${node.label}`, durationMs: node.durationMs ?? 24, permission: node.risk === "irreversible" ? "required" : "granted", timestamp: now() }));
-    const result: SimulationResult = { executionId, events, sideEffects: dryRun ? [] : workflow.nodes.filter((node) => node.risk !== "pure").map((node) => `${node.label} side effect`), durationMs: Date.now() - started + events.reduce((sum, event) => sum + (event.durationMs ?? 0), 0), success: true };
-    this.executions.get(executionId)!.status = "succeeded"; this.appendAudit(dryRun ? "workflow.simulate" : "workflow.execute", `${workflow.name} ${dryRun ? "simulated" : "executed"}`); return result;
-  }
-  private getDraft(draftId: string) { const draft = this.drafts.get(draftId); if (!draft) throw new Error("AI draft not found"); return draft }
-  private draft(input: UiRpcMap["ai.draft"]["params"]): AiDraftResult {
-    const workflow = sampleWorkflow(); workflow.id = makeId("ai-draft"); workflow.name = input.prompt.trim().slice(0, 72) || "AI drafted workflow"; workflow.description = `Drafted with ${input.provider} for ${input.platform}`;
-    const draftId = makeId("draft"); this.drafts.set(draftId, { ...input, workflow, stage: "Draft" }); this.appendAudit("ai.draft", `Created ${draftId}`); return { draftId, stage: "Draft", workflow: clone(workflow), summary: workflow.description };
-  }
-  private aiTypecheck(draftId: string): AiTypecheckResult { const draft = this.getDraft(draftId); if (draft.stage !== "Draft") throw new Error("TypeCheck requires Draft stage"); const result = this.validate(draft.workflow); draft.stage = result.valid ? "TypeCheck" : "Failed"; return { draftId, stage: draft.stage, valid: result.valid, errors: result.errors, warnings: result.warnings } }
-  private permissionDiff(draftId: string): AiPermissionDiffResult { const draft = this.getDraft(draftId); if (draft.stage !== "TypeCheck") throw new Error("Permission review requires TypeCheck stage"); draft.stage = "PermissionReview"; return { draftId, stage: draft.stage, diff: [{ capability: "clipboard.read", resourceScope: "active-selection", sideEffect: "pure", confirmationRequired: false, change: "added" }, { capability: "files.write", resourceScope: "~/Notes/**", sideEffect: "compensable", confirmationRequired: true, change: "added" }] } }
-  private aiSimulate(draftId: string): AiSimulationResult { const draft = this.getDraft(draftId); if (draft.stage !== "PermissionReview") throw new Error("Simulation requires Permission Review stage"); this.workflows.set(draft.workflow.id, clone(draft.workflow)); const result = this.run(draft.workflow.id, true); draft.stage = "Simulated"; return { draftId, stage: draft.stage, result } }
-  private aiInstall(draftId: string): AiInstallResult { const draft = this.getDraft(draftId); if (draft.stage !== "Simulated") throw new Error("Install requires a successful simulation"); this.workflows.set(draft.workflow.id, clone(draft.workflow)); draft.stage = "LocalInstall"; this.appendAudit("ai.install", `Installed ${draft.workflow.id}`); return { draftId, stage: draft.stage, workflowId: draft.workflow.id, installedAt: now() } }
-  private rewrite(input: UiRpcMap["ai.rewrite_platform"]["params"]): PlatformRewriteResult { const draft = this.getDraft(input.draftId); const source = draft.workflow.workflowToml; return { draftId: input.draftId, sourcePlatform: input.sourcePlatform, targetPlatform: input.targetPlatform, source, target: source.replace(/macOS|Windows/g, input.targetPlatform), changes: [`Mapped platform-specific commands to ${input.targetPlatform}`, "Preserved semantic capabilities and risk levels"] } }
-  private assertTokens(tokens: ThemeTokens): void {
-    for (const mode of ["light", "dark"] as const) { const palette = tokens[mode]; for (const key of ["background", "surface", "border", "text", "mutedText", "accent", "danger"] as const) if (!/^#[0-9A-Fa-f]{6}$/.test(palette[key])) throw new Error(`Invalid ${mode}.${key} color token`); if (!Number.isFinite(palette.radius) || palette.radius < 0 || palette.radius > 24) throw new Error(`Invalid ${mode}.radius token`) }
-  }
-  private appendAudit(action: string, summary: string): void { const previousHash = this.audit.at(-1)?.hash ?? "genesis"; const entry: AuditEntry = { id: makeId("audit"), at: now(), action, actor: "studio", summary, previousHash, hash: "" }; entry.hash = hash(JSON.stringify({ ...entry, hash: undefined })); this.audit.push(entry) }
-  private verifyChain(): ChainVerificationResult { let previousHash = "genesis"; for (const [index, entry] of this.audit.entries()) { const expected = hash(JSON.stringify({ ...entry, hash: undefined })); if (entry.previousHash !== previousHash || entry.hash !== expected) return { valid: false, checked: index, firstInvalidId: entry.id, message: "Audit hash chain is invalid" }; previousHash = entry.hash } return { valid: true, checked: this.audit.length, message: "Audit hash chain verified" } }
+  private requireDraft(id: string, stage: AiStage): Draft { const draft = this.drafts.get(id); if (!draft || draft.stage !== stage) throw new Error(`${stage} stage required`); return draft; }
+  private assertTokens(tokens: ThemeTokens): void { for (const value of [tokens.colors.surface, tokens.colors.text, tokens.colors.accent, tokens.colors.danger, tokens.colors.background, tokens.colors.border, tokens.colors.muted].filter(Boolean) as string[]) if (!color(value)) throw new Error('invalid color token'); if (tokens.typography.size < 8 || tokens.typography.size > 32) throw new Error('invalid typography size'); }
+  private appendAudit(action: string, resource: string): void { const previous = this.audit.at(-1)?.hash ?? 'genesis'; const entry: AuditEntry = {id: makeId('audit'), timestamp_ms: now(), actor: 'studio', action, resource, outcome: 'success', hash: ''}; entry.hash = hash(`${previous}|${JSON.stringify(entry)}`); this.audit.push(entry); }
+  private verify(): {valid: boolean; count: number} { let previous = 'genesis'; for (const [index, entry] of this.audit.entries()) { const expected = hash(`${previous}|${JSON.stringify({...entry, hash: ''})}`); if (expected !== entry.hash) return {valid: false, count: index}; previous = entry.hash; } return {valid: true, count: this.audit.length}; }
 }
 
-export function createMemoryControlPlane(seed?: WorkflowRecord): MemoryControlPlane;
-export function createMemoryControlPlane(seed?: WorkflowRecord[]): MemoryControlPlane;
-export function createMemoryControlPlane(seed?: WorkflowRecord | WorkflowRecord[]): MemoryControlPlane { return new MemoryControlPlane(seed ? (Array.isArray(seed) ? seed : [seed]) : undefined) }
-export function createControlPlane(bridge?: SparkflowBridge): SparkflowBridge {
-  if (bridge) return bridge;
-  if (typeof window !== "undefined" && window.__SPARKFLOW_BRIDGE__) { const injected = window.__SPARKFLOW_BRIDGE__; if ("invoke" in injected && typeof injected.invoke === "function") return { call: (method, params) => injected.invoke!(method, params) as Promise<never> }; return injected as SparkflowBridge }
-  return new MemoryControlPlane();
-}
+export function createMemoryControlPlane(): MemoryControlPlane { return new MemoryControlPlane(); }
+export function createControlPlane(bridge?: SparkflowBridge): SparkflowBridge { if (bridge) return bridge; if (typeof window !== 'undefined' && window.__SPARKFLOW_BRIDGE__) { const injected = window.__SPARKFLOW_BRIDGE__; return {call: (method, params) => (injected.invoke ? injected.invoke(method, params) : injected.call(method, params)) as Promise<any>} as SparkflowBridge; } return createMemoryControlPlane(); }
 export const controlPlane = createControlPlane();

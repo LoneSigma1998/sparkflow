@@ -1,42 +1,49 @@
-import { createReadStream, existsSync, readdirSync, statSync, readFileSync } from 'node:fs';
-import { createGzip } from 'node:zlib';
-import { pipeline } from 'node:stream/promises';
-import { join } from 'node:path';
+import {existsSync, readFileSync, readdirSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
+import {join, basename} from 'node:path';
+import {gzip} from 'node:zlib';
+import {promisify} from 'node:util';
 
-const dist = new URL('../dist/', import.meta.url).pathname;
-if (!existsSync(dist)) {
-  console.error('dist/ does not exist. Run pnpm run build first.');
+const gzipAsync = promisify(gzip);
+const dist = fileURLToPath(new URL('../dist', import.meta.url));
+const htmlPath = join(dist, 'index.html');
+if (!existsSync(htmlPath)) {
+  console.error('dist/index.html does not exist. Run pnpm run build first.');
   process.exit(1);
 }
-const html = readFileSync(join(dist, 'index.html'), 'utf8');
-if (/<(?:script|link)[^>]+(?:https?:)?\/\//i.test(html)) {
+const html = readFileSync(htmlPath, 'utf8');
+if (/<(?:script|link)[^>]+(?:src|href)=[\"'](?:https?:)?\/\//i.test(html)) {
   console.error('External CDN script/link detected in dist/index.html');
   process.exit(1);
 }
-const assets = readdirSync(join(dist, 'assets')).filter((name) => name.endsWith('.js'));
-if (assets.length === 0) {
-  console.error('No JavaScript bundle found.');
+if (/<link[^>]+(?:modulepreload|stylesheet)[^>]+monaco/i.test(html)) {
+  console.error('Monaco must not be modulepreloaded or stylesheet-preloaded in index.html');
   process.exit(1);
 }
-const entryName = assets.find((name) => /^index-[^/]+\.js$/.test(name)) ?? assets[0];
-const entry = { name: entryName, size: statSync(join(dist, 'assets', entryName)).size };
-const chunks = assets.filter((name) => /(?:xyflow|monaco)/i.test(name));
+const references = [...html.matchAll(/<(?:script[^>]+src|link[^>]+href)=["']([^"']+)["'][^>]*>/gi)]
+  .map((match) => match[1])
+  .filter((ref) => /\.js(?:$|\?)/.test(ref));
+const modulePreloads = [...html.matchAll(/<link[^>]+rel=["']modulepreload["'][^>]+href=["']([^"']+)["'][^>]*>/gi)].map((match) => match[1]);
+const jsPaths = [...new Set([...references, ...modulePreloads])].map((ref) => join(dist, ref.replace(/^\//, '')));
+const entry = jsPaths.find((path) => /^index-[^/]+\.js$/.test(basename(path)));
+if (!entry) {
+  console.error('No index-*.js entry found in dist/index.html');
+  process.exit(1);
+}
+const total = (await Promise.all(jsPaths.map(async (path) => {
+  if (!existsSync(path)) throw new Error(`Missing referenced JavaScript asset: ${path}`);
+  return (await gzipAsync(readFileSync(path))).byteLength;
+}))).reduce((sum, size) => sum + size, 0);
+const chunks = readdirSync(join(dist, 'assets')).filter((file) => /(?:xyflow|monaco).*\.js$/i.test(file));
 if (chunks.length < 2) {
   console.error('Expected independent XYFlow and Monaco chunks.');
   process.exit(1);
 }
-const gzipSize = await new Promise((resolve, reject) => {
-  let size = 0;
-  const gzip = createGzip();
-  gzip.on('data', (chunk) => { size += chunk.length; });
-  gzip.on('error', reject);
-  gzip.on('end', () => resolve(size));
-  pipeline(createReadStream(join(dist, 'assets', entry.name)), gzip).catch(reject);
-});
 const budget = 250 * 1024;
-console.log(`Entry ${entry.name}: ${(gzipSize / 1024).toFixed(1)} KiB gzip`);
+console.log(`Initial JavaScript gzip total: ${(total / 1024).toFixed(1)} KiB`);
+console.log(`Entry: ${basename(entry)}`);
 console.log(`Split chunks: ${chunks.join(', ')}`);
-if (gzipSize >= budget) {
-  console.error(`Main entry gzip exceeds ${budget} bytes.`);
+if (total > budget) {
+  console.error(`Initial JavaScript gzip total exceeds ${budget} bytes.`);
   process.exit(1);
 }
