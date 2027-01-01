@@ -1,4 +1,10 @@
 //! Windows UI Automation semantic tree generated without native handles.
+//!
+//! Exposes complete UIA roles, accessible names, focus targets, selection
+//! state, and toggle semantics including `Chip` (`TabItem` + toggle state) and
+//! `MediaPreview` (`Image` + `alt_text` / media metadata).
+
+use crate::preview::is_chip_active;
 use serde::{Deserialize, Serialize};
 use sparkflow_ui_protocol::{Component, KeyboardMode, RiskLevel, SemanticNode, UiStateSnapshot};
 
@@ -13,10 +19,20 @@ pub enum UiaControlType {
     Button,
     Text,
     CheckBox,
+    TabItem,
     ProgressBar,
     Image,
     Group,
 }
+
+/// UIA TogglePattern state for filter chips and toggleable controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiaToggleState {
+    Off,
+    On,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiaNode {
@@ -24,10 +40,17 @@ pub struct UiaNode {
     pub name: String,
     pub control_type: UiaControlType,
     pub risk_announcement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle_state: Option<UiaToggleState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help_text: Option<String>,
     pub focused: bool,
     pub enabled: bool,
     pub children: Vec<UiaNode>,
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiaTree {
@@ -60,6 +83,9 @@ pub fn build_uia_tree(snapshot: &UiStateSnapshot) -> UiaTree {
             name: "Sparkflow".into(),
             control_type: UiaControlType::Window,
             risk_announcement: None,
+            selected: None,
+            toggle_state: None,
+            help_text: None,
             focused: false,
             enabled: true,
             children: vec![child],
@@ -74,26 +100,120 @@ fn build_node(
     tracker: &mut FocusTracker,
     list_item_index: Option<usize>,
 ) -> UiaNode {
-    let (control_type, enabled, risk) = match &node.component {
-        Component::SearchField(_) => (UiaControlType::Edit, true, None),
-        Component::List(_) => (UiaControlType::List, true, None),
-        Component::ListItem(_) => (UiaControlType::ListItem, true, None),
-        Component::Button(v) => (UiaControlType::Button, !v.disabled, None),
+    let (control_type, enabled, risk, selected, toggle_state, help_text) = match &node.component {
+        Component::SearchField(v) => (
+            UiaControlType::Edit,
+            true,
+            None,
+            None,
+            None,
+            v.common.description.clone(),
+        ),
+        Component::List(v) => (
+            UiaControlType::List,
+            true,
+            None,
+            None,
+            None,
+            v.common.description.clone(),
+        ),
+        Component::ListItem(v) => (
+            UiaControlType::ListItem,
+            true,
+            None,
+            Some(list_item_index == Some(snapshot.keyboard.selected_index)),
+            None,
+            v.common.description.clone().or_else(|| v.subtitle.clone()),
+        ),
+        Component::Button(v) => (
+            UiaControlType::Button,
+            !v.disabled,
+            None,
+            None,
+            None,
+            v.common.description.clone(),
+        ),
         Component::RiskBadge(v) => (
             UiaControlType::Text,
             true,
             risk_announcement(v.level, &v.text),
+            None,
+            None,
+            v.common.description.clone(),
         ),
         Component::ActionCard(v) => (
             UiaControlType::Group,
             true,
             risk_announcement(v.risk, &v.summary),
+            None,
+            None,
+            v.common.description.clone(),
         ),
-        Component::Progress(_) => (UiaControlType::ProgressBar, true, None),
-        Component::MediaPreview(_) => (UiaControlType::Image, true, None),
-        Component::Form(_) => (UiaControlType::Group, true, None),
-        Component::Field(_) => (UiaControlType::Edit, true, None),
-        _ => (UiaControlType::Text, true, None),
+        Component::Progress(v) => (
+            UiaControlType::ProgressBar,
+            true,
+            None,
+            None,
+            None,
+            v.common.description.clone(),
+        ),
+        Component::Chip(v) => {
+            let active = is_chip_active(v.tone);
+            let toggle = if active {
+                UiaToggleState::On
+            } else {
+                UiaToggleState::Off
+            };
+            let help = v.common.description.clone().or_else(|| {
+                Some(if v.removable {
+                    "可移除筛选胶囊".into()
+                } else {
+                    "筛选胶囊".into()
+                })
+            });
+            (
+                UiaControlType::TabItem,
+                true,
+                None,
+                Some(active),
+                Some(toggle),
+                help,
+            )
+        }
+        Component::MediaPreview(v) => {
+            let help = v
+                .common
+                .description
+                .clone()
+                .or_else(|| Some(format!("{} ({}×{})", v.mime_type, v.width, v.height)));
+            (UiaControlType::Image, true, None, None, None, help)
+        }
+        Component::Form(v) => (
+            UiaControlType::Group,
+            true,
+            None,
+            None,
+            None,
+            v.common.description.clone(),
+        ),
+        Component::Field(v) => (
+            UiaControlType::Edit,
+            true,
+            None,
+            None,
+            None,
+            v.common.description.clone(),
+        ),
+        _ => (
+            UiaControlType::Text,
+            true,
+            None,
+            None,
+            None,
+            node.component
+                .common()
+                .and_then(|common| common.description.clone()),
+        ),
     };
     let should_focus = match &node.component {
         Component::SearchField(_) => snapshot.keyboard.mode == KeyboardMode::List,
@@ -129,7 +249,7 @@ fn build_node(
         if !has_explicit_items {
             for (index, item) in list.items.iter().enumerate() {
                 let id = format!("{}-{}", node.id, index);
-                let selected = index == list.selected_index;
+                let is_selected = index == list.selected_index;
                 let item_node = UiaNode {
                     automation_id: id.clone(),
                     name: if item.trim().is_empty() {
@@ -139,7 +259,10 @@ fn build_node(
                     },
                     control_type: UiaControlType::ListItem,
                     risk_announcement: None,
-                    focused: selected && tracker.choose(&id),
+                    selected: Some(is_selected),
+                    toggle_state: None,
+                    help_text: None,
+                    focused: is_selected && tracker.choose(&id),
                     enabled: true,
                     children: Vec::new(),
                 };
@@ -152,11 +275,15 @@ fn build_node(
         name: node_name(node),
         control_type,
         risk_announcement: risk,
+        selected,
+        toggle_state,
+        help_text,
         focused,
         enabled,
         children,
     }
 }
+
 fn node_name(node: &SemanticNode) -> String {
     if !node.accessibility_label.trim().is_empty() {
         return node.accessibility_label.clone();
@@ -167,9 +294,14 @@ fn node_name(node: &SemanticNode) -> String {
         Component::SearchField(value) if !value.placeholder.trim().is_empty() => {
             value.placeholder.clone()
         }
+        Component::Chip(value) if !value.text.trim().is_empty() => value.text.clone(),
+        Component::MediaPreview(value) if !value.alt_text.trim().is_empty() => {
+            value.alt_text.clone()
+        }
         _ => node.component.kind().replace('_', " "),
     }
 }
+
 fn risk_announcement(level: RiskLevel, text: &str) -> Option<String> {
     (!matches!(level, RiskLevel::None)).then(|| format!("{level:?} risk: {text}"))
 }
@@ -178,8 +310,8 @@ fn risk_announcement(level: RiskLevel, text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use sparkflow_ui_protocol::{
-        ButtonKind, Component, KeyboardMode, KeyboardState, List, ListItem, PrimitiveCommon,
-        SearchField, SemanticNode, UiCapabilities, UiStateSnapshot,
+        ButtonKind, Chip, ChipTone, Component, KeyboardMode, KeyboardState, List, ListItem,
+        MediaPreview, PrimitiveCommon, SearchField, SemanticNode, UiCapabilities, UiStateSnapshot,
     };
     fn snapshot(root: SemanticNode, mode: KeyboardMode) -> UiStateSnapshot {
         UiStateSnapshot {
@@ -282,5 +414,82 @@ mod tests {
         let tree = build_uia_tree(&snapshot(root, KeyboardMode::PermissionConfirm));
         assert_eq!(count_focus(&tree.root), 1);
         assert_eq!(tree.focused_id.as_deref(), Some("allow"));
+    }
+
+    #[test]
+    fn chip_and_media_preview_expose_complete_uia_roles_names_and_toggle_states() {
+        let active_chip = SemanticNode::new(
+            "chip-image",
+            "",
+            Component::Chip(Chip {
+                common: PrimitiveCommon::new("chip-image", ""),
+                text: "图片".into(),
+                tone: ChipTone::Accent,
+                removable: false,
+            }),
+        );
+        let inactive_chip = SemanticNode::new(
+            "chip-link",
+            "链接筛选",
+            Component::Chip(Chip {
+                common: PrimitiveCommon::new("chip-link", "链接筛选"),
+                text: "链接".into(),
+                tone: ChipTone::Neutral,
+                removable: true,
+            }),
+        );
+        let preview = SemanticNode::new(
+            "clip-preview",
+            "",
+            Component::MediaPreview(MediaPreview {
+                common: PrimitiveCommon::new("clip-preview", ""),
+                source: "asset:clip-thumb".into(),
+                alt_text: "屏幕截图预览".into(),
+                width: 800,
+                height: 450,
+                mime_type: "image/png".into(),
+            }),
+        );
+        let root = SemanticNode::new(
+            "query",
+            "搜索剪贴板",
+            Component::SearchField(SearchField {
+                common: PrimitiveCommon::new("query", "搜索剪贴板"),
+                placeholder: "搜索剪贴板".into(),
+                query: String::new(),
+                shortcut: None,
+            }),
+        )
+        .with_children(vec![active_chip, inactive_chip, preview]);
+
+        let tree = build_uia_tree(&snapshot(root, KeyboardMode::List));
+        let children = &tree.root.children[0].children;
+        assert_eq!(children.len(), 3);
+
+        // Active chip -> TabItem, selected=true, toggle_state=On, falls back to chip.text.
+        assert_eq!(children[0].automation_id, "chip-image");
+        assert_eq!(children[0].control_type, UiaControlType::TabItem);
+        assert_eq!(children[0].name, "图片");
+        assert_eq!(children[0].selected, Some(true));
+        assert_eq!(children[0].toggle_state, Some(UiaToggleState::On));
+
+        // Inactive removable chip -> TabItem, selected=false, toggle_state=Off, explicit label.
+        assert_eq!(children[1].automation_id, "chip-link");
+        assert_eq!(children[1].control_type, UiaControlType::TabItem);
+        assert_eq!(children[1].name, "链接筛选");
+        assert_eq!(children[1].selected, Some(false));
+        assert_eq!(children[1].toggle_state, Some(UiaToggleState::Off));
+        assert_eq!(children[1].help_text.as_deref(), Some("可移除筛选胶囊"));
+
+        // MediaPreview -> Image, falls back to alt_text, carries MIME and dimensions.
+        assert_eq!(children[2].automation_id, "clip-preview");
+        assert_eq!(children[2].control_type, UiaControlType::Image);
+        assert_eq!(children[2].name, "屏幕截图预览");
+        assert_eq!(children[2].selected, None);
+        assert_eq!(children[2].toggle_state, None);
+        assert_eq!(
+            children[2].help_text.as_deref(),
+            Some("image/png (800×450)")
+        );
     }
 }

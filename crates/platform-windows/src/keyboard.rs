@@ -1,11 +1,13 @@
 //! Pure-Rust Windows keyboard mapping, cursor-aware Universal Actions,
-//! two-stage Escape state transitions, and mode-local keyboard hints.
+//! Smart Clipboard shortcuts, Alfred v2 `mods` execution keys, two-stage
+//! Escape state transitions, and mode-local keyboard hints.
 
 use serde::{Deserialize, Serialize};
 use sparkflow_ui_protocol::{KeyboardMode, UiIntent, UiIntentKind};
 
 /// Win32 virtual-key constants used by the launcher shell.
 pub mod vk {
+    pub const BACK: u32 = 0x08;
     pub const TAB: u32 = 0x09;
     pub const RETURN: u32 = 0x0D;
     pub const ESCAPE: u32 = 0x1B;
@@ -13,13 +15,18 @@ pub mod vk {
     pub const UP: u32 = 0x26;
     pub const RIGHT: u32 = 0x27;
     pub const DOWN: u32 = 0x28;
+    pub const DELETE: u32 = 0x2E;
     pub const KEY_1: u32 = 0x31;
     pub const KEY_9: u32 = 0x39;
-    pub const NUMPAD_1: u32 = 0x61;
-    pub const NUMPAD_9: u32 = 0x69;
     pub const KEY_C: u32 = 0x43;
+    pub const KEY_D: u32 = 0x44;
+    pub const KEY_F: u32 = 0x46;
+    pub const KEY_K: u32 = 0x4B;
     pub const KEY_N: u32 = 0x4E;
     pub const KEY_P: u32 = 0x50;
+    pub const KEY_V: u32 = 0x56;
+    pub const NUMPAD_1: u32 = 0x61;
+    pub const NUMPAD_9: u32 = 0x69;
     pub const PROCESSKEY: u32 = 0xE5;
 }
 
@@ -64,6 +71,15 @@ impl KeyModifiers {
     pub const fn shift() -> Self {
         Self {
             ctrl: false,
+            alt: false,
+            shift: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn ctrl_shift() -> Self {
+        Self {
+            ctrl: true,
             alt: false,
             shift: true,
         }
@@ -147,6 +163,10 @@ pub struct WindowsKeyContext {
     pub mode: KeyboardMode,
     pub ime_composing: bool,
     pub cursor: SearchInputCursor,
+    /// True when the Smart Clipboard view is active so `Ctrl+P` triggers
+    /// QuickLook while normal List mode retains `Ctrl+P` upward navigation.
+    #[serde(default)]
+    pub smart_clipboard: bool,
 }
 
 impl WindowsKeyContext {
@@ -156,7 +176,24 @@ impl WindowsKeyContext {
             mode: KeyboardMode::List,
             ime_composing,
             cursor,
+            smart_clipboard: false,
         }
+    }
+
+    #[must_use]
+    pub const fn smart_clipboard(ime_composing: bool, cursor: SearchInputCursor) -> Self {
+        Self {
+            mode: KeyboardMode::List,
+            ime_composing,
+            cursor,
+            smart_clipboard: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_smart_clipboard(mut self, smart_clipboard: bool) -> Self {
+        self.smart_clipboard = smart_clipboard;
+        self
     }
 
     #[must_use]
@@ -165,6 +202,7 @@ impl WindowsKeyContext {
             mode: KeyboardMode::PopoverForm,
             ime_composing,
             cursor: SearchInputCursor::empty(),
+            smart_clipboard: false,
         }
     }
 
@@ -174,6 +212,56 @@ impl WindowsKeyContext {
             mode: KeyboardMode::PermissionConfirm,
             ime_composing,
             cursor: SearchInputCursor::empty(),
+            smart_clipboard: false,
+        }
+    }
+}
+
+/// Direction for Smart Clipboard date-filter stepping (`Alt+Arrow`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DateStepDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl DateStepDirection {
+    #[must_use]
+    pub const fn protocol_key(self) -> &'static str {
+        match self {
+            Self::Left => "alt+left",
+            Self::Right => "alt+right",
+            Self::Up => "alt+up",
+            Self::Down => "alt+down",
+        }
+    }
+}
+
+/// Alfred v2 Script Filter `mods` execution modifier (`Ctrl+Enter` / `Alt+Enter`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionModifier {
+    Ctrl,
+    Alt,
+}
+
+impl ExecutionModifier {
+    /// Returns the Alfred v2 `mods` object key (`"ctrl"` or `"alt"`).
+    #[must_use]
+    pub const fn alfred_mod_key(self) -> &'static str {
+        match self {
+            Self::Ctrl => "ctrl",
+            Self::Alt => "alt",
+        }
+    }
+
+    #[must_use]
+    pub const fn protocol_key(self) -> &'static str {
+        match self {
+            Self::Ctrl => "ctrl+enter",
+            Self::Alt => "alt+enter",
         }
     }
 }
@@ -185,11 +273,21 @@ pub enum WindowsKeyCommand {
     MoveUp,
     MoveDown,
     ExecuteSelected,
+    ExecuteWithModifier { modifier: ExecutionModifier },
     QuickSelect { slot: u8 },
     CopySelectedResult,
+    CopyWithoutClosing,
     OpenUniversalActions,
     TabAction,
     OpenStudio,
+    OpenSmartClipboard,
+    CycleCategoryChip,
+    ToggleDateFilter,
+    StepDateFilter { direction: DateStepDirection },
+    ToggleSemanticSearch,
+    ToggleQuickLook,
+    DeleteSelectedAndAdvance,
+    ResetFilters,
     ReturnToList,
     ClearSearchQuery,
     HideAndRestoreFocus,
@@ -206,11 +304,21 @@ impl WindowsKeyCommand {
             Self::MoveUp => Some("up".into()),
             Self::MoveDown => Some("down".into()),
             Self::ExecuteSelected => Some("enter".into()),
+            Self::ExecuteWithModifier { modifier } => Some(modifier.protocol_key().into()),
             Self::QuickSelect { slot } => Some(format!("alt+{slot}")),
             Self::CopySelectedResult => Some("ctrl+c".into()),
+            Self::CopyWithoutClosing => Some("ctrl+shift+c".into()),
             Self::OpenUniversalActions => Some("right".into()),
             Self::TabAction => Some("tab".into()),
             Self::OpenStudio => Some("shift+enter".into()),
+            Self::OpenSmartClipboard => Some("ctrl+shift+v".into()),
+            Self::CycleCategoryChip => Some("ctrl+f".into()),
+            Self::ToggleDateFilter => Some("ctrl+d".into()),
+            Self::StepDateFilter { direction } => Some(direction.protocol_key().into()),
+            Self::ToggleSemanticSearch => Some("ctrl+k".into()),
+            Self::ToggleQuickLook => Some("ctrl+p".into()),
+            Self::DeleteSelectedAndAdvance => Some("delete".into()),
+            Self::ResetFilters => Some("ctrl+backspace".into()),
             Self::ReturnToList | Self::ClearSearchQuery => Some("escape".into()),
             Self::HideAndRestoreFocus | Self::PassThroughToEdit | Self::Ignored => None,
         }
@@ -255,7 +363,9 @@ pub fn windows_keyboard_hints(mode: KeyboardMode) -> Vec<WindowsKeyboardHint> {
             ("↑/↓ / Ctrl+N/P", "选择"),
             ("Alt+1–9 / Ctrl+1–9", "直达"),
             ("Enter", "执行"),
+            ("Ctrl+Enter / Alt+Enter", "修饰键执行"),
             ("Ctrl+C", "复制结果"),
+            ("Ctrl+Shift+V", "Smart Clipboard"),
             ("→", "操作菜单"),
             ("Tab", "补全"),
             ("Shift+Enter", "进入 Studio"),
@@ -282,8 +392,31 @@ pub fn windows_keyboard_hints(mode: KeyboardMode) -> Vec<WindowsKeyboardHint> {
         .collect()
 }
 
+/// Returns dedicated Smart Clipboard mode hints (list context) with unique keys.
+#[must_use]
+pub fn windows_smart_clipboard_hints() -> Vec<WindowsKeyboardHint> {
+    const PAIRS: &[(&str, &str)] = &[
+        ("Ctrl+F", "分类胶囊"),
+        ("Ctrl+D", "日期筛选"),
+        ("Alt+←/→/↑/↓", "日期步进"),
+        ("Ctrl+K", "脱敏语义搜索"),
+        ("Ctrl+P", "QuickLook"),
+        ("Ctrl+Shift+C", "复制不关窗"),
+        ("Delete", "删除并续选"),
+        ("Ctrl+Backspace", "重置筛选"),
+    ];
+    PAIRS
+        .iter()
+        .map(|(key, label)| WindowsKeyboardHint {
+            mode: KeyboardMode::List,
+            key: (*key).to_owned(),
+            label: (*label).to_owned(),
+        })
+        .collect()
+}
+
 /// Maps a Win32 virtual key + modifier state + shell context into a deterministic
-/// Alfred 6–aligned launcher command.
+/// Alfred 6 + Smart Clipboard launcher command.
 #[must_use]
 pub fn map_windows_key(
     virtual_key: u32,
@@ -294,8 +427,8 @@ pub fn map_windows_key(
         return WindowsKeyCommand::Ignored;
     }
 
-    // Protect CJK IME composition: navigation, Enter, Tab, Esc, and composition
-    // input remain owned by the native Edit control and IME.
+    // Protect CJK IME composition: navigation, shortcuts, Enter, Tab, Esc, and
+    // composition input remain owned by the native Edit control and IME.
     if context.ime_composing {
         return WindowsKeyCommand::PassThroughToEdit;
     }
@@ -314,7 +447,12 @@ pub fn map_windows_key(
     }
 
     match context.mode {
-        KeyboardMode::List => map_list_key(virtual_key, modifiers, context.cursor),
+        KeyboardMode::List => map_list_key(
+            virtual_key,
+            modifiers,
+            context.cursor,
+            context.smart_clipboard,
+        ),
         KeyboardMode::PopoverForm => map_popover_form_key(virtual_key, modifiers),
         KeyboardMode::PermissionConfirm => map_permission_confirm_key(virtual_key, modifiers),
     }
@@ -324,6 +462,7 @@ fn map_list_key(
     virtual_key: u32,
     modifiers: KeyModifiers,
     cursor: SearchInputCursor,
+    smart_clipboard: bool,
 ) -> WindowsKeyCommand {
     // Alt+1..9 or Ctrl+1..9 quick select (XOR prevents hijacking European AltGr = Ctrl+Alt).
     if (modifiers.alt ^ modifiers.ctrl)
@@ -333,11 +472,26 @@ fn map_list_key(
         return WindowsKeyCommand::QuickSelect { slot };
     }
 
-    // Ctrl+N / Ctrl+P navigation and Ctrl+C copy result.
+    // Ctrl+Shift shortcuts: Smart Clipboard entry & copy without closing.
+    if modifiers.ctrl && modifiers.shift && !modifiers.alt {
+        return match virtual_key {
+            vk::KEY_C => WindowsKeyCommand::CopyWithoutClosing,
+            vk::KEY_V => WindowsKeyCommand::OpenSmartClipboard,
+            _ => WindowsKeyCommand::Ignored,
+        };
+    }
+
+    // Ctrl-only shortcuts (never collides with AltGr = Ctrl+Alt).
     if modifiers.ctrl && !modifiers.alt && !modifiers.shift {
         return match virtual_key {
             vk::KEY_N => WindowsKeyCommand::MoveDown,
-            vk::KEY_P => WindowsKeyCommand::MoveUp,
+            vk::KEY_P => {
+                if smart_clipboard {
+                    WindowsKeyCommand::ToggleQuickLook
+                } else {
+                    WindowsKeyCommand::MoveUp
+                }
+            }
             vk::KEY_C => {
                 if cursor.has_selection {
                     WindowsKeyCommand::PassThroughToEdit
@@ -345,6 +499,35 @@ fn map_list_key(
                     WindowsKeyCommand::CopySelectedResult
                 }
             }
+            vk::KEY_F => WindowsKeyCommand::CycleCategoryChip,
+            vk::KEY_D => WindowsKeyCommand::ToggleDateFilter,
+            vk::KEY_K => WindowsKeyCommand::ToggleSemanticSearch,
+            vk::BACK => WindowsKeyCommand::ResetFilters,
+            vk::RETURN => WindowsKeyCommand::ExecuteWithModifier {
+                modifier: ExecutionModifier::Ctrl,
+            },
+            _ => WindowsKeyCommand::Ignored,
+        };
+    }
+
+    // Alt-only shortcuts: date stepping & Alfred v2 Alt+Enter modifier execution.
+    if modifiers.alt && !modifiers.ctrl && !modifiers.shift {
+        return match virtual_key {
+            vk::LEFT => WindowsKeyCommand::StepDateFilter {
+                direction: DateStepDirection::Left,
+            },
+            vk::RIGHT => WindowsKeyCommand::StepDateFilter {
+                direction: DateStepDirection::Right,
+            },
+            vk::UP => WindowsKeyCommand::StepDateFilter {
+                direction: DateStepDirection::Up,
+            },
+            vk::DOWN => WindowsKeyCommand::StepDateFilter {
+                direction: DateStepDirection::Down,
+            },
+            vk::RETURN => WindowsKeyCommand::ExecuteWithModifier {
+                modifier: ExecutionModifier::Alt,
+            },
             _ => WindowsKeyCommand::Ignored,
         };
     }
@@ -371,6 +554,13 @@ fn map_list_key(
             }
         }
         vk::LEFT => WindowsKeyCommand::PassThroughToEdit,
+        vk::DELETE => {
+            if cursor.can_open_universal_actions() {
+                WindowsKeyCommand::DeleteSelectedAndAdvance
+            } else {
+                WindowsKeyCommand::PassThroughToEdit
+            }
+        }
         _ => WindowsKeyCommand::Ignored,
     }
 }
@@ -589,6 +779,157 @@ mod tests {
                 assert!(!seen.contains("Shift+Enter"));
                 assert!(!seen.contains("Ctrl+C"));
             }
+        }
+        let cb_hints = windows_smart_clipboard_hints();
+        assert_eq!(cb_hints.len(), 8);
+        let mut cb_keys = BTreeSet::new();
+        for hint in &cb_hints {
+            assert_eq!(hint.mode, KeyboardMode::List);
+            assert!(cb_keys.insert(hint.key.as_str()));
+        }
+    }
+
+    #[test]
+    fn smart_clipboard_and_alfred_v2_modifier_shortcuts_map_cleanly_under_ime_guard() {
+        let cb = WindowsKeyContext::smart_clipboard(false, SearchInputCursor::at_end(2));
+
+        let cases = [
+            (
+                vk::KEY_F,
+                KeyModifiers::ctrl(),
+                WindowsKeyCommand::CycleCategoryChip,
+                "ctrl+f",
+            ),
+            (
+                vk::KEY_D,
+                KeyModifiers::ctrl(),
+                WindowsKeyCommand::ToggleDateFilter,
+                "ctrl+d",
+            ),
+            (
+                vk::KEY_K,
+                KeyModifiers::ctrl(),
+                WindowsKeyCommand::ToggleSemanticSearch,
+                "ctrl+k",
+            ),
+            (
+                vk::KEY_P,
+                KeyModifiers::ctrl(),
+                WindowsKeyCommand::ToggleQuickLook,
+                "ctrl+p",
+            ),
+            (
+                vk::KEY_C,
+                KeyModifiers::ctrl_shift(),
+                WindowsKeyCommand::CopyWithoutClosing,
+                "ctrl+shift+c",
+            ),
+            (
+                vk::KEY_V,
+                KeyModifiers::ctrl_shift(),
+                WindowsKeyCommand::OpenSmartClipboard,
+                "ctrl+shift+v",
+            ),
+            (
+                vk::DELETE,
+                KeyModifiers::none(),
+                WindowsKeyCommand::DeleteSelectedAndAdvance,
+                "delete",
+            ),
+            (
+                vk::BACK,
+                KeyModifiers::ctrl(),
+                WindowsKeyCommand::ResetFilters,
+                "ctrl+backspace",
+            ),
+            (
+                vk::LEFT,
+                KeyModifiers::alt(),
+                WindowsKeyCommand::StepDateFilter {
+                    direction: DateStepDirection::Left,
+                },
+                "alt+left",
+            ),
+            (
+                vk::RIGHT,
+                KeyModifiers::alt(),
+                WindowsKeyCommand::StepDateFilter {
+                    direction: DateStepDirection::Right,
+                },
+                "alt+right",
+            ),
+            (
+                vk::UP,
+                KeyModifiers::alt(),
+                WindowsKeyCommand::StepDateFilter {
+                    direction: DateStepDirection::Up,
+                },
+                "alt+up",
+            ),
+            (
+                vk::DOWN,
+                KeyModifiers::alt(),
+                WindowsKeyCommand::StepDateFilter {
+                    direction: DateStepDirection::Down,
+                },
+                "alt+down",
+            ),
+            (
+                vk::RETURN,
+                KeyModifiers::ctrl(),
+                WindowsKeyCommand::ExecuteWithModifier {
+                    modifier: ExecutionModifier::Ctrl,
+                },
+                "ctrl+enter",
+            ),
+            (
+                vk::RETURN,
+                KeyModifiers::alt(),
+                WindowsKeyCommand::ExecuteWithModifier {
+                    modifier: ExecutionModifier::Alt,
+                },
+                "alt+enter",
+            ),
+        ];
+
+        let ime_cb = WindowsKeyContext::smart_clipboard(true, SearchInputCursor::at_end(2));
+        for (key, mods, expected_cmd, expected_protocol) in cases {
+            let cmd = map_windows_key(key, mods, cb);
+            assert_eq!(cmd, expected_cmd);
+            assert_eq!(cmd.protocol_key().as_deref(), Some(expected_protocol));
+            assert!(!cmd.should_hide_and_restore_focus());
+            assert!(matches!(
+                cmd.to_ui_intent(42),
+                Some(UiIntent {
+                    sequence: 42,
+                    kind: UiIntentKind::KeyPress { ref key },
+                }) if key == expected_protocol
+            ));
+            // Strict IME protection blocks every Smart Clipboard & Alfred v2 shortcut.
+            assert_eq!(
+                map_windows_key(key, mods, ime_cb),
+                WindowsKeyCommand::PassThroughToEdit
+            );
+        }
+
+        assert_eq!(ExecutionModifier::Ctrl.alfred_mod_key(), "ctrl");
+        assert_eq!(ExecutionModifier::Alt.alfred_mod_key(), "alt");
+
+        // Mid-text Delete keeps editing the query rather than deleting a clipboard item.
+        let mid_edit = WindowsKeyContext::smart_clipboard(false, SearchInputCursor::at(5, 2));
+        assert_eq!(
+            map_windows_key(vk::DELETE, KeyModifiers::none(), mid_edit),
+            WindowsKeyCommand::PassThroughToEdit
+        );
+
+        // AltGr (Ctrl+Alt) never hijacks Alt+Arrows or Ctrl/Alt+Enter.
+        let altgr = KeyModifiers {
+            ctrl: true,
+            alt: true,
+            shift: false,
+        };
+        for key in [vk::LEFT, vk::RIGHT, vk::UP, vk::DOWN, vk::RETURN] {
+            assert_eq!(map_windows_key(key, altgr, cb), WindowsKeyCommand::Ignored);
         }
     }
 }

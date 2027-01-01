@@ -1,4 +1,5 @@
 //! Minimal native Win32 adapter for a non-activating launcher shell.
+use crate::contrast::ResolvedTheme;
 use crate::keyboard::{KeyModifiers, WindowsKeyCommand, WindowsKeyContext, map_windows_key};
 use crate::layout::{PixelRect, compute_active_monitor_bounds_for_size};
 use crate::os_services::FocusRecoveryState;
@@ -219,6 +220,23 @@ impl Win32Shell {
         };
         if result == 0 { Ok(()) } else { Err(result) }
     }
+    /// Applies the resolved Light or Obsidian Dark DWM window chrome appearance.
+    ///
+    /// # Safety
+    ///
+    /// `hwnd` must be a valid Win32 window handle owned by the calling process.
+    pub unsafe fn apply_theme_appearance(hwnd: HWND, theme: ResolvedTheme) -> Result<(), i32> {
+        let use_dark: i32 = i32::from(matches!(theme, ResolvedTheme::Dark));
+        let result = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                std::ptr::from_ref(&use_dark).cast(),
+                std::mem::size_of_val(&use_dark) as u32,
+            )
+        };
+        if result == 0 { Ok(()) } else { Err(result) }
+    }
     /// Pins light Plain Surface window chrome so Windows dark system themes do
     /// not override surface contrast.
     ///
@@ -226,16 +244,7 @@ impl Win32Shell {
     ///
     /// `hwnd` must be a valid Win32 window handle owned by the calling process.
     pub unsafe fn pin_light_surface_appearance(hwnd: HWND) -> Result<(), i32> {
-        let disable_dark: i32 = 0;
-        let result = unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-                std::ptr::from_ref(&disable_dark).cast(),
-                std::mem::size_of_val(&disable_dark) as u32,
-            )
-        };
-        if result == 0 { Ok(()) } else { Err(result) }
+        unsafe { Self::apply_theme_appearance(hwnd, ResolvedTheme::Light) }
     }
     pub fn handle_message(&mut self, message: u32, wparam: usize) -> Option<bool> {
         self.handle_message_with_lparam(message, wparam, 0)

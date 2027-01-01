@@ -1,14 +1,25 @@
 //! Deterministic Direct2D/DirectWrite command planning from semantic UI state.
 //!
-//! Binds explicit high-contrast Plain Surface tokens (search placeholder,
-//! primary/secondary/destructive button foreground & background, selected rows)
-//! with WCAG AA contrast checks, bounded 7-row `ViewportWindow` scrolling,
-//! `Alt+1`–`Alt+9` row badges, and mode-local Windows keyboard hints.
+//! Binds explicit high-contrast Light & Obsidian Dark Plain Surface tokens
+//! (`ThemeMode::{Auto, Light, Dark}`) with WCAG AA contrast checks, structured
+//! `Chip` filter bar layout (shifting the list downward to prevent overlap),
+//! safe right-pane `MediaPreview` planning with missing-file fallback, bounded
+//! 7-row `ViewportWindow` scrolling, `Alt+1`–`Alt+9` row badges, and mode-local
+//! Windows keyboard hints.
 
-use crate::contrast::parse_token;
-pub use crate::contrast::{Color, ContrastCheck, SurfaceContrastTokens, WCAG_AA_NORMAL_TEXT_RATIO};
+pub use crate::contrast::{
+    Color, ContrastCheck, OBSIDIAN_DARK_ACCENT, OBSIDIAN_DARK_SURFACE,
+    OBSIDIAN_DARK_SURFACE_SUBTLE, OBSIDIAN_DARK_TEXT, OBSIDIAN_DARK_TEXT_MUTED, ResolvedTheme,
+    SurfaceContrastTokens, ThemeMode, WCAG_AA_NORMAL_TEXT_RATIO, light_plain_surface_theme_tokens,
+    obsidian_dark_theme_tokens,
+};
 use crate::keyboard::{WindowsKeyboardHint, windows_keyboard_hints};
 use crate::layout::{LayoutGeometry, PixelRect};
+pub use crate::preview::{
+    ChipPlan, MediaPreviewPlan, MediaPreviewRejection, MediaPreviewStatus, ValidatedMediaSource,
+    fit_media_rect, is_chip_active, validate_media_preview_source,
+};
+use crate::preview::{layout_chip_bar, plan_media_preview};
 use crate::viewport::{DEFAULT_MAX_VISIBLE_ROWS, ShortcutBadge, ViewportWindow};
 use serde::{Deserialize, Serialize};
 use sparkflow_ui_protocol::{
@@ -79,14 +90,29 @@ pub struct NativeControlSync {
     pub multiline: bool,
 }
 
+/// Optional planner settings for viewport scrolling and automatic Light/Dark
+/// theme selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenderPlanOptions {
+    pub previous_viewport_offset: usize,
+    pub theme_mode: ThemeMode,
+    pub system_dark: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderPlan {
     pub sequence: u64,
+    pub theme_mode: ThemeMode,
+    pub resolved_theme: ResolvedTheme,
     pub commands: Vec<D2dDrawCommand>,
     pub native_controls: Vec<NativeControlSync>,
     pub viewport: Option<ViewportWindow>,
     pub shortcut_badges: Vec<ShortcutBadge>,
+    pub chip_bar_rect: Option<PixelRect>,
+    pub chips: Vec<ChipPlan>,
+    pub media_previews: Vec<MediaPreviewPlan>,
     pub surface_tokens: SurfaceContrastTokens,
     pub keyboard_hints: Vec<WindowsKeyboardHint>,
 }
@@ -101,6 +127,7 @@ pub enum RenderPlanError {
 
 struct Flow<'a> {
     layout: &'a LayoutGeometry,
+    rows: &'a [PixelRect],
     theme: &'a ThemeTokens,
     tokens: &'a SurfaceContrastTokens,
     accent: Color,
@@ -109,13 +136,16 @@ struct Flow<'a> {
     previous_viewport_offset: usize,
     viewport: Option<ViewportWindow>,
     shortcut_badges: Vec<ShortcutBadge>,
+    media_previews: Vec<MediaPreviewPlan>,
     cursor_y: i32,
     button_x: Option<i32>,
 }
 
 impl<'a> Flow<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         layout: &'a LayoutGeometry,
+        rows: &'a [PixelRect],
         theme: &'a ThemeTokens,
         tokens: &'a SurfaceContrastTokens,
         accent: Color,
@@ -125,6 +155,7 @@ impl<'a> Flow<'a> {
     ) -> Self {
         Self {
             layout,
+            rows,
             theme,
             tokens,
             accent,
@@ -133,6 +164,7 @@ impl<'a> Flow<'a> {
             previous_viewport_offset,
             viewport: None,
             shortcut_badges: Vec::new(),
+            media_previews: Vec::new(),
             cursor_y: layout.right_content.y,
             button_x: None,
         }
@@ -211,16 +243,57 @@ pub fn compile_render_plan_with_viewport(
     layout: &LayoutGeometry,
     previous_viewport_offset: usize,
 ) -> Result<RenderPlan, RenderPlanError> {
+    compile_render_plan_with_options(
+        snapshot,
+        layout,
+        RenderPlanOptions {
+            previous_viewport_offset,
+            theme_mode: ThemeMode::Auto,
+            system_dark: false,
+        },
+    )
+}
+
+/// Compiles a deterministic `RenderPlan` using an explicit [`ThemeMode`] and
+/// Windows system dark-mode flag.
+pub fn compile_render_plan_with_theme(
+    snapshot: &UiStateSnapshot,
+    layout: &LayoutGeometry,
+    previous_viewport_offset: usize,
+    theme_mode: ThemeMode,
+    system_dark: bool,
+) -> Result<RenderPlan, RenderPlanError> {
+    compile_render_plan_with_options(
+        snapshot,
+        layout,
+        RenderPlanOptions {
+            previous_viewport_offset,
+            theme_mode,
+            system_dark,
+        },
+    )
+}
+
+/// Compiles a deterministic `RenderPlan` with full viewport and theme options.
+pub fn compile_render_plan_with_options(
+    snapshot: &UiStateSnapshot,
+    layout: &LayoutGeometry,
+    options: RenderPlanOptions,
+) -> Result<RenderPlan, RenderPlanError> {
     if snapshot.protocol_version != sparkflow_ui_protocol::UI_PROTOCOL_VERSION {
         return Err(RenderPlanError::UnsupportedProtocol(
             snapshot.protocol_version,
         ));
     }
     let theme = &snapshot.capabilities.theme;
-    let surface_tokens = SurfaceContrastTokens::from_theme(theme);
-    let accent = parse_token(&theme.colors.accent);
-    let border = parse_token(&theme.colors.border);
-    let risk = parse_token(&theme.colors.risk);
+    let surface_tokens =
+        SurfaceContrastTokens::for_mode(theme, options.theme_mode, options.system_dark);
+    let resolved_theme = surface_tokens.resolved_theme;
+    let accent = surface_tokens.primary_button_background;
+    let border = surface_tokens.border;
+    let risk = surface_tokens.destructive_button_background;
+
+    let chip_bar = layout_chip_bar(snapshot, layout, &surface_tokens);
     let mut commands = vec![
         D2dDrawCommand::FillRect {
             rect: layout.window,
@@ -248,19 +321,46 @@ pub fn compile_render_plan_with_viewport(
             stroke: surface_tokens.search_placeholder,
             stroke_width: 1.8,
         },
-        D2dDrawCommand::Clip {
-            rect: layout.right_content,
-        },
     ];
+
+    for chip in &chip_bar.chips {
+        if !chip.rect.is_empty() {
+            commands.push(D2dDrawCommand::FillRect {
+                rect: chip.rect,
+                color: chip.background,
+                radius: theme.radii.control,
+            });
+            commands.push(D2dDrawCommand::DrawText {
+                rect: chip.rect,
+                text: chip.text.clone(),
+                style: DrawTextStyle {
+                    color: chip.text_color,
+                    size: (theme.typography.caption_size as f32 * layout.dpi.as_f32()).max(1.0),
+                    weight: if chip.active {
+                        FontWeight::Semibold
+                    } else {
+                        FontWeight::Regular
+                    },
+                    family: theme.typography.family.clone(),
+                },
+            });
+        }
+    }
+
+    commands.push(D2dDrawCommand::Clip {
+        rect: layout.right_content,
+    });
+
     let mut controls = Vec::new();
     let mut flow = Flow::new(
         layout,
+        &chip_bar.shifted_rows,
         theme,
         &surface_tokens,
         accent,
         border,
         risk,
-        previous_viewport_offset,
+        options.previous_viewport_offset,
     );
     walk(
         &snapshot.root,
@@ -270,15 +370,22 @@ pub fn compile_render_plan_with_viewport(
         &mut controls,
     );
     flow.flush_buttons();
+
     let viewport = flow.viewport;
     let shortcut_badges = flow.shortcut_badges;
+    let media_previews = flow.media_previews;
     let keyboard_hints = windows_keyboard_hints(snapshot.keyboard.mode);
     Ok(RenderPlan {
         sequence: snapshot.sequence,
+        theme_mode: options.theme_mode,
+        resolved_theme,
         commands,
         native_controls: controls,
         viewport,
         shortcut_badges,
+        chip_bar_rect: chip_bar.bar_rect,
+        chips: chip_bar.chips,
+        media_previews,
         surface_tokens,
         keyboard_hints,
     })
@@ -332,10 +439,10 @@ fn walk(
             });
         }
         Component::List(v) => {
-            let row_cap = if flow.layout.rows.is_empty() {
+            let row_cap = if flow.rows.is_empty() {
                 DEFAULT_MAX_VISIBLE_ROWS
             } else {
-                DEFAULT_MAX_VISIBLE_ROWS.min(flow.layout.rows.len())
+                DEFAULT_MAX_VISIBLE_ROWS.min(flow.rows.len())
             };
             let viewport = ViewportWindow::compute(
                 v.items.len(),
@@ -346,10 +453,9 @@ fn walk(
             let badges = viewport.shortcut_badges();
             let badge_width = flow.scale(48);
             for (slot_zero, item_index) in viewport.visible_range().enumerate() {
-                if let (Some(item), Some(rect)) = (
-                    v.items.get(item_index),
-                    flow.layout.rows.get(slot_zero).copied(),
-                ) {
+                if let (Some(item), Some(rect)) =
+                    (v.items.get(item_index), flow.rows.get(slot_zero).copied())
+                {
                     let selected = item_index == viewport.selected_index;
                     commands.push(D2dDrawCommand::FillRect {
                         rect,
@@ -428,7 +534,7 @@ fn walk(
             let rect = flow.next(76);
             commands.push(D2dDrawCommand::FillRect {
                 rect,
-                color: Color::rgba(255, 255, 255, 180),
+                color: flow.tokens.card_background,
                 radius: flow.theme.radii.card,
             });
             commands.push(D2dDrawCommand::DrawText {
@@ -454,7 +560,7 @@ fn walk(
             let rect = flow.next(92);
             commands.push(D2dDrawCommand::FillRect {
                 rect,
-                color: Color::rgba(0, 0, 0, 12),
+                color: flow.tokens.code_background,
                 radius: flow.theme.radii.control,
             });
             commands.push(D2dDrawCommand::DrawText {
@@ -585,33 +691,68 @@ fn walk(
             });
         }
         Component::MediaPreview(v) => {
-            let rect = flow.next(72);
+            let container_rect = flow.next(132);
+            let preview_plan = plan_media_preview(
+                &node.id,
+                v,
+                container_rect,
+                flow.scale(22),
+                flow.scale(8),
+                snapshot.capabilities.max_image_pixels,
+            );
+            commands.push(D2dDrawCommand::FillRect {
+                rect: preview_plan.container_rect,
+                color: flow.tokens.card_background,
+                radius: flow.theme.radii.card,
+            });
+            commands.push(D2dDrawCommand::StrokeRect {
+                rect: preview_plan.container_rect,
+                color: flow.border,
+                width: flow.scale(1).max(1) as f32,
+            });
+            let is_fallback = matches!(
+                preview_plan.status,
+                MediaPreviewStatus::MissingFile | MediaPreviewStatus::Rejected
+            );
+            if !preview_plan.image_rect.is_empty() {
+                commands.push(D2dDrawCommand::DrawIcon {
+                    rect: preview_plan.image_rect,
+                    name: if is_fallback {
+                        "media-fallback".into()
+                    } else {
+                        "media-preview".into()
+                    },
+                    stroke: if is_fallback {
+                        flow.tokens.text_muted
+                    } else {
+                        flow.accent
+                    },
+                    stroke_width: 1.8,
+                });
+            }
+            let caption = preview_plan.fallback_label.clone().unwrap_or_else(|| {
+                format!(
+                    "{} · {}×{} · {}",
+                    preview_plan.alt_text,
+                    preview_plan.intrinsic_width,
+                    preview_plan.intrinsic_height,
+                    preview_plan.mime_type
+                )
+            });
             commands.push(D2dDrawCommand::DrawText {
-                rect,
-                text: v.alt_text.clone(),
+                rect: preview_plan.caption_rect,
+                text: caption,
                 style: flow.style(
                     flow.tokens.text_muted,
                     flow.theme.typography.caption_size,
                     FontWeight::Regular,
                 ),
             });
+            flow.media_previews.push(preview_plan);
         }
-        Component::Chip(v) => {
-            let rect = flow.next(28);
-            commands.push(D2dDrawCommand::FillRect {
-                rect,
-                color: flow.tokens.primary_button_background,
-                radius: flow.theme.radii.control,
-            });
-            commands.push(D2dDrawCommand::DrawText {
-                rect,
-                text: v.text.clone(),
-                style: flow.style(
-                    flow.tokens.primary_button_text,
-                    flow.theme.typography.caption_size,
-                    FontWeight::Regular,
-                ),
-            });
+        Component::Chip(_) => {
+            // Laid out and painted in the dedicated left-column filter chip bar
+            // above the result list so chips never overlap list rows or repeat.
         }
         Component::Form(v) => {
             let rect = flow.next(32);
@@ -716,8 +857,8 @@ mod tests {
     use super::*;
     use crate::layout::{LayoutInput, PlainSurfaceLayout};
     use sparkflow_ui_protocol::{
-        Button, ColorToken, Component, KeyboardMode, KeyboardState, List, PrimitiveCommon,
-        SearchField, SemanticNode, UiCapabilities, UiStateSnapshot,
+        Button, Chip, ChipTone, ColorToken, Component, KeyboardMode, KeyboardState, List,
+        MediaPreview, PrimitiveCommon, SearchField, SemanticNode, UiCapabilities, UiStateSnapshot,
     };
 
     #[test]
@@ -800,7 +941,6 @@ mod tests {
         assert_eq!(plan.shortcut_badges[6].item_index, 11);
         assert!(plan.shortcut_badges[6].selected);
 
-        // Placeholder is rendered with explicit high-contrast placeholder token when query is empty.
         let placeholder_cmd = plan.commands.iter().find_map(|cmd| match cmd {
             D2dDrawCommand::DrawText { text, style, .. }
                 if text == "搜索应用、文件、命令或工作流" =>
@@ -818,7 +958,6 @@ mod tests {
     #[test]
     fn high_contrast_tokens_prevent_light_gray_on_white_under_dark_mode_bleed() {
         let mut capabilities = UiCapabilities::default();
-        // Simulate dark-mode light-gray placeholder bleeding onto a light Plain Surface.
         capabilities.theme.colors.surface = ColorToken::new("#FFFFFF");
         capabilities.theme.colors.surface_subtle = ColorToken::new("#F5F7FA");
         capabilities.theme.colors.text_muted = ColorToken::new("#D4D4D8");
@@ -905,5 +1044,138 @@ mod tests {
                 .secondary_button_text
                 .meets_wcag_aa(plan.surface_tokens.secondary_button_background)
         );
+    }
+
+    #[test]
+    fn chip_bar_shifts_list_without_overlap_and_plans_media_preview_in_obsidian_dark() {
+        let chips = vec![
+            SemanticNode::new(
+                "chip-all",
+                "全部",
+                Component::Chip(Chip {
+                    common: PrimitiveCommon::new("chip-all", "全部"),
+                    text: "全部".into(),
+                    tone: ChipTone::Accent,
+                    removable: false,
+                }),
+            ),
+            SemanticNode::new(
+                "chip-image",
+                "图片",
+                Component::Chip(Chip {
+                    common: PrimitiveCommon::new("chip-image", "图片"),
+                    text: "图片".into(),
+                    tone: ChipTone::Neutral,
+                    removable: false,
+                }),
+            ),
+        ];
+        let list = SemanticNode::new(
+            "results",
+            "剪贴板历史",
+            Component::List(List {
+                common: PrimitiveCommon::new("results", "剪贴板历史"),
+                items: vec!["Clip A".into(), "Clip B".into()],
+                selected_index: 0,
+                empty_label: "无历史".into(),
+            }),
+        );
+        let safe_media = SemanticNode::new(
+            "preview-asset",
+            "截图预览",
+            Component::MediaPreview(MediaPreview {
+                common: PrimitiveCommon::new("preview-asset", "截图预览"),
+                source: "asset:clip-thumb".into(),
+                alt_text: "PNG 截图".into(),
+                width: 640,
+                height: 360,
+                mime_type: "image/png".into(),
+            }),
+        );
+        let unsafe_media = SemanticNode::new(
+            "preview-unsafe",
+            "危险预览",
+            Component::MediaPreview(MediaPreview {
+                common: PrimitiveCommon::new("preview-unsafe", "危险预览"),
+                source: "https://evil.example/leak.png".into(),
+                alt_text: "外链图片".into(),
+                width: 200,
+                height: 200,
+                mime_type: "image/png".into(),
+            }),
+        );
+        let mut children = chips;
+        children.extend([list, safe_media, unsafe_media]);
+        let root = SemanticNode::new(
+            "query",
+            "Search",
+            Component::SearchField(SearchField {
+                common: PrimitiveCommon::new("query", "Search"),
+                placeholder: "搜索剪贴板".into(),
+                query: String::new(),
+                shortcut: None,
+            }),
+        )
+        .with_children(children);
+
+        let snapshot = UiStateSnapshot {
+            protocol_version: 1,
+            sequence: 21,
+            keyboard: KeyboardState::new(KeyboardMode::List, 2, 0),
+            capabilities: UiCapabilities::default(),
+            root,
+            execution: None,
+        };
+        let layout = PlainSurfaceLayout::compute(LayoutInput::default()).expect("layout");
+        let plan = compile_render_plan_with_theme(&snapshot, &layout, 0, ThemeMode::Auto, true)
+            .expect("dark plan");
+
+        assert_eq!(plan.theme_mode, ThemeMode::Auto);
+        assert_eq!(plan.resolved_theme, ResolvedTheme::Dark);
+        assert_eq!(plan.surface_tokens.surface, OBSIDIAN_DARK_SURFACE);
+        assert!(plan.surface_tokens.all_checks_passed());
+
+        let bar_rect = plan.chip_bar_rect.expect("chip bar rect");
+        assert_eq!(plan.chips.len(), 2);
+        assert!(plan.chips[0].active);
+        assert!(!plan.chips[1].active);
+        assert_eq!(plan.chips[0].id, "chip-all");
+        assert_eq!(plan.chips[1].id, "chip-image");
+        for chip in &plan.chips {
+            assert!(chip.text_color.meets_wcag_aa(chip.background));
+            assert!(layout.left_column.contains(chip.rect));
+        }
+
+        // First list row text must be pushed strictly below the chip bar (no overlap).
+        let first_row_rect = plan
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                D2dDrawCommand::DrawText { rect, text, .. } if text == "Clip A" => Some(*rect),
+                _ => None,
+            })
+            .expect("Clip A drawn");
+        assert!(
+            first_row_rect.y >= bar_rect.bottom(),
+            "list row y={} overlapped chip bar bottom={}",
+            first_row_rect.y,
+            bar_rect.bottom()
+        );
+        assert!(first_row_rect.y > layout.rows[0].y);
+
+        // Structured MediaPreview entries in right pane (asset ready + unsafe rejected).
+        assert_eq!(plan.media_previews.len(), 2);
+        assert_eq!(plan.media_previews[0].status, MediaPreviewStatus::Asset);
+        assert!(
+            layout
+                .right_column
+                .contains(plan.media_previews[0].container_rect)
+        );
+        assert_eq!(plan.media_previews[1].status, MediaPreviewStatus::Rejected);
+        assert_eq!(
+            plan.media_previews[1].rejection,
+            Some(MediaPreviewRejection::UnsupportedScheme)
+        );
+        assert!(plan.media_previews[1].fallback_label.is_some());
     }
 }
