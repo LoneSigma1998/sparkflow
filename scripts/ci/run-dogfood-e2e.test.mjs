@@ -22,6 +22,7 @@ import {
   verifyTimestampConverterPlugin,
   verifyUuidGeneratorPlugin,
   verifyWasmUnitConverterPlugin,
+  verifyWorkflowDependencyLock,
 } from './run-dogfood-e2e.mjs';
 
 const SCRIPT_PATH = fileURLToPath(new URL('./run-dogfood-e2e.mjs', import.meta.url));
@@ -101,7 +102,7 @@ function writeExecutableScript(binDir, name, nodeBody) {
   return fullPath;
 }
 
-function mockWasmHostBody() {
+function mockWasmHostBody({ acceptTamperedLock = false, badInvokeOutput = false } = {}) {
   return `
 const fs = require('node:fs');
 const net = require('node:net');
@@ -139,9 +140,18 @@ const server = net.createServer((sock) => {
       if (msg === 'Ping') {
         writeFrame(sock, 'Pong');
       } else if (msg?.Register) {
-        const { plugin_id, wasm, manifest } = msg.Register;
+        const { plugin_id, wasm, manifest, dependency_lock_hash, policy_version } = msg.Register;
+        if (dependency_lock_hash && !/^sha256:[0-9a-f]{64}$/i.test(dependency_lock_hash)) {
+          writeFrame(sock, { Error: { message: 'dependency_lock_hash must use sha256:<64-hex>' } });
+          continue;
+        }
         const { instance } = await WebAssembly.instantiate(Buffer.from(wasm));
-        plugins.set(plugin_id, { instance, manifest });
+        plugins.set(plugin_id, {
+          instance,
+          manifest,
+          dependency_lock_hash: dependency_lock_hash || null,
+          policy_version: policy_version || 'sparkflow.wasm-host.policy.v1',
+        });
         writeFrame(sock, 'Registered');
       } else if (msg?.Query) {
         const { plugin_id, request } = msg.Query;
@@ -162,6 +172,28 @@ const server = net.createServer((sock) => {
         const outLen = Number(packed & 0xffffffffn);
         const items = JSON.parse(Buffer.from(memory.buffer, outPtr, outLen).toString('utf8'));
         writeFrame(sock, { Query: { sequence: request.sequence, items, stale: false } });
+      } else if (msg?.Invoke) {
+        const { plugin_id, request, effect, sensitive, batch, cross_boundary_write, dependency_lock_hash, policy_version } = msg.Invoke;
+        const entry = plugins.get(plugin_id);
+        if (!entry) { writeFrame(sock, { Error: { message: 'unknown plugin' } }); continue; }
+        if (effect !== 'pure' || request?.capability !== 'pure.compute' || sensitive || batch || cross_boundary_write) {
+          writeFrame(sock, { Error: { message: 'pure effect is only accepted for zero-capability pure.compute invocations' } });
+          continue;
+        }
+        if (${!acceptTamperedLock} && entry.dependency_lock_hash && dependency_lock_hash && dependency_lock_hash !== entry.dependency_lock_hash) {
+          writeFrame(sock, { Error: { message: 'dependency_lock_hash mismatch' } });
+          continue;
+        }
+        if (policy_version && policy_version !== entry.policy_version) {
+          writeFrame(sock, { Error: { message: 'policy_version mismatch' } });
+          continue;
+        }
+        const { memory, execute } = entry.instance.exports;
+        const packed = execute(0, 0);
+        const outPtr = Number((packed >> 32n) & 0xffffffffn);
+        const outLen = Number(packed & 0xffffffffn);
+        const events = ${badInvokeOutput ? '[{ output: "unexpected" }]' : "JSON.parse(Buffer.from(memory.buffer, outPtr, outLen).toString('utf8'))"};
+        writeFrame(sock, { Invoke: { events } });
       } else {
         writeFrame(sock, { Error: { message: 'unsupported request' } });
       }
@@ -358,8 +390,17 @@ test('formatMarkdownSummary includes benchmark, CLI, plugins, pluginE2E, signing
       gitStatus: { id: 'starter.git-status', items: 3, branch: 'main' },
       timestamp: { id: 'starter.timestamp', queriesChecked: 2, isoUtc: '2023-11-14T22:13:20Z' },
       devTools: { id: 'starter.dev-tools', queriesChecked: 4 },
-      uuidGenerator: { id: 'starter.uuid-generator', invocations: 2, distinctUuids: true },
-      wasmConverter: { id: 'starter.wasm-unit-converter', mode: 'sparkflow-wasm-host-uds', queriesChecked: 4, staleDropVerified: true, childCleanupVerified: true, wasmBytes: 5161 },
+      uuidGenerator: { id: 'starter.uuid-generator', invocations: 2, distinctUuids: true, lockHashVerified: true },
+      wasmConverter: {
+        id: 'starter.wasm-unit-converter',
+        mode: 'sparkflow-wasm-host-uds',
+        queriesChecked: 4,
+        staleDropVerified: true,
+        invokeVerified: true,
+        tamperedLockRejected: true,
+        childCleanupVerified: true,
+        wasmBytes: 5161,
+      },
     },
     signing: {
       keyId: 'dogfood-publisher-key-1',
@@ -375,6 +416,7 @@ test('formatMarkdownSummary includes benchmark, CLI, plugins, pluginE2E, signing
   assert.match(markdown, /5k hot index cold query p95.*0\.920 ms/);
   assert.match(markdown, /Plugins executed end-to-end.*5\/5/);
   assert.match(markdown, /starter\.wasm-unit-converter.*sparkflow-wasm-host-uds/);
+  assert.match(markdown, /invoke=true, tamperedLockRejected=true/);
   assert.match(markdown, /HOME\/USERPROFILE isolation.*clean/);
   assert.match(markdown, /escalated=true/);
   assert.match(markdown, /2 signed packages/);
@@ -433,6 +475,7 @@ test('all 5 starter plugin E2E verifiers execute end-to-end against real starter
 
   const uuid = verifyUuidGeneratorPlugin({ pluginDir: path.join(pluginsDir, 'uuid-generator'), workDir, env: isolatedEnv });
   assert.equal(uuid.distinctUuids, true);
+  assert.equal(uuid.lockHashVerified, true);
 
   if (process.platform !== 'win32') {
     writeExecutableScript(binDir, 'sparkflow-wasm-host', mockWasmHostBody());
@@ -441,6 +484,8 @@ test('all 5 starter plugin E2E verifiers execute end-to-end against real starter
     });
     assert.equal(wasm.mode, 'sparkflow-wasm-host-uds');
     assert.equal(wasm.staleDropVerified, true);
+    assert.equal(wasm.invokeVerified, true);
+    assert.equal(wasm.tamperedLockRejected, true);
     assert.equal(wasm.childCleanupVerified, true);
   }
 
@@ -450,8 +495,55 @@ test('all 5 starter plugin E2E verifiers execute end-to-end against real starter
     pluginDir: path.join(pluginsDir, 'wasm-unit-converter'), binDir, workDir, env: isolatedEnv, platform: 'win32',
   });
   assert.equal(wasmWin.mode, 'wasm-direct-abi-win32');
+  assert.equal(wasmWin.invokeVerified, true);
+  assert.equal(wasmWin.tamperedLockRejected, false);
 
   assertHomeUnchanged(before, isolatedEnv);
+});
+
+test('verifyWasmUnitConverterPlugin fails closed on tampered-lock acceptance or bad Invoke output', async (t) => {
+  if (process.platform === 'win32') return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-dogfood-wasm-neg-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const pluginsDir = path.join(tmp, 'plugins');
+  const workDir = path.join(tmp, 'work');
+  const binDir = path.join(tmp, 'bin');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  copyStarterPlugins(path.join(REPO_ROOT, 'examples', 'plugins'), pluginsDir);
+  const pluginDir = path.join(pluginsDir, 'wasm-unit-converter');
+
+  writeExecutableScript(binDir, 'sparkflow-wasm-host', mockWasmHostBody({ acceptTamperedLock: true }));
+  await assert.rejects(
+    () => verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir, env: process.env }),
+    /failed to reject tampered dependency_lock_hash/,
+  );
+
+  writeExecutableScript(binDir, 'sparkflow-wasm-host', mockWasmHostBody({ badInvokeOutput: true }));
+  await assert.rejects(
+    () => verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir, env: process.env }),
+    /wasm-host Invoke failed/,
+  );
+});
+
+test('verifyWorkflowDependencyLock normalizes CRLF dependency.lock and rejects tampering', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-dogfood-lock-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const pluginsDir = path.join(tmp, 'plugins');
+  copyStarterPlugins(path.join(REPO_ROOT, 'examples', 'plugins'), pluginsDir);
+
+  const uuidDir = path.join(pluginsDir, 'uuid-generator');
+  const lockPath = path.join(uuidDir, 'dependency.lock');
+  const lfContent = fs.readFileSync(lockPath, 'utf8').replace(/\r\n/g, '\n');
+  fs.writeFileSync(lockPath, lfContent.replace(/\n/g, '\r\n'), 'utf8');
+  const sha = verifyWorkflowDependencyLock(uuidDir, 'uuid', 'uuid-generator');
+  assert.match(sha, /^[0-9a-f]{64}$/);
+
+  fs.writeFileSync(lockPath, `${lfContent}\n# tampered\n`, 'utf8');
+  assert.throws(
+    () => verifyWorkflowDependencyLock(uuidDir, 'uuid', 'uuid-generator'),
+    /workflow\.toml hash or keyword trigger mismatch/,
+  );
 });
 
 test('plugin E2E verifiers fail closed on malformed plugin JSON or failing script exit', (t) => {
@@ -564,14 +656,20 @@ test('CLI executes full isolated dogfood pipeline with all 5 starter plugins wit
   assert.match(res.stdout, /Sparkflow Release Dogfood E2E Summary/);
   assert.match(res.stdout, /Plugins executed end-to-end.*5\/5/);
   assert.match(res.stdout, /starter\.wasm-unit-converter.*sparkflow-wasm-host-uds/);
-  assert.match(res.stdout, /staleDrop=true, childCleanup=true/);
+  assert.match(res.stdout, /staleDrop=true, invoke=true, tamperedLockRejected=true, childCleanup=true/);
   assert.match(res.stdout, /HOME\/USERPROFILE isolation.*clean/);
   assert.match(res.stdout, /escalated=true/);
   assert.equal(fs.readdirSync(fakeHome).length, 0, 'HOME directory must remain untouched');
   assert.equal(fs.existsSync(path.join(workDir, 'plugins', 'uuid-generator', 'manifest.json')), true);
   assert.equal(fs.existsSync(path.join(workDir, 'dogfood-summary.md')), true);
+  assert.equal(fs.existsSync(path.join(workDir, 'dogfood-summary.json')), true);
+  const jsonReport = JSON.parse(fs.readFileSync(path.join(workDir, 'dogfood-summary.json'), 'utf8'));
+  assert.equal(jsonReport.pluginE2E.wasmConverter.invokeVerified, true);
+  assert.equal(jsonReport.pluginE2E.wasmConverter.tamperedLockRejected, true);
+  assert.equal(jsonReport.pluginE2E.uuidGenerator.lockHashVerified, true);
   const ghSummary = fs.readFileSync(summaryFile, 'utf8');
   assert.match(ghSummary, /5k hot index cold query p95/);
+  assert.match(ghSummary, /invoke=true, tamperedLockRejected=true/);
   assert.match(ghSummary, /Static index built.*2 signed packages/);
 });
 

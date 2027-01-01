@@ -60,11 +60,12 @@ jobs:
           export XDG_CONFIG_HOME="$RUNNER_TEMP/sparkflow-cargo-tests/xdg-config"
           export XDG_CACHE_HOME="$RUNNER_TEMP/sparkflow-cargo-tests/xdg-cache"
           mkdir -p "$SPARKFLOW_DATA_DIR" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
-          cargo test --release --locked \
-            -p sparkflow-bar \
-            -p sparkflow-wasm-host \
-            -p sparkflow-wasm-runtime \
-            -p sparkflow-script-host \
-            -p sparkflow-studio \
-            -p sparkflow-security-suite \
-            -p sparkflow-core-kernel
+          cargo test --release -p sparkflow-bar --test bar_integration --locked
+          cargo test --release -p sparkflow-bar --lib --locked
+          cargo test --release -p sparkflow-wasm-host --locked
+          cargo test --release -p sparkflow-wasm-runtime --locked
+          cargo test --release -p sparkflow-script-host --locked
+          cargo test --release -p sparkflow-studio --locked
+          cargo test --release -p sparkflow-core-kernel --locked
+          cargo test --release -p sparkflow-core-control-plane --locked
+          cargo test --release -p sparkflow-security-suite --locked

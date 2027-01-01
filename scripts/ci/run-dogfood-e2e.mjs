@@ -590,6 +590,30 @@ export function verifySmartDevToolsPlugin({
   return { id: 'starter.dev-tools', queriesChecked: 4 };
 }
 
+export function verifyWorkflowDependencyLock(pluginDir, expectedKeyword, label) {
+  const workflowPath = path.join(pluginDir, 'workflow.toml');
+  const lockPath = path.join(pluginDir, 'dependency.lock');
+  assertCond(fs.existsSync(workflowPath), `${label} missing workflow.toml: ${workflowPath}`);
+  assertCond(fs.existsSync(lockPath), `${label} missing dependency.lock: ${lockPath}`);
+  const rawLockBytes = fs.readFileSync(lockPath);
+  const lockShaRaw = crypto.createHash('sha256').update(rawLockBytes).digest('hex');
+  const lockShaLf = crypto
+    .createHash('sha256')
+    .update(rawLockBytes.toString('utf8').replace(/\r\n/g, '\n'))
+    .digest('hex');
+  const workflowText = fs.readFileSync(workflowPath, 'utf8');
+  const matchedSha = workflowText.includes(`dependencies_lock_hash = "${lockShaLf}"`)
+    ? lockShaLf
+    : workflowText.includes(`dependencies_lock_hash = "${lockShaRaw}"`)
+      ? lockShaRaw
+      : null;
+  assertCond(
+    matchedSha !== null && workflowText.includes(`value = "${expectedKeyword}"`),
+    `${label} workflow.toml hash or keyword trigger mismatch`,
+  );
+  return matchedSha;
+}
+
 export function verifyUuidGeneratorPlugin({
   pluginDir, workDir, env, platform = process.platform, python = resolvePythonInterpreter(env, platform),
 }) {
@@ -611,7 +635,8 @@ export function verifyUuidGeneratorPlugin({
   const second = runOnce('');
   assertCond(first.uuid !== second.uuid, `uuid-generator: duplicate UUIDv4 across invocations (${first.uuid})`);
   assertCond(first.shortId !== second.shortId, 'uuid-generator: duplicate short ID across invocations');
-  return { id: 'starter.uuid-generator', invocations: 2, distinctUuids: true };
+  const lockSha256 = verifyWorkflowDependencyLock(pluginDir, 'uuid', 'uuid-generator');
+  return { id: 'starter.uuid-generator', invocations: 2, distinctUuids: true, lockHashVerified: true, lockSha256 };
 }
 
 function isProcessGroupAlive(pid) {
@@ -706,15 +731,18 @@ async function runWasmDirectAbiCheck(wasmBytes) {
   assertWasmQueryOutputs(callQuery('100 km', 1), callQuery('37 c', 2), callQuery('', 3), 'wasm-unit-converter(direct)');
   const execPacked = execute(0, 0);
   const events = JSON.parse(Buffer.from(memory.buffer, Number((execPacked >> 32n) & 0xffffffffn), Number(execPacked & 0xffffffffn)).toString('utf8'));
-  assertCond(Array.isArray(events) && events.some((ev) => ev?.completed === true), `wasm-unit-converter(direct execute): unexpected events`);
+  assertCond(
+    Array.isArray(events) &&
+      events.some((ev) => ev?.output === 'Pure WASM unit converter executed inside sandbox') &&
+      events.some((ev) => ev?.completed === true),
+    `wasm-unit-converter(direct execute): unexpected events: ${JSON.stringify(events)}`,
+  );
 }
 
 export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir, env, platform = process.platform }) {
   const manifestPath = path.join(pluginDir, 'manifest.json');
   const wasmPath = path.join(pluginDir, 'plugin.wasm');
-  const workflowPath = path.join(pluginDir, 'workflow.toml');
-  const lockPath = path.join(pluginDir, 'dependency.lock');
-  for (const required of [manifestPath, wasmPath, workflowPath, lockPath]) {
+  for (const required of [manifestPath, wasmPath]) {
     assertCond(fs.existsSync(required), `wasm-unit-converter missing file: ${required}`);
   }
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -730,26 +758,17 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
   for (const sym of ['memory', 'alloc', 'query', 'execute']) {
     assertCond(wasmBytes.includes(Buffer.from(sym)), `plugin.wasm missing export '${sym}'`);
   }
-  const rawLockBytes = fs.readFileSync(lockPath);
-  const lockShaRaw = crypto.createHash('sha256').update(rawLockBytes).digest('hex');
-  const lockShaLf = crypto
-    .createHash('sha256')
-    .update(rawLockBytes.toString('utf8').replace(/\r\n/g, '\n'))
-    .digest('hex');
-  const workflowText = fs.readFileSync(workflowPath, 'utf8');
-  assertCond(
-    (workflowText.includes(`dependencies_lock_hash = "${lockShaRaw}"`) ||
-      workflowText.includes(`dependencies_lock_hash = "${lockShaLf}"`)) &&
-      workflowText.includes('value = "unit"'),
-    'wasm-unit-converter workflow.toml hash or keyword trigger mismatch',
-  );
+  const lockSha256 = verifyWorkflowDependencyLock(pluginDir, 'unit', 'wasm-unit-converter');
+  const lockHash = `sha256:${lockSha256}`;
+  const policyVersion = 'sparkflow.wasm-host.policy.v1';
 
   const hostBin = resolveBinary(binDir, 'sparkflow-wasm-host', platform);
   if (platform === 'win32') {
     await runWasmDirectAbiCheck(wasmBytes);
     return {
       id: 'starter.wasm-unit-converter', mode: 'wasm-direct-abi-win32',
-      queriesChecked: 3, staleDropVerified: false, childCleanupVerified: true, wasmBytes: wasmBytes.length,
+      queriesChecked: 3, staleDropVerified: false, invokeVerified: true, tamperedLockRejected: false,
+      childCleanupVerified: true, wasmBytes: wasmBytes.length,
     };
   }
 
@@ -796,7 +815,15 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
     assertCond(isPlainObject(hello?.Accepted) && Array.isArray(hello.Accepted.session_id), `wasm-host rejected handshake: ${JSON.stringify(hello)}`);
     assertCond((await client.request('Ping')) === 'Pong', 'wasm-host Ping failed');
     assertCond(
-      (await client.request({ Register: { plugin_id: manifest.id, wasm: Array.from(wasmBytes), manifest } })) === 'Registered',
+      (await client.request({
+        Register: {
+          plugin_id: manifest.id,
+          wasm: Array.from(wasmBytes),
+          manifest,
+          dependency_lock_hash: lockHash,
+          policy_version: policyVersion,
+        },
+      })) === 'Registered',
       'wasm-host Register failed',
     );
     const runHostQuery = async (sequence, text) => {
@@ -811,6 +838,36 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
     assertWasmQueryOutputs(kmRes.items, tempRes.items, helpRes.items, 'sparkflow-wasm-host');
     const staleRes = await runHostQuery(2, '100 km');
     assertCond(staleRes.stale === true && Array.isArray(staleRes.items) && staleRes.items.length === 0, `wasm-host failed to drop stale query: ${JSON.stringify(staleRes)}`);
+
+    const buildInvokeFrame = (requestId, dependencyLockHash) => ({
+      Invoke: {
+        plugin_id: manifest.id,
+        request: { request_id: requestId, capability: 'pure.compute', parameters: [['query', '100 km']], cancel_token: null },
+        grant_id: null,
+        effect: 'pure',
+        sensitive: false,
+        batch: false,
+        cross_boundary_write: false,
+        resource: `plugin://${manifest.id}/pure.compute`,
+        dependency_lock_hash: dependencyLockHash,
+        policy_version: policyVersion,
+      },
+    });
+    const invokeRes = await client.request(buildInvokeFrame('dogfood-invoke-1', lockHash));
+    assertCond(
+      isPlainObject(invokeRes?.Invoke) &&
+        Array.isArray(invokeRes.Invoke.events) &&
+        invokeRes.Invoke.events.some((ev) => ev?.output === 'Pure WASM unit converter executed inside sandbox') &&
+        invokeRes.Invoke.events.some((ev) => ev?.completed === true),
+      `wasm-host Invoke failed: ${JSON.stringify(invokeRes)}`,
+    );
+    const tamperedRes = await client.request(buildInvokeFrame('dogfood-invoke-tampered-1', `sha256:${'0'.repeat(64)}`));
+    assertCond(
+      isPlainObject(tamperedRes?.Error) &&
+        typeof tamperedRes.Error.message === 'string' &&
+        /mismatch/i.test(tamperedRes.Error.message),
+      `wasm-host failed to reject tampered dependency_lock_hash: ${JSON.stringify(tamperedRes)}`,
+    );
   } finally {
     if (client) client.close();
     if (!exited && child.pid) {
@@ -829,7 +886,8 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
   }
   return {
     id: 'starter.wasm-unit-converter', mode: 'sparkflow-wasm-host-uds',
-    queriesChecked: 4, staleDropVerified: true, childCleanupVerified: true, wasmBytes: wasmBytes.length,
+    queriesChecked: 4, staleDropVerified: true, invokeVerified: true, tamperedLockRejected: true,
+    childCleanupVerified: true, wasmBytes: wasmBytes.length,
   };
 }
 
@@ -1041,7 +1099,7 @@ export function formatMarkdownSummary(result) {
       `- \`starter.timestamp\`: ${pluginE2E.timestamp.queriesChecked} queries verified (1700000000 -> \`${pluginE2E.timestamp.isoUtc}\`)`,
       `- \`starter.dev-tools\`: ${pluginE2E.devTools.queriesChecked} queries verified (menu, b64, url, color + mods/autocomplete/text.copy/quicklookurl/variables)`,
       `- \`starter.uuid-generator\`: ${pluginE2E.uuidGenerator.invocations} runs verified (RFC-4122 UUIDv4, distinct=${pluginE2E.uuidGenerator.distinctUuids})`,
-      `- \`starter.wasm-unit-converter\`: mode=\`${pluginE2E.wasmConverter.mode}\` (${pluginE2E.wasmConverter.queriesChecked} queries, staleDrop=${pluginE2E.wasmConverter.staleDropVerified}, childCleanup=${pluginE2E.wasmConverter.childCleanupVerified}, ${pluginE2E.wasmConverter.wasmBytes}B)`,
+      `- \`starter.wasm-unit-converter\`: mode=\`${pluginE2E.wasmConverter.mode}\` (${pluginE2E.wasmConverter.queriesChecked} queries, staleDrop=${pluginE2E.wasmConverter.staleDropVerified}, invoke=${pluginE2E.wasmConverter.invokeVerified}, tamperedLockRejected=${pluginE2E.wasmConverter.tamperedLockRejected}, childCleanup=${pluginE2E.wasmConverter.childCleanupVerified}, ${pluginE2E.wasmConverter.wasmBytes}B)`,
     );
   }
   lines.push(
@@ -1093,7 +1151,9 @@ export async function runDogfoodE2E(rawOptions = {}, { platform = process.platfo
   const result = { platform, arch: process.arch, nodeVersion: process.version, workDir, benchmark, cli, plugins, pluginE2E, signing, homeIsolation };
   const summary = formatMarkdownSummary(result);
   const reportPath = path.join(workDir, 'dogfood-summary.md');
+  const jsonReportPath = path.join(workDir, 'dogfood-summary.json');
   fs.writeFileSync(reportPath, summary, 'utf8');
+  fs.writeFileSync(jsonReportPath, `${JSON.stringify(result, null, 2)}\n`, 'utf8');
 
   const summaryFile = rawOptions.summaryFile !== undefined
     ? rawOptions.summaryFile
@@ -1102,7 +1162,7 @@ export async function runDogfoodE2E(rawOptions = {}, { platform = process.platfo
     fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
     fs.appendFileSync(summaryFile, `${summary}\n`, 'utf8');
   }
-  return { ...result, summary, reportPath, summaryFile };
+  return { ...result, summary, reportPath, jsonReportPath, summaryFile };
 }
 
 async function main() {
