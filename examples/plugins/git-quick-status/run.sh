@@ -1,6 +1,13 @@
 #!/bin/sh
 set -eu
 
+# When invoked via Sparkflow Enter/action execution (SPARKFLOW_GRANT_ID set),
+# return the authorized selected Git argument directly without re-scanning the repo.
+if [ -n "${SPARKFLOW_GRANT_ID:-}" ]; then
+  printf '%s\n' "${1:-}"
+  exit 0
+fi
+
 # Escape JSON string into global $ESC with zero subshell forks.
 json_escape() {
   ESC="$1"
