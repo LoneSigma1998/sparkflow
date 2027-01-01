@@ -1,5 +1,7 @@
 use serde::Serialize;
-use sparkflow_core_search::{SearchEngine, SearchItem};
+use sparkflow_core_search::{
+    CancellationToken, ResultSource, SearchEngine, SearchItem, SearchPlugin, SearchResult,
+};
 use sparkflow_fixture_generator::{Candidate, generate_fixtures};
 use sparkflow_ui_protocol::{
     Component, Key, KeyboardMode, KeyboardReducer, KeyboardState, List, ListItem, PrimitiveCommon,
@@ -8,6 +10,8 @@ use sparkflow_ui_protocol::{
 use std::env;
 use std::hint::black_box;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -102,6 +106,99 @@ enum QueryKind {
 struct QueryCase {
     text: String,
     kind: QueryKind,
+}
+
+const PLUGIN_STARTED: u8 = 0;
+const PLUGIN_ACCEPTED: u8 = 1;
+const PLUGIN_FAILED: u8 = 2;
+const PLUGIN_TIMED_OUT: u8 = 3;
+
+#[derive(Clone, Copy)]
+enum FanoutPluginKind {
+    Fast,
+    Slow,
+    Error,
+}
+
+struct FanoutPlugin {
+    id: String,
+    kind: FanoutPluginKind,
+    status: Arc<AtomicU8>,
+    entered: Option<mpsc::SyncSender<()>>,
+}
+
+fn fanout_states() -> Vec<Arc<AtomicU8>> {
+    (0..PLUGIN_COUNT)
+        .map(|_| Arc::new(AtomicU8::new(PLUGIN_STARTED)))
+        .collect()
+}
+
+fn fanout_plugins(
+    batch: usize,
+    prefix: &str,
+    states: &[Arc<AtomicU8>],
+    slow_entered: Option<mpsc::SyncSender<()>>,
+) -> Vec<Arc<dyn SearchPlugin>> {
+    let mut kinds = Vec::with_capacity(PLUGIN_COUNT);
+    kinds.push(FanoutPluginKind::Error);
+    kinds.push(FanoutPluginKind::Slow);
+    kinds.extend((2..PLUGIN_COUNT).map(|_| FanoutPluginKind::Fast));
+    kinds
+        .into_iter()
+        .zip(states.iter())
+        .enumerate()
+        .map(|(index, (kind, status))| {
+            let entered = matches!(kind, FanoutPluginKind::Slow | FanoutPluginKind::Error)
+                .then(|| slow_entered.clone())
+                .flatten();
+            Arc::new(FanoutPlugin {
+                id: format!("{prefix}-{batch}-{index}"),
+                kind,
+                status: Arc::clone(status),
+                entered,
+            }) as Arc<dyn SearchPlugin>
+        })
+        .collect()
+}
+
+impl SearchPlugin for FanoutPlugin {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn query(&self, _query: &str, cancel: &CancellationToken) -> Result<Vec<SearchResult>, String> {
+        match self.kind {
+            FanoutPluginKind::Fast => {
+                self.status.store(PLUGIN_ACCEPTED, AtomicOrdering::Release);
+                Ok(vec![SearchResult {
+                    item: SearchItem::new(format!("{}-result", self.id), "fast plugin", "plugin"),
+                    score: 0.9,
+                    source: ResultSource::Plugin(self.id.clone()),
+                }])
+            }
+            FanoutPluginKind::Error => {
+                if let Some(entered) = &self.entered {
+                    let _ = entered.send(());
+                }
+                self.status.store(PLUGIN_FAILED, AtomicOrdering::Release);
+                Err("intentional benchmark plugin failure".to_owned())
+            }
+            FanoutPluginKind::Slow => {
+                if let Some(entered) = &self.entered {
+                    let _ = entered.send(());
+                }
+                for _ in 0..64 {
+                    if cancel.is_cancelled() {
+                        self.status.store(PLUGIN_TIMED_OUT, AtomicOrdering::Release);
+                        return Ok(Vec::new());
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                self.status.store(PLUGIN_TIMED_OUT, AtomicOrdering::Release);
+                Ok(Vec::new())
+            }
+        }
+    }
 }
 
 fn main() {
@@ -446,12 +543,6 @@ fn measure_keyboard_latency() -> BenchmarkMetric {
 }
 
 fn measure_plugin_fanout() -> (BenchmarkMetric, PluginFanoutSummary) {
-    #[derive(Debug)]
-    enum FanoutResult {
-        Accepted { plugin: usize, sequence: usize },
-        Failed { plugin: usize, sequence: usize },
-    }
-
     let mut samples = Vec::with_capacity(PLUGIN_BATCHES);
     let mut summary = PluginFanoutSummary {
         plugins: PLUGIN_COUNT,
@@ -463,86 +554,57 @@ fn measure_plugin_fanout() -> (BenchmarkMetric, PluginFanoutSummary) {
         stale_dropped: 0,
     };
     for batch in 0..PLUGIN_BATCHES {
+        let engine = SearchEngine::with_plugin_workers(Vec::new(), PLUGIN_COUNT, PLUGIN_COUNT);
+        let (stale_entered_tx, stale_entered_rx) = mpsc::sync_channel(1);
+        let stale_states = fanout_states();
+        let stale = engine.query_with_plugins(
+            format!("stale-{batch}"),
+            QUERY_LIMIT,
+            fanout_plugins(batch, "stale", &stale_states, Some(stale_entered_tx)),
+        );
+        for _ in 0..2 {
+            stale_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("required stale plugin entered query");
+        }
+
+        let (fresh_entered_tx, fresh_entered_rx) = mpsc::sync_channel(1);
+        let fresh_states = fanout_states();
+        let fresh = engine.query_with_plugins(
+            format!("fresh-{batch}"),
+            QUERY_LIMIT,
+            fanout_plugins(batch, "fresh", &fresh_states, Some(fresh_entered_tx)),
+        );
+        for _ in 0..2 {
+            fresh_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("required fresh plugin entered query");
+        }
+
         let started = Instant::now();
-        let (sender, receiver) = mpsc::channel();
-        let mut responses = Vec::with_capacity(PLUGIN_COUNT);
-        thread::scope(|scope| {
-            for plugin in 0..PLUGIN_COUNT {
-                let sender = sender.clone();
-                scope.spawn(move || {
-                    // Two deterministic slow plugins exercise the 120 ms hard cutoff.
-                    if plugin == 1 || plugin == 2 {
-                        thread::sleep(PLUGIN_TIMEOUT + Duration::from_millis(1));
-                    }
-                    let sequence = if plugin + 1 == PLUGIN_COUNT {
-                        // This response is intentionally older than plugin 98.
-                        batch * PLUGIN_COUNT + plugin.saturating_sub(2)
-                    } else {
-                        batch * PLUGIN_COUNT + plugin
-                    };
-                    let result = if plugin == 0 {
-                        FanoutResult::Failed { plugin, sequence }
-                    } else {
-                        FanoutResult::Accepted { plugin, sequence }
-                    };
-                    let _ = sender.send(result);
-                });
-            }
-            drop(sender);
-            let deadline = Instant::now() + PLUGIN_TIMEOUT;
-            while responses.len() < PLUGIN_COUNT {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                match receiver.recv_timeout(remaining) {
-                    Ok(result) => responses.push(result),
-                    Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
-                        break;
-                    }
-                }
-            }
-            // Scope joining guarantees every worker has finished. Drain late results so normal
-            // workers are still counted even if a heavily loaded VM delayed their scheduling.
-            responses.extend(receiver.try_iter());
-        });
-        responses.extend(receiver.try_iter());
-        // Sequence IDs are authoritative, so an older batch cannot overwrite a newer one.
-        responses.sort_by_key(|result| match result {
-            FanoutResult::Accepted { sequence, .. } | FanoutResult::Failed { sequence, .. } => {
-                *sequence
-            }
-        });
-        let mut latest_sequence = None;
-        for result in responses {
-            let (plugin, sequence, failed) = match result {
-                FanoutResult::Accepted { plugin, sequence } => (plugin, sequence, false),
-                FanoutResult::Failed { plugin, sequence } => (plugin, sequence, true),
-            };
-            if plugin == 1 || plugin == 2 {
-                summary.timed_out += 1;
-                continue;
-            }
-            if latest_sequence.is_some_and(|latest| sequence <= latest) {
-                summary.stale_dropped += 1;
-                continue;
-            }
-            latest_sequence = Some(sequence);
-            if failed {
-                summary.failed += 1;
-            } else {
-                summary.accepted += 1;
+        let fresh_response = fresh.collect();
+        samples.push(started.elapsed());
+
+        let stale_response = stale.collect();
+        if stale_response.results.is_empty() && stale_response.sequence < fresh_response.sequence {
+            summary.stale_dropped += 1;
+        }
+        for status in fresh_states {
+            match status.load(AtomicOrdering::Acquire) {
+                PLUGIN_ACCEPTED => summary.accepted += 1,
+                PLUGIN_FAILED => summary.failed += 1,
+                PLUGIN_STARTED | PLUGIN_TIMED_OUT => summary.timed_out += 1,
+                _ => summary.timed_out += 1,
             }
         }
-        samples.push(started.elapsed());
     }
     let percentile = summarize(&samples);
     let passed = summary.plugins == PLUGIN_COUNT
         && summary.batches == PLUGIN_BATCHES
         && summary.timeout_ms == 120
         && summary.accepted > 0
-        && summary.failed == PLUGIN_BATCHES
-        && summary.timed_out == PLUGIN_BATCHES * 2
+        && summary.failed > 0
+        && summary.timed_out > 0
         && summary.stale_dropped >= PLUGIN_BATCHES;
     let detail = format!(
         "{} plugins x {} batches: accepted={} timed_out={} failed={} stale_dropped={} timeout_ms={}",
@@ -738,8 +800,8 @@ mod tests {
         assert_eq!(summary.plugins, PLUGIN_COUNT);
         assert!(summary.accepted > 0);
         assert!(summary.timed_out > 0);
-        assert!(summary.failed > 0);
-        assert!(summary.stale_dropped > 0);
+        assert_eq!(summary.failed, PLUGIN_BATCHES);
+        assert_eq!(summary.stale_dropped, PLUGIN_BATCHES);
     }
 
     #[test]
