@@ -1,10 +1,21 @@
+use super::HostError;
+#[cfg(unix)]
 use super::helpers::{read_frame, write_frame};
-use super::*;
+#[cfg(unix)]
+use super::{AlfredResponse, ScriptOutput, ScriptSpec};
+#[cfg(unix)]
+use super::{HANDSHAKE_TIMEOUT, MAX_FRAME_BYTES, Request, Response};
+#[cfg(unix)]
+use sparkflow_script_runtime::{AlfredLimits, parse_alfred_filter};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 
 #[derive(Debug)]
 pub struct ScriptHostClient {
     #[cfg(unix)]
     stream: UnixStream,
+    #[cfg(unix)]
     max_frame_bytes: usize,
 }
 
