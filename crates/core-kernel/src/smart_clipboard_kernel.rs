@@ -184,7 +184,7 @@ impl SparkflowKernel {
         if let Some(shortcut) =
             parse_smart_clipboard_shortcut(key, mutable.smart_clipboard.filter_bar_visible)
         {
-            return self.apply_smart_clipboard_shortcut_locked(mutable, shortcut);
+            return self.apply_smart_clipboard_shortcut_locked(mutable, sequence, shortcut);
         }
 
         if !mutable.smart_clipboard.filter_bar_visible
@@ -258,6 +258,7 @@ impl SparkflowKernel {
     fn apply_smart_clipboard_shortcut_locked(
         &self,
         mutable: &mut MutableState,
+        sequence: u64,
         shortcut: SmartClipboardShortcut,
     ) -> Result<String, KernelError> {
         let snippets = self
@@ -410,22 +411,14 @@ impl SparkflowKernel {
                     ));
                     return Ok("smart_clipboard:delete_non_clipboard".into());
                 };
-                self.clipboard.destroy(record_id)?;
-                self.audit.append_value(
-                    "smart_clipboard.delete",
-                    serde_json::json!({ "record_id": record_id }),
-                )?;
-                mutable.smart_clipboard.notice = Some(SmartClipboardNotice {
-                    title: "已删除剪贴板条目".into(),
-                    body: single_line_excerpt(&entry.title, 60),
-                    is_warning: false,
-                });
-                self.sync_smart_clipboard_list_locked(mutable, &snippets, prev_index);
-                mutable.last_outcome = Some(ExecutionOutcome::keep_open(
-                    true,
-                    format!("已删除剪贴板条目 {record_id}"),
-                ));
-                Ok(format!("smart_clipboard:delete:{record_id}"))
+                let workflow_id = format!("clipboard:destroy:{record_id}");
+                self.execute_locked_with_context(
+                    mutable,
+                    sequence,
+                    &workflow_id,
+                    prev_index,
+                    Some(entry.title),
+                )
             }
             SmartClipboardShortcut::ResetAllFilters => {
                 mutable
@@ -476,6 +469,39 @@ impl SparkflowKernel {
             entry.title
         )));
         Ok(format!("execute:{}", entry.id))
+    }
+
+    pub(crate) fn complete_smart_clipboard_delete_locked(
+        &self,
+        mutable: &mut MutableState,
+        record_id: &str,
+        preferred_index: usize,
+        display_title: Option<&str>,
+        snippets: &SnippetStore,
+    ) -> Result<(), KernelError> {
+        self.clipboard.destroy(record_id)?;
+        mutable.smart_clipboard.invalidate_record(record_id);
+        self.audit.append_value(
+            "smart_clipboard.delete",
+            serde_json::json!({
+                "record_id": record_id,
+                "resource_scope": format!("clipboard://record/{record_id}"),
+            }),
+        )?;
+        if mutable.smart_clipboard.is_active() {
+            let label = display_title.unwrap_or(record_id);
+            mutable.smart_clipboard.notice = Some(SmartClipboardNotice {
+                title: "已删除剪贴板条目".into(),
+                body: single_line_excerpt(label, 60),
+                is_warning: false,
+            });
+            self.sync_smart_clipboard_list_locked(mutable, snippets, preferred_index);
+        }
+        mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+            true,
+            format!("已删除剪贴板条目 {record_id}"),
+        ));
+        Ok(())
     }
 
     fn sync_smart_clipboard_list_locked(

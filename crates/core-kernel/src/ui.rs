@@ -505,7 +505,15 @@ pub(crate) fn confirmation_snapshot(
         .unwrap_or_else(|| "确认高风险动作".into());
     let resource = request
         .map(|value| value.resource.clone())
-        .unwrap_or_else(|| "builtin:m1".into());
+        .unwrap_or_else(|| "unassigned".into());
+    let resource_kind = request
+        .map(|value| match value.capability.name.as_str() {
+            "clipboard.destroy" => "clipboard_record",
+            "file.trash" => "file",
+            "system.command" => "system_command",
+            _ => "workflow",
+        })
+        .unwrap_or("workflow");
     let card = SemanticNode::new(
         "permission-card",
         "需要确认的高风险动作",
@@ -565,7 +573,7 @@ pub(crate) fn confirmation_snapshot(
             common: common("resources", "影响资源"),
             resources: vec![Resource {
                 name: title,
-                kind: "system_command".into(),
+                kind: resource_kind.into(),
                 scope: resource,
                 sensitive: false,
             }],

@@ -55,6 +55,8 @@ pub struct ClipboardVault {
     pinned: Mutex<HashSet<String>>,
     max_entries: usize,
     next_id: AtomicU64,
+    generation: AtomicU64,
+    storage_reads: AtomicU64,
 }
 impl ClipboardVault {
     pub fn new(
@@ -73,7 +75,19 @@ impl ClipboardVault {
             pinned: Mutex::new(HashSet::new()),
             max_entries: max_entries.max(1),
             next_id: AtomicU64::new(now_seconds()),
+            generation: AtomicU64::new(1),
+            storage_reads: AtomicU64::new(0),
         })
+    }
+
+    /// Monotonic mutation generation incremented on capture, pin, destroy, or prune.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Number of SQLite/BlobStore read operations performed by this vault instance.
+    pub fn storage_read_count(&self) -> u64 {
+        self.storage_reads.load(Ordering::Acquire)
     }
     pub fn capture_text(
         &self,
@@ -202,6 +216,7 @@ impl ClipboardVault {
         self.db.execute_write(DatabaseKind::Clipboard, "INSERT INTO clipboard_entries(source_app,content_type,blob_ref,byte_len,created_at,expires_at,sensitive,sync_allowed,pinned) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", [WriteParameter::Text(entry.source_app.clone()), WriteParameter::Text(entry.content_type.clone()), WriteParameter::Text(blob.id.clone()), WriteParameter::Integer(i64::try_from(entry.byte_len).unwrap_or(i64::MAX)), WriteParameter::Integer(i64::try_from(entry.created_at).unwrap_or(i64::MAX)), WriteParameter::Integer(i64::try_from(entry.privacy.expires_at).unwrap_or(i64::MAX)), WriteParameter::Integer(0), WriteParameter::Integer(0), WriteParameter::Integer(0)])?;
         self.audit.append_clipboard(&serde_json::json!({"source_app": entry.source_app, "content_type": entry.content_type, "byte_len": entry.byte_len, "blob_ref": blob.id}))?;
         self.prune()?;
+        self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(ClipboardOutcome::Stored(ClipboardRecord {
             id: blob.id,
             source_app: entry.source_app,
@@ -218,6 +233,7 @@ impl ClipboardVault {
         query: &str,
         limit: usize,
     ) -> Result<Vec<ClipboardRecord>, ClipboardError> {
+        self.storage_reads.fetch_add(1, Ordering::AcqRel);
         let now = i64::try_from(now_seconds()).unwrap_or(i64::MAX);
         let max = i64::try_from(limit.max(1).min(self.max_entries)).unwrap_or(i64::MAX);
         let rows = if query.trim().is_empty() {
@@ -294,9 +310,11 @@ impl ClipboardVault {
             "UPDATE clipboard_entries SET pinned = 1 WHERE blob_ref = ?1",
             [WriteParameter::Text(id.to_owned())],
         )?;
+        self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
     pub fn paste_plain_text(&self, id: &str) -> Result<String, ClipboardError> {
+        self.storage_reads.fetch_add(1, Ordering::AcqRel);
         let reference = self.reference(id)?;
         let bytes = self.blobs.get(&reference)?;
         String::from_utf8(bytes).map_err(|_| ClipboardError::NotFound)
@@ -319,6 +337,7 @@ impl ClipboardVault {
         if let Ok(mut pinned) = self.pinned.lock() {
             pinned.remove(id);
         }
+        self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
     fn reference(&self, id: &str) -> Result<sparkflow_core_index::BlobRef, ClipboardError> {

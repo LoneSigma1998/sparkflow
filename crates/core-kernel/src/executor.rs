@@ -2,18 +2,22 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    io::Write,
+    io::{Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Component as PathComponent, Path, PathBuf},
     process::{Command, Stdio},
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 
 const MAX_PATH_BYTES: usize = 4_096;
 const MAX_URL_BYTES: usize = 4_096;
 const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+const MAX_STDERR_BYTES: u64 = 4_096;
+const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(10);
+pub const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,6 +110,7 @@ pub enum ActionKind {
     CopyText { text: String, label: String },
     OpenUrl { url: String },
     SystemCommand { command: String },
+    DeleteClipboardRecord { record_id: String },
     OpenStudio,
     Workflow { workflow_id: String },
 }
@@ -117,6 +122,19 @@ pub struct ActionRequest {
     pub effect: ExecutionEffect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", content = "timeout", rename_all = "snake_case")]
+pub enum LaunchMode {
+    WaitWithTimeout(Duration),
+    Detached,
+}
+
+impl Default for LaunchMode {
+    fn default() -> Self {
+        Self::WaitWithTimeout(DEFAULT_SYNC_TIMEOUT)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandSpec {
     pub program: String,
@@ -124,6 +142,34 @@ pub struct CommandSpec {
     pub stdin: Option<String>,
     #[serde(default)]
     pub env: Vec<(String, String)>,
+    #[serde(default)]
+    pub current_dir: Option<String>,
+    #[serde(default)]
+    pub launch_mode: LaunchMode,
+}
+
+impl CommandSpec {
+    fn detached(program: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            args,
+            stdin: None,
+            env: Vec::new(),
+            current_dir: None,
+            launch_mode: LaunchMode::Detached,
+        }
+    }
+
+    fn sync(program: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            args,
+            stdin: None,
+            env: Vec::new(),
+            current_dir: None,
+            launch_mode: LaunchMode::WaitWithTimeout(DEFAULT_SYNC_TIMEOUT),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,111 +302,57 @@ pub fn build_command_spec_for_platform(
             let spec = match platform {
                 TargetPlatform::MacOs => {
                     if clean.ends_with(".app") || !clean.contains('/') {
-                        CommandSpec {
-                            program: "open".into(),
-                            args: vec!["-a".into(), clean],
-                            stdin: None,
-                            env: Vec::new(),
-                        }
+                        CommandSpec::detached("open", vec!["-a".into(), clean])
                     } else {
-                        CommandSpec {
-                            program: "open".into(),
-                            args: vec![clean],
-                            stdin: None,
-                            env: Vec::new(),
-                        }
+                        CommandSpec::detached("open", vec![clean])
                     }
                 }
-                TargetPlatform::Windows => CommandSpec {
-                    program: "cmd".into(),
-                    args: vec!["/C".into(), "start".into(), String::new(), clean],
-                    stdin: None,
-                    env: Vec::new(),
-                },
-                TargetPlatform::Linux => CommandSpec {
-                    program: "xdg-open".into(),
-                    args: vec![clean],
-                    stdin: None,
-                    env: Vec::new(),
-                },
+                TargetPlatform::Windows => {
+                    let lower = clean.to_ascii_lowercase();
+                    if lower.ends_with(".exe") || lower.ends_with(".com") {
+                        CommandSpec::detached(clean, Vec::new())
+                    } else {
+                        CommandSpec::detached("explorer.exe", vec![clean])
+                    }
+                }
+                TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
             };
             Ok(Some(spec))
         }
         ActionKind::OpenFile { path } => {
             let clean = validate_path(path, platform == TargetPlatform::Windows)?;
             let spec = match platform {
-                TargetPlatform::MacOs => CommandSpec {
-                    program: "open".into(),
-                    args: vec![clean],
-                    stdin: None,
-                    env: Vec::new(),
-                },
-                TargetPlatform::Windows => CommandSpec {
-                    program: "cmd".into(),
-                    args: vec!["/C".into(), "start".into(), String::new(), clean],
-                    stdin: None,
-                    env: Vec::new(),
-                },
-                TargetPlatform::Linux => CommandSpec {
-                    program: "xdg-open".into(),
-                    args: vec![clean],
-                    stdin: None,
-                    env: Vec::new(),
-                },
+                TargetPlatform::MacOs => CommandSpec::detached("open", vec![clean]),
+                TargetPlatform::Windows => CommandSpec::detached("explorer.exe", vec![clean]),
+                TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
             };
             Ok(Some(spec))
         }
         ActionKind::QuickLook { path } => {
             let clean = validate_path(path, platform == TargetPlatform::Windows)?;
             let spec = match platform {
-                TargetPlatform::MacOs => CommandSpec {
-                    program: "qlmanage".into(),
-                    args: vec!["-p".into(), clean],
-                    stdin: None,
-                    env: Vec::new(),
-                },
-                TargetPlatform::Windows => CommandSpec {
-                    program: "cmd".into(),
-                    args: vec!["/C".into(), "start".into(), String::new(), clean],
-                    stdin: None,
-                    env: Vec::new(),
-                },
-                TargetPlatform::Linux => CommandSpec {
-                    program: "xdg-open".into(),
-                    args: vec![clean],
-                    stdin: None,
-                    env: Vec::new(),
-                },
+                TargetPlatform::MacOs => {
+                    CommandSpec::detached("qlmanage", vec!["-p".into(), clean])
+                }
+                TargetPlatform::Windows => CommandSpec::detached("explorer.exe", vec![clean]),
+                TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
             };
             Ok(Some(spec))
         }
         ActionKind::RevealFile { path } => {
-            let clean = validate_path(path, false)?;
+            let clean = validate_path(path, platform == TargetPlatform::Windows)?;
             let spec = match platform {
-                TargetPlatform::MacOs => CommandSpec {
-                    program: "open".into(),
-                    args: vec!["-R".into(), clean],
-                    stdin: None,
-                    env: Vec::new(),
-                },
-                TargetPlatform::Windows => CommandSpec {
-                    program: "explorer".into(),
-                    args: vec![format!("/select,{clean}")],
-                    stdin: None,
-                    env: Vec::new(),
-                },
+                TargetPlatform::MacOs => CommandSpec::detached("open", vec!["-R".into(), clean]),
+                TargetPlatform::Windows => {
+                    CommandSpec::detached("explorer.exe", vec![format!("/select,{clean}")])
+                }
                 TargetPlatform::Linux => {
                     let parent = Path::new(&clean)
                         .parent()
                         .map(|p| p.to_string_lossy().into_owned())
                         .filter(|p| !p.is_empty())
                         .unwrap_or_else(|| clean.clone());
-                    CommandSpec {
-                        program: "xdg-open".into(),
-                        args: vec![parent],
-                        stdin: None,
-                        env: Vec::new(),
-                    }
+                    CommandSpec::detached("xdg-open", vec![parent])
                 }
             };
             Ok(Some(spec))
@@ -369,56 +361,31 @@ pub fn build_command_spec_for_platform(
             let clean = validate_path(dir, platform == TargetPlatform::Windows)?;
             let target_dir = resolve_terminal_dir(&clean);
             let spec = match platform {
-                TargetPlatform::MacOs => CommandSpec {
-                    program: "open".into(),
-                    args: vec!["-a".into(), "Terminal".into(), target_dir],
-                    stdin: None,
-                    env: Vec::new(),
-                },
+                TargetPlatform::MacOs => {
+                    CommandSpec::detached("open", vec!["-a".into(), "Terminal".into(), target_dir])
+                }
                 TargetPlatform::Windows => CommandSpec {
-                    program: "cmd".into(),
-                    args: vec![
-                        "/C".into(),
-                        "start".into(),
-                        String::new(),
-                        "cmd".into(),
-                        "/K".into(),
-                        "cd".into(),
-                        "/D".into(),
-                        target_dir,
-                    ],
+                    program: "powershell.exe".into(),
+                    args: vec!["-NoLogo".into(), "-NoExit".into(), "-NoProfile".into()],
                     stdin: None,
                     env: Vec::new(),
+                    current_dir: Some(target_dir),
+                    launch_mode: LaunchMode::Detached,
                 },
-                TargetPlatform::Linux => CommandSpec {
-                    program: "xdg-open".into(),
-                    args: vec![target_dir],
-                    stdin: None,
-                    env: Vec::new(),
-                },
+                TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![target_dir]),
             };
             Ok(Some(spec))
         }
         ActionKind::TrashFile { path } => {
-            let clean = validate_path(path, false)?;
+            let clean = validate_path(path, platform == TargetPlatform::Windows)?;
             let spec = match platform {
                 TargetPlatform::MacOs => {
                     let dest = trash_destination(&clean, ".Trash")?;
-                    CommandSpec {
-                        program: "mv".into(),
-                        args: vec!["-n".into(), "--".into(), clean, dest],
-                        stdin: None,
-                        env: Vec::new(),
-                    }
+                    CommandSpec::sync("mv", vec!["-n".into(), "--".into(), clean, dest])
                 }
                 TargetPlatform::Linux => {
                     let dest = trash_destination(&clean, ".local/share/Trash/files")?;
-                    CommandSpec {
-                        program: "mv".into(),
-                        args: vec!["-n".into(), "--".into(), clean, dest],
-                        stdin: None,
-                        env: Vec::new(),
-                    }
+                    CommandSpec::sync("mv", vec!["-n".into(), "--".into(), clean, dest])
                 }
                 TargetPlatform::Windows => CommandSpec {
                     program: "powershell".into(),
@@ -430,6 +397,8 @@ pub fn build_command_spec_for_platform(
                     ],
                     stdin: None,
                     env: vec![("SPARKFLOW_TRASH_PATH".into(), clean)],
+                    current_dir: None,
+                    launch_mode: LaunchMode::WaitWithTimeout(DEFAULT_SYNC_TIMEOUT),
                 },
             };
             Ok(Some(spec))
@@ -440,22 +409,16 @@ pub fn build_command_spec_for_platform(
             }
             let spec = match platform {
                 TargetPlatform::MacOs => CommandSpec {
-                    program: "pbcopy".into(),
-                    args: Vec::new(),
                     stdin: Some(text.clone()),
-                    env: Vec::new(),
+                    ..CommandSpec::sync("pbcopy", Vec::new())
                 },
                 TargetPlatform::Windows => CommandSpec {
-                    program: "clip".into(),
-                    args: Vec::new(),
                     stdin: Some(text.clone()),
-                    env: Vec::new(),
+                    ..CommandSpec::sync("clip", Vec::new())
                 },
                 TargetPlatform::Linux => CommandSpec {
-                    program: "xclip".into(),
-                    args: vec!["-selection".into(), "clipboard".into()],
                     stdin: Some(text.clone()),
-                    env: Vec::new(),
+                    ..CommandSpec::sync("xclip", vec!["-selection".into(), "clipboard".into()])
                 },
             };
             Ok(Some(spec))
@@ -463,31 +426,18 @@ pub fn build_command_spec_for_platform(
         ActionKind::OpenUrl { url } => {
             let clean = validate_https_url(url)?;
             let spec = match platform {
-                TargetPlatform::MacOs => CommandSpec {
-                    program: "open".into(),
-                    args: vec![clean],
-                    stdin: None,
-                    env: Vec::new(),
-                },
-                TargetPlatform::Windows => CommandSpec {
-                    program: "rundll32.exe".into(),
-                    args: vec!["url.dll,FileProtocolHandler".into(), clean],
-                    stdin: None,
-                    env: Vec::new(),
-                },
-                TargetPlatform::Linux => CommandSpec {
-                    program: "xdg-open".into(),
-                    args: vec![clean],
-                    stdin: None,
-                    env: Vec::new(),
-                },
+                TargetPlatform::MacOs => CommandSpec::detached("open", vec![clean]),
+                TargetPlatform::Windows => CommandSpec::detached("explorer.exe", vec![clean]),
+                TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
             };
             Ok(Some(spec))
         }
         ActionKind::SystemCommand { command } => {
             build_system_command_spec(command, platform).map(Some)
         }
-        ActionKind::OpenStudio | ActionKind::Workflow { .. } => Ok(None),
+        ActionKind::DeleteClipboardRecord { .. }
+        | ActionKind::OpenStudio
+        | ActionKind::Workflow { .. } => Ok(None),
     }
 }
 
@@ -500,158 +450,169 @@ fn build_system_command_spec(
         .or_else(|| command.strip_prefix("system:"))
         .unwrap_or(command);
     let spec = match (normalized, platform) {
-        ("lock_screen", TargetPlatform::MacOs) => CommandSpec {
-            program: "pmset".into(),
-            args: vec!["displaysleepnow".into()],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("lock_screen", TargetPlatform::Windows) => CommandSpec {
-            program: "rundll32.exe".into(),
-            args: vec!["user32.dll,LockWorkStation".into()],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("lock_screen", TargetPlatform::Linux) => CommandSpec {
-            program: "loginctl".into(),
-            args: vec!["lock-session".into()],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("sleep", TargetPlatform::MacOs) => CommandSpec {
-            program: "pmset".into(),
-            args: vec!["sleepnow".into()],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("sleep", TargetPlatform::Windows) => CommandSpec {
-            program: "rundll32.exe".into(),
-            args: vec!["powrprof.dll,SetSuspendState".into(), "0,1,0".into()],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("sleep", TargetPlatform::Linux) => CommandSpec {
-            program: "systemctl".into(),
-            args: vec!["suspend".into()],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("toggle_mute", TargetPlatform::MacOs) => CommandSpec {
-            program: "osascript".into(),
-            args: vec![
+        ("lock_screen", TargetPlatform::MacOs) => {
+            CommandSpec::sync("pmset", vec!["displaysleepnow".into()])
+        }
+        ("lock_screen", TargetPlatform::Windows) => {
+            CommandSpec::sync("rundll32.exe", vec!["user32.dll,LockWorkStation".into()])
+        }
+        ("lock_screen", TargetPlatform::Linux) => {
+            CommandSpec::sync("loginctl", vec!["lock-session".into()])
+        }
+        ("sleep", TargetPlatform::MacOs) => CommandSpec::sync("pmset", vec!["sleepnow".into()]),
+        ("sleep", TargetPlatform::Windows) => CommandSpec::sync(
+            "rundll32.exe",
+            vec!["powrprof.dll,SetSuspendState".into(), "0,1,0".into()],
+        ),
+        ("sleep", TargetPlatform::Linux) => CommandSpec::sync("systemctl", vec!["suspend".into()]),
+        ("toggle_mute", TargetPlatform::MacOs) => CommandSpec::sync(
+            "osascript",
+            vec![
                 "-e".into(),
                 "set volume output muted not (output muted of (get volume settings))".into(),
             ],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("toggle_mute", TargetPlatform::Windows) => CommandSpec {
-            program: "powershell".into(),
-            args: vec![
+        ),
+        ("toggle_mute", TargetPlatform::Windows) => CommandSpec::sync(
+            "powershell",
+            vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
                 "-Command".into(),
                 "(New-Object -ComObject WScript.Shell).SendKeys([char]173)".into(),
             ],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("toggle_mute", TargetPlatform::Linux) => CommandSpec {
-            program: "pactl".into(),
-            args: vec![
+        ),
+        ("toggle_mute", TargetPlatform::Linux) => CommandSpec::sync(
+            "pactl",
+            vec![
                 "set-sink-mute".into(),
                 "@DEFAULT_SINK@".into(),
                 "toggle".into(),
             ],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("empty_trash", TargetPlatform::MacOs) => CommandSpec {
-            program: "osascript".into(),
-            args: vec![
+        ),
+        ("empty_trash", TargetPlatform::MacOs) => CommandSpec::sync(
+            "osascript",
+            vec![
                 "-e".into(),
                 "tell application \"Finder\" to empty the trash".into(),
             ],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("empty_trash", TargetPlatform::Windows) => CommandSpec {
-            program: "powershell".into(),
-            args: vec![
+        ),
+        ("empty_trash", TargetPlatform::Windows) => CommandSpec::sync(
+            "powershell",
+            vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
                 "-Command".into(),
                 "Clear-RecycleBin -Force".into(),
             ],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("empty_trash", TargetPlatform::Linux) => CommandSpec {
-            program: "gio".into(),
-            args: vec!["trash".into(), "--empty".into()],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("quit_application", TargetPlatform::MacOs) => CommandSpec {
-            program: "osascript".into(),
-            args: vec![
+        ),
+        ("empty_trash", TargetPlatform::Linux) => {
+            CommandSpec::sync("gio", vec!["trash".into(), "--empty".into()])
+        }
+        ("quit_application", TargetPlatform::MacOs) => CommandSpec::sync(
+            "osascript",
+            vec![
                 "-e".into(),
                 "tell application \"System Events\" to set frontApp to name of first application process whose frontmost is true".into(),
                 "-e".into(),
                 "tell application frontApp to quit".into(),
             ],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("quit_application", TargetPlatform::Windows) => CommandSpec {
-            program: "powershell".into(),
-            args: vec![
+        ),
+        ("quit_application", TargetPlatform::Windows) => CommandSpec::sync(
+            "powershell",
+            vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
                 "-Command".into(),
                 "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('%{F4}')".into(),
             ],
-            stdin: None,
-            env: Vec::new(),
-        },
-        ("quit_application", TargetPlatform::Linux) => CommandSpec {
-            program: "wmctrl".into(),
-            args: vec!["-c".into(), ":ACTIVE:".into()],
-            stdin: None,
-            env: Vec::new(),
-        },
+        ),
+        ("quit_application", TargetPlatform::Linux) => {
+            CommandSpec::sync("wmctrl", vec!["-c".into(), ":ACTIVE:".into()])
+        }
         _ => return Err(ActionError::UnsupportedCommand(command.to_owned())),
     };
     Ok(spec)
 }
 
+pub fn execute_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
+    run_command_spec(spec)
+}
+
 fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
     let mut command = Command::new(&spec.program);
-    command
-        .args(&spec.args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    command.args(&spec.args).stdout(Stdio::null());
+    if let Some(dir) = &spec.current_dir {
+        command.current_dir(dir);
+    }
     for (key, value) in &spec.env {
         command.env(key, value);
     }
-    if let Some(stdin_payload) = &spec.stdin {
-        command.stdin(Stdio::piped());
-        let mut child = command.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(stdin_payload.as_bytes())?;
+    match spec.launch_mode {
+        LaunchMode::WaitWithTimeout(timeout) => {
+            command.stderr(Stdio::piped());
+            let mut child = if let Some(stdin_payload) = &spec.stdin {
+                command.stdin(Stdio::piped());
+                let mut child = command.spawn()?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(stdin_payload.as_bytes())?;
+                }
+                child
+            } else {
+                command.stdin(Stdio::null());
+                command.spawn()?
+            };
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    if status.success() {
+                        return Ok(());
+                    }
+                    let stderr_text = read_bounded_stderr(&mut child);
+                    let detail = if stderr_text.is_empty() {
+                        format!("{} exited with status {}", spec.program, status)
+                    } else {
+                        format!(
+                            "{} exited with status {}: {}",
+                            spec.program, status, stderr_text
+                        )
+                    };
+                    return Err(ActionError::ExecutionFailed(detail));
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ActionError::ExecutionFailed(format!(
+                        "{} timed out after {}ms",
+                        spec.program,
+                        timeout.as_millis()
+                    )));
+                }
+                thread::sleep(SYNC_POLL_INTERVAL);
+            }
         }
-        let status = child.wait()?;
-        if !status.success() {
-            return Err(ActionError::ExecutionFailed(format!(
-                "{} exited with status {}",
-                spec.program, status
-            )));
+        LaunchMode::Detached => {
+            command.stdin(Stdio::null()).stderr(Stdio::null());
+            let mut child = command.spawn()?;
+            if let Some(status) = child.try_wait()?
+                && !status.success()
+            {
+                return Err(ActionError::ExecutionFailed(format!(
+                    "{} exited immediately with status {}",
+                    spec.program, status
+                )));
+            }
+            Ok(())
         }
-    } else {
-        command.stdin(Stdio::null());
-        let _child = command.spawn()?;
     }
-    Ok(())
+}
+
+fn read_bounded_stderr(child: &mut std::process::Child) -> String {
+    let Some(stderr) = child.stderr.take() else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = stderr.take(MAX_STDERR_BYTES).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).trim().to_owned()
 }
 
 pub fn default_outcome(request: &ActionRequest) -> ExecutionOutcome {
@@ -672,6 +633,9 @@ pub fn default_outcome(request: &ActionRequest) -> ExecutionOutcome {
         ActionKind::OpenUrl { url } => ExecutionOutcome::hidden(format!("已在浏览器打开 {url}")),
         ActionKind::SystemCommand { command } => {
             ExecutionOutcome::hidden(format!("已执行系统命令 {command}"))
+        }
+        ActionKind::DeleteClipboardRecord { record_id } => {
+            ExecutionOutcome::keep_open(true, format!("已删除剪贴板条目 {record_id}"))
         }
         ActionKind::OpenStudio => ExecutionOutcome::studio(),
         ActionKind::Workflow { workflow_id } => {

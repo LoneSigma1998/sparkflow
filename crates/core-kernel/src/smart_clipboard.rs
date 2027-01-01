@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sparkflow_core_index::ClipboardSourceFlags;
 use sparkflow_core_search::SearchItem;
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -22,6 +23,7 @@ pub use crate::smart_clipboard_semantic::{
 pub(crate) const MAX_SMART_CLIPBOARD_ITEMS: usize = 96;
 const MAX_CLIPBOARD_SCAN_ITEMS: usize = 256;
 const MAX_PREVIEW_BYTES: usize = 4_096;
+pub(crate) const MAX_PREVIEW_CACHE_ENTRIES: usize = 256;
 
 /// Five top-level Smart Clipboard categories matching Alfred 6 Smart Clipboard UX.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -246,6 +248,7 @@ pub struct SmartClipboardEntry {
     pub char_count: usize,
     pub line_count: usize,
     pub created_at: u64,
+    pub expires_at: u64,
     pub pinned: bool,
     pub score: f64,
 }
@@ -273,6 +276,56 @@ pub(crate) struct SmartClipboardNotice {
     pub is_warning: bool,
 }
 
+/// Bounded in-memory preview cache for Smart Clipboard items so `↑`/`↓` selection switches
+/// and view filter updates never re-read SQLite or Encrypted Blob Store.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SmartClipboardPreviewCache {
+    entries: HashMap<String, SmartClipboardEntry>,
+    order: VecDeque<String>,
+}
+
+impl SmartClipboardPreviewCache {
+    pub fn get(&self, record_id: &str) -> Option<&SmartClipboardEntry> {
+        self.entries.get(record_id)
+    }
+
+    pub fn insert(&mut self, record_id: String, entry: SmartClipboardEntry) {
+        if let Some(existing) = self.entries.get_mut(&record_id) {
+            *existing = entry;
+            return;
+        }
+        while self.entries.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(record_id.clone());
+        self.entries.insert(record_id, entry);
+    }
+
+    pub fn remove(&mut self, record_id: &str) {
+        if self.entries.remove(record_id).is_some() {
+            self.order.retain(|id| id != record_id);
+        }
+    }
+
+    pub fn retain_ids(&mut self, live_ids: &HashSet<String>) {
+        self.entries.retain(|id, _| live_ids.contains(id));
+        self.order.retain(|id| live_ids.contains(id));
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SmartClipboardSession {
     pub active: bool,
@@ -286,6 +339,10 @@ pub(crate) struct SmartClipboardSession {
     pub keyword: String,
     pub tz_offset_secs: i64,
     pub entries: Vec<SmartClipboardEntry>,
+    pub cached_vault_generation: Option<u64>,
+    pub cached_vault_entries: Vec<SmartClipboardEntry>,
+    pub cached_latest_plain_text: Option<String>,
+    pub preview_cache: SmartClipboardPreviewCache,
     pub notice: Option<SmartClipboardNotice>,
     pub refreshed_at_secs: u64,
 }
@@ -346,7 +403,36 @@ impl SmartClipboardSession {
         self.raw_query.clear();
         self.keyword.clear();
         self.entries.clear();
+        self.cached_vault_generation = None;
+        self.cached_vault_entries.clear();
+        self.cached_latest_plain_text = None;
+        self.preview_cache.clear();
         self.notice = None;
+    }
+
+    pub fn invalidate_record(&mut self, record_id: &str) {
+        self.preview_cache.remove(record_id);
+        self.cached_vault_entries
+            .retain(|entry| entry.record_id.as_deref() != Some(record_id));
+        self.entries
+            .retain(|entry| entry.record_id.as_deref() != Some(record_id));
+        self.cached_vault_generation = None;
+        self.cached_latest_plain_text = None;
+    }
+
+    /// Reads the selected item's preview strictly from the bounded in-memory snapshot/cache
+    /// with zero SQLite or Encrypted Blob Store access.
+    pub fn preview_entry(&self, selected_index: usize) -> Option<&SmartClipboardEntry> {
+        let entry = self
+            .entries
+            .get(selected_index)
+            .or_else(|| self.entries.first())?;
+        if let Some(record_id) = entry.record_id.as_deref()
+            && let Some(cached) = self.preview_cache.get(record_id)
+        {
+            return Some(cached);
+        }
+        Some(entry)
     }
 
     pub fn reset_filters(&mut self, clipboard: &ClipboardVault, snippets: &SnippetStore) {
@@ -387,26 +473,59 @@ impl SmartClipboardSession {
         let semantic_mode = self.is_semantic_active();
         let needle_lower = self.keyword.to_ascii_lowercase();
 
-        let mut candidates = Vec::new();
-        if let Ok(records) = clipboard.list_recent_with_preview(MAX_CLIPBOARD_SCAN_ITEMS) {
-            for (record, preview) in records {
-                let entry = entry_from_clipboard_record(record, preview);
-                if !self.category.matches(entry.kind) {
-                    continue;
+        let vault_generation = clipboard.generation();
+        if self.cached_vault_generation != Some(vault_generation) {
+            let mut hydrated = Vec::new();
+            let mut live_ids = HashSet::new();
+            if let Ok(records) = clipboard.search("", MAX_CLIPBOARD_SCAN_ITEMS) {
+                for record in records {
+                    live_ids.insert(record.id.clone());
+                    let entry = if let Some(cached) = self.preview_cache.get(&record.id) {
+                        let mut reused = cached.clone();
+                        reused.pinned = record.pinned;
+                        reused.expires_at = record.expires_at;
+                        reused
+                    } else {
+                        let preview = clipboard.paste_plain_text(&record.id).ok();
+                        let materialized = entry_from_clipboard_record(record, preview);
+                        if let Some(rec_id) = materialized.record_id.clone() {
+                            self.preview_cache.insert(rec_id, materialized.clone());
+                        }
+                        materialized
+                    };
+                    hydrated.push(entry);
                 }
-                if let Some((start, end)) = date_bounds
-                    && !(entry.created_at >= start && entry.created_at < end)
-                {
-                    continue;
-                }
-                candidates.push(entry);
             }
+            self.preview_cache.retain_ids(&live_ids);
+            self.cached_latest_plain_text = hydrated
+                .iter()
+                .find(|entry| entry.kind == ClipboardItemKind::Text)
+                .or_else(|| hydrated.first())
+                .map(|entry| entry.copy_payload.clone());
+            self.cached_vault_entries = hydrated;
+            self.cached_vault_generation = Some(vault_generation);
+        }
+
+        let mut candidates = Vec::new();
+        for entry in &self.cached_vault_entries {
+            if !entry.pinned && entry.expires_at > 0 && entry.expires_at <= now {
+                continue;
+            }
+            if !self.category.matches(entry.kind) {
+                continue;
+            }
+            if let Some((start, end)) = date_bounds
+                && !(entry.created_at >= start && entry.created_at < end)
+            {
+                continue;
+            }
+            candidates.push(entry.clone());
         }
 
         if self.category.matches(ClipboardItemKind::Snippet) && date_bounds.is_none() {
-            let latest_clip = clipboard.latest_plain_text();
+            let latest_clip = self.cached_latest_plain_text.as_deref();
             for snippet in snippets.all().iter().take(64) {
-                let expanded = expand_snippet(snippet, latest_clip.as_deref(), None);
+                let expanded = expand_snippet(snippet, latest_clip, None);
                 let preview = truncate_utf8(&expanded.text, MAX_PREVIEW_BYTES);
                 let char_count = expanded.text.chars().count();
                 let line_count = expanded.text.lines().count().max(1);
@@ -424,6 +543,7 @@ impl SmartClipboardSession {
                     char_count,
                     line_count,
                     created_at: 0,
+                    expires_at: 0,
                     pinned: false,
                     score: 0.0,
                 });
@@ -628,6 +748,7 @@ fn entry_from_clipboard_record(
         char_count,
         line_count,
         created_at: record.created_at,
+        expires_at: record.expires_at,
         pinned: record.pinned,
         score: 0.0,
     }

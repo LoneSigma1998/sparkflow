@@ -95,11 +95,23 @@ fn parameterized_command_specs_cover_all_platforms_without_shell_injection() {
     let win_app = build_command_spec_for_platform(&app_req, TargetPlatform::Windows)
         .expect("win app")
         .expect("spec");
-    assert_eq!(win_app.program, "cmd");
-    assert_eq!(
-        win_app.args,
-        vec!["/C", "start", "", "/Applications/Safari.app"]
-    );
+    assert_eq!(win_app.program, "explorer.exe");
+    assert_eq!(win_app.args, vec!["/Applications/Safari.app"]);
+    assert_eq!(win_app.launch_mode, LaunchMode::Detached);
+
+    let win_exe_req = ActionRequest {
+        workflow_id: "app:C:\\Tools\\notes.exe".into(),
+        kind: ActionKind::OpenApp {
+            path: "C:\\Tools\\notes.exe".into(),
+        },
+        effect: ExecutionEffect::Reversible,
+    };
+    let win_exe = build_command_spec_for_platform(&win_exe_req, TargetPlatform::Windows)
+        .expect("win exe")
+        .expect("spec");
+    assert_eq!(win_exe.program, "C:\\Tools\\notes.exe");
+    assert!(win_exe.args.is_empty());
+    assert_eq!(win_exe.launch_mode, LaunchMode::Detached);
 
     let linux_app = build_command_spec_for_platform(&app_req, TargetPlatform::Linux)
         .expect("linux app")
@@ -122,8 +134,9 @@ fn parameterized_command_specs_cover_all_platforms_without_shell_injection() {
     let win_reveal = build_command_spec_for_platform(&reveal_req, TargetPlatform::Windows)
         .expect("win reveal")
         .expect("spec");
-    assert_eq!(win_reveal.program, "explorer");
+    assert_eq!(win_reveal.program, "explorer.exe");
     assert_eq!(win_reveal.args, vec!["/select,/tmp/report.pdf"]);
+    assert_eq!(win_reveal.launch_mode, LaunchMode::Detached);
 
     let term_req = ActionRequest {
         workflow_id: "file:open_terminal:/tmp".into(),

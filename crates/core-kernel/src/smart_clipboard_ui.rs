@@ -10,7 +10,7 @@ use sparkflow_ui_protocol::{
     RiskLevel, SearchField, SemanticNode, ThemeTokens, UiCapabilities, UiStateSnapshot,
 };
 
-const SMART_CLIPBOARD_PLACEHOLDER: &str = "搜索剪贴板历史（⌘F 分类 · ⌘D 日期 · ⌘K 语义 · ⌘⌫ 重置）";
+pub(crate) const SMART_CLIPBOARD_PLACEHOLDER: &str = "搜索剪贴板历史…";
 const MAX_CODE_PREVIEW_BYTES: usize = 4_096;
 
 pub(crate) fn build_smart_clipboard_snapshot(
@@ -137,7 +137,7 @@ pub(crate) fn build_smart_clipboard_snapshot(
 
     children.push(list);
 
-    let selected = entries.get(selected_index).or_else(|| entries.first());
+    let selected = session.preview_entry(selected_index);
     children.extend(detail_nodes_for_entry(selected, session.refreshed_at_secs));
 
     UiStateSnapshot {

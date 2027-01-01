@@ -173,6 +173,11 @@ fn five_categories_progressive_disclosure_and_cmd_1_to_5_switching() {
         find_chips(&initial_snap).is_empty(),
         "Progressive Disclosure: category chips must be hidden before cmd+f"
     );
+    assert_eq!(
+        find_search_field(&initial_snap).placeholder,
+        "搜索剪贴板历史…",
+        "P2-1: default Smart Clipboard placeholder must stay minimalist"
+    );
     assert_eq!(list_row_ids(&initial_snap).len(), 6);
 
     // Press `cmd+f` -> dynamically inserts 5 category chips (`全部` Accent, others Neutral).
@@ -683,7 +688,9 @@ fn smart_clipboard_shortcuts_paste_copy_keep_open_quicklook_delete_and_reset() {
     let win_ql = build_command_spec_for_platform(&ql_req, TargetPlatform::Windows)
         .expect("win ql")
         .expect("spec");
-    assert_eq!(win_ql.program, "cmd");
+    assert_eq!(win_ql.program, "explorer.exe");
+    assert_eq!(win_ql.args, vec![img_file.to_string_lossy().into_owned()]);
+    assert_eq!(win_ql.launch_mode, LaunchMode::Detached);
     let linux_ql = build_command_spec_for_platform(&ql_req, TargetPlatform::Linux)
         .expect("linux ql")
         .expect("spec");
@@ -809,7 +816,8 @@ fn smart_clipboard_shortcuts_paste_copy_keep_open_quicklook_delete_and_reset() {
         .is_some()
     );
 
-    // 3. `delete` / `forwarddelete` physically destroys middle entry, audits, stays open, and selects next (`oldest`)!
+    // 3. P1-2: `forwarddelete` enters PermissionConfirm without deleting; Esc/Deny preserves
+    //    record & encrypted blob; AllowOnce physically destroys blob + SQLite row, audits, and selects next!
     kernel
         .dispatch(UiIntent::new(
             6,
@@ -817,12 +825,82 @@ fn smart_clipboard_shortcuts_paste_copy_keep_open_quicklook_delete_and_reset() {
                 key: "forwarddelete".into(),
             },
         ))
-        .expect("delete middle entry");
+        .expect("delete enters confirmation");
+    let confirm_snap = kernel.snapshot();
+    validate_snapshot(&confirm_snap, &limits).expect("delete confirm snapshot valid");
+    assert_eq!(
+        confirm_snap.keyboard.mode,
+        sparkflow_ui_protocol::KeyboardMode::PermissionConfirm
+    );
+    let confirm_json = serde_json::to_string(&*confirm_snap).expect("serialize confirm");
+    for label in ["AllowOnce", "SessionTTL", "ScopedTrust", "Reject"] {
+        assert!(confirm_json.contains(label), "missing button {label}");
+    }
+    assert!(confirm_json.contains(&format!("clipboard://record/{middle_id}")));
+    // Negative control: unconfirmed delete MUST NOT destroy record or encrypted blob!
+    assert_eq!(
+        kernel
+            .clipboard()
+            .paste_plain_text(&middle_id)
+            .expect("record intact before confirmation"),
+        "middle-text-entry"
+    );
+
+    // Negative control: Esc / Deny keeps record & encrypted blob 100% intact and returns to index 1!
+    kernel
+        .dispatch(UiIntent::new(
+            7,
+            UiIntentKind::KeyPress {
+                key: "Escape".into(),
+            },
+        ))
+        .expect("esc denies delete");
+    assert_eq!(
+        kernel.snapshot().keyboard.mode,
+        sparkflow_ui_protocol::KeyboardMode::List
+    );
+    assert_eq!(kernel.snapshot().keyboard.selected_index, 1);
+    assert_eq!(
+        kernel
+            .clipboard()
+            .paste_plain_text(&middle_id)
+            .expect("record intact after deny"),
+        "middle-text-entry"
+    );
+    assert_eq!(list_row_ids(&kernel.snapshot()).len(), 3);
+
+    // Positive control: press `forwarddelete` again and explicitly authorize via `AllowOnce`!
+    kernel
+        .dispatch(UiIntent::new(
+            8,
+            UiIntentKind::KeyPress {
+                key: "forwarddelete".into(),
+            },
+        ))
+        .expect("re-enter delete confirmation");
+    assert_eq!(
+        kernel.snapshot().keyboard.mode,
+        sparkflow_ui_protocol::KeyboardMode::PermissionConfirm
+    );
+    kernel
+        .confirm_pending(9, PermissionChoice::AllowOnce)
+        .expect("allow once destroys record");
     let del_outcome = kernel.last_outcome().expect("delete outcome");
     assert!(del_outcome.executed);
     assert!(!del_outcome.should_hide_panel);
-    // Physical destruction verified in ClipboardVault + AuditLog!
+    // Physical destruction verified in ClipboardVault, BlobStore, + AuditLog!
     assert!(kernel.clipboard().paste_plain_text(&middle_id).is_err());
+    assert!(
+        kernel
+            .blob_store()
+            .get(&sparkflow_core_index::BlobRef {
+                id: middle_id.clone(),
+                kind: sparkflow_core_index::BlobKind::Original,
+                expires_at: None,
+            })
+            .is_err(),
+        "encrypted blob must be destroyed after AllowOnce"
+    );
     let delete_audits = kernel
         .audit_log()
         .query(&sparkflow_core_audit::AuditQuery::with_event_type(
@@ -849,7 +927,7 @@ fn smart_clipboard_shortcuts_paste_copy_keep_open_quicklook_delete_and_reset() {
     // 4. `Enter` triggers paste to frontmost app (`should_hide_panel: true`, `paste_to_frontmost: true`)!
     kernel
         .dispatch(UiIntent::new(
-            7,
+            10,
             UiIntentKind::KeyPress {
                 key: "Enter".into(),
             },
@@ -867,7 +945,7 @@ fn smart_clipboard_shortcuts_paste_copy_keep_open_quicklook_delete_and_reset() {
     // 5. `cmd+backspace` resets category, date, semantic, filter bar, and search query in one shot!
     kernel
         .dispatch(UiIntent::new(
-            8,
+            11,
             UiIntentKind::SearchChanged {
                 query: "oldest".into(),
             },
@@ -875,7 +953,7 @@ fn smart_clipboard_shortcuts_paste_copy_keep_open_quicklook_delete_and_reset() {
         .expect("filter keyword");
     kernel
         .dispatch(UiIntent::new(
-            9,
+            12,
             UiIntentKind::KeyPress {
                 key: "cmd+f".into(),
             },
@@ -883,7 +961,7 @@ fn smart_clipboard_shortcuts_paste_copy_keep_open_quicklook_delete_and_reset() {
         .expect("open filter bar");
     kernel
         .dispatch(UiIntent::new(
-            10,
+            13,
             UiIntentKind::KeyPress {
                 key: "cmd+3".into(),
             },
@@ -891,7 +969,7 @@ fn smart_clipboard_shortcuts_paste_copy_keep_open_quicklook_delete_and_reset() {
         .expect("select image category");
     kernel
         .dispatch(UiIntent::new(
-            11,
+            14,
             UiIntentKind::KeyPress {
                 key: "cmd+d".into(),
             },
@@ -899,7 +977,7 @@ fn smart_clipboard_shortcuts_paste_copy_keep_open_quicklook_delete_and_reset() {
         .expect("enable today date filter");
     kernel
         .dispatch(UiIntent::new(
-            12,
+            15,
             UiIntentKind::KeyPress {
                 key: "cmd+k".into(),
             },
@@ -907,7 +985,7 @@ fn smart_clipboard_shortcuts_paste_copy_keep_open_quicklook_delete_and_reset() {
         .expect("enable semantic mode");
     kernel
         .dispatch(UiIntent::new(
-            13,
+            16,
             UiIntentKind::KeyPress {
                 key: "cmd+backspace".into(),
             },
@@ -1080,6 +1158,7 @@ fn up_down_selection_switching_100_times_is_zero_process_and_sub_millisecond() {
         .expect("open smart clipboard");
     assert_eq!(list_row_ids(&kernel.snapshot()).len(), 40);
 
+    let reads_before = kernel.clipboard().storage_read_count();
     let start = Instant::now();
     for step in 0..100_u64 {
         let key = if step % 2 == 0 { "Down" } else { "Up" };
@@ -1093,7 +1172,12 @@ fn up_down_selection_switching_100_times_is_zero_process_and_sub_millisecond() {
     let elapsed = start.elapsed();
     let avg_us = elapsed.as_micros() as f64 / 100.0;
 
-    // Zero external processes spawned during 100 switches.
+    // Zero SQLite/BlobStore reads and zero external processes spawned during 100 switches.
+    assert_eq!(
+        kernel.clipboard().storage_read_count(),
+        reads_before,
+        "P0-2: up/down selection switching must serve previews purely from bounded in-memory cache"
+    );
     assert!(recorder.is_empty());
     // Sub-millisecond average switching latency (guard with generous 5ms ceiling for debug/CI jitter,
     // while in practice running ~50-300us).

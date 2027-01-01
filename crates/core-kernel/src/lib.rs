@@ -23,6 +23,8 @@ mod universal_actions;
 mod web_search;
 
 #[cfg(test)]
+mod tests_audit_fixes;
+#[cfg(test)]
 mod tests_m6;
 #[cfg(test)]
 mod tests_smart_clipboard;
@@ -38,10 +40,10 @@ pub use clipboard::{
     ClipboardError, ClipboardOutcome, ClipboardRecord, ClipboardVault, clipboard_entry_from_core,
 };
 pub use executor::{
-    ActionError, ActionExecutor, ActionKind, ActionRequest, CommandSpec, ExecutionEffect,
-    ExecutionOutcome, NoopExecutor, OsActionExecutor, RecordedAction, RecordingExecutor,
-    TargetPlatform, build_command_spec, build_command_spec_for_platform, validate_https_url,
-    validate_path,
+    ActionError, ActionExecutor, ActionKind, ActionRequest, CommandSpec, DEFAULT_SYNC_TIMEOUT,
+    ExecutionEffect, ExecutionOutcome, LaunchMode, NoopExecutor, OsActionExecutor, RecordedAction,
+    RecordingExecutor, TargetPlatform, build_command_spec, build_command_spec_for_platform,
+    execute_command_spec, validate_https_url, validate_path,
 };
 pub use files::{
     DirectoryBrowseResult, DirectoryEntry, FileBuffer, FileEntry, FileError, FileManager,
@@ -49,6 +51,7 @@ pub use files::{
     is_path_navigation_query,
 };
 pub use kernel::{KernelConfig, KernelError, KernelEvent, PermissionChoice, SparkflowKernel};
+pub use kernel_helpers::WorkflowTrustMetadata;
 pub use smart_clipboard::{
     ClipboardCapture, ClipboardDateFilter, ClipboardItemKind, HybridSemanticScore,
     SmartClipboardEntry, SmartClipboardFilterState, classify_clipboard_kind, hybrid_semantic_score,
