@@ -12,6 +12,7 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 use crate::service::ControlPlaneService;
@@ -28,6 +29,113 @@ const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(300);
 const FRAME_DEADLINE: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn session_matches(candidate: &[u8], expected: &[u8]) -> bool {
+    candidate.len() == SESSION_BYTES
+        && expected.len() == SESSION_BYTES
+        && bool::from(candidate.ct_eq(expected))
+}
+
+fn write_reply<W: Write>(
+    stream: &mut W,
+    reply: &RpcReply,
+    max_frame_bytes: usize,
+) -> Result<(), ControlPlaneError> {
+    let mut encoded = Vec::new();
+    reply
+        .encode(&mut encoded)
+        .map_err(|error| ControlPlaneError::Decode(error.to_string()))?;
+    write_frame(stream, &encoded, max_frame_bytes)
+}
+
+fn execution_events(reply: &RpcReply, fallback_id: &str, max_events: u32) -> Vec<ExecutionEvent> {
+    let limit = usize::try_from(max_events).unwrap_or(usize::MAX).max(1);
+    let payload = serde_json::from_slice::<serde_json::Value>(&reply.payload).unwrap_or_default();
+    let execution_id = payload
+        .get("execution_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(fallback_id)
+        .to_owned();
+    let outcome = payload
+        .get("outcome")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("completed");
+    let success = outcome == "completed" || outcome == "simulated";
+    if limit == 1 {
+        return vec![ExecutionEvent {
+            execution_id: execution_id.clone(),
+            sequence: 1,
+            event: Some(execution_event::Event::Completed(ExecutionCompleted {
+                execution_id,
+                success,
+                error_code: if success {
+                    String::new()
+                } else {
+                    outcome.to_owned()
+                },
+                summary: outcome.to_owned(),
+            })),
+        }];
+    }
+    let mut events = Vec::with_capacity(limit.min(3));
+    events.push(ExecutionEvent {
+        execution_id: execution_id.clone(),
+        sequence: 1,
+        event: Some(execution_event::Event::Started(
+            sparkflow_core_protocol::ExecutionStarted {
+                execution_id: execution_id.clone(),
+                started_at_unix_ms: crate::session::unix_now_ms(),
+            },
+        )),
+    });
+    if let Some(items) = payload.get("events").and_then(serde_json::Value::as_array) {
+        for item in items.iter().take(limit.saturating_sub(2)) {
+            let sequence = item
+                .get("sequence")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or((events.len() + 1) as u64);
+            let message = item
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("execution progress")
+                .to_owned();
+            events.push(ExecutionEvent {
+                execution_id: execution_id.clone(),
+                sequence,
+                event: Some(execution_event::Event::Progress(
+                    sparkflow_core_protocol::ExecutionProgress {
+                        execution_id: execution_id.clone(),
+                        completed: sequence as u32,
+                        total: 0,
+                        message,
+                    },
+                )),
+            });
+        }
+    }
+    if events.len() < limit {
+        events.push(ExecutionEvent {
+            execution_id: execution_id.clone(),
+            sequence: events.len() as u64 + 1,
+            event: Some(execution_event::Event::Completed(ExecutionCompleted {
+                execution_id,
+                success,
+                error_code: if success {
+                    String::new()
+                } else {
+                    outcome.to_owned()
+                },
+                summary: payload
+                    .get("outcome")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("execution completed")
+                    .to_owned(),
+            })),
+        });
+    }
+    events.truncate(limit);
+    events
+}
 
 #[derive(Debug, Error)]
 pub enum ControlPlaneError {
@@ -126,13 +234,43 @@ pub fn read_frame<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, 
         return Err(ControlPlaneError::FrameTooLarge { limit: max_bytes });
     }
     let mut prefix = [0_u8; FRAME_PREFIX_BYTES];
-    let deadline = Instant::now() + FRAME_DEADLINE;
-    read_exact(
-        reader,
-        &mut prefix,
-        ControlPlaneError::TruncatedLength,
-        deadline,
-    )?;
+    let mut received = 0;
+    let mut deadline = None;
+    while received < FRAME_PREFIX_BYTES {
+        if let Some(limit) = deadline
+            && Instant::now() >= limit
+        {
+            return Err(ControlPlaneError::FrameTimeout);
+        }
+        match reader.read(&mut prefix[received..]) {
+            Ok(0) if received == 0 => return Err(ControlPlaneError::TruncatedLength),
+            Ok(0) => return Err(ControlPlaneError::TruncatedLength),
+            Ok(count) => {
+                received += count;
+                if deadline.is_none() {
+                    deadline = Some(Instant::now() + FRAME_DEADLINE);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) && received == 0 =>
+            {
+                continue;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(ControlPlaneError::FrameTimeout);
+            }
+            Err(error) => return Err(ControlPlaneError::Io(error)),
+        }
+    }
     let length = u32::from_be_bytes(prefix) as usize;
     if length > max_bytes {
         return Err(ControlPlaneError::FrameTooLarge { limit: max_bytes });
@@ -145,7 +283,7 @@ pub fn read_frame<R: Read>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, 
             expected: length,
             received: 0,
         },
-        deadline,
+        deadline.unwrap_or_else(|| Instant::now() + FRAME_DEADLINE),
     )?;
     Ok(payload)
 }
@@ -159,12 +297,6 @@ fn read_exact<R: Read>(
     let mut received = 0;
     while received < destination.len() {
         if Instant::now() >= deadline {
-            if received == 0 {
-                return Err(ControlPlaneError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "frame deadline exceeded",
-                )));
-            }
             return Err(ControlPlaneError::FrameTimeout);
         }
         match reader.read(&mut destination[received..]) {
@@ -190,7 +322,7 @@ fn read_exact<R: Read>(
                 ) =>
             {
                 if received == 0 {
-                    return Err(ControlPlaneError::Io(error));
+                    return Err(ControlPlaneError::FrameTimeout);
                 }
                 return Err(ControlPlaneError::FrameTimeout);
             }
@@ -246,7 +378,11 @@ impl ControlPlaneServer {
     ) -> Result<Self, ControlPlaneError> {
         config.validate()?;
         let path = path.as_ref().to_path_buf();
-        prepare_socket_parent(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        prepare_socket_parent(
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+        )?;
         prepare_socket_path(&path)?;
         let listener = std::os::unix::net::UnixListener::bind(&path)?;
         set_socket_permissions(&path)?;
@@ -457,67 +593,77 @@ impl ServerHandle {
             };
             if let Ok(execute) =
                 decode_bounded_message::<ExecuteRequest>(&bytes, self.config.max_frame_bytes)
-                && let Some(envelope) = execute.envelope
+                && let Some(mut envelope) = execute.envelope
             {
-                let authorized = envelope.session_id == session
+                if !execute.canonical_workflow_hash.is_empty() {
+                    let mut payload =
+                        serde_json::from_slice::<serde_json::Value>(&envelope.payload)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert(
+                            "canonical_workflow_hash".into(),
+                            serde_json::Value::String(
+                                String::from_utf8_lossy(&execute.canonical_workflow_hash)
+                                    .into_owned(),
+                            ),
+                        );
+                        envelope.payload = serde_json::to_vec(&payload)
+                            .map_err(|error| ControlPlaneError::Decode(error.to_string()))?;
+                    }
+                }
+                let authorized = session_matches(&envelope.session_id, &session)
                     && self.sessions.validate(&envelope.session_token)
                     && envelope.validate(&self.config.rpc_limits).is_ok();
-                let (execution_id, success, summary) = if !authorized {
-                    (
-                        execute.workflow_id.clone(),
-                        false,
-                        "unauthorized".to_owned(),
-                    )
-                } else {
-                    let reply = self
-                        .service
-                        .call_with_limits(&envelope, &self.config.rpc_limits)
-                        .map_err(|error| ControlPlaneError::Service(error.to_string()))?;
-                    let execution_id = serde_json::from_slice::<serde_json::Value>(&reply.payload)
-                        .ok()
-                        .and_then(|value| {
-                            value
-                                .get("execution_id")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned)
-                        })
-                        .unwrap_or_else(|| execute.workflow_id.clone());
-                    (
-                        execution_id,
-                        reply.status_code < 400,
-                        if reply.status_code < 400 {
-                            "accepted".to_owned()
-                        } else {
-                            reply.error_message
+                if !authorized {
+                    write_reply(
+                        stream,
+                        &RpcReply {
+                            request_id: envelope.request_id,
+                            status_code: 401,
+                            error_code: "unauthorized".into(),
+                            error_message: "session credential rejected".into(),
+                            payload: Vec::new(),
                         },
-                    )
-                };
-                let event = ExecutionEvent {
-                    execution_id: execution_id.clone(),
-                    sequence: 1,
-                    event: Some(execution_event::Event::Completed(ExecutionCompleted {
-                        execution_id,
-                        success,
-                        error_code: if success {
-                            String::new()
-                        } else {
-                            "unauthorized".into()
-                        },
-                        summary,
-                    })),
-                };
-                let mut encoded = Vec::new();
-                event
-                    .encode(&mut encoded)
-                    .map_err(|error| ControlPlaneError::Decode(error.to_string()))?;
-                write_frame(stream, &encoded, self.config.max_frame_bytes)?;
+                        self.config.max_frame_bytes,
+                    )?;
+                    continue;
+                }
+                let reply = self
+                    .service
+                    .call_with_limits(&envelope, &self.config.rpc_limits)
+                    .map_err(|error| ControlPlaneError::Service(error.to_string()))?;
+                if reply.status_code >= 400 {
+                    write_reply(stream, &reply, self.config.max_frame_bytes)?;
+                    continue;
+                }
+                for event in execution_events(
+                    &reply,
+                    &execute.workflow_id,
+                    self.config.capabilities.max_stream_events,
+                ) {
+                    let mut encoded = Vec::new();
+                    event
+                        .encode(&mut encoded)
+                        .map_err(|error| ControlPlaneError::Decode(error.to_string()))?;
+                    write_frame(stream, &encoded, self.config.max_frame_bytes)?;
+                }
                 continue;
             }
             if let Ok(cancel) =
                 decode_bounded_message::<CancelToken>(&bytes, self.config.max_frame_bytes)
                 && !cancel.token_id.is_empty()
             {
-                let envelope = ControlPlaneRpcEnvelope {
+                let authorized = self.sessions.validate(&session);
+                let reply = if !authorized {
+                    RpcReply {
+                        request_id: cancel.request_id.clone(),
+                        status_code: 401,
+                        error_code: "unauthorized".into(),
+                        error_message: "session credential expired or rotated".into(),
+                        payload: Vec::new(),
+                    }
+                } else {
+                    let envelope = ControlPlaneRpcEnvelope {
                     request_id: cancel.request_id.clone(),
                     version: Some(ProtocolVersion {
                         major: PROTOCOL_MAJOR,
@@ -533,10 +679,10 @@ impl ServerHandle {
                     .map_err(|error| ControlPlaneError::Decode(error.to_string()))?,
                     limit: None,
                 };
-                let reply = self
-                    .service
-                    .call_with_limits(&envelope, &self.config.rpc_limits)
-                    .map_err(|error| ControlPlaneError::Service(error.to_string()))?;
+                    self.service
+                        .call_with_limits(&envelope, &self.config.rpc_limits)
+                        .map_err(|error| ControlPlaneError::Service(error.to_string()))?
+                };
                 let mut encoded = Vec::new();
                 reply
                     .encode(&mut encoded)
@@ -547,7 +693,7 @@ impl ServerHandle {
             let envelope: ControlPlaneRpcEnvelope =
                 decode_bounded_message(&bytes, self.config.max_frame_bytes)
                     .map_err(|error| ControlPlaneError::Decode(error.to_string()))?;
-            let reply = if envelope.session_id != session
+            let reply = if !session_matches(&envelope.session_id, &session)
                 || !self.sessions.validate(&envelope.session_token)
             {
                 RpcReply {
@@ -559,7 +705,7 @@ impl ServerHandle {
                 }
             } else {
                 self.service
-                    .call(&envelope)
+                    .call_with_limits(&envelope, &self.config.rpc_limits)
                     .map_err(|error| ControlPlaneError::Service(error.to_string()))?
             };
             let mut encoded = Vec::new();
@@ -680,11 +826,19 @@ impl<S: Read + Write> ControlPlaneClient<S> {
         };
         if let Some(object) = payload.as_object_mut() {
             object
-                .entry("workflow_id")
+                .entry("id")
                 .or_insert_with(|| serde_json::Value::String(request.workflow_id.clone()));
             object
                 .entry("dry_run")
                 .or_insert(serde_json::Value::Bool(request.dry_run));
+            if !request.canonical_workflow_hash.is_empty() {
+                object.insert(
+                    "canonical_workflow_hash".into(),
+                    serde_json::Value::String(
+                        String::from_utf8_lossy(&request.canonical_workflow_hash).into_owned(),
+                    ),
+                );
+            }
         }
         envelope.payload = serde_json::to_vec(&payload)
             .map_err(|error| ControlPlaneError::Decode(error.to_string()))?;
@@ -695,9 +849,31 @@ impl<S: Read + Write> ControlPlaneClient<S> {
             .map_err(|error| ControlPlaneError::Decode(error.to_string()))?;
         write_frame(&mut self.stream, &encoded, self.max_frame_bytes)?;
         let bytes = read_frame(&mut self.stream, self.max_frame_bytes)?;
+        if let Ok(reply) = decode_bounded_message::<RpcReply>(&bytes, self.max_frame_bytes)
+            && reply.status_code >= 400
+        {
+            return Err(ControlPlaneError::Service(format!(
+                "{}: {}",
+                reply.error_code, reply.error_message
+            )));
+        }
         let event: ExecutionEvent = decode_bounded_message(&bytes, self.max_frame_bytes)
             .map_err(|error| ControlPlaneError::Decode(error.to_string()))?;
-        Ok(vec![event])
+        let mut events = vec![event];
+        while events
+            .last()
+            .and_then(|item| item.event.as_ref())
+            .is_some_and(|event| !matches!(event, execution_event::Event::Completed(_)))
+        {
+            let bytes = read_frame(&mut self.stream, self.max_frame_bytes)?;
+            let event = decode_bounded_message::<ExecutionEvent>(&bytes, self.max_frame_bytes)
+                .map_err(|error| ControlPlaneError::Decode(error.to_string()))?;
+            events.push(event);
+            if events.len() >= 4_096 {
+                break;
+            }
+        }
+        Ok(events)
     }
 
     pub fn cancel(&mut self, token: CancelToken) -> Result<RpcReply, ControlPlaneError> {
