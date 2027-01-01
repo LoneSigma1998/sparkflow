@@ -1,60 +1,56 @@
 //! Authenticated local host for isolated Sparkflow WASM plugins.
 //!
 //! The transport is deliberately a small, bounded JSON protocol over a private
-//! Unix domain socket.  The process owns the socket and runtime state, so the
-//! trusted bar never loads a WASM engine or accepts unauthenticated localhost
-//! traffic.
+//! local IPC endpoint (Unix domain socket on Unix, local-only Named Pipe on
+//! Windows). The process owns the endpoint and runtime state, so the trusted
+//! bar never loads a WASM engine or accepts unauthenticated localhost traffic.
 
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
 use sparkflow_core_audit::AuditLog;
-#[cfg(unix)]
-use sparkflow_core_capability::CapabilityBroker;
-use sparkflow_core_capability::EffectClass as CoreEffectClass;
+use sparkflow_core_capability::{CapabilityBroker, EffectClass as CoreEffectClass, TrustBinding};
 use sparkflow_core_protocol::SessionToken;
 use sparkflow_plugin_sdk::{
     ExecutionEvent, ExecutionRequest, PluginManifest, QueryItem, QueryRequest,
 };
-use sparkflow_wasm_runtime::WasmEngine;
-#[cfg(unix)]
-use sparkflow_wasm_runtime::{EngineConfig, PoolConfig, WorkerPool};
-#[cfg(unix)]
+use sparkflow_wasm_runtime::{EngineConfig, PoolConfig, WasmEngine, WorkerPool};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, atomic::AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
+use thiserror::Error;
 
+mod dispatch;
 mod helpers;
 mod transport;
-#[cfg(unix)]
-use helpers::{SessionCredential, generate_session, unix_now_ms};
-use std::thread;
-use thiserror::Error;
-use transport::UnixStreamCompat;
-#[cfg(unix)]
-use transport::bind_listener;
-use transport::{decode_token, prepare_socket_parent, read_frame, write_frame};
-#[cfg(unix)]
-use transport::{read_json_frame, write_json_frame};
 
+pub use dispatch::{canonical_dependency_lock_hash, canonical_workflow_hash, clamp_query_timeout};
+pub use transport::validate_windows_pipe_name;
+
+use dispatch::{build_trust_binding, dispatch_request};
+use helpers::{SessionCredential, generate_session, unix_now_ms};
+use transport::{
+    HostListener, HostStream, bind_listener, cleanup_endpoint, connect_stream, decode_token,
+    prepare_socket_parent, read_frame, read_json_frame, wake_listener, write_frame,
+    write_json_frame,
+};
+
+/// Hard wall-clock ceiling (in milliseconds) enforced on every warm-path query.
+pub const MAX_QUERY_DURATION_MS: u32 = 120;
 /// The query deadline required by the warm-path contract.
-pub const QUERY_TIMEOUT: Duration = Duration::from_millis(120);
+pub const QUERY_TIMEOUT: Duration = Duration::from_millis(MAX_QUERY_DURATION_MS as u64);
+/// Default explicit capability policy version for the isolated WASM host.
+pub const DEFAULT_POLICY_VERSION: &str = "sparkflow.wasm-host.policy.v1";
 /// Handshake I/O is short enough to reject probes without tying up a worker.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// A frame is checked before allocation. This also bounds a malicious probe.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
-#[cfg(unix)]
 const MAX_AUTH_FAILURES_PER_CONNECTION: usize = 4;
-#[cfg(unix)]
 const MAX_CONNECTIONS: usize = 32;
-#[cfg(unix)]
 const MAX_PLUGINS: usize = 128;
-#[cfg(unix)]
 const MAX_AUDIT_ENTRIES: usize = 4096;
-#[cfg(unix)]
 const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
@@ -87,14 +83,12 @@ pub enum HostError {
     Runtime(String),
 }
 
-#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Handshake {
     Hello { token: Vec<u8>, session_id: Vec<u8> },
 }
 
-#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum HandshakeReply {
@@ -110,10 +104,16 @@ enum HostRequest {
         plugin_id: String,
         wasm: Vec<u8>,
         manifest: PluginManifest,
+        #[serde(default)]
+        dependency_lock_hash: Option<String>,
+        #[serde(default)]
+        policy_version: Option<String>,
     },
     Query {
         plugin_id: String,
         request: QueryRequest,
+        #[serde(default)]
+        timeout_ms: Option<u32>,
     },
     Invoke {
         plugin_id: String,
@@ -123,6 +123,12 @@ enum HostRequest {
         sensitive: bool,
         batch: bool,
         cross_boundary_write: bool,
+        #[serde(default)]
+        resource: Option<String>,
+        #[serde(default)]
+        dependency_lock_hash: Option<String>,
+        #[serde(default)]
+        policy_version: Option<String>,
     },
 }
 
@@ -144,6 +150,14 @@ enum HostReply {
     },
 }
 
+/// Optional registration metadata overriding computed or default trust fields.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginRegistrationMetadata {
+    pub dependency_lock_hash: Option<String>,
+    pub policy_version: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityAuthorization {
@@ -152,9 +166,14 @@ pub struct CapabilityAuthorization {
     pub sensitive: bool,
     pub batch: bool,
     pub cross_boundary_write: bool,
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub dependency_lock_hash: Option<String>,
+    #[serde(default)]
+    pub policy_version: Option<String>,
 }
 
-#[cfg(unix)]
 #[derive(Debug)]
 struct HostState {
     pool: WorkerPool,
@@ -167,16 +186,14 @@ struct HostState {
     audit_entries: usize,
 }
 
-#[cfg(unix)]
 #[derive(Debug)]
 struct RegisteredPlugin {
     wasm: Vec<u8>,
     manifest: PluginManifest,
+    workflow_hash: String,
+    dependency_lock_hash: String,
+    policy_version: String,
 }
-
-#[cfg(not(unix))]
-#[derive(Debug)]
-struct HostState;
 
 #[derive(Clone, Debug)]
 pub struct WasmHostServer {
@@ -190,7 +207,7 @@ pub struct WasmHostServer {
 pub struct WasmHostServerHandle {
     join: Option<thread::JoinHandle<()>>,
     path: PathBuf,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
 }
 
 impl WasmHostServerHandle {
@@ -199,10 +216,9 @@ impl WasmHostServerHandle {
     }
 
     pub fn stop(mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        #[cfg(unix)]
-        let _ = std::os::unix::net::UnixStream::connect(&self.path);
-        let _ = std::fs::remove_file(&self.path);
+        self.stop.store(true, Ordering::Release);
+        wake_listener(&self.path);
+        cleanup_endpoint(&self.path);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -211,10 +227,9 @@ impl WasmHostServerHandle {
 
 impl Drop for WasmHostServerHandle {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        #[cfg(unix)]
-        let _ = std::os::unix::net::UnixStream::connect(&self.path);
-        let _ = std::fs::remove_file(&self.path);
+        self.stop.store(true, Ordering::Release);
+        wake_listener(&self.path);
+        cleanup_endpoint(&self.path);
     }
 }
 
@@ -232,17 +247,12 @@ impl WasmHostServer {
     ) -> Result<Self, HostError> {
         let path = path.into();
         prepare_socket_parent(&path)?;
-        #[cfg(not(unix))]
-        let _ = engine;
-        #[cfg(unix)]
         let audit =
             AuditLog::open_in_memory().map_err(|error| HostError::Runtime(error.to_string()))?;
-        #[cfg(unix)]
-        let engine_config = engine.config().clone();
-        #[cfg(unix)]
+        let mut engine_config = engine.config().clone();
+        engine_config.max_duration = clamp_query_timeout(engine_config.max_duration);
         let pool = WorkerPool::new(engine_config.clone(), PoolConfig::default())
             .map_err(|error| HostError::Runtime(error.to_string()))?;
-        #[cfg(unix)]
         let state = HostState {
             pool,
             engine_config,
@@ -253,8 +263,6 @@ impl WasmHostServer {
             session: None,
             audit_entries: 0,
         };
-        #[cfg(not(unix))]
-        let state = HostState;
         Ok(Self {
             path,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
@@ -271,15 +279,46 @@ impl WasmHostServer {
         Ok(self)
     }
 
+    /// Builds the canonical `TrustBinding` for a registered plugin capability
+    /// and optional explicit resource scope.
+    pub fn plugin_trust_binding(
+        &self,
+        plugin_id: &str,
+        capability_name: &str,
+        resource: Option<&str>,
+    ) -> Result<TrustBinding, HostError> {
+        let state = self.state.lock().map_err(|_| HostError::StateUnavailable)?;
+        let plugin = state
+            .plugins
+            .get(plugin_id)
+            .ok_or_else(|| HostError::UnknownPlugin(plugin_id.to_owned()))?;
+        build_trust_binding(plugin, capability_name, resource).map_err(HostError::CapabilityDenied)
+    }
+
+    /// Installs a cryptographically bound `ScopedTrust` grant on a registered
+    /// plugin's capability broker.
+    pub fn grant_scoped_trust(
+        &self,
+        plugin_id: &str,
+        grant_id: impl Into<String>,
+        binding: TrustBinding,
+    ) -> Result<(), HostError> {
+        let mut state = self.state.lock().map_err(|_| HostError::StateUnavailable)?;
+        let broker = state
+            .brokers
+            .get_mut(plugin_id)
+            .ok_or_else(|| HostError::UnknownPlugin(plugin_id.to_owned()))?;
+        broker
+            .grant_scoped_trust(grant_id, binding)
+            .map_err(|error| HostError::CapabilityDenied(error.to_string()))
+    }
+
     pub fn start(&self) -> Result<WasmHostServerHandle, HostError> {
-        #[cfg(unix)]
         let listener = bind_listener(&self.path)?;
-        #[cfg(not(unix))]
-        let path = self.path.clone();
         let max_frame_bytes = self.max_frame_bytes;
         let token = Arc::clone(&self.token);
         let state = Arc::clone(&self.state);
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let path_for_cleanup = self.path.clone();
         let active_connections = Arc::new(AtomicUsize::new(0));
@@ -287,7 +326,6 @@ impl WasmHostServer {
         let join = thread::Builder::new()
             .name("sparkflow-wasm-host".to_owned())
             .spawn(move || {
-                #[cfg(unix)]
                 let result = accept_loop(
                     listener,
                     max_frame_bytes,
@@ -296,16 +334,7 @@ impl WasmHostServer {
                     worker_stop,
                     worker_connections,
                 );
-                #[cfg(not(unix))]
-                let result = accept_loop(
-                    &path,
-                    max_frame_bytes,
-                    token,
-                    state,
-                    worker_stop,
-                    worker_connections,
-                );
-                let _ = std::fs::remove_file(&path_for_cleanup);
+                cleanup_endpoint(&path_for_cleanup);
                 if let Err(error) = result {
                     eprintln!("sparkflow-wasm-host stopped: {error}");
                 }
@@ -321,27 +350,16 @@ impl WasmHostServer {
     /// Runs the server on the current thread. Invalid authentication attempts
     /// are dropped and the accept loop continues, preventing probe-based DoS.
     pub fn serve(&self) -> Result<(), HostError> {
-        #[cfg(unix)]
         let listener = bind_listener(&self.path)?;
-        #[cfg(unix)]
         let result = accept_loop(
             listener,
             self.max_frame_bytes,
             Arc::clone(&self.token),
             Arc::clone(&self.state),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicUsize::new(0)),
         );
-        #[cfg(not(unix))]
-        let result = accept_loop(
-            &self.path,
-            self.max_frame_bytes,
-            Arc::clone(&self.token),
-            Arc::clone(&self.state),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            Arc::new(AtomicUsize::new(0)),
-        );
-        let _ = std::fs::remove_file(&self.path);
+        cleanup_endpoint(&self.path);
         result
     }
 }
@@ -352,7 +370,7 @@ pub struct WasmHostClient {
     token: Vec<u8>,
     session_id: Vec<u8>,
     max_frame_bytes: usize,
-    stream: Option<UnixStreamCompat>,
+    stream: Option<HostStream>,
     next_sequence: u64,
     retry_limit: usize,
 }
@@ -394,10 +412,27 @@ impl WasmHostClient {
         wasm: Vec<u8>,
         manifest: PluginManifest,
     ) -> Result<(), HostError> {
+        self.register_with_metadata(
+            plugin_id,
+            wasm,
+            manifest,
+            PluginRegistrationMetadata::default(),
+        )
+    }
+
+    pub fn register_with_metadata(
+        &mut self,
+        plugin_id: impl Into<String>,
+        wasm: Vec<u8>,
+        manifest: PluginManifest,
+        metadata: PluginRegistrationMetadata,
+    ) -> Result<(), HostError> {
         match self.request(HostRequest::Register {
             plugin_id: plugin_id.into(),
             wasm,
             manifest,
+            dependency_lock_hash: metadata.dependency_lock_hash,
+            policy_version: metadata.policy_version,
         })? {
             HostReply::Registered => Ok(()),
             HostReply::Error { message } => Err(HostError::Runtime(message)),
@@ -408,13 +443,35 @@ impl WasmHostClient {
     pub fn query(
         &mut self,
         plugin_id: impl Into<String>,
+        request: QueryRequest,
+    ) -> Result<Vec<QueryItem>, HostError> {
+        self.query_internal(plugin_id, request, None)
+    }
+
+    pub fn query_with_timeout(
+        &mut self,
+        plugin_id: impl Into<String>,
+        request: QueryRequest,
+        timeout: Duration,
+    ) -> Result<Vec<QueryItem>, HostError> {
+        let clamped_ms = u32::try_from(clamp_query_timeout(timeout).as_millis())
+            .unwrap_or(MAX_QUERY_DURATION_MS)
+            .min(MAX_QUERY_DURATION_MS);
+        self.query_internal(plugin_id, request, Some(clamped_ms))
+    }
+
+    fn query_internal(
+        &mut self,
+        plugin_id: impl Into<String>,
         mut request: QueryRequest,
+        timeout_ms: Option<u32>,
     ) -> Result<Vec<QueryItem>, HostError> {
         self.next_sequence = self.next_sequence.saturating_add(1);
         request.sequence = self.next_sequence;
         match self.request(HostRequest::Query {
             plugin_id: plugin_id.into(),
             request,
+            timeout_ms,
         })? {
             HostReply::Query { items, stale, .. } if !stale => Ok(items),
             HostReply::Query { .. } => Ok(Vec::new()),
@@ -445,6 +502,9 @@ impl WasmHostClient {
             sensitive: authorization.sensitive,
             batch: authorization.batch,
             cross_boundary_write: authorization.cross_boundary_write,
+            resource: authorization.resource,
+            dependency_lock_hash: authorization.dependency_lock_hash,
+            policy_version: authorization.policy_version,
         })? {
             HostReply::Invoke { events } => Ok(events),
             HostReply::Error { message } => Err(HostError::Runtime(message)),
@@ -487,116 +547,82 @@ impl WasmHostClient {
     }
 
     fn reconnect(&mut self, initial: bool) -> Result<(), HostError> {
-        #[cfg(unix)]
-        {
-            let stream = std::os::unix::net::UnixStream::connect(&self.path)?;
-            stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-            stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
-            let hello = Handshake::Hello {
-                token: if initial {
-                    self.token.clone()
-                } else {
-                    Vec::new()
-                },
-                session_id: if initial {
-                    Vec::new()
-                } else {
-                    self.session_id.clone()
-                },
-            };
-            let mut compat = UnixStreamCompat::Unix(stream);
-            write_json_frame(&mut compat, &hello, self.max_frame_bytes)?;
-            let reply: HandshakeReply = read_json_frame(&mut compat, self.max_frame_bytes)?;
-            match reply {
-                HandshakeReply::Accepted { session_id } => {
-                    self.session_id = session_id;
-                    let UnixStreamCompat::Unix(stream) = &compat;
-                    stream.set_read_timeout(Some(CONNECTION_IO_TIMEOUT))?;
-                    stream.set_write_timeout(Some(CONNECTION_IO_TIMEOUT))?;
-                    self.stream = Some(compat);
-                    Ok(())
-                }
-                HandshakeReply::Rejected { reason } => Err(HostError::Authentication(reason)),
+        let mut stream = connect_stream(&self.path)?;
+        stream.set_timeouts(Some(HANDSHAKE_TIMEOUT), Some(HANDSHAKE_TIMEOUT))?;
+        let hello = Handshake::Hello {
+            token: if initial {
+                self.token.clone()
+            } else {
+                Vec::new()
+            },
+            session_id: if initial {
+                Vec::new()
+            } else {
+                self.session_id.clone()
+            },
+        };
+        write_json_frame(&mut stream, &hello, self.max_frame_bytes)?;
+        let reply: HandshakeReply = read_json_frame(&mut stream, self.max_frame_bytes)?;
+        match reply {
+            HandshakeReply::Accepted { session_id } => {
+                self.session_id = session_id;
+                stream.set_timeouts(Some(CONNECTION_IO_TIMEOUT), Some(CONNECTION_IO_TIMEOUT))?;
+                self.stream = Some(stream);
+                Ok(())
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (initial, &self.path, &self.token, &self.session_id);
-            let _ = UnixStreamCompat::NamedPipeUnsupported;
-            Err(HostError::UnsupportedPlatform)
+            HandshakeReply::Rejected { reason } => Err(HostError::Authentication(reason)),
         }
     }
 }
 
-#[cfg(unix)]
 fn accept_loop(
-    listener: std::os::unix::net::UnixListener,
+    mut listener: HostListener,
     max_frame_bytes: usize,
     token: Arc<SessionToken>,
     state: Arc<Mutex<HostState>>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
     active_connections: Arc<AtomicUsize>,
 ) -> Result<(), HostError> {
     loop {
-        if stop.load(std::sync::atomic::Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                if active_connections
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                        (count < MAX_CONNECTIONS).then_some(count + 1)
-                    })
-                    .is_err()
-                {
-                    drop(stream);
-                    continue;
-                }
-                let token = Arc::clone(&token);
-                let state = Arc::clone(&state);
-                let active = Arc::clone(&active_connections);
-                thread::spawn(move || {
-                    if let Err(error) = handle_connection(stream, max_frame_bytes, token, state)
-                        && !matches!(error, HostError::Authentication(_))
-                    {
-                        eprintln!("sparkflow-wasm-host connection ended: {error}");
-                    }
-                    active.fetch_sub(1, Ordering::AcqRel);
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
+        let Some(stream) = listener.accept(&stop)? else {
+            return Ok(());
+        };
+        if active_connections
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_CONNECTIONS).then_some(count + 1)
+            })
+            .is_err()
+        {
+            drop(stream);
+            continue;
         }
+        let token = Arc::clone(&token);
+        let state = Arc::clone(&state);
+        let active = Arc::clone(&active_connections);
+        thread::spawn(move || {
+            if let Err(error) = handle_connection(stream, max_frame_bytes, token, state)
+                && !matches!(error, HostError::Authentication(_))
+            {
+                eprintln!("sparkflow-wasm-host connection ended: {error}");
+            }
+            active.fetch_sub(1, Ordering::AcqRel);
+        });
     }
 }
 
-#[cfg(not(unix))]
-fn accept_loop(
-    _path: &Path,
-    _max_frame_bytes: usize,
-    _token: Arc<SessionToken>,
-    _state: Arc<Mutex<HostState>>,
-    _stop: Arc<std::sync::atomic::AtomicBool>,
-    _active_connections: Arc<AtomicUsize>,
-) -> Result<(), HostError> {
-    Err(HostError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 fn handle_connection(
-    stream: std::os::unix::net::UnixStream,
+    mut stream: HostStream,
     max_frame_bytes: usize,
     token: Arc<SessionToken>,
     state: Arc<Mutex<HostState>>,
 ) -> Result<(), HostError> {
-    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_timeouts(Some(HANDSHAKE_TIMEOUT), Some(HANDSHAKE_TIMEOUT))?;
     let mut failures = 0;
     let session_id = loop {
-        let handshake: Handshake = read_json_frame(
-            &mut UnixStreamCompat::Unix(stream.try_clone()?),
-            max_frame_bytes,
-        )?;
+        let handshake: Handshake = read_json_frame(&mut stream, max_frame_bytes)?;
         let Handshake::Hello {
             token: candidate,
             session_id,
@@ -632,24 +658,15 @@ fn handle_connection(
             let reply = HandshakeReply::Accepted {
                 session_id: id.clone(),
             };
-            write_json_frame(
-                &mut UnixStreamCompat::Unix(stream.try_clone()?),
-                &reply,
-                max_frame_bytes,
-            )?;
-            stream.set_read_timeout(Some(CONNECTION_IO_TIMEOUT))?;
-            stream.set_write_timeout(Some(CONNECTION_IO_TIMEOUT))?;
+            write_json_frame(&mut stream, &reply, max_frame_bytes)?;
+            stream.set_timeouts(Some(CONNECTION_IO_TIMEOUT), Some(CONNECTION_IO_TIMEOUT))?;
             break id;
         }
         failures += 1;
         let reply = HandshakeReply::Rejected {
             reason: "invalid or expired session token".to_owned(),
         };
-        write_json_frame(
-            &mut UnixStreamCompat::Unix(stream.try_clone()?),
-            &reply,
-            max_frame_bytes,
-        )?;
+        write_json_frame(&mut stream, &reply, max_frame_bytes)?;
         if failures >= MAX_AUTH_FAILURES_PER_CONNECTION {
             return Err(HostError::Authentication("probe limit exceeded".to_owned()));
         }
@@ -657,15 +674,14 @@ fn handle_connection(
 
     let _session_id = session_id;
     loop {
-        let bytes = match read_frame(
-            &mut UnixStreamCompat::Unix(stream.try_clone()?),
-            max_frame_bytes,
-        ) {
+        let bytes = match read_frame(&mut stream, max_frame_bytes) {
             Ok(bytes) => bytes,
             Err(HostError::Io(error))
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
                 ) =>
             {
                 break;
@@ -684,19 +700,10 @@ fn handle_connection(
         let request: HostRequest = serde_json::from_slice(&bytes)?;
         let reply = dispatch_request(request, &state);
         let payload = serde_json::to_vec(&reply)?;
-        write_frame(
-            &mut UnixStreamCompat::Unix(stream.try_clone()?),
-            &payload,
-            max_frame_bytes,
-        )?;
+        write_frame(&mut stream, &payload, max_frame_bytes)?;
     }
     Ok(())
 }
-
-#[cfg(unix)]
-mod dispatch;
-#[cfg(unix)]
-use dispatch::dispatch_request;
 
 #[cfg(test)]
 mod tests;

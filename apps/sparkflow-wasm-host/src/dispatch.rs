@@ -1,20 +1,255 @@
 use super::{
-    CapabilityBroker, HostReply, HostRequest, HostState, MAX_AUDIT_ENTRIES, MAX_PLUGINS,
-    QUERY_TIMEOUT, RegisteredPlugin,
+    CapabilityBroker, DEFAULT_POLICY_VERSION, HostReply, HostRequest, HostState, MAX_AUDIT_ENTRIES,
+    MAX_PLUGINS, MAX_QUERY_DURATION_MS, QUERY_TIMEOUT, RegisteredPlugin,
 };
-use crate::helpers::unix_now_ms;
+use crate::helpers::{encode_hex, unix_now_ms};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use sparkflow_core_capability::{
     AuthorizationDecision, AuthorizationRequest, Capability, EffectClass as CoreEffectClass,
-    Policy, Signature,
+    Policy, ResourceScope, Signature, TrustBinding,
 };
 use sparkflow_plugin_sdk::{
-    EffectClass as PluginEffectClass, ExecutionEvent, ExecutionRequest, MAX_DURATION_MS, MAX_FUEL,
-    MAX_MEMORY_BYTES, MAX_OUTPUT_BYTES, PluginManifest, QueryItem, validate_manifest,
+    EffectClass as PluginEffectClass, ExecutionEvent, ExecutionRequest, MAX_FUEL, MAX_MEMORY_BYTES,
+    MAX_OUTPUT_BYTES, PluginManifest, QueryItem, validate_manifest,
 };
 use sparkflow_wasm_runtime::{EngineConfig, ExecutionInput, TrustTier};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const WORKFLOW_HASH_DOMAIN: &[u8] = b"sparkflow:wasm-workflow:v1\0";
+const DEPENDENCY_LOCK_HASH_DOMAIN: &[u8] = b"sparkflow:wasm-dependency-lock:v1\0";
+const SHA256_PREFIX: &str = "sha256:";
+const MAX_POLICY_VERSION_LEN: usize = 128;
+const MAX_PARAMETER_SPEC_LEN: usize = 256;
+
+#[derive(Serialize)]
+struct CanonicalCapability<'a> {
+    name: &'a str,
+    parameters: BTreeMap<&'a str, &'a str>,
+    sensitive: bool,
+}
+
+#[derive(Serialize)]
+struct CanonicalQuota {
+    max_memory_bytes: u64,
+    max_fuel: u64,
+    max_output_bytes: u64,
+    max_duration_ms: u32,
+    max_concurrent_requests: u32,
+}
+
+#[derive(Serialize)]
+struct CanonicalManifestMetadata<'a> {
+    id: &'a str,
+    version: &'a str,
+    signer: &'a str,
+    capabilities: Vec<CanonicalCapability<'a>>,
+    quota: CanonicalQuota,
+}
+
+#[derive(Serialize)]
+struct CanonicalLockMetadata<'a> {
+    id: &'a str,
+    version: &'a str,
+    signer: &'a str,
+    capabilities: Vec<CanonicalCapability<'a>>,
+}
+
+/// Computes the canonical SHA-256 workflow hash over the plugin's canonical
+/// manifest metadata and WASM module bytes.
+pub fn canonical_workflow_hash(manifest: &PluginManifest, wasm: &[u8]) -> String {
+    let metadata = CanonicalManifestMetadata {
+        id: &manifest.id,
+        version: &manifest.version,
+        signer: &manifest.signer,
+        capabilities: canonical_capabilities(manifest),
+        quota: CanonicalQuota {
+            max_memory_bytes: manifest.quota.max_memory_bytes,
+            max_fuel: manifest.quota.max_fuel,
+            max_output_bytes: manifest.quota.max_output_bytes,
+            max_duration_ms: manifest.quota.max_duration_ms.min(MAX_QUERY_DURATION_MS),
+            max_concurrent_requests: manifest.quota.max_concurrent_requests,
+        },
+    };
+    let manifest_bytes =
+        serde_json::to_vec(&metadata).expect("canonical manifest metadata is serializable");
+    let module_digest = Sha256::digest(wasm);
+
+    let mut hasher = Sha256::new();
+    hasher.update(WORKFLOW_HASH_DOMAIN);
+    hasher.update((manifest_bytes.len() as u64).to_le_bytes());
+    hasher.update(&manifest_bytes);
+    hasher.update((wasm.len() as u64).to_le_bytes());
+    hasher.update(module_digest);
+    format!("{SHA256_PREFIX}{}", encode_hex(&hasher.finalize()))
+}
+
+/// Computes a deterministic canonical SHA-256 dependency lock hash from the
+/// plugin's canonical manifest metadata and WASM module digest.
+pub fn canonical_dependency_lock_hash(manifest: &PluginManifest, wasm: &[u8]) -> String {
+    let metadata = CanonicalLockMetadata {
+        id: &manifest.id,
+        version: &manifest.version,
+        signer: &manifest.signer,
+        capabilities: canonical_capabilities(manifest),
+    };
+    let manifest_bytes =
+        serde_json::to_vec(&metadata).expect("canonical lock metadata is serializable");
+    let module_digest = Sha256::digest(wasm);
+
+    let mut hasher = Sha256::new();
+    hasher.update(DEPENDENCY_LOCK_HASH_DOMAIN);
+    hasher.update((manifest_bytes.len() as u64).to_le_bytes());
+    hasher.update(&manifest_bytes);
+    hasher.update((wasm.len() as u64).to_le_bytes());
+    hasher.update(module_digest);
+    format!("{SHA256_PREFIX}{}", encode_hex(&hasher.finalize()))
+}
+
+/// Clamps any query execution deadline to the hard warm-path ceiling (120ms).
+pub fn clamp_query_timeout(timeout: Duration) -> Duration {
+    timeout.min(QUERY_TIMEOUT)
+}
+
+fn canonical_capabilities(manifest: &PluginManifest) -> Vec<CanonicalCapability<'_>> {
+    let mut claims = manifest
+        .capabilities
+        .iter()
+        .map(|claim| {
+            let parameters = claim
+                .parameters
+                .iter()
+                .map(|(name, spec)| (name.as_str(), spec.as_str()))
+                .collect::<BTreeMap<_, _>>();
+            CanonicalCapability {
+                name: claim.name.as_str(),
+                parameters,
+                sensitive: claim.sensitive,
+            }
+        })
+        .collect::<Vec<_>>();
+    claims.sort_by(|left, right| left.name.cmp(right.name));
+    claims
+}
+
+pub(super) fn canonical_capability_parameters(
+    parameters: &[(String, String)],
+) -> serde_json::Value {
+    let sorted = parameters
+        .iter()
+        .map(|(name, spec)| (name.as_str(), spec.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    let mut map = serde_json::Map::with_capacity(sorted.len());
+    for (name, spec) in sorted {
+        map.insert(name.to_owned(), serde_json::Value::String(spec.to_owned()));
+    }
+    serde_json::Value::Object(map)
+}
+
+pub(super) fn validate_dependency_lock_hash(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw != raw.trim() || raw.eq_ignore_ascii_case("local") {
+        return Err("dependency_lock_hash must be a valid sha256 digest".to_owned());
+    }
+    let Some(hex_part) = raw.strip_prefix(SHA256_PREFIX) else {
+        return Err("dependency_lock_hash must use the sha256:<64-hex> format".to_owned());
+    };
+    if hex_part.len() != 64 || !hex_part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("dependency_lock_hash must contain 64 hex characters".to_owned());
+    }
+    Ok(format!("{SHA256_PREFIX}{}", hex_part.to_ascii_lowercase()))
+}
+
+pub(super) fn validate_policy_version(raw: &str) -> Result<String, String> {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.len() > MAX_POLICY_VERSION_LEN
+        || raw.eq_ignore_ascii_case("local")
+    {
+        return Err("policy_version must be an explicit non-local identifier".to_owned());
+    }
+    if !raw
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
+    {
+        return Err("policy_version contains invalid characters".to_owned());
+    }
+    Ok(raw.to_owned())
+}
+
+pub(super) fn validate_manifest_metadata(manifest: &PluginManifest) -> Result<(), String> {
+    validate_manifest(manifest).map_err(|error| error.to_string())?;
+    if manifest.signer.trim().is_empty()
+        || manifest.signer != manifest.signer.trim()
+        || manifest.signer.chars().any(char::is_control)
+    {
+        return Err("manifest signer must be a non-empty trimmed identifier".to_owned());
+    }
+    for claim in &manifest.capabilities {
+        for (name, spec) in &claim.parameters {
+            if spec.trim().is_empty()
+                || spec != spec.trim()
+                || spec.len() > MAX_PARAMETER_SPEC_LEN
+                || spec.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "capability `{}` parameter `{name}` has malformed metadata",
+                    claim.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_resource_scope(
+    plugin_id: &str,
+    capability_name: &str,
+    requested: Option<&str>,
+) -> Result<String, String> {
+    let resource = match requested {
+        Some(raw) => {
+            if raw.trim().is_empty() || raw != raw.trim() {
+                return Err("resource scope must be non-empty and trimmed".to_owned());
+            }
+            raw.to_owned()
+        }
+        None => format!("plugin://{plugin_id}/{capability_name}"),
+    };
+    ResourceScope::exact([resource.as_str()])
+        .map_err(|error| format!("invalid resource scope: {error:?}"))?;
+    Ok(resource)
+}
+
+pub(super) fn build_trust_binding(
+    plugin: &RegisteredPlugin,
+    capability_name: &str,
+    resource: Option<&str>,
+) -> Result<TrustBinding, String> {
+    let Some(claim) = plugin
+        .manifest
+        .capabilities
+        .iter()
+        .find(|claim| claim.name == capability_name)
+    else {
+        return Err(format!("capability is not declared: {capability_name}"));
+    };
+    let resolved_resource = resolve_resource_scope(&plugin.manifest.id, &claim.name, resource)?;
+    let scope = ResourceScope::exact([resolved_resource])
+        .map_err(|error| format!("invalid resource scope: {error:?}"))?;
+    Ok(TrustBinding {
+        workflow_hash: plugin.workflow_hash.clone(),
+        dependency_lock_hash: plugin.dependency_lock_hash.clone(),
+        signer: plugin.manifest.signer.clone(),
+        capability: Capability {
+            name: claim.name.clone(),
+            parameters: canonical_capability_parameters(&claim.parameters),
+        },
+        scope,
+        policy_version: plugin.policy_version.clone(),
+    })
+}
 
 pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState>>) -> HostReply {
     let mut state = match state.lock() {
@@ -31,8 +266,10 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             plugin_id,
             wasm,
             manifest,
+            dependency_lock_hash,
+            policy_version,
         } => {
-            if plugin_id.trim().is_empty() || wasm.is_empty() {
+            if plugin_id.trim().is_empty() || plugin_id != plugin_id.trim() || wasm.is_empty() {
                 return HostReply::Error {
                     message: "plugin_id and wasm are required".to_owned(),
                 };
@@ -42,11 +279,24 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                     message: "manifest id does not match plugin_id".to_owned(),
                 };
             }
-            if let Err(error) = validate_manifest(&manifest) {
-                return HostReply::Error {
-                    message: error.to_string(),
-                };
+            if let Err(message) = validate_manifest_metadata(&manifest) {
+                return HostReply::Error { message };
             }
+            let workflow_hash = canonical_workflow_hash(&manifest, &wasm);
+            let dependency_lock_hash = match dependency_lock_hash {
+                Some(raw) => match validate_dependency_lock_hash(&raw) {
+                    Ok(validated) => validated,
+                    Err(message) => return HostReply::Error { message },
+                },
+                None => canonical_dependency_lock_hash(&manifest, &wasm),
+            };
+            let policy_version = match policy_version {
+                Some(raw) => match validate_policy_version(&raw) {
+                    Ok(validated) => validated,
+                    Err(message) => return HostReply::Error { message },
+                },
+                None => DEFAULT_POLICY_VERSION.to_owned(),
+            };
             if state.plugins.len() >= MAX_PLUGINS || state.plugins.contains_key(&plugin_id) {
                 return HostReply::Error {
                     message: "plugin registry is full or plugin already exists".to_owned(),
@@ -54,38 +304,49 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             }
             let signer = manifest.signer.clone();
             let claims = manifest.capabilities.clone();
-            state
-                .plugins
-                .insert(plugin_id.clone(), RegisteredPlugin { wasm, manifest });
+            let broker_policy_version = policy_version.clone();
+            let signature_value = workflow_hash.clone();
+            state.plugins.insert(
+                plugin_id.clone(),
+                RegisteredPlugin {
+                    wasm,
+                    manifest,
+                    workflow_hash,
+                    dependency_lock_hash,
+                    policy_version,
+                },
+            );
             let mut broker = CapabilityBroker::new(
                 Signature {
                     signer,
-                    algorithm: "manifest".to_owned(),
-                    value: String::new(),
+                    algorithm: "sha256-manifest".to_owned(),
+                    value: signature_value,
                 },
                 Policy {
-                    version: "1".to_owned(),
+                    version: broker_policy_version,
                     allow_pure: true,
                     allow_reversible: true,
-                    sensitive_capabilities: Vec::new(),
+                    sensitive_capabilities: claims
+                        .iter()
+                        .filter(|claim| claim.sensitive)
+                        .map(|claim| claim.name.clone())
+                        .collect(),
                 },
             );
             for claim in &claims {
                 broker.register_capability(Capability {
                     name: claim.name.clone(),
-                    parameters: serde_json::json!(
-                        claim
-                            .parameters
-                            .iter()
-                            .map(|(name, _)| name)
-                            .collect::<Vec<_>>()
-                    ),
+                    parameters: canonical_capability_parameters(&claim.parameters),
                 });
             }
             state.brokers.insert(plugin_id, broker);
             HostReply::Registered
         }
-        HostRequest::Query { plugin_id, request } => {
+        HostRequest::Query {
+            plugin_id,
+            request,
+            timeout_ms,
+        } => {
             let Some(plugin) = state.plugins.get(&plugin_id) else {
                 return HostReply::Error {
                     message: format!("plugin is not registered: {plugin_id}"),
@@ -119,12 +380,16 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                 Ok(config) => config,
                 Err(message) => return HostReply::Error { message },
             };
+            let effective_timeout = match effective_query_timeout(&config, timeout_ms) {
+                Ok(timeout) => timeout,
+                Err(message) => return HostReply::Error { message },
+            };
             drop(state);
             match pool.execute_request_with_config(
                 trust_tier(&manifest),
                 config,
                 input,
-                QUERY_TIMEOUT,
+                effective_timeout,
             ) {
                 Ok(output) => {
                     let items = if output.query_items.is_empty() {
@@ -162,6 +427,9 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             sensitive,
             batch,
             cross_boundary_write,
+            resource,
+            dependency_lock_hash,
+            policy_version,
         } => {
             let Some(plugin) = state.plugins.get(&plugin_id) else {
                 return HostReply::Error {
@@ -170,6 +438,9 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             };
             let wasm = plugin.wasm.clone();
             let manifest = plugin.manifest.clone();
+            let workflow_hash = plugin.workflow_hash.clone();
+            let registered_lock_hash = plugin.dependency_lock_hash.clone();
+            let registered_policy_version = plugin.policy_version.clone();
             if matches!(effect, CoreEffectClass::Pure) {
                 return HostReply::Error {
                     message: "pure effect is not accepted over the host wire".to_owned(),
@@ -179,17 +450,52 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                 Ok(value) => value,
                 Err(message) => return HostReply::Error { message },
             };
+            let resolved_resource =
+                match resolve_resource_scope(&plugin_id, &capability.name, resource.as_deref()) {
+                    Ok(value) => value,
+                    Err(message) => return HostReply::Error { message },
+                };
+            let effective_lock_hash = match dependency_lock_hash {
+                Some(raw) => match validate_dependency_lock_hash(&raw) {
+                    Ok(validated) => {
+                        if validated != registered_lock_hash {
+                            let message = "dependency_lock_hash mismatch".to_owned();
+                            append_audit(
+                                &mut state,
+                                "wasm.invoke.denied",
+                                serde_json::json!({
+                                    "plugin_id": plugin_id,
+                                    "capability": request.capability,
+                                    "workflow_hash": workflow_hash,
+                                    "reason": message,
+                                }),
+                            );
+                            return HostReply::Error { message };
+                        }
+                        validated
+                    }
+                    Err(message) => return HostReply::Error { message },
+                },
+                None => registered_lock_hash,
+            };
+            let effective_policy_version = match policy_version {
+                Some(raw) => match validate_policy_version(&raw) {
+                    Ok(validated) => validated,
+                    Err(message) => return HostReply::Error { message },
+                },
+                None => registered_policy_version,
+            };
             let authorization = AuthorizationRequest {
                 capability,
-                resource: format!("plugin:{plugin_id}"),
+                resource: resolved_resource,
                 effect,
                 sensitive: sensitive || claim_sensitive,
                 batch,
                 cross_boundary_write,
-                workflow_hash: plugin_id.clone(),
-                dependency_lock_hash: "local".to_owned(),
+                workflow_hash: workflow_hash.clone(),
+                dependency_lock_hash: effective_lock_hash,
                 signer: manifest.signer.clone(),
-                policy_version: "1".to_owned(),
+                policy_version: effective_policy_version,
             };
             let Some(broker) = state.brokers.get_mut(&plugin_id) else {
                 return HostReply::Error {
@@ -206,14 +512,23 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                 append_audit(
                     &mut state,
                     "wasm.invoke.denied",
-                    serde_json::json!({"plugin_id": plugin_id, "capability": request.capability, "reason": message}),
+                    serde_json::json!({
+                        "plugin_id": plugin_id,
+                        "capability": request.capability,
+                        "workflow_hash": workflow_hash,
+                        "reason": message,
+                    }),
                 );
                 return HostReply::Error { message };
             }
             append_audit(
                 &mut state,
                 "wasm.invoke",
-                serde_json::json!({"plugin_id": plugin_id, "capability": request.capability}),
+                serde_json::json!({
+                    "plugin_id": plugin_id,
+                    "capability": request.capability,
+                    "workflow_hash": workflow_hash,
+                }),
             );
             let pool = state.pool.clone();
             let engine_config = state.engine_config.clone();
@@ -221,13 +536,14 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                 Ok(config) => config,
                 Err(message) => return HostReply::Error { message },
             };
+            let effective_timeout = clamp_query_timeout(config.max_duration);
             let input = ExecutionInput::invoke(&wasm, &request);
             drop(state);
             match pool.execute_request_with_config(
                 trust_tier(&manifest),
                 config,
                 input,
-                QUERY_TIMEOUT,
+                effective_timeout,
             ) {
                 Ok(output) => {
                     let events = if output.events.is_empty() {
@@ -257,7 +573,7 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
     }
 }
 
-fn quota_engine_config(
+pub(super) fn quota_engine_config(
     base: &EngineConfig,
     manifest: &PluginManifest,
 ) -> Result<EngineConfig, String> {
@@ -266,6 +582,7 @@ fn quota_engine_config(
         || quota.max_fuel == 0
         || quota.max_output_bytes == 0
         || quota.max_duration_ms == 0
+        || base.max_duration.is_zero()
     {
         return Err("manifest quota values must be non-zero".to_owned());
     }
@@ -275,9 +592,28 @@ fn quota_engine_config(
     config.max_fuel = quota.max_fuel.min(MAX_FUEL);
     config.max_output_bytes = usize::try_from(quota.max_output_bytes.min(MAX_OUTPUT_BYTES))
         .map_err(|_| "output quota cannot be represented".to_owned())?;
-    config.max_duration =
-        Duration::from_millis(u64::from(quota.max_duration_ms.min(MAX_DURATION_MS)));
+    let clamped_manifest_duration =
+        Duration::from_millis(u64::from(quota.max_duration_ms.min(MAX_QUERY_DURATION_MS)));
+    config.max_duration = clamp_query_timeout(clamped_manifest_duration.min(base.max_duration));
     Ok(config)
+}
+
+pub(super) fn effective_query_timeout(
+    config: &EngineConfig,
+    requested_timeout_ms: Option<u32>,
+) -> Result<Duration, String> {
+    let ceiling = clamp_query_timeout(config.max_duration);
+    if ceiling.is_zero() {
+        return Err("query timeout must be non-zero".to_owned());
+    }
+    match requested_timeout_ms {
+        None => Ok(ceiling),
+        Some(0) => Err("query timeout must be non-zero".to_owned()),
+        Some(ms) => Ok(clamp_query_timeout(Duration::from_millis(u64::from(
+            ms.min(MAX_QUERY_DURATION_MS),
+        )))
+        .min(ceiling)),
+    }
 }
 
 fn trust_tier(manifest: &PluginManifest) -> TrustTier {
@@ -317,15 +653,10 @@ fn capability_from_request(
             ));
         }
     }
-    let names = claim
-        .parameters
-        .iter()
-        .map(|(name, _)| name.clone())
-        .collect::<Vec<_>>();
     Ok((
         Capability {
             name: claim.name.clone(),
-            parameters: serde_json::json!(names),
+            parameters: canonical_capability_parameters(&claim.parameters),
         },
         claim.sensitive,
     ))
