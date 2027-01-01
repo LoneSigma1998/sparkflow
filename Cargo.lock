@@ -1804,6 +1804,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkflow-conformance-suite"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "serde_json",
+ "sparkflow-core-ai-authoring",
+ "sparkflow-core-capability",
+ "sparkflow-core-ir",
+ "sparkflow-core-protocol",
+ "sparkflow-core-sync",
+ "sparkflow-platform-macos",
+ "sparkflow-platform-windows",
+ "sparkflow-ui-protocol",
+ "toml",
+]
+
+[[package]]
 name = "sparkflow-core-ai-authoring"
 version = "0.1.0"
 dependencies = [
@@ -2018,6 +2035,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkflow-golden-ui-suite"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sparkflow-bar",
+ "sparkflow-core-kernel",
+ "sparkflow-core-search",
+ "sparkflow-platform-macos",
+ "sparkflow-platform-windows",
+ "sparkflow-ui-protocol",
+]
+
+[[package]]
 name = "sparkflow-helper"
 version = "0.1.0"
 dependencies = [
@@ -2057,6 +2087,25 @@ dependencies = [
  "sparkflow-core-store",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "sparkflow-perf-suite"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sparkflow-core-audit",
+ "sparkflow-core-capability",
+ "sparkflow-core-index",
+ "sparkflow-core-ir",
+ "sparkflow-core-kernel",
+ "sparkflow-core-search",
+ "sparkflow-fixture-generator",
+ "sparkflow-platform-macos",
+ "sparkflow-platform-windows",
+ "sparkflow-ui-protocol",
+ "sparkflow-wasm-runtime",
+ "tempfile",
 ]
 
 [[package]]
@@ -2122,6 +2171,34 @@ dependencies = [
  "tempfile",
  "thiserror",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "sparkflow-security-suite"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "prost",
+ "serde_json",
+ "sha2",
+ "sparkflow-alfred-importer",
+ "sparkflow-core-ai-authoring",
+ "sparkflow-core-audit",
+ "sparkflow-core-capability",
+ "sparkflow-core-control-plane",
+ "sparkflow-core-ir",
+ "sparkflow-core-protocol",
+ "sparkflow-core-store",
+ "sparkflow-core-sync",
+ "sparkflow-core-updater",
+ "sparkflow-core-workflow",
+ "sparkflow-mcp-runtime",
+ "sparkflow-package-signer",
+ "sparkflow-script-runtime",
+ "sparkflow-ui-protocol",
+ "sparkflow-wasm-runtime",
+ "tempfile",
 ]
 
 [[package]]

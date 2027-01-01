@@ -1,0 +1,17 @@
+[package]
+name = "sparkflow-golden-ui-suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Plain Surface visual invariant, golden snapshot, and accessibility contract suite"
+
+[dev-dependencies]
+serde_json.workspace = true
+sparkflow-bar = { version = "0.1.0", path = "../../apps/sparkflow-bar" }
+sparkflow-core-kernel = { version = "0.1.0", path = "../../crates/core-kernel" }
+sparkflow-core-search = { version = "0.1.0", path = "../../crates/core-search" }
+sparkflow-platform-macos = { version = "0.1.0", path = "../../crates/platform-macos" }
+sparkflow-platform-windows = { version = "0.1.0", path = "../../crates/platform-windows" }
+sparkflow-ui-protocol = { version = "0.1.0", path = "../../crates/ui-protocol" }

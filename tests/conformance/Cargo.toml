@@ -1,0 +1,21 @@
+[package]
+name = "sparkflow-conformance-suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Cross-version protocol and cross-platform capability conformance suite"
+
+[dev-dependencies]
+prost.workspace = true
+serde_json.workspace = true
+sparkflow-core-ai-authoring = { version = "0.1.0", path = "../../crates/core-ai-authoring" }
+sparkflow-core-capability = { version = "0.1.0", path = "../../crates/core-capability" }
+sparkflow-core-ir = { version = "0.1.0", path = "../../crates/core-ir" }
+sparkflow-core-protocol = { version = "0.1.0", path = "../../crates/core-protocol" }
+sparkflow-core-sync = { version = "0.1.0", path = "../../crates/core-sync" }
+sparkflow-platform-macos = { version = "0.1.0", path = "../../crates/platform-macos" }
+sparkflow-platform-windows = { version = "0.1.0", path = "../../crates/platform-windows" }
+sparkflow-ui-protocol = { version = "0.1.0", path = "../../crates/ui-protocol" }
+toml.workspace = true

@@ -30,6 +30,10 @@ members = [
     "tools/package-signer",
     "tools/fixture-generator",
     "tools/benchmark-runner",
+    "tests/performance",
+    "tests/security",
+    "tests/conformance",
+    "tests/golden-ui",
 ]
 
 [workspace.package]

@@ -1,0 +1,32 @@
+[package]
+name = "sparkflow-security-suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Adversarial cross-tier security and sandbox-escape integration test suite"
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+hex.workspace = true
+prost.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sparkflow-alfred-importer = { version = "0.1.0", path = "../../tools/alfred-importer" }
+sparkflow-core-ai-authoring = { version = "0.1.0", path = "../../crates/core-ai-authoring" }
+sparkflow-core-audit = { version = "0.1.0", path = "../../crates/core-audit" }
+sparkflow-core-capability = { version = "0.1.0", path = "../../crates/core-capability" }
+sparkflow-core-control-plane = { version = "0.1.0", path = "../../crates/core-control-plane" }
+sparkflow-core-ir = { version = "0.1.0", path = "../../crates/core-ir" }
+sparkflow-core-protocol = { version = "0.1.0", path = "../../crates/core-protocol" }
+sparkflow-core-store = { version = "0.1.0", path = "../../crates/core-store" }
+sparkflow-core-sync = { version = "0.1.0", path = "../../crates/core-sync" }
+sparkflow-core-updater = { version = "0.1.0", path = "../../crates/core-updater" }
+sparkflow-core-workflow = { version = "0.1.0", path = "../../crates/core-workflow" }
+sparkflow-mcp-runtime = { version = "0.1.0", path = "../../crates/mcp-runtime" }
+sparkflow-package-signer = { version = "0.1.0", path = "../../tools/package-signer" }
+sparkflow-script-runtime = { version = "0.1.0", path = "../../crates/script-runtime" }
+sparkflow-ui-protocol = { version = "0.1.0", path = "../../crates/ui-protocol" }
+sparkflow-wasm-runtime = { version = "0.1.0", path = "../../crates/wasm-runtime" }
+tempfile = "3"

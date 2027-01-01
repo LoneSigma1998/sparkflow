@@ -1,0 +1,23 @@
+[package]
+name = "sparkflow-perf-suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Nine-scenario hot-path latency, stress, soak, and resilience verification suite"
+
+[dev-dependencies]
+serde_json.workspace = true
+sparkflow-core-audit = { version = "0.1.0", path = "../../crates/core-audit" }
+sparkflow-core-capability = { version = "0.1.0", path = "../../crates/core-capability" }
+sparkflow-core-index = { version = "0.1.0", path = "../../crates/core-index" }
+sparkflow-core-ir = { version = "0.1.0", path = "../../crates/core-ir" }
+sparkflow-core-kernel = { version = "0.1.0", path = "../../crates/core-kernel" }
+sparkflow-core-search = { version = "0.1.0", path = "../../crates/core-search" }
+sparkflow-fixture-generator = { version = "0.1.0", path = "../../tools/fixture-generator" }
+sparkflow-platform-macos = { version = "0.1.0", path = "../../crates/platform-macos" }
+sparkflow-platform-windows = { version = "0.1.0", path = "../../crates/platform-windows" }
+sparkflow-ui-protocol = { version = "0.1.0", path = "../../crates/ui-protocol" }
+sparkflow-wasm-runtime = { version = "0.1.0", path = "../../crates/wasm-runtime" }
+tempfile = "3"
