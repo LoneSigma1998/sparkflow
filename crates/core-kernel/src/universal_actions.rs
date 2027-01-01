@@ -127,6 +127,194 @@ pub fn focus_notice(status: FocusStatus) -> Option<String> {
         FocusStatus::PermissionDenied => Some("系统辅助功能权限不足，无法恢复焦点".into()),
     }
 }
+use crate::apps_and_system::{EffectLevel, SystemCommand};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextualAction {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub workflow_id: String,
+    pub requires_confirmation: bool,
+}
+
+/// Builds context-aware Alfred 6 Universal Actions for the currently selected search item.
+pub fn contextual_actions_for_item(
+    item: &sparkflow_core_search::SearchItem,
+) -> Vec<ContextualAction> {
+    if let Some(path) = item.id.strip_prefix("app:") {
+        return vec![
+            ContextualAction {
+                id: "open".into(),
+                title: "打开".into(),
+                subtitle: format!("启动应用 {}", item.title),
+                workflow_id: item.id.clone(),
+                requires_confirmation: false,
+            },
+            ContextualAction {
+                id: "reveal".into(),
+                title: "在访达中显示".into(),
+                subtitle: format!("定位 {}", path),
+                workflow_id: format!("file:reveal:{path}"),
+                requires_confirmation: false,
+            },
+            ContextualAction {
+                id: "copy_path".into(),
+                title: "复制路径".into(),
+                subtitle: path.to_owned(),
+                workflow_id: format!("file:copy_path:{path}"),
+                requires_confirmation: false,
+            },
+        ];
+    }
+    if let Some(path) = item.id.strip_prefix("file:") {
+        return vec![
+            ContextualAction {
+                id: "open".into(),
+                title: "打开".into(),
+                subtitle: format!("使用默认应用打开 {}", item.title),
+                workflow_id: format!("file:open:{path}"),
+                requires_confirmation: false,
+            },
+            ContextualAction {
+                id: "reveal".into(),
+                title: "在访达中显示".into(),
+                subtitle: format!("在文件管理器中定位 {}", path),
+                workflow_id: format!("file:reveal:{path}"),
+                requires_confirmation: false,
+            },
+            ContextualAction {
+                id: "copy_path".into(),
+                title: "复制路径".into(),
+                subtitle: path.to_owned(),
+                workflow_id: format!("file:copy_path:{path}"),
+                requires_confirmation: false,
+            },
+            ContextualAction {
+                id: "file_buffer".into(),
+                title: "加入只读文件缓冲区".into(),
+                subtitle: "为当前会话打开不可变只读文件缓冲".into(),
+                workflow_id: format!("file:buffer:{path}"),
+                requires_confirmation: false,
+            },
+            ContextualAction {
+                id: "open_terminal".into(),
+                title: "在终端打开".into(),
+                subtitle: format!("在终端打开目录 {}", path),
+                workflow_id: format!("file:open_terminal:{path}"),
+                requires_confirmation: false,
+            },
+            ContextualAction {
+                id: "trash".into(),
+                title: "移到废纸篓".into(),
+                subtitle: "不可逆操作 · 需明确确认后执行".into(),
+                workflow_id: format!("file:trash:{path}"),
+                requires_confirmation: true,
+            },
+        ];
+    }
+    if let Some(url) = item.id.strip_prefix("web:") {
+        let resolved_url = if url.starts_with("https://") || url.starts_with("http://") {
+            url
+        } else {
+            item.content.as_str()
+        };
+        return vec![
+            ContextualAction {
+                id: "open-url".into(),
+                title: "在浏览器打开".into(),
+                subtitle: resolved_url.to_owned(),
+                workflow_id: format!("web:{resolved_url}"),
+                requires_confirmation: false,
+            },
+            ContextualAction {
+                id: "copy-url".into(),
+                title: "复制链接".into(),
+                subtitle: resolved_url.to_owned(),
+                workflow_id: format!("text:copy:{resolved_url}"),
+                requires_confirmation: false,
+            },
+        ];
+    }
+    if let Some(value) = item.id.strip_prefix("calc:") {
+        return vec![ContextualAction {
+            id: "copy-calc".into(),
+            title: "复制结果".into(),
+            subtitle: format!("复制 {value} 到剪贴板"),
+            workflow_id: item.id.clone(),
+            requires_confirmation: false,
+        }];
+    }
+    if item.id.starts_with("clipboard:") {
+        return vec![ContextualAction {
+            id: "copy-clipboard".into(),
+            title: "复制到剪贴板".into(),
+            subtitle: "写入纯文本到系统剪贴板".into(),
+            workflow_id: item.id.clone(),
+            requires_confirmation: false,
+        }];
+    }
+    if item.id.starts_with("snippet:") {
+        return vec![ContextualAction {
+            id: "expand-snippet".into(),
+            title: "展开并复制 Snippet".into(),
+            subtitle: "动态展开变量并写入系统剪贴板".into(),
+            workflow_id: item.id.clone(),
+            requires_confirmation: false,
+        }];
+    }
+    if item.id == "studio:open" {
+        return vec![ContextualAction {
+            id: "open-studio".into(),
+            title: "打开 Sparkflow Studio".into(),
+            subtitle: "按需拉起冷路径工作流编辑器".into(),
+            workflow_id: "studio:open".into(),
+            requires_confirmation: false,
+        }];
+    }
+    if let Some(command) = find_system_command(&item.id) {
+        return vec![ContextualAction {
+            id: "execute-system".into(),
+            title: format!("执行 {}", command.title()),
+            subtitle: if command.effect() == EffectLevel::Irreversible {
+                "不可逆系统命令 · 需四按钮确认".into()
+            } else {
+                "受 CapabilityBroker 校验的系统命令".into()
+            },
+            workflow_id: command.id().into(),
+            requires_confirmation: command.effect() == EffectLevel::Irreversible,
+        }];
+    }
+    vec![
+        ContextualAction {
+            id: "execute".into(),
+            title: "执行".into(),
+            subtitle: item.title.clone(),
+            workflow_id: item.id.clone(),
+            requires_confirmation: false,
+        },
+        ContextualAction {
+            id: "copy-text".into(),
+            title: "复制到剪贴板".into(),
+            subtitle: item.title.clone(),
+            workflow_id: format!("text:copy:{}", item.title),
+            requires_confirmation: false,
+        },
+    ]
+}
+
+fn find_system_command(workflow_id: &str) -> Option<SystemCommand> {
+    let normalized = workflow_id
+        .strip_prefix("system.")
+        .or_else(|| workflow_id.strip_prefix("system:"))?;
+    SystemCommand::all().into_iter().find(|command| {
+        command
+            .id()
+            .strip_prefix("system.")
+            .is_some_and(|suffix| suffix == normalized)
+    })
+}
+
 pub fn universal_search_items(
     actions: &[UniversalAction],
 ) -> Vec<sparkflow_core_search::SearchItem> {

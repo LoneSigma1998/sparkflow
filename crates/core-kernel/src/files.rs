@@ -265,6 +265,143 @@ fn file_entry_from_index(row: FileIndexRow) -> FileEntry {
         modified_at: row.modified_at.try_into().unwrap_or(0),
     }
 }
+pub const MAX_DIR_BROWSE_ITEMS: usize = 64;
+const MAX_DIR_SCAN_ENTRIES: usize = 2_048;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryBrowseResult {
+    pub directory: PathBuf,
+    pub prefix: String,
+    pub entries: Vec<DirectoryEntry>,
+}
+
+/// Returns true when the query triggers Alfred-style live filesystem navigation (`/` or `~`).
+pub fn is_path_navigation_query(query: &str) -> bool {
+    let trimmed = query.trim_start();
+    trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/")
+}
+
+/// Reads bounded directory entries for live `/` or `~` navigation with directory-first ordering,
+/// case-insensitive prefix filtering, and fail-safe degradation on traversal or missing paths.
+pub fn browse_directory_query(query: &str, limit: usize) -> Option<DirectoryBrowseResult> {
+    let trimmed = query.trim();
+    if !is_path_navigation_query(trimmed) {
+        return None;
+    }
+    if trimmed.contains('\0')
+        || Path::new(trimmed)
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Some(DirectoryBrowseResult {
+            directory: PathBuf::new(),
+            prefix: String::new(),
+            entries: Vec::new(),
+        });
+    }
+    let expanded = expand_user_path(trimmed);
+    let (directory, prefix) = if trimmed == "/"
+        || trimmed == "~"
+        || trimmed == "~/"
+        || trimmed.ends_with('/')
+        || expanded.is_dir()
+    {
+        (expanded, String::new())
+    } else {
+        let parent = expanded
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let prefix = expanded
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        (parent, prefix)
+    };
+    let cap = limit.clamp(1, MAX_DIR_BROWSE_ITEMS);
+    let entries = read_filtered_directory(&directory, &prefix, cap);
+    Some(DirectoryBrowseResult {
+        directory,
+        prefix,
+        entries,
+    })
+}
+
+fn read_filtered_directory(directory: &Path, prefix: &str, limit: usize) -> Vec<DirectoryEntry> {
+    let Ok(read_dir) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let prefix_lower = prefix.to_ascii_lowercase();
+    let show_hidden = prefix.starts_with('.');
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten().take(MAX_DIR_SCAN_ENTRIES) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        if !prefix_lower.is_empty() && !name.to_ascii_lowercase().starts_with(&prefix_lower) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        entries.push(DirectoryEntry {
+            path: entry.path(),
+            name,
+            is_dir: metadata.is_dir(),
+            size: metadata.len(),
+            modified_at: metadata
+                .modified()
+                .ok()
+                .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
+                .map(|v| v.as_secs())
+                .unwrap_or(0),
+        });
+    }
+    entries.sort_by(|left, right| {
+        right
+            .is_dir
+            .cmp(&left.is_dir)
+            .then_with(|| {
+                left.name
+                    .to_ascii_lowercase()
+                    .cmp(&right.name.to_ascii_lowercase())
+            })
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    entries.truncate(limit);
+    entries
+}
+
+pub fn directory_search_items(entries: &[DirectoryEntry]) -> Vec<SearchItem> {
+    entries
+        .iter()
+        .map(|entry| {
+            let mut item = SearchItem::new(
+                format!("file:{}", entry.path.display()),
+                entry.name.clone(),
+                entry.path.to_string_lossy(),
+            );
+            item.source = if entry.is_dir {
+                "directory".into()
+            } else {
+                "files".into()
+            };
+            item.last_used_unix_ms = entry.modified_at.saturating_mul(1000);
+            item
+        })
+        .collect()
+}
+
 pub fn file_search_items(entries: &[FileEntry]) -> Vec<SearchItem> {
     entries
         .iter()
