@@ -1,412 +1,996 @@
-//! Win32 live clipboard listener reader (`WM_CLIPBOARDUPDATE`) and focus-safe
-//! `paste_to_previous_app` implementation.
+//! Off-UI-thread Windows clipboard worker (`WindowsClipboardWorker` /
+//! `ClipboardTickSender`), Win32 live clipboard reader (`WM_CLIPBOARDUPDATE`),
+//! and focus-safe `paste_to_previous_app` implementation.
 //!
-//! Strictly enforces the privacy boundary:
-//! - Never blocks the UI thread if another process holds the clipboard open.
-//! - Rejects and redacts `ExcludeClipboardContentFromMonitorProcessing`,
-//!   `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory == 0`, and copies
-//!   originating from known password manager processes.
+//! Architecture & privacy boundary:
+//! - On `WM_CLIPBOARDUPDATE`, the Win32 UI message thread ONLY performs an O(1)
+//!   `GetClipboardSequenceNumber()` check, internal echo suppression, and a
+//!   non-blocking [`ClipboardTickSender::try_notify`] enqueue into a bounded
+//!   `sync_channel(4)`.
+//! - All blocking Win32 clipboard and process inspection calls (`OpenClipboard`
+//!   with bounded retry on transient contention, `GetClipboardData`,
+//!   `GlobalLock`, `DragQueryFileW`, `OpenProcess`, `QueryFullProcessImageNameW`)
+//!   run strictly off the UI thread on the dedicated
+//!   `"sparkflow-windows-clipboard"` worker thread.
+//! - Rejects and drops `ExcludeClipboardContentFromMonitorProcessing`,
+//!   `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory != 1`, and copies
+//!   originating from known password manager processes before invoking the sink.
 //! - Suppresses self-echo when Sparkflow writes to the clipboard via
-//!   [`paste_to_previous_app`].
+//!   [`paste_to_previous_app`] or copy commands.
 
-use std::ptr::null_mut;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::fmt;
+#[cfg(any(windows, test))]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND};
-use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    GetClipboardFormatNameW, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
-};
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL,
-};
-use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
-};
+use crate::types::{ClipboardEventSink, NativeClipboardEvent};
 
-use crate::types::{
-    MAX_CLIPBOARD_TEXT_BYTES, NativeClipboardEvent, is_password_manager_process,
-    is_supported_media_file_path,
-};
+/// Bounded tick queue depth between `WM_CLIPBOARDUPDATE` on the UI thread and
+/// the background clipboard worker thread.
+pub(crate) const CLIPBOARD_TICK_CHANNEL_CAPACITY: usize = 4;
+/// Dedicated OS thread name for off-UI-thread Windows clipboard capture.
+pub(crate) const CLIPBOARD_WORKER_THREAD_NAME: &str = "sparkflow-windows-clipboard";
 
-/// Standard Win32 clipboard format IDs (`WinUser.h`).
-const CF_UNICODETEXT: u32 = 13;
-const CF_HDROP: u32 = 15;
-/// Bound format enumeration so pathological clipboard owners can never hang the UI thread.
-const MAX_ENUMERATED_FORMATS: usize = 256;
+/// Sentinel indicating no internal Sparkflow clipboard sequence has been
+/// recorded yet (outside the `u32` range so `0` and `u32::MAX` are valid).
+#[cfg(any(windows, test))]
+const NO_INTERNAL_CLIPBOARD_SEQUENCE: u64 = u64::MAX;
 
-/// Tracks the last non-Sparkflow foreground `HWND` captured before showing the panel.
-static LAST_PREVIOUS_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
-/// Tracks the Win32 clipboard sequence number written by Sparkflow itself.
-static LAST_INTERNAL_CLIPBOARD_SEQ: AtomicU32 = AtomicU32::new(u32::MAX);
-
-/// Records the previously active foreground window handle for safe focus
-/// restoration during hide / [`paste_to_previous_app`].
-pub(crate) fn record_previous_foreground(hwnd: HWND) {
-    let raw = hwnd as isize;
-    if raw != 0 {
-        LAST_PREVIOUS_FOREGROUND.store(raw, Ordering::Release);
-    }
-}
-
-/// Returns the most recently recorded non-Sparkflow foreground `HWND`, if any.
-#[must_use]
-pub(crate) fn last_previous_foreground() -> Option<HWND> {
-    let raw = LAST_PREVIOUS_FOREGROUND.load(Ordering::Acquire);
-    (raw != 0).then_some(raw as HWND)
-}
+/// Tracks the Win32 clipboard sequence number written by Sparkflow itself so
+/// `WM_CLIPBOARDUPDATE` ignores internal paste/copy echoes.
+#[cfg(any(windows, test))]
+static LAST_INTERNAL_CLIPBOARD_SEQ: AtomicU64 = AtomicU64::new(NO_INTERNAL_CLIPBOARD_SEQUENCE);
 
 /// Records the Win32 clipboard sequence number written by Sparkflow itself so
 /// `WM_CLIPBOARDUPDATE` ignores internal paste echoes.
-pub(crate) fn record_internal_clipboard_seq(seq: u32) {
-    LAST_INTERNAL_CLIPBOARD_SEQ.store(seq, Ordering::Release);
+#[cfg(any(windows, test))]
+pub(crate) fn record_internal_clipboard_sequence(seq: u32) {
+    LAST_INTERNAL_CLIPBOARD_SEQ.store(u64::from(seq), Ordering::Release);
 }
 
+/// Returns `true` when `seq` matches the last clipboard sequence number written
+/// by Sparkflow itself.
+#[cfg(any(windows, test))]
 #[must_use]
-pub(crate) fn is_internal_clipboard_seq(seq: u32) -> bool {
-    LAST_INTERNAL_CLIPBOARD_SEQ.load(Ordering::Acquire) == seq
+pub(crate) fn is_internal_clipboard_sequence(seq: u32) -> bool {
+    LAST_INTERNAL_CLIPBOARD_SEQ.load(Ordering::Acquire) == u64::from(seq)
 }
 
-struct ClipboardLock;
-impl ClipboardLock {
-    fn try_open() -> Option<Self> {
-        let opened = unsafe { OpenClipboard(null_mut()) };
-        (opened != 0).then_some(Self)
-    }
-}
-impl Drop for ClipboardLock {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseClipboard();
-        }
-    }
+#[cfg(test)]
+pub(crate) static INTERNAL_SEQ_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn reset_internal_clipboard_sequence() {
+    LAST_INTERNAL_CLIPBOARD_SEQ.store(NO_INTERNAL_CLIPBOARD_SEQUENCE, Ordering::Release);
 }
 
-/// Reads the current Win32 clipboard payload on `WM_CLIPBOARDUPDATE` without
-/// blocking and returns a privacy-filtered [`NativeClipboardEvent`].
-pub(crate) fn read_win32_clipboard_event() -> Option<NativeClipboardEvent> {
-    let seq = unsafe { GetClipboardSequenceNumber() };
-    if is_internal_clipboard_seq(seq) {
-        return None;
-    }
-
-    let (source_app, source_bundle_id) = foreground_process_identity();
-    if is_password_manager_process(&source_app)
-        || source_bundle_id
-            .as_deref()
-            .is_some_and(is_password_manager_process)
-    {
-        return Some(NativeClipboardEvent {
-            source_app,
-            source_bundle_id,
-            text: None,
-            media_path: None,
-            is_concealed: true,
-            is_transient: false,
-        });
-    }
-
-    let _lock = ClipboardLock::try_open()?;
-    let (is_concealed, is_transient) = inspect_clipboard_sensitivity();
-    if is_concealed || is_transient {
-        return Some(NativeClipboardEvent {
-            source_app,
-            source_bundle_id,
-            text: None,
-            media_path: None,
-            is_concealed,
-            is_transient,
-        });
-    }
-
-    let text = read_clipboard_unicode_text();
-    let media_path = read_clipboard_media_path();
-    if text.is_none() && media_path.is_none() {
-        return None;
-    }
-
-    Some(NativeClipboardEvent {
-        source_app,
-        source_bundle_id,
-        text,
-        media_path,
-        is_concealed: false,
-        is_transient: false,
-    })
+/// Outcome of attempting to enqueue a clipboard sequence tick from the Win32 UI
+/// message thread without ever blocking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TickDispatch {
+    /// Tick was placed into the bounded channel for the worker thread.
+    Queued,
+    /// Bounded channel was full (or sender lock momentarily contended); the
+    /// latest sequence number was coalesced without blocking the UI thread.
+    Coalesced,
+    /// Worker has been shut down and no longer accepts ticks.
+    Closed,
 }
 
-/// Inspects registered Win32 clipboard formats for sensitivity/history opt-out flags.
-/// Returns `(is_concealed, is_transient)`.
-fn inspect_clipboard_sensitivity() -> (bool, bool) {
-    let mut is_concealed = false;
-    let mut is_transient = false;
-    let mut format = 0u32;
-    let mut name_buf = [0u16; 256];
+/// O(1), strictly non-blocking handle used by `WM_CLIPBOARDUPDATE` on the Win32
+/// UI thread to notify [`WindowsClipboardWorker`] of clipboard sequence changes.
+///
+/// Holds an `Arc<Mutex<Option<SyncSender<u32>>>>` rather than a cloned
+/// `SyncSender` directly so [`WindowsClipboardWorker::shutdown`] can drop the
+/// sole channel sender synchronously on `Drop` even if a handle clone still
+/// exists.
+#[derive(Clone)]
+pub struct ClipboardTickSender {
+    sender_slot: Arc<Mutex<Option<SyncSender<u32>>>>,
+    latest_sequence: Arc<AtomicU32>,
+}
 
-    for _ in 0..MAX_ENUMERATED_FORMATS {
-        format = unsafe { EnumClipboardFormats(format) };
-        if format == 0 {
-            break;
-        }
-        if format < 0xC000 {
-            continue;
-        }
-        let len = unsafe {
-            GetClipboardFormatNameW(format, name_buf.as_mut_ptr(), name_buf.len() as i32)
+impl fmt::Debug for ClipboardTickSender {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClipboardTickSender")
+            .field(
+                "latest_sequence",
+                &self.latest_sequence.load(Ordering::Relaxed),
+            )
+            .finish()
+    }
+}
+
+impl ClipboardTickSender {
+    /// Records `sequence` and attempts a non-blocking `try_send` to wake the
+    /// background clipboard worker thread. Never blocks the calling UI thread.
+    #[must_use]
+    pub fn try_notify(&self, sequence: u32) -> TickDispatch {
+        let Ok(guard) = self.sender_slot.try_lock() else {
+            return TickDispatch::Coalesced;
         };
-        if len <= 0 {
-            continue;
+        let Some(tx) = guard.as_ref() else {
+            return TickDispatch::Closed;
+        };
+        self.latest_sequence.store(sequence, Ordering::Release);
+        match tx.try_send(sequence) {
+            Ok(()) => TickDispatch::Queued,
+            Err(TrySendError::Full(_)) => TickDispatch::Coalesced,
+            Err(TrySendError::Disconnected(_)) => TickDispatch::Closed,
         }
-        let name = String::from_utf16_lossy(&name_buf[..len as usize]);
-        let lower = name.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "excludeclipboardcontentfrommonitorprocessing"
-            | "clipboard viewer ignore"
-            | "org.nspasteboard.concealedtype"
-            | "password"
-            | "authenticationtoken" => {
-                is_concealed = true;
-            }
-            "canincludeinclipboardhistory" => {
-                // Windows apps set this DWORD format to 0 to forbid history persistence.
-                // Fail closed if the DWORD cannot be read or is 0.
-                if read_clipboard_dword(format) != Some(1) {
-                    is_transient = true;
-                }
-            }
-            "org.nspasteboard.transienttype" | "org.nspasteboard.autogeneratedtype" => {
-                is_transient = true;
-            }
-            _ => {
-                if lower.contains("concealedtype") {
-                    is_concealed = true;
-                } else if lower.contains("transienttype") {
-                    is_transient = true;
-                }
-            }
-        }
-    }
-
-    (is_concealed, is_transient)
-}
-
-fn read_clipboard_dword(format: u32) -> Option<u32> {
-    let handle = unsafe { GetClipboardData(format) };
-    if handle.is_null() {
-        return None;
-    }
-    let ptr = unsafe { GlobalLock(handle) };
-    if ptr.is_null() {
-        return None;
-    }
-    let value = unsafe { *(ptr as *const u32) };
-    unsafe {
-        let _ = GlobalUnlock(handle);
-    }
-    Some(value)
-}
-
-fn read_clipboard_unicode_text() -> Option<String> {
-    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
-        return None;
-    }
-    let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
-    if handle.is_null() {
-        return None;
-    }
-    let ptr = unsafe { GlobalLock(handle) } as *const u16;
-    if ptr.is_null() {
-        return None;
-    }
-    // Bound UTF-16 scan to MAX_CLIPBOARD_TEXT_BYTES / 2 + 1 code units so huge payloads never stall.
-    let max_units = MAX_CLIPBOARD_TEXT_BYTES / 2;
-    let mut len = 0usize;
-    while len < max_units {
-        let unit = unsafe { *ptr.add(len) };
-        if unit == 0 {
-            break;
-        }
-        len += 1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let text = String::from_utf16_lossy(slice);
-    unsafe {
-        let _ = GlobalUnlock(handle);
-    }
-    if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
-        None
-    } else {
-        Some(text)
     }
 }
 
-fn read_clipboard_media_path() -> Option<String> {
-    if unsafe { IsClipboardFormatAvailable(CF_HDROP) } == 0 {
-        return None;
-    }
-    let handle = unsafe { GetClipboardData(CF_HDROP) };
-    if handle.is_null() {
-        return None;
-    }
-    let hdrop = handle as HDROP;
-    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, null_mut(), 0) };
-    if count == 0 {
-        return None;
-    }
-    let needed = unsafe { DragQueryFileW(hdrop, 0, null_mut(), 0) };
-    if needed == 0 || needed > 4096 {
-        return None;
-    }
-    let mut buf = vec![0u16; (needed as usize) + 1];
-    let written = unsafe { DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) };
-    if written == 0 {
-        return None;
-    }
-    let path = String::from_utf16_lossy(&buf[..written as usize]);
-    is_supported_media_file_path(&path).then_some(path)
+/// Dedicated background worker thread (`sparkflow-windows-clipboard`) that
+/// coalesces `WM_CLIPBOARDUPDATE` sequence ticks, executes all Win32 clipboard
+/// and process queries off the UI thread, filters concealed/transient/password
+/// manager entries, and shuts down cleanly without deadlocking on `Drop`.
+pub struct WindowsClipboardWorker {
+    sender_slot: Arc<Mutex<Option<SyncSender<u32>>>>,
+    latest_sequence: Arc<AtomicU32>,
+    stop_flag: Arc<AtomicBool>,
+    join_handle: Option<JoinHandle<()>>,
 }
 
-fn foreground_process_identity() -> (String, Option<String>) {
-    let fg = unsafe { GetForegroundWindow() };
-    if fg.is_null() {
-        return ("Unknown".to_owned(), None);
+impl fmt::Debug for WindowsClipboardWorker {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WindowsClipboardWorker")
+            .field("running", &self.join_handle.is_some())
+            .field("stopped", &self.stop_flag.load(Ordering::Relaxed))
+            .finish()
     }
-    let mut pid = 0u32;
-    unsafe {
-        let _ = GetWindowThreadProcessId(fg, &mut pid);
-    }
-    if pid == 0 {
-        return ("Unknown".to_owned(), None);
-    }
-    let handle: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        return ("Unknown".to_owned(), None);
-    }
-
-    let mut path_buf = vec![0u16; 1024];
-    let mut size = path_buf.len() as u32;
-    let ok = unsafe {
-        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, path_buf.as_mut_ptr(), &mut size)
-    };
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    if ok == 0 || size == 0 {
-        return ("Unknown".to_owned(), None);
-    }
-    let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
-    let exe_name = full_path
-        .rsplit(['\\', '/'])
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or("Unknown")
-        .to_owned();
-    (exe_name, Some(full_path))
 }
 
-/// Writes `text` to the Windows clipboard as `CF_UNICODETEXT` (without pasting).
-pub(crate) fn write_clipboard_unicode_text(text: &str) -> Result<(), String> {
-    let mut utf16: Vec<u16> = text.encode_utf16().collect();
-    utf16.push(0);
-    let byte_len = utf16
-        .len()
-        .checked_mul(std::mem::size_of::<u16>())
-        .ok_or_else(|| "clipboard text length overflow".to_owned())?;
-
-    let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
-    if hmem.is_null() {
-        return Err("GlobalAlloc failed for clipboard text".to_owned());
-    }
-    let locked = unsafe { GlobalLock(hmem) } as *mut u16;
-    if locked.is_null() {
-        unsafe {
-            let _ = GlobalFree(hmem);
-        }
-        return Err("GlobalLock failed for clipboard text".to_owned());
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(utf16.as_ptr(), locked, utf16.len());
-        let _ = GlobalUnlock(hmem);
-    }
-
-    let Some(_lock) = ClipboardLock::try_open() else {
-        unsafe {
-            let _ = GlobalFree(hmem);
-        }
-        return Err("OpenClipboard failed".to_owned());
-    };
-    if unsafe { EmptyClipboard() } == 0 {
-        unsafe {
-            let _ = GlobalFree(hmem);
-        }
-        return Err("EmptyClipboard failed".to_owned());
-    }
-    let placed = unsafe { SetClipboardData(CF_UNICODETEXT, hmem) };
-    if placed.is_null() {
-        unsafe {
-            let _ = GlobalFree(hmem);
-        }
-        return Err("SetClipboardData(CF_UNICODETEXT) failed".to_owned());
-    }
-    // Ownership of `hmem` now belongs to Windows; record sequence number to prevent self-echo.
-    record_internal_clipboard_seq(unsafe { GetClipboardSequenceNumber() });
-    Ok(())
-}
-
-/// Writes `text` to the Windows clipboard (`CF_UNICODETEXT`), restores focus to
-/// the previously active foreground window (`SetForegroundWindow`), and
-/// synthesizes `Ctrl+V` via `SendInput`.
-pub fn paste_to_previous_app(text: &str) -> Result<(), String> {
-    write_clipboard_unicode_text(text)?;
-
-    if let Some(previous) = last_previous_foreground()
-        && !previous.is_null()
-        && unsafe { IsWindow(previous) } != 0
+impl WindowsClipboardWorker {
+    /// Spawns the dedicated background clipboard worker thread using a custom
+    /// capture function (used by cross-platform unit tests and native hooks).
+    pub fn spawn<F>(mut capture: F, on_event: ClipboardEventSink) -> Result<Self, String>
+    where
+        F: FnMut(u32) -> Option<NativeClipboardEvent> + Send + 'static,
     {
-        unsafe {
-            let _ = SetForegroundWindow(previous);
+        Self::spawn_with_stop(move |sequence, _stop_flag| capture(sequence), on_event)
+    }
+
+    fn spawn_with_stop<F>(mut capture: F, on_event: ClipboardEventSink) -> Result<Self, String>
+    where
+        F: FnMut(u32, &AtomicBool) -> Option<NativeClipboardEvent> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel::<u32>(CLIPBOARD_TICK_CHANNEL_CAPACITY);
+        let sender_slot = Arc::new(Mutex::new(Some(tx)));
+        let latest_sequence = Arc::new(AtomicU32::new(0));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let worker_latest = Arc::clone(&latest_sequence);
+        let worker_stop = Arc::clone(&stop_flag);
+
+        let join_handle = thread::Builder::new()
+            .name(CLIPBOARD_WORKER_THREAD_NAME.to_owned())
+            .spawn(move || {
+                let mut last_processed: Option<u32> = None;
+                while let Ok(_initial_seq) = rx.recv() {
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Drain any already-queued ticks so rapid bursts coalesce
+                    // into a single capture of the latest sequence number.
+                    while rx.try_recv().is_ok() {}
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let effective_sequence = worker_latest.load(Ordering::Acquire);
+                    if last_processed == Some(effective_sequence) {
+                        continue;
+                    }
+                    last_processed = Some(effective_sequence);
+
+                    if let Some(event) = capture(effective_sequence, &worker_stop)
+                        && !event.should_ignore()
+                        && !worker_stop.load(Ordering::Acquire)
+                    {
+                        on_event(event);
+                    }
+                }
+            })
+            .map_err(|error| format!("failed to spawn Windows clipboard worker thread: {error}"))?;
+
+        Ok(Self {
+            sender_slot,
+            latest_sequence,
+            stop_flag,
+            join_handle: Some(join_handle),
+        })
+    }
+
+    /// Returns a cheap, non-blocking [`ClipboardTickSender`] clone for the UI
+    /// message loop.
+    #[must_use]
+    pub fn tick_sender(&self) -> ClipboardTickSender {
+        ClipboardTickSender {
+            sender_slot: Arc::clone(&self.sender_slot),
+            latest_sequence: Arc::clone(&self.latest_sequence),
         }
     }
 
-    let inputs = [
-        key_input(VK_CONTROL, 0),
-        key_input(u16::from(b'V'), 0),
-        key_input(u16::from(b'V'), KEYEVENTF_KEYUP),
-        key_input(VK_CONTROL, KEYEVENTF_KEYUP),
-    ];
-    let sent = unsafe {
-        SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        )
-    };
-    if sent != inputs.len() as u32 {
-        return Err(format!(
-            "SendInput delivered {sent} of {} Ctrl+V events",
-            inputs.len()
-        ));
+    /// Signals stop, synchronously drops the sole `SyncSender<u32>` so the
+    /// worker wakes immediately from `recv()`, and joins the background thread.
+    pub fn shutdown(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        {
+            let mut guard = self
+                .sender_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take();
+        }
+        if let Some(handle) = self.join_handle.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
     }
-    Ok(())
 }
 
-const fn key_input(vk: u16, flags: u32) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
+impl Drop for WindowsClipboardWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(windows)]
+pub use native::paste_to_previous_app;
+#[cfg(windows)]
+pub(crate) use native::{record_previous_foreground, write_clipboard_unicode_text};
+
+#[cfg(windows)]
+mod native {
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::time::Duration;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+        GetClipboardFormatNameW, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+        OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL,
+    };
+    use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
+    };
+
+    use super::{
+        WindowsClipboardWorker, is_internal_clipboard_sequence, record_internal_clipboard_sequence,
+    };
+    use crate::types::{
+        ClipboardEventSink, MAX_CLIPBOARD_TEXT_BYTES, NativeClipboardEvent,
+        is_password_manager_process, is_supported_media_file_path,
+    };
+
+    /// Standard Win32 clipboard format IDs (`WinUser.h`).
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
+    /// Bound format enumeration so pathological clipboard owners cannot stall the worker.
+    const MAX_ENUMERATED_FORMATS: usize = 256;
+    /// Bounded off-UI-thread retry budget for transient `OpenClipboard` contention (up to 3 × 10ms).
+    const CLIPBOARD_OPEN_MAX_RETRIES: usize = 3;
+    const CLIPBOARD_OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+    /// Tracks the last non-Sparkflow foreground `HWND` captured before showing the panel.
+    static LAST_PREVIOUS_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
+
+    /// Records the previously active foreground window handle for safe focus
+    /// restoration during hide / [`paste_to_previous_app`].
+    pub(crate) fn record_previous_foreground(hwnd: HWND) {
+        let raw = hwnd as isize;
+        if raw != 0 {
+            LAST_PREVIOUS_FOREGROUND.store(raw, Ordering::Release);
+        }
+    }
+
+    /// Returns the most recently recorded non-Sparkflow foreground `HWND`, if any.
+    #[must_use]
+    fn last_previous_foreground() -> Option<HWND> {
+        let raw = LAST_PREVIOUS_FOREGROUND.load(Ordering::Acquire);
+        (raw != 0).then_some(raw as HWND)
+    }
+
+    impl WindowsClipboardWorker {
+        /// Spawns the production Win32 clipboard worker thread that performs all
+        /// `OpenClipboard` / `GetClipboardData` / `OpenProcess` reads off the
+        /// Win32 UI message thread.
+        pub(crate) fn spawn_native(on_event: ClipboardEventSink) -> Result<Self, String> {
+            Self::spawn_with_stop(
+                |tick_sequence, stop_flag| {
+                    if is_internal_clipboard_sequence(tick_sequence) {
+                        return None;
+                    }
+                    read_win32_clipboard_event_off_thread(stop_flag)
+                },
+                on_event,
+            )
+        }
+    }
+
+    struct ClipboardLock;
+    impl ClipboardLock {
+        fn try_open() -> Option<Self> {
+            let opened = unsafe { OpenClipboard(null_mut()) };
+            (opened != 0).then_some(Self)
+        }
+
+        /// Attempts `OpenClipboard` with bounded backoff (up to 3 × 10ms) for
+        /// transient contention on the dedicated background clipboard worker.
+        fn try_open_with_retry(stop_flag: &AtomicBool) -> Option<Self> {
+            for attempt in 0..=CLIPBOARD_OPEN_MAX_RETRIES {
+                if stop_flag.load(Ordering::Acquire) {
+                    return None;
+                }
+                if let Some(lock) = Self::try_open() {
+                    return Some(lock);
+                }
+                if attempt < CLIPBOARD_OPEN_MAX_RETRIES {
+                    std::thread::sleep(CLIPBOARD_OPEN_RETRY_DELAY);
+                }
+            }
+            None
+        }
+    }
+    impl Drop for ClipboardLock {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    /// Reads the current Win32 clipboard payload strictly on the background
+    /// clipboard worker thread and returns a privacy-filtered
+    /// [`NativeClipboardEvent`], or `None` if internal, concealed, transient,
+    /// from a password manager, empty, or oversized.
+    fn read_win32_clipboard_event_off_thread(
+        stop_flag: &AtomicBool,
+    ) -> Option<NativeClipboardEvent> {
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        if is_internal_clipboard_sequence(seq) || stop_flag.load(Ordering::Acquire) {
+            return None;
+        }
+
+        let (source_app, source_bundle_id) = foreground_process_identity();
+        if is_password_manager_process(&source_app)
+            || source_bundle_id
+                .as_deref()
+                .is_some_and(is_password_manager_process)
+        {
+            return None;
+        }
+
+        let _lock = ClipboardLock::try_open_with_retry(stop_flag)?;
+        let locked_seq = unsafe { GetClipboardSequenceNumber() };
+        if is_internal_clipboard_sequence(locked_seq) || stop_flag.load(Ordering::Acquire) {
+            return None;
+        }
+
+        let (is_concealed, is_transient) = inspect_clipboard_sensitivity();
+        if is_concealed || is_transient {
+            return None;
+        }
+
+        let text = read_clipboard_unicode_text();
+        let media_path = read_clipboard_media_path();
+        if text.is_none() && media_path.is_none() {
+            return None;
+        }
+
+        Some(NativeClipboardEvent {
+            source_app,
+            source_bundle_id,
+            text,
+            media_path,
+            is_concealed: false,
+            is_transient: false,
+        })
+    }
+
+    /// Inspects registered Win32 clipboard formats for sensitivity/history opt-out flags.
+    /// Returns `(is_concealed, is_transient)`.
+    fn inspect_clipboard_sensitivity() -> (bool, bool) {
+        let mut is_concealed = false;
+        let mut is_transient = false;
+        let mut format = 0u32;
+        let mut name_buf = [0u16; 256];
+
+        for _ in 0..MAX_ENUMERATED_FORMATS {
+            format = unsafe { EnumClipboardFormats(format) };
+            if format == 0 {
+                break;
+            }
+            if format < 0xC000 {
+                continue;
+            }
+            let len = unsafe {
+                GetClipboardFormatNameW(format, name_buf.as_mut_ptr(), name_buf.len() as i32)
+            };
+            if len <= 0 {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&name_buf[..len as usize]);
+            let lower = name.trim().to_ascii_lowercase();
+            match lower.as_str() {
+                "excludeclipboardcontentfrommonitorprocessing"
+                | "clipboard viewer ignore"
+                | "org.nspasteboard.concealedtype"
+                | "password"
+                | "authenticationtoken" => {
+                    is_concealed = true;
+                }
+                "canincludeinclipboardhistory" => {
+                    // Windows apps set this DWORD format to 0 to forbid history persistence.
+                    // Fail closed if the DWORD cannot be read or is 0.
+                    if read_clipboard_dword(format) != Some(1) {
+                        is_transient = true;
+                    }
+                }
+                "org.nspasteboard.transienttype" | "org.nspasteboard.autogeneratedtype" => {
+                    is_transient = true;
+                }
+                _ => {
+                    if lower.contains("concealedtype") {
+                        is_concealed = true;
+                    } else if lower.contains("transienttype") {
+                        is_transient = true;
+                    }
+                }
+            }
+        }
+
+        (is_concealed, is_transient)
+    }
+
+    fn read_clipboard_dword(format: u32) -> Option<u32> {
+        let handle = unsafe { GetClipboardData(format) };
+        if handle.is_null() {
+            return None;
+        }
+        let size = unsafe { GlobalSize(handle) };
+        if size < std::mem::size_of::<u32>() {
+            return None;
+        }
+        let ptr = unsafe { GlobalLock(handle) };
+        if ptr.is_null() {
+            return None;
+        }
+        let value = unsafe { std::ptr::read_unaligned(ptr.cast::<u32>()) };
+        unsafe {
+            let _ = GlobalUnlock(handle);
+        }
+        Some(value)
+    }
+
+    fn read_clipboard_unicode_text() -> Option<String> {
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
+            return None;
+        }
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+        if handle.is_null() {
+            return None;
+        }
+        let byte_size = unsafe { GlobalSize(handle) };
+        if byte_size < std::mem::size_of::<u16>() {
+            return None;
+        }
+        let ptr = unsafe { GlobalLock(handle) } as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        // Bound UTF-16 scan to both MAX_CLIPBOARD_TEXT_BYTES / 2 and the
+        // allocated global buffer length so huge or unterminated payloads never stall or overrun.
+        let max_units = (MAX_CLIPBOARD_TEXT_BYTES / 2).min(byte_size / std::mem::size_of::<u16>());
+        let mut len = 0usize;
+        while len < max_units {
+            let unit = unsafe { *ptr.add(len) };
+            if unit == 0 {
+                break;
+            }
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let text = String::from_utf16_lossy(slice);
+        unsafe {
+            let _ = GlobalUnlock(handle);
+        }
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    fn read_clipboard_media_path() -> Option<String> {
+        if unsafe { IsClipboardFormatAvailable(CF_HDROP) } == 0 {
+            return None;
+        }
+        let handle = unsafe { GetClipboardData(CF_HDROP) };
+        if handle.is_null() {
+            return None;
+        }
+        let hdrop = handle as HDROP;
+        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, null_mut(), 0) };
+        if count == 0 {
+            return None;
+        }
+        let needed = unsafe { DragQueryFileW(hdrop, 0, null_mut(), 0) };
+        if needed == 0 || needed > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u16; (needed as usize) + 1];
+        let written = unsafe { DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) };
+        if written == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..written as usize]);
+        is_supported_media_file_path(&path).then_some(path)
+    }
+
+    fn foreground_process_identity() -> (String, Option<String>) {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            return ("Unknown".to_owned(), None);
+        }
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(fg, &mut pid);
+        }
+        if pid == 0 {
+            return ("Unknown".to_owned(), None);
+        }
+        let handle: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return ("Unknown".to_owned(), None);
+        }
+
+        let mut path_buf = vec![0u16; 1024];
+        let mut size = path_buf.len() as u32;
+        let ok = unsafe {
+            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, path_buf.as_mut_ptr(), &mut size)
+        };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        if ok == 0 || size == 0 {
+            return ("Unknown".to_owned(), None);
+        }
+        let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
+        let exe_name = full_path
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Unknown")
+            .to_owned();
+        (exe_name, Some(full_path))
+    }
+
+    /// Writes `text` to the Windows clipboard as `CF_UNICODETEXT` (without pasting).
+    pub(crate) fn write_clipboard_unicode_text(text: &str) -> Result<(), String> {
+        let mut utf16: Vec<u16> = text.encode_utf16().collect();
+        utf16.push(0);
+        let byte_len = utf16
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or_else(|| "clipboard text length overflow".to_owned())?;
+
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
+        if hmem.is_null() {
+            return Err("GlobalAlloc failed for clipboard text".to_owned());
+        }
+        let locked = unsafe { GlobalLock(hmem) } as *mut u16;
+        if locked.is_null() {
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            return Err("GlobalLock failed for clipboard text".to_owned());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), locked, utf16.len());
+            let _ = GlobalUnlock(hmem);
+        }
+
+        let Some(_lock) = ClipboardLock::try_open() else {
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            return Err("OpenClipboard failed".to_owned());
+        };
+        if unsafe { EmptyClipboard() } == 0 {
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            return Err("EmptyClipboard failed".to_owned());
+        }
+        let placed = unsafe { SetClipboardData(CF_UNICODETEXT, hmem) };
+        if placed.is_null() {
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            return Err("SetClipboardData(CF_UNICODETEXT) failed".to_owned());
+        }
+        // Ownership of `hmem` now belongs to Windows; record sequence number to prevent self-echo.
+        record_internal_clipboard_sequence(unsafe { GetClipboardSequenceNumber() });
+        Ok(())
+    }
+
+    /// Writes `text` to the Windows clipboard (`CF_UNICODETEXT`), restores focus to
+    /// the previously active foreground window (`SetForegroundWindow`), and
+    /// synthesizes `Ctrl+V` via `SendInput`.
+    pub fn paste_to_previous_app(text: &str) -> Result<(), String> {
+        write_clipboard_unicode_text(text)?;
+
+        if let Some(previous) = last_previous_foreground()
+            && !previous.is_null()
+            && unsafe { IsWindow(previous) } != 0
+        {
+            unsafe {
+                let _ = SetForegroundWindow(previous);
+            }
+        }
+
+        let inputs = [
+            key_input(VK_CONTROL, 0),
+            key_input(u16::from(b'V'), 0),
+            key_input(u16::from(b'V'), KEYEVENTF_KEYUP),
+            key_input(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            )
+        };
+        if sent != inputs.len() as u32 {
+            return Err(format!(
+                "SendInput delivered {sent} of {} Ctrl+V events",
+                inputs.len()
+            ));
+        }
+        Ok(())
+    }
+
+    const fn key_input(vk: u16, flags: u32) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
             },
-        },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Condvar;
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::types::{MAX_CLIPBOARD_TEXT_BYTES, build_clipboard_event};
+
+    #[test]
+    fn burst_ticks_coalesce_without_blocking_when_worker_is_slow() {
+        let entered_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let captured_sequences = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let (event_tx, event_rx) = mpsc::channel::<NativeClipboardEvent>();
+
+        let entered_for_worker = Arc::clone(&entered_first);
+        let release_for_worker = Arc::clone(&release_first);
+        let seqs_for_worker = Arc::clone(&captured_sequences);
+
+        let worker = WindowsClipboardWorker::spawn(
+            move |seq| {
+                seqs_for_worker.lock().expect("lock").push(seq);
+                if seq == 1 {
+                    let (lock, cvar) = &*entered_for_worker;
+                    *lock.lock().expect("lock") = true;
+                    cvar.notify_all();
+
+                    // Simulate slow / delayed Win32 clipboard rendering while the UI
+                    // thread continues receiving burst WM_CLIPBOARDUPDATE messages.
+                    let (gate_lock, gate_cvar) = &*release_for_worker;
+                    let mut released = gate_lock.lock().expect("lock");
+                    while !*released {
+                        released = gate_cvar.wait(released).expect("wait");
+                    }
+                }
+                Some(build_clipboard_event(
+                    "Code.exe",
+                    Some(r"C:\Program Files\Microsoft VS Code\Code.exe".to_owned()),
+                    &["CF_UNICODETEXT"],
+                    Some(format!("clip-{seq}")),
+                    None,
+                ))
+            },
+            Arc::new(move |event| {
+                let _ = event_tx.send(event);
+            }),
+        )
+        .expect("spawn Windows clipboard worker");
+
+        let sender = worker.tick_sender();
+        assert_eq!(sender.try_notify(1), TickDispatch::Queued);
+
+        // Wait until the worker is actively blocked inside tick 1.
+        {
+            let (lock, cvar) = &*entered_first;
+            let mut entered = lock.lock().expect("lock");
+            while !*entered {
+                let (guard, timeout) = cvar
+                    .wait_timeout(entered, Duration::from_secs(2))
+                    .expect("wait");
+                assert!(!timeout.timed_out(), "worker did not start first tick");
+                entered = guard;
+            }
+        }
+
+        // Burst 20 ticks while the worker is stalled; every try_notify MUST be O(1)
+        // and non-blocking (< 5ms total for the entire burst).
+        let burst_started = Instant::now();
+        let mut queued = 0usize;
+        let mut coalesced = 0usize;
+        for seq in 2..=21u32 {
+            match sender.try_notify(seq) {
+                TickDispatch::Queued => queued += 1,
+                TickDispatch::Coalesced => coalesced += 1,
+                TickDispatch::Closed => panic!("worker closed unexpectedly"),
+            }
+        }
+        let burst_elapsed = burst_started.elapsed();
+        assert!(
+            burst_elapsed < Duration::from_millis(5),
+            "try_notify burst blocked caller thread for {burst_elapsed:?}"
+        );
+        assert_eq!(queued, CLIPBOARD_TICK_CHANNEL_CAPACITY);
+        assert_eq!(coalesced, 20 - CLIPBOARD_TICK_CHANNEL_CAPACITY);
+
+        // Release tick 1 and verify burst ticks coalesced to the latest sequence (21).
+        {
+            let (lock, cvar) = &*release_first;
+            *lock.lock().expect("lock") = true;
+            cvar.notify_all();
+        }
+
+        let first = event_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first event");
+        let second = event_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("coalesced latest event");
+        assert_eq!(first.text.as_deref(), Some("clip-1"));
+        assert_eq!(second.text.as_deref(), Some("clip-21"));
+        assert!(event_rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+        drop(worker);
+        assert_eq!(*captured_sequences.lock().expect("lock"), vec![1, 21]);
+    }
+
+    #[test]
+    fn capture_and_sink_callback_execute_strictly_off_caller_thread() {
+        let caller_id = thread::current().id();
+        let (capture_info_tx, capture_info_rx) = mpsc::channel::<(ThreadId, Option<String>)>();
+        let (callback_id_tx, callback_id_rx) = mpsc::channel::<ThreadId>();
+
+        let worker = WindowsClipboardWorker::spawn(
+            move |seq| {
+                let current = thread::current();
+                let _ = capture_info_tx.send((current.id(), current.name().map(str::to_owned)));
+                Some(build_clipboard_event(
+                    "notepad.exe",
+                    Some(r"C:\Windows\System32\notepad.exe".to_owned()),
+                    &["CF_UNICODETEXT"],
+                    Some(format!("off-ui-{seq}")),
+                    None,
+                ))
+            },
+            Arc::new(move |_event| {
+                let _ = callback_id_tx.send(thread::current().id());
+            }),
+        )
+        .expect("spawn Windows clipboard worker");
+
+        let sender = worker.tick_sender();
+        assert_eq!(sender.try_notify(7), TickDispatch::Queued);
+
+        let (capture_id, thread_name) = capture_info_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("capture ran on worker thread");
+        let callback_id = callback_id_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("callback ran on worker thread");
+
+        assert_ne!(capture_id, caller_id);
+        assert_ne!(callback_id, caller_id);
+        assert_eq!(capture_id, callback_id);
+        assert_eq!(thread_name.as_deref(), Some(CLIPBOARD_WORKER_THREAD_NAME));
+    }
+
+    #[test]
+    fn privacy_concealed_transient_and_password_manager_entries_are_dropped() {
+        let (processed_tx, processed_rx) = mpsc::channel::<u32>();
+        let emitted = Arc::new(Mutex::new(Vec::<NativeClipboardEvent>::new()));
+        let emitted_for_sink = Arc::clone(&emitted);
+
+        let worker = WindowsClipboardWorker::spawn(
+            move |seq| {
+                let event = match seq {
+                    1 => build_clipboard_event(
+                        "notepad.exe",
+                        None,
+                        &[
+                            "CF_UNICODETEXT",
+                            "ExcludeClipboardContentFromMonitorProcessing",
+                        ],
+                        Some("excluded-secret".to_owned()),
+                        None,
+                    ),
+                    2 => build_clipboard_event(
+                        "notepad.exe",
+                        None,
+                        &["CF_UNICODETEXT", "Clipboard Viewer Ignore"],
+                        Some("ignored-secret".to_owned()),
+                        None,
+                    ),
+                    3 => build_clipboard_event(
+                        "WindowsTerminal.exe",
+                        None,
+                        &["CF_UNICODETEXT", "CanIncludeInClipboardHistory"],
+                        Some("transient-snippet".to_owned()),
+                        None,
+                    ),
+                    4 => build_clipboard_event(
+                        "1Password.exe",
+                        Some(r"C:\Program Files\1Password\1Password.exe".to_owned()),
+                        &["CF_UNICODETEXT"],
+                        Some("vault-password".to_owned()),
+                        None,
+                    ),
+                    5 => build_clipboard_event(
+                        "Bitwarden.exe",
+                        Some(r"C:\Program Files\Bitwarden\Bitwarden.exe".to_owned()),
+                        &["CF_UNICODETEXT"],
+                        Some("bitwarden-secret".to_owned()),
+                        None,
+                    ),
+                    6 => build_clipboard_event(
+                        "notepad.exe",
+                        None,
+                        &["CF_UNICODETEXT"],
+                        Some("x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1)),
+                        None,
+                    ),
+                    7 => build_clipboard_event(
+                        "Code.exe",
+                        Some(r"C:\Program Files\Microsoft VS Code\Code.exe".to_owned()),
+                        &["CF_UNICODETEXT"],
+                        Some("https://sparkflow.dev".to_owned()),
+                        None,
+                    ),
+                    _ => unreachable!("unexpected sequence {seq}"),
+                };
+                let _ = processed_tx.send(seq);
+                Some(event)
+            },
+            Arc::new(move |event| {
+                emitted_for_sink.lock().expect("lock").push(event);
+            }),
+        )
+        .expect("spawn Windows clipboard worker");
+
+        let sender = worker.tick_sender();
+        // Process ticks sequentially so every sensitive entry is actively evaluated
+        // and dropped rather than skipped via burst coalescing.
+        for seq in 1..=7u32 {
+            assert_eq!(sender.try_notify(seq), TickDispatch::Queued);
+            let done = processed_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker processed tick");
+            assert_eq!(done, seq);
+        }
+
+        // Joining on drop guarantees all callback deliveries have completed.
+        drop(worker);
+
+        let delivered = emitted.lock().expect("lock");
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].source_app, "Code.exe");
+        assert_eq!(delivered[0].text.as_deref(), Some("https://sparkflow.dev"));
+        assert!(!delivered[0].is_concealed);
+        assert!(!delivered[0].is_transient);
+    }
+
+    #[test]
+    fn worker_shuts_down_cleanly_on_drop_even_with_live_sender_clone() {
+        struct ExitGuard(Arc<AtomicBool>);
+        impl Drop for ExitGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let worker_exited = Arc::new(AtomicBool::new(false));
+        let guard = ExitGuard(Arc::clone(&worker_exited));
+        let (event_tx, event_rx) = mpsc::channel::<NativeClipboardEvent>();
+
+        let worker = WindowsClipboardWorker::spawn(
+            move |seq| {
+                let _keep_alive = &guard;
+                Some(build_clipboard_event(
+                    "WindowsTerminal.exe",
+                    None,
+                    &["CF_UNICODETEXT"],
+                    Some(format!("tick-{seq}")),
+                    None,
+                ))
+            },
+            Arc::new(move |event| {
+                let _ = event_tx.send(event);
+            }),
+        )
+        .expect("spawn Windows clipboard worker");
+
+        let sender = worker.tick_sender();
+        assert_eq!(sender.try_notify(1), TickDispatch::Queued);
+        let event = event_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("event delivered before shutdown");
+        assert_eq!(event.text.as_deref(), Some("tick-1"));
+        assert!(!worker_exited.load(Ordering::Acquire));
+
+        let drop_started = Instant::now();
+        drop(worker);
+        assert!(
+            drop_started.elapsed() < Duration::from_secs(2),
+            "worker drop hung during shutdown"
+        );
+        assert!(worker_exited.load(Ordering::Acquire));
+        assert_eq!(sender.try_notify(2), TickDispatch::Closed);
+    }
+
+    #[test]
+    fn internal_clipboard_sequence_suppression_covers_full_u32_range() {
+        let _seq_guard = INTERNAL_SEQ_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        reset_internal_clipboard_sequence();
+        assert!(!is_internal_clipboard_sequence(0));
+        assert!(!is_internal_clipboard_sequence(u32::MAX));
+
+        for seq in [0u32, 42, u32::MAX] {
+            record_internal_clipboard_sequence(seq);
+            assert!(is_internal_clipboard_sequence(seq));
+            assert!(!is_internal_clipboard_sequence(seq.wrapping_add(1)));
+        }
+
+        reset_internal_clipboard_sequence();
+        assert!(!is_internal_clipboard_sequence(u32::MAX));
     }
 }

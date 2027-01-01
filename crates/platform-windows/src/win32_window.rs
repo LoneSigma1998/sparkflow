@@ -35,10 +35,12 @@ use crate::keyboard::{SearchInputCursor, WindowsKeyCommand};
 use crate::layout::{LayoutGeometry, LayoutInput, PlainSurfaceLayout};
 use crate::render_plan::{RenderPlan, RenderPlanOptions, compile_render_plan_with_options};
 use crate::types::{
-    ClipboardEventSink, DecisionSink, IntentSink, OpenStudioCallback, RefreshCallback, RenderMode,
-    ResidentOptions, ShouldHideHook, SnapshotSource, extract_copy_text,
+    DecisionSink, IntentSink, OpenStudioCallback, RefreshCallback, RenderMode, ResidentOptions,
+    ShouldHideHook, SnapshotSource, extract_copy_text,
 };
-use crate::win32_clipboard::write_clipboard_unicode_text;
+use crate::win32_clipboard::{
+    ClipboardTickSender, WindowsClipboardWorker, write_clipboard_unicode_text,
+};
 use crate::win32_paint::{
     PaintHitTargets, color_to_colorref, compute_hit_targets, create_gdi_font, to_wide_null,
 };
@@ -103,7 +105,8 @@ pub(crate) struct PanelRuntimeState {
     decisions: Option<DecisionSink>,
     open_studio: Option<OpenStudioCallback>,
     should_hide_hook: Option<ShouldHideHook>,
-    pub(crate) on_clipboard_event: Option<ClipboardEventSink>,
+    pub(crate) clipboard_worker: Option<WindowsClipboardWorker>,
+    pub(crate) clipboard_tick_sender: Option<ClipboardTickSender>,
     pub(crate) secondary_hotkey_key: Option<String>,
     sequence: Arc<AtomicU64>,
     viewport_offset: usize,
@@ -465,6 +468,10 @@ impl PanelRuntimeState {
             }
             self.clipboard_listener_installed = false;
         }
+        self.clipboard_tick_sender = None;
+        if let Some(mut worker) = self.clipboard_worker.take() {
+            worker.shutdown();
+        }
 
         for id in self.registered_hotkeys.drain(..) {
             if !self.hwnd.is_null() {
@@ -626,6 +633,7 @@ impl PanelWindowGuard {
             .secondary_hotkey
             .as_deref()
             .map(|spec| spec.trim().to_ascii_lowercase());
+        let on_clipboard_event = options.on_clipboard_event;
 
         let state_ptr = Box::into_raw(Box::new(PanelRuntimeState {
             hwnd,
@@ -645,7 +653,8 @@ impl PanelWindowGuard {
             decisions,
             open_studio: options.open_studio,
             should_hide_hook: options.should_hide_hook,
-            on_clipboard_event: options.on_clipboard_event,
+            clipboard_worker: None,
+            clipboard_tick_sender: None,
             secondary_hotkey_key,
             sequence: Arc::new(AtomicU64::new(seq)),
             viewport_offset: 0,
@@ -691,14 +700,37 @@ impl PanelWindowGuard {
                     register_hotkey_spec(guard.state_mut(), HOTKEY_ID_CLIPBOARD, secondary);
                 }
             }
-            if guard.state().on_clipboard_event.is_some()
-                && unsafe { AddClipboardFormatListener(hwnd) } != 0
-            {
-                guard.state_mut().clipboard_listener_installed = true;
+            if let Some(clipboard_sink) = on_clipboard_event {
+                let worker = WindowsClipboardWorker::spawn_native(clipboard_sink)?;
+                let tick_sender = worker.tick_sender();
+                {
+                    let state = guard.state_mut();
+                    state.clipboard_tick_sender = Some(tick_sender);
+                    state.clipboard_worker = Some(worker);
+                }
+                if unsafe { AddClipboardFormatListener(hwnd) } != 0 {
+                    guard.state_mut().clipboard_listener_installed = true;
+                } else {
+                    let state = guard.state_mut();
+                    state.clipboard_tick_sender = None;
+                    if let Some(mut worker) = state.clipboard_worker.take() {
+                        worker.shutdown();
+                    }
+                }
             }
         }
 
         Ok(guard)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_clipboard_worker(&mut self, worker: WindowsClipboardWorker) {
+        let tick_sender = worker.tick_sender();
+        let state = self.state_mut();
+        state.clipboard_tick_sender = Some(tick_sender);
+        if let Some(mut previous) = state.clipboard_worker.replace(worker) {
+            previous.shutdown();
+        }
     }
 
     pub(crate) fn show_panel(&mut self) {

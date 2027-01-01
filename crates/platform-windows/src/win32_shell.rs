@@ -767,4 +767,155 @@ mod tests {
         assert_eq!(unsafe { IsWindow(hwnd) }, 0);
         guard.close_and_destroy();
     }
+
+    #[test]
+    fn wm_clipboardupdate_notifies_off_ui_thread_without_blocking() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Condvar, mpsc};
+        use std::thread::ThreadId;
+        use std::time::Duration;
+
+        use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE;
+
+        use crate::types::{NativeClipboardEvent, build_clipboard_event};
+        use crate::win32_clipboard::{
+            INTERNAL_SEQ_TEST_LOCK, WindowsClipboardWorker, record_internal_clipboard_sequence,
+            reset_internal_clipboard_sequence,
+        };
+
+        let _seq_guard = INTERNAL_SEQ_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let snapshot = UiStateSnapshot {
+            protocol_version: 1,
+            sequence: 1,
+            keyboard: KeyboardState::new(KeyboardMode::List, 0, 0),
+            capabilities: UiCapabilities::default(),
+            root: SemanticNode::new(
+                "root",
+                "Sparkflow",
+                Component::SearchField(SearchField {
+                    common: PrimitiveCommon::new("query", "Search"),
+                    placeholder: "Search workflows...".into(),
+                    query: String::new(),
+                    shortcut: Some("Alt+Space".into()),
+                }),
+            ),
+            execution: None,
+        };
+
+        let options = ResidentOptions::default().with_enable_hotkey(false);
+        let mut guard = PanelWindowGuard::create(
+            snapshot,
+            RenderMode::List,
+            None,
+            None,
+            None,
+            options,
+            false,
+            false,
+        )
+        .expect("real Win32 panel window should be created");
+
+        let release_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_exited = Arc::new(AtomicBool::new(false));
+        let (capture_tid_tx, capture_tid_rx) = mpsc::channel::<ThreadId>();
+        let (event_tx, event_rx) = mpsc::channel::<(ThreadId, NativeClipboardEvent)>();
+
+        struct ExitGuard(Arc<AtomicBool>);
+        impl Drop for ExitGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let gate_for_worker = Arc::clone(&release_gate);
+        let exit_guard = ExitGuard(Arc::clone(&worker_exited));
+        let worker = WindowsClipboardWorker::spawn(
+            move |seq| {
+                let _keep_alive = &exit_guard;
+                let _ = capture_tid_tx.send(std::thread::current().id());
+                let (lock, cvar) = &*gate_for_worker;
+                let mut released = lock.lock().expect("lock");
+                while !*released {
+                    released = cvar.wait(released).expect("wait");
+                }
+                Some(build_clipboard_event(
+                    "Code.exe",
+                    Some(r"C:\Program Files\Microsoft VS Code\Code.exe".to_owned()),
+                    &["CF_UNICODETEXT"],
+                    Some(format!("win32-seq-{seq}")),
+                    None,
+                ))
+            },
+            Arc::new(move |event| {
+                let _ = event_tx.send((std::thread::current().id(), event));
+            }),
+        )
+        .expect("spawn test clipboard worker");
+        guard.attach_clipboard_worker(worker);
+
+        let hwnd = guard.state().hwnd;
+        let ui_thread_id = std::thread::current().id();
+        reset_internal_clipboard_sequence();
+
+        // Dispatch WM_CLIPBOARDUPDATE on the Win32 UI thread while the worker is
+        // blocked behind the gate; WndProc MUST return in < 5ms without blocking.
+        let started = Instant::now();
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_CLIPBOARDUPDATE, 0, 0);
+        }
+        let dispatch_elapsed = started.elapsed();
+        assert!(
+            dispatch_elapsed < Duration::from_millis(5),
+            "WM_CLIPBOARDUPDATE blocked UI thread for {dispatch_elapsed:?}"
+        );
+
+        let capture_tid = capture_tid_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker received clipboard tick");
+        assert_ne!(capture_tid, ui_thread_id);
+
+        // Release worker and verify sink callback also runs strictly off the UI thread.
+        {
+            let (lock, cvar) = &*release_gate;
+            *lock.lock().expect("lock") = true;
+            cvar.notify_all();
+        }
+        let (callback_tid, event) = event_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sink received clipboard event");
+        assert_ne!(callback_tid, ui_thread_id);
+        assert_eq!(callback_tid, capture_tid);
+        assert!(
+            event
+                .text
+                .as_deref()
+                .is_some_and(|t| t.starts_with("win32-seq-"))
+        );
+
+        // Verify internal clipboard sequence echo suppression prevents re-notification.
+        let current_seq = unsafe { GetClipboardSequenceNumber() };
+        record_internal_clipboard_sequence(current_seq);
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_CLIPBOARDUPDATE, 0, 0);
+        }
+        assert!(
+            capture_tid_rx
+                .recv_timeout(Duration::from_millis(60))
+                .is_err()
+        );
+        reset_internal_clipboard_sequence();
+
+        // Closing the window MUST shut down and join the background worker cleanly.
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {}
+        }
+        guard.close_and_destroy();
+        assert!(worker_exited.load(Ordering::Acquire));
+    }
 }

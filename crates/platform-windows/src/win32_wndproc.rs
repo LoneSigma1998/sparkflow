@@ -11,6 +11,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetDC, GetDeviceCaps, GetMonitorInfoW, HDC, InvalidateRect, LOGPIXELSX,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SetBkColor, SetTextColor,
 };
+use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, VK_ESCAPE, VK_RETURN, VK_TAB,
@@ -33,7 +34,7 @@ use crate::contrast::ThemeMode;
 use crate::keyboard::{WindowsKeyCommand, WindowsKeyContext};
 use crate::layout::PixelRect;
 use crate::types::parse_hotkey;
-use crate::win32_clipboard::read_win32_clipboard_event;
+use crate::win32_clipboard::is_internal_clipboard_sequence;
 use crate::win32_paint::{color_to_colorref, paint_window, to_wide_null};
 use crate::win32_shell::{
     SHELL_WINDOW_CLASS, WM_APP_REFRESH, WM_DPICHANGED_MESSAGE, WM_IME_ENDCOMPOSITION_MESSAGE,
@@ -219,10 +220,11 @@ pub(crate) unsafe extern "system" fn panel_wnd_proc(
             0
         }
         WM_CLIPBOARDUPDATE => {
-            if let Some(sink) = &state.on_clipboard_event
-                && let Some(event) = read_win32_clipboard_event()
-            {
-                sink(event);
+            if let Some(tick_sender) = &state.clipboard_tick_sender {
+                let seq = unsafe { GetClipboardSequenceNumber() };
+                if !is_internal_clipboard_sequence(seq) {
+                    let _ = tick_sender.try_notify(seq);
+                }
             }
             0
         }

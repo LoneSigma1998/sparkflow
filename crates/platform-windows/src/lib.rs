@@ -1,8 +1,10 @@
 //! Cross-platform geometry, render planning, accessibility, and Windows shell contracts.
 //!
 //! The pure Rust modules in this crate are deterministic and can be tested on every host.
-//! `win32_shell`, `win32_paint`, and `win32_clipboard` contain the `cfg(windows)` native
-//! Win32 Plain Surface shell adapter that owns OS handles.
+//! `win32_clipboard` provides the cross-platform off-UI-thread [`WindowsClipboardWorker`]
+//! abstraction alongside its `cfg(windows)` Win32 clipboard reader/writer, while
+//! `win32_shell`, `win32_paint`, `win32_window`, and `win32_wndproc` contain the
+//! `cfg(windows)` native Win32 Plain Surface shell adapter that owns OS handles.
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
 pub mod contrast;
@@ -16,7 +18,6 @@ pub mod types;
 pub mod uia;
 pub mod viewport;
 
-#[cfg(windows)]
 mod win32_clipboard;
 #[cfg(windows)]
 mod win32_paint;
@@ -305,6 +306,7 @@ pub use viewport::{
 };
 #[cfg(windows)]
 pub use win32_clipboard::paste_to_previous_app;
+pub use win32_clipboard::{ClipboardTickSender, TickDispatch, WindowsClipboardWorker};
 #[cfg(not(windows))]
 pub use win32_shell::paste_to_previous_app;
 pub use win32_shell::{
