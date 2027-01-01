@@ -56,6 +56,21 @@ impl CapabilityBroker {
         &self.policy
     }
 
+    /// Returns a deterministic snapshot of active grants paired with their bindings.
+    pub fn list_grants(&self) -> Vec<(Grant, GrantBinding)> {
+        let mut items = self
+            .grants
+            .iter()
+            .filter_map(|(id, grant)| {
+                self.grant_bindings
+                    .get(id)
+                    .map(|binding| (grant.clone(), binding.clone()))
+            })
+            .collect::<Vec<_>>();
+        items.sort_by(|left, right| left.0.id.cmp(&right.0.id));
+        items
+    }
+
     pub fn register_capability(&mut self, capability: Capability) {
         self.capabilities
             .insert(capability.name.clone(), capability);
