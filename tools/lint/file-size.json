@@ -1,0 +1,5 @@
+{
+  "maxLines": 1500,
+  "skip": ["target", "node_modules", "spikes", ".git"],
+  "exemptions": {}
+}

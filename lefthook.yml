@@ -1,0 +1,14 @@
+# Fast staged checks. Full CI remains authoritative.
+pre-commit:
+  parallel: true
+  commands:
+    rustfmt:
+      glob: "*.rs"
+      run: >-
+        if [ -f Cargo.toml ]; then
+          cargo fmt --all -- --check;
+        elif [ -f tools/alfred-importer/Cargo.toml ]; then
+          cargo fmt --manifest-path tools/alfred-importer/Cargo.toml -- --check;
+        fi
+    governance:
+      run: node tools/lint/run-all.mjs

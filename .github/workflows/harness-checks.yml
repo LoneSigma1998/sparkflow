@@ -1,0 +1,48 @@
+name: External harness checks
+
+on:
+  schedule:
+    - cron: "17 */12 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Probe external ecosystem fixtures
+        id: probe
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep this probe keyless and network-light. Add curated fixtures as they land.
+          test -d tools/alfred-importer
+          test -f docs/ENGINEERING_PLAYBOOK.md
+          echo "Harness fixtures and migration contract are present"
+      - name: Open an issue only after two consecutive failures
+        if: steps.probe.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          previous=$(gh api "repos/$REPOSITORY/actions/workflows/harness-checks.yml/runs?per_page=5" \
+            --jq '[.workflow_runs[] | select(.id != ('"$GITHUB_RUN_ID"'|tonumber)) | select(.event == "schedule" or .event == "workflow_dispatch")][0].conclusion // ""')
+          if [ "$previous" = "failure" ]; then
+            existing=$(gh issue list --repo "$REPOSITORY" --state open --search "[harness-drift] in:title" --json number --jq 'length')
+            if [ "$existing" -eq 0 ]; then
+              gh issue create --repo "$REPOSITORY" \
+                --title "[harness-drift] External ecosystem checks failed twice" \
+                --body "The scheduled harness check failed in two consecutive runs. Review the workflow logs and update fixtures or compatibility mappings." \
+                --label "harness-drift" || true
+            fi
+          else
+            echo "Only one consecutive failure is recorded without opening an issue"
+          fi
