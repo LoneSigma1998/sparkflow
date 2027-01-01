@@ -310,7 +310,7 @@ fn is_semver(value: &str) -> bool {
         None => (value, None),
     };
     if let Some(build) = build {
-        if !build.split('.').all(valid_semver_identifier) {
+        if !build.split('.').all(valid_build_identifier) {
             return false;
         }
     }
@@ -342,6 +342,13 @@ fn valid_semver_identifier(value: &str) -> bool {
         && (value.len() == 1
             || !value.starts_with('0')
             || !value.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn valid_build_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 /// A deterministic, in-process host useful for plugin unit tests.
