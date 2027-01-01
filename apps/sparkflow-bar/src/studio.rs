@@ -10,15 +10,12 @@
 use std::fs;
 use std::io;
 #[cfg(unix)]
-use std::net::Shutdown;
-#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 #[cfg(any(unix, windows))]
@@ -53,25 +50,12 @@ impl StudioSessionHandle {
     /// control-plane server (on Unix), returning `Ok(None)` if the sibling binary is
     /// absent or is a symlink.
     pub fn launch(bin_dir: &Path, data_dir: &Path) -> io::Result<Option<Self>> {
-        let Some(binary) = find_sibling_studio_binary(bin_dir) else {
-            eprintln!(
-                "sparkflow-bar: sparkflow-studio binary not found in {}; skipping on-demand launch",
-                bin_dir.display()
-            );
-            return Ok(None);
-        };
-        #[cfg(unix)]
-        {
-            spawn_unix_session(&binary, bin_dir, data_dir).map(Some)
-        }
-        #[cfg(windows)]
-        {
-            spawn_windows_session(&binary, bin_dir, data_dir).map(Some)
-        }
-        #[cfg(all(not(unix), not(windows)))]
-        {
-            spawn_non_unix_session(&binary, bin_dir, data_dir).map(Some)
-        }
+        spawn_studio_with_watchdog_spawner(
+            bin_dir,
+            data_dir,
+            Arc::new(AtomicBool::new(true)),
+            default_watchdog_spawner,
+        )
     }
 
     /// Returns the per-session IPC endpoint path bound for this Studio instance.
@@ -132,92 +116,163 @@ pub fn spawn_studio_from_dir(bin_dir: &Path, data_dir: &Path) -> io::Result<bool
     Ok(StudioSessionHandle::launch(bin_dir, data_dir)?.is_some())
 }
 
-#[cfg(unix)]
-fn spawn_unix_session(
-    binary: &Path,
-    bin_dir: &Path,
-    data_dir: &Path,
-) -> io::Result<StudioSessionHandle> {
-    let runtime_dir = prepare_runtime_dir(data_dir)?;
-    let socket_path = runtime_dir.join(next_session_socket_name());
-    let (token_hex, session_token) = generate_session_token()?;
-    let service = Arc::new(ControlPlaneService::new().map_err(|error| {
-        io::Error::other(format!(
-            "failed to initialize studio control-plane service: {error}"
-        ))
-    })?);
-    let server = ControlPlaneServer::with_service(&socket_path, session_token, service)
-        .map_err(control_plane_error_to_io)?;
+type WatchdogTask = Box<dyn FnOnce() + Send + 'static>;
 
-    let child = spawn_studio_process(binary, bin_dir, data_dir, &socket_path, token_hex)?;
-    let child_id = child.id();
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let running = Arc::new(AtomicBool::new(true));
+fn default_watchdog_spawner(name: String, task: WatchdogTask) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().name(name).spawn(task)
+}
 
-    let server_shutdown = Arc::clone(&shutdown);
-    let server_thread = match thread::Builder::new()
-        .name(format!("sparkflow-studio-cp-{child_id}"))
-        .spawn(move || run_control_plane_server(server, &server_shutdown))
-    {
-        Ok(handle) => handle,
-        Err(error) => {
-            terminate_and_reap(child);
-            cleanup_socket_file(&socket_path);
-            return Err(error);
-        }
-    };
-
-    let watchdog_socket = socket_path.clone();
-    let watchdog_shutdown = Arc::clone(&shutdown);
+fn spawn_watchdog_thread<F, C>(
+    thread_name: String,
+    mut child: Child,
+    cleanup_state: C,
+    running: Arc<AtomicBool>,
+    cleanup: fn(C),
+    spawner: F,
+) -> io::Result<JoinHandle<()>>
+where
+    C: Send + 'static,
+    F: FnOnce(String, WatchdogTask) -> io::Result<JoinHandle<()>>,
+{
+    let (handoff_tx, handoff_rx) = mpsc::sync_channel::<(Child, C)>(1);
     let watchdog_running = Arc::clone(&running);
-    let watchdog = match thread::Builder::new()
-        .name(format!("sparkflow-studio-wd-{child_id}"))
-        .spawn(move || {
-            let mut child = child;
-            let _ = child.wait();
-            shutdown_control_plane(&watchdog_shutdown, &watchdog_socket, server_thread);
+
+    let spawn_result = spawner(
+        thread_name,
+        Box::new(move || {
+            if let Ok((mut child, cleanup_state)) = handoff_rx.recv() {
+                let _ = child.wait();
+                cleanup(cleanup_state);
+            }
             watchdog_running.store(false, Ordering::Release);
-        }) {
+        }),
+    );
+
+    let handle = match spawn_result {
         Ok(handle) => handle,
         Err(error) => {
-            shutdown.store(true, Ordering::Release);
-            wake_unix_listener(&socket_path);
-            cleanup_socket_file(&socket_path);
+            terminate_and_reap_child(&mut child);
+            cleanup(cleanup_state);
             running.store(false, Ordering::Release);
             return Err(error);
         }
     };
 
-    Ok(StudioSessionHandle {
-        socket_path,
-        child_id,
-        running,
-        watchdog: Some(watchdog),
-    })
+    match handoff_tx.send((child, cleanup_state)) {
+        Ok(()) => Ok(handle),
+        Err(mpsc::SendError((mut child, cleanup_state))) => {
+            terminate_and_reap_child(&mut child);
+            cleanup(cleanup_state);
+            running.store(false, Ordering::Release);
+            let _ = handle.join();
+            Err(io::Error::other(
+                "studio watchdog thread exited before receiving child handle",
+            ))
+        }
+    }
 }
 
-#[cfg(windows)]
-fn spawn_windows_session(
-    binary: &Path,
+fn spawn_studio_with_watchdog_spawner<F>(
     bin_dir: &Path,
     data_dir: &Path,
-) -> io::Result<StudioSessionHandle> {
-    let pipe_path = PathBuf::from(next_windows_pipe_name());
-    let (token_hex, session_token) = generate_session_token()?;
-    let service = Arc::new(ControlPlaneService::new().map_err(|error| {
+    running: Arc<AtomicBool>,
+    watchdog_spawner: F,
+) -> io::Result<Option<StudioSessionHandle>>
+where
+    F: FnOnce(String, WatchdogTask) -> io::Result<JoinHandle<()>>,
+{
+    let Some(binary) = find_sibling_studio_binary(bin_dir) else {
+        eprintln!(
+            "sparkflow-bar: sparkflow-studio binary not found in {}; skipping on-demand launch",
+            bin_dir.display()
+        );
+        return Ok(None);
+    };
+    #[cfg(any(unix, windows))]
+    {
+        spawn_ipc_session(&binary, bin_dir, data_dir, running, watchdog_spawner).map(Some)
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        spawn_non_unix_session(&binary, bin_dir, data_dir, running, watchdog_spawner).map(Some)
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn new_control_plane_service() -> io::Result<Arc<ControlPlaneService>> {
+    ControlPlaneService::new().map(Arc::new).map_err(|error| {
         io::Error::other(format!(
             "failed to initialize studio control-plane service: {error}"
         ))
-    })?);
+    })
+}
+
+#[cfg(any(unix, windows))]
+fn prepare_ipc_endpoint(data_dir: &Path) -> io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        Ok(prepare_runtime_dir(data_dir)?.join(next_session_socket_name()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = data_dir;
+        Ok(PathBuf::from(next_windows_pipe_name()))
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct IpcWatchdogCleanup {
+    shutdown: Arc<AtomicBool>,
+    server: Arc<ControlPlaneServer>,
+    #[cfg(unix)]
+    socket_path: PathBuf,
+    server_thread: JoinHandle<()>,
+}
+
+#[cfg(any(unix, windows))]
+fn shutdown_ipc_control_plane(state: IpcWatchdogCleanup) {
+    state.shutdown.store(true, Ordering::Release);
+    state.server.stop();
+    let _ = state.server_thread.join();
+    drop(state.server);
+    #[cfg(unix)]
+    cleanup_socket_file(&state.socket_path);
+}
+
+#[cfg(any(unix, windows))]
+fn spawn_ipc_session<F>(
+    binary: &Path,
+    bin_dir: &Path,
+    data_dir: &Path,
+    running: Arc<AtomicBool>,
+    watchdog_spawner: F,
+) -> io::Result<StudioSessionHandle>
+where
+    F: FnOnce(String, WatchdogTask) -> io::Result<JoinHandle<()>>,
+{
+    let endpoint_path = prepare_ipc_endpoint(data_dir)?;
+    let (token_hex, session_token) = generate_session_token()?;
+    let service = new_control_plane_service()?;
     let server = Arc::new(
-        ControlPlaneServer::with_service(&pipe_path, session_token, service)
+        ControlPlaneServer::with_service(&endpoint_path, session_token, service)
             .map_err(control_plane_error_to_io)?,
     );
 
-    let child = spawn_studio_process(binary, bin_dir, data_dir, &pipe_path, token_hex)?;
+    let mut child = match spawn_studio_process(binary, bin_dir, data_dir, &endpoint_path, token_hex)
+    {
+        Ok(child) => child,
+        Err(error) => {
+            server.stop();
+            drop(server);
+            #[cfg(unix)]
+            cleanup_socket_file(&endpoint_path);
+            running.store(false, Ordering::Release);
+            return Err(error);
+        }
+    };
     let child_id = child.id();
     let shutdown = Arc::new(AtomicBool::new(false));
-    let running = Arc::new(AtomicBool::new(true));
+    running.store(true, Ordering::Release);
 
     let server_for_thread = Arc::clone(&server);
     let server_shutdown = Arc::clone(&shutdown);
@@ -227,36 +282,34 @@ fn spawn_windows_session(
     {
         Ok(handle) => handle,
         Err(error) => {
+            terminate_and_reap_child(&mut child);
             server.stop();
-            terminate_and_reap(child);
-            return Err(error);
-        }
-    };
-
-    let watchdog_server = Arc::clone(&server);
-    let watchdog_shutdown = Arc::clone(&shutdown);
-    let watchdog_running = Arc::clone(&running);
-    let watchdog = match thread::Builder::new()
-        .name(format!("sparkflow-studio-wd-{child_id}"))
-        .spawn(move || {
-            let mut child = child;
-            let _ = child.wait();
-            watchdog_shutdown.store(true, Ordering::Release);
-            watchdog_server.stop();
-            let _ = server_thread.join();
-            watchdog_running.store(false, Ordering::Release);
-        }) {
-        Ok(handle) => handle,
-        Err(error) => {
-            shutdown.store(true, Ordering::Release);
-            server.stop();
+            drop(server);
+            #[cfg(unix)]
+            cleanup_socket_file(&endpoint_path);
             running.store(false, Ordering::Release);
             return Err(error);
         }
     };
 
+    let watchdog_cleanup = IpcWatchdogCleanup {
+        shutdown,
+        server,
+        #[cfg(unix)]
+        socket_path: endpoint_path.clone(),
+        server_thread,
+    };
+    let watchdog = spawn_watchdog_thread(
+        format!("sparkflow-studio-wd-{child_id}"),
+        child,
+        watchdog_cleanup,
+        Arc::clone(&running),
+        shutdown_ipc_control_plane,
+        watchdog_spawner,
+    )?;
+
     Ok(StudioSessionHandle {
-        socket_path: pipe_path,
+        socket_path: endpoint_path,
         child_id,
         running,
         watchdog: Some(watchdog),
@@ -264,24 +317,29 @@ fn spawn_windows_session(
 }
 
 #[cfg(all(not(unix), not(windows)))]
-fn spawn_non_unix_session(
+fn spawn_non_unix_session<F>(
     binary: &Path,
     bin_dir: &Path,
     data_dir: &Path,
-) -> io::Result<StudioSessionHandle> {
+    running: Arc<AtomicBool>,
+    watchdog_spawner: F,
+) -> io::Result<StudioSessionHandle>
+where
+    F: FnOnce(String, WatchdogTask) -> io::Result<JoinHandle<()>>,
+{
     let socket_path = data_dir.join(next_session_socket_name());
     let (token_hex, _session_token) = generate_session_token()?;
     let child = spawn_studio_process(binary, bin_dir, data_dir, &socket_path, token_hex)?;
     let child_id = child.id();
-    let running = Arc::new(AtomicBool::new(true));
-    let watchdog_running = Arc::clone(&running);
-    let watchdog = thread::Builder::new()
-        .name(format!("sparkflow-studio-wd-{child_id}"))
-        .spawn(move || {
-            let mut child = child;
-            let _ = child.wait();
-            watchdog_running.store(false, Ordering::Release);
-        })?;
+    running.store(true, Ordering::Release);
+    let watchdog = spawn_watchdog_thread(
+        format!("sparkflow-studio-wd-{child_id}"),
+        child,
+        (),
+        Arc::clone(&running),
+        |()| {},
+        watchdog_spawner,
+    )?;
     Ok(StudioSessionHandle {
         socket_path,
         child_id,
@@ -318,16 +376,9 @@ fn spawn_studio_process(
     spawn_result
 }
 
-#[cfg(any(unix, windows))]
-fn terminate_and_reap(mut child: Child) {
+fn terminate_and_reap_child(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
-}
-
-#[cfg(unix)]
-fn run_control_plane_server(server: ControlPlaneServer, shutdown: &AtomicBool) {
-    run_control_plane_server_shared(&server, shutdown);
-    drop(server);
 }
 
 #[cfg(any(unix, windows))]
@@ -365,25 +416,6 @@ fn run_control_plane_server_shared(server: &ControlPlaneServer, shutdown: &Atomi
                 break;
             }
         }
-    }
-}
-
-#[cfg(unix)]
-fn shutdown_control_plane(
-    shutdown: &AtomicBool,
-    socket_path: &Path,
-    server_thread: JoinHandle<()>,
-) {
-    shutdown.store(true, Ordering::Release);
-    wake_unix_listener(socket_path);
-    let _ = server_thread.join();
-    cleanup_socket_file(socket_path);
-}
-
-#[cfg(unix)]
-fn wake_unix_listener(socket_path: &Path) {
-    if let Ok(stream) = UnixStream::connect(socket_path) {
-        let _ = stream.shutdown(Shutdown::Both);
     }
 }
 
@@ -882,5 +914,248 @@ mod tests {
         shutdown.store(true, Ordering::Release);
         server.stop();
         server_thread.join().expect("server thread stops cleanly");
+    }
+
+    #[cfg(unix)]
+    fn unix_process_exists(pid: u32) -> bool {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(unix)]
+    fn assert_unix_process_reaped(pid: u32) {
+        assert!(!unix_process_exists(pid), "child {pid} must be reaped");
+        let stat = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        assert!(stat.is_empty(), "child {pid} must not be zombie: {stat}");
+    }
+
+    fn spawn_long_lived_test_child() -> Child {
+        #[cfg(unix)]
+        let (prog, args): (&str, &[&str]) = ("sleep", &["30"]);
+        #[cfg(windows)]
+        let (prog, args): (&str, &[&str]) = ("ping", &["-n", "30", "127.0.0.1"]);
+        Command::new(prog)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn long-lived child")
+    }
+
+    #[test]
+    fn watchdog_spawn_error_and_send_error_reap_child_and_cleanup_state() {
+        struct MockCleanup {
+            shutdown: Arc<AtomicBool>,
+            stopped: Arc<AtomicBool>,
+            server_thread: JoinHandle<()>,
+        }
+        fn run_cleanup(s: MockCleanup) {
+            s.shutdown.store(true, Ordering::Release);
+            s.stopped.store(true, Ordering::Release);
+            let _ = s.server_thread.join();
+        }
+        fn fail_spawn(_: String, _: WatchdogTask) -> io::Result<JoinHandle<()>> {
+            Err(io::Error::other("simulated watchdog spawn error"))
+        }
+        fn drop_rx_spawn(_: String, task: WatchdogTask) -> io::Result<JoinHandle<()>> {
+            drop(task);
+            Ok(thread::spawn(|| {}))
+        }
+
+        for spawner in [fail_spawn as fn(_, _) -> _, drop_rx_spawn] {
+            let child = spawn_long_lived_test_child();
+            let pid = child.id();
+            #[cfg(unix)]
+            assert!(unix_process_exists(pid), "child {pid} should be alive");
+
+            let (shutdown, stopped, exited, running) = (
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(true)),
+            );
+            let (sh, st, ex) = (
+                Arc::clone(&shutdown),
+                Arc::clone(&stopped),
+                Arc::clone(&exited),
+            );
+            let server_thread = thread::spawn(move || {
+                while !sh.load(Ordering::Acquire) && !st.load(Ordering::Acquire) {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                ex.store(true, Ordering::Release);
+            });
+            let state = MockCleanup {
+                shutdown: Arc::clone(&shutdown),
+                stopped: Arc::clone(&stopped),
+                server_thread,
+            };
+
+            assert!(
+                spawn_watchdog_thread(
+                    format!("sparkflow-studio-wd-{pid}"),
+                    child,
+                    state,
+                    Arc::clone(&running),
+                    run_cleanup,
+                    spawner,
+                )
+                .is_err()
+            );
+            assert!(!running.load(Ordering::Acquire));
+            assert!(shutdown.load(Ordering::Acquire) && stopped.load(Ordering::Acquire));
+            assert!(exited.load(Ordering::Acquire));
+            #[cfg(unix)]
+            assert_unix_process_reaped(pid);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_watchdog_spawn_failure_reaps_child_cleans_socket_and_allows_relaunch() {
+        use sparkflow_core_control_plane::ControlPlaneClient;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (pid_tmp, pid_file) = (tmp.path().join("pid.tmp"), tmp.path().join("pid"));
+        let (relaunch_flag, relaunch_done) = (tmp.path().join("relaunch"), tmp.path().join("done"));
+        let body = format!(
+            "#!/bin/sh\nif [ -f \"{}\" ]; then echo ok > \"{}\"; exit 0; fi\nprintf '%s\\n' \"$$\" > \"{}\"\nmv \"{}\" \"{}\"\nexec sleep 30\n",
+            relaunch_flag.display(),
+            relaunch_done.display(),
+            pid_tmp.display(),
+            pid_tmp.display(),
+            pid_file.display(),
+        );
+        write_executable(&tmp.path().join(STUDIO_BINARY_NAME), &body);
+
+        let data_dir = tmp.path().join("data");
+        let run_dir = data_dir.join(STUDIO_RUNTIME_DIR_NAME);
+        let running = Arc::new(AtomicBool::new(true));
+        let observed = Arc::new(std::sync::Mutex::new(None::<(u32, PathBuf)>));
+        let (obs_cap, pid_cap, run_cap) =
+            (Arc::clone(&observed), pid_file.clone(), run_dir.clone());
+
+        let err = spawn_studio_with_watchdog_spawner(
+            tmp.path(),
+            &data_dir,
+            Arc::clone(&running),
+            move |name, _task| {
+                assert!(name.starts_with("sparkflow-studio-wd-"));
+                let pid: u32 = wait_for_file(&pid_cap, std::time::Duration::from_secs(3))
+                    .trim()
+                    .parse()
+                    .expect("child pid");
+                assert!(unix_process_exists(pid), "child {pid} must be alive");
+                let sock = fs::read_dir(&run_cap)
+                    .expect("runtime dir")
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .find(|p| p.extension().is_some_and(|e| e == "sock"))
+                    .expect("socket should exist");
+                *obs_cap.lock().expect("lock") = Some((pid, sock));
+                Err(io::Error::other("simulated watchdog spawn failure"))
+            },
+        )
+        .expect_err("watchdog spawn failure must fail");
+        assert!(err.to_string().contains("simulated watchdog spawn failure"));
+
+        let (failed_pid, failed_sock) = observed.lock().expect("lock").clone().expect("observed");
+        assert!(!running.load(Ordering::Acquire));
+        assert_unix_process_reaped(failed_pid);
+        assert!(
+            fs::symlink_metadata(&failed_sock).is_err(),
+            "socket removed"
+        );
+        assert!(ControlPlaneClient::connect(&failed_sock, [0_u8; 32]).is_err());
+
+        fs::write(&relaunch_flag, b"go").expect("relaunch flag");
+        let mut relaunched = StudioSessionHandle::launch(tmp.path(), &data_dir)
+            .expect("relaunch must succeed")
+            .expect("session handle");
+        assert_eq!(
+            wait_for_file(&relaunch_done, std::time::Duration::from_secs(3)).trim(),
+            "ok"
+        );
+        relaunched.wait().expect("relaunch wait");
+        assert!(!relaunched.is_running());
+        assert!(fs::symlink_metadata(relaunched.socket_path()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_watchdog_spawn_failure_reaps_child_stops_pipe_and_allows_relaunch() {
+        use sparkflow_core_control_plane::ControlPlaneClient;
+
+        let pipe_path = PathBuf::from(next_windows_pipe_name());
+        let (_, session_token) = generate_session_token().expect("token");
+        let service = new_control_plane_service().expect("service");
+        let server = Arc::new(
+            ControlPlaneServer::with_service(&pipe_path, session_token, service).expect("pipe"),
+        );
+        let (shutdown, running) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (srv_bg, sh_bg) = (Arc::clone(&server), Arc::clone(&shutdown));
+        let server_thread = thread::spawn(move || run_control_plane_server_shared(&srv_bg, &sh_bg));
+
+        let child = spawn_long_lived_test_child();
+        let cleanup = IpcWatchdogCleanup {
+            shutdown: Arc::clone(&shutdown),
+            server: Arc::clone(&server),
+            server_thread,
+        };
+        assert!(
+            spawn_watchdog_thread(
+                format!("sparkflow-studio-wd-{}", child.id()),
+                child,
+                cleanup,
+                Arc::clone(&running),
+                shutdown_ipc_control_plane,
+                |_, _| Err(io::Error::other("simulated windows watchdog failure")),
+            )
+            .is_err()
+        );
+        assert!(!running.load(Ordering::Acquire));
+        assert!(server.is_stopped());
+        assert!(ControlPlaneClient::connect(&pipe_path, [0_u8; 32]).is_err());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let binary = std::env::current_exe().expect("current test exe");
+        let retry_running = Arc::new(AtomicBool::new(true));
+        assert!(
+            spawn_ipc_session(
+                &binary,
+                tmp.path(),
+                tmp.path(),
+                Arc::clone(&retry_running),
+                |_, _| Err(io::Error::other("simulated session watchdog failure")),
+            )
+            .is_err()
+        );
+        assert!(!retry_running.load(Ordering::Acquire));
+
+        let mut relaunched = spawn_ipc_session(
+            &binary,
+            tmp.path(),
+            tmp.path(),
+            Arc::new(AtomicBool::new(true)),
+            default_watchdog_spawner,
+        )
+        .expect("subsequent Windows Studio launch must succeed");
+        relaunched.wait().expect("relaunch wait");
+        assert!(!relaunched.is_running());
     }
 }
