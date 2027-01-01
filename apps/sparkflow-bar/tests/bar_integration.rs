@@ -924,7 +924,7 @@ fn alfred_v2_fn_modifier_array_args_variables_rerun_and_largetype_e2e() {
         counter_file.display()
     );
     let cmd_poll = format!(
-        "@echo off\r\nset F={}\r\nset /a N=0\r\nif exist \"%F%\" set /p N=<\"%F%\"\r\nset /a N=N+1\r\necho %N%>\"%F%\"\r\nif %N%==1 (echo {{\"rerun\":0.1,\"items\":[]}}) else (echo {{\"rerun\":0.1,\"items\":[{{\"uid\":\"tick\",\"title\":\"Tick %N%\",\"arg\":\"tick-%N%\",\"valid\":true}}]}})\r\n",
+        "@echo off\r\nset \"F={}\"\r\nset /a N=0\r\nif exist \"%F%\" set /p N=<\"%F%\"\r\nset /a N=N+1\r\n>\"%F%\" echo(%N%\r\nif %N%==1 (echo {{\"rerun\":0.1,\"items\":[]}}) else (echo {{\"rerun\":0.1,\"items\":[{{\"uid\":\"tick\",\"title\":\"Tick %N%\",\"arg\":\"tick-%N%\",\"valid\":true}}]}})\r\n",
         counter_file.display()
     );
     install_script_filter(plugins_dir.path(), "v2.poll", "poll", &sh_poll, &cmd_poll);

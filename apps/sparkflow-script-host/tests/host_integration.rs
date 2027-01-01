@@ -188,6 +188,12 @@ fn unauthorized_token_is_rejected() {
 
 #[test]
 fn cancel_interrupts_an_in_flight_process_tree() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started_marker = dir.path().join("started");
+    let script = format!(
+        "printf ok > \"{}\"; sleep 30 & wait",
+        started_marker.display()
+    );
     let (server, token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
     let path = server.socket_path().to_owned();
     let join = thread::spawn(move || server.serve_once());
@@ -195,15 +201,25 @@ fn cancel_interrupts_an_in_flight_process_tree() {
     let mut cancel_client = client.try_clone().expect("clone session");
     let mut run_client = client;
     let run = thread::spawn(move || {
-        run_client.run_oneshot("cancel-me", spec("/bin/sh", &["-c", "sleep 30 & wait"]))
+        run_client.run_oneshot("cancel-me", spec("/bin/sh", &["-c", &script]))
     });
-    thread::sleep(Duration::from_millis(20));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !started_marker.exists() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        started_marker.exists(),
+        "script did not start before cancel"
+    );
     cancel_client.cancel("cancel-me").expect("cancel request");
     let error = run
         .join()
         .expect("run thread")
         .expect_err("cancelled script");
-    assert!(error.to_string().contains("cancelled"));
+    assert!(
+        error.to_string().contains("cancelled"),
+        "expected cancelled error, got: {error}"
+    );
     drop(cancel_client);
     join.join().expect("server thread").expect("serve");
 }
