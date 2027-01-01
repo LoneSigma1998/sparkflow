@@ -66,6 +66,13 @@ impl RemoteEndpointPolicy {
         self.port
     }
 
+    pub(crate) fn host_with_port(&self) -> String {
+        match self.port {
+            Some(port) if port != 443 => format!("{}:{port}", self.host),
+            _ => self.host.clone(),
+        }
+    }
+
     pub fn max_response_bytes(&self) -> usize {
         self.max_response_bytes
     }
@@ -121,6 +128,15 @@ fn parse_https_endpoint(url: &str) -> Result<(String, Option<u16>), SyncError> {
         ));
     }
     if authority.starts_with('[') || authority.contains(']') {
+        let Some(end) = authority.find(']') else {
+            return Err(SyncError::EndpointRejected("invalid IPv6 host".into()));
+        };
+        let address = &authority[1..end];
+        if address.to_ascii_lowercase().starts_with("::ffff:") {
+            return Err(SyncError::EndpointRejected(
+                "IPv4-mapped IPv6 is forbidden".into(),
+            ));
+        }
         return Err(SyncError::EndpointRejected(
             "IPv6 endpoints are unsupported".into(),
         ));
@@ -179,17 +195,35 @@ fn validate_host(host: &str) -> Result<(), SyncError> {
         if is_forbidden_ipv4(parsed) {
             return Err(SyncError::EndpointRejected("private IPv4 address".into()));
         }
-    } else if host
-        .chars()
-        .all(|c| c.is_ascii_hexdigit() || c == 'x' || c == 'X')
+    } else if (host.contains('.')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == 'x' || c == 'X' || c == '.'))
         || host.starts_with("0x")
     {
         return Err(SyncError::EndpointRejected(
             "numeric host is forbidden".into(),
         ));
     }
-    for label in host.split('.') {
+    let labels: Vec<_> = host.split('.').collect();
+    if labels.len() > 1
+        && labels.last().is_some_and(|label| {
+            label
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_digit())
+        })
+    {
+        return Err(SyncError::EndpointRejected(
+            "numeric TLD is forbidden".into(),
+        ));
+    }
+    if host.len() > 253 {
+        return Err(SyncError::EndpointRejected("host is too long".into()));
+    }
+    for label in labels {
         if label.is_empty()
+            || label.len() > 63
             || label.starts_with('-')
             || label.ends_with('-')
             || !label
@@ -205,6 +239,7 @@ fn validate_host(host: &str) -> Result<(), SyncError> {
 fn is_forbidden_ipv4(ip: [u8; 4]) -> bool {
     let [a, b, c, _] = ip;
     a == 0
+        || a >= 224
         || a == 10
         || a == 127
         || (a == 100 && (64..=127).contains(&b))
@@ -232,6 +267,13 @@ mod tests {
             "https://thing.localhost",
             "https://service.internal",
             "https://0177.0.0.1",
+            "https://127.0.0x0.1",
+            "https://localhost.",
+            "https://foo.internal.",
+            "https://[::ffff:169.254.169.254]",
+            "https://0.0.0.1",
+            "https://224.0.0.1",
+            "https://example.123",
             "https://user:secret@example.com",
         ] {
             assert!(

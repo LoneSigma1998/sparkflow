@@ -282,15 +282,20 @@ impl SyncEngine {
             .state
             .lock()
             .map_err(|_| SyncError::Transport("sync state lock poisoned".into()))?;
-        if state.conflicts.len() >= engine::MAX_CONFLICT_RECORDS {
-            return Err(SyncError::QueueFull);
-        }
         let base = state
             .last_verified_local
             .get(&local.id)
             .map(|object| object.payload.clone())
             .unwrap_or(serde_json::Value::Null);
-        let id = conflict_id(&mut state);
+        let existing_id = state
+            .conflicts
+            .iter()
+            .find(|(_, record)| record.object_id == local.id)
+            .map(|(id, _)| id.clone());
+        if existing_id.is_none() && state.conflicts.len() >= engine::MAX_CONFLICT_RECORDS {
+            return Err(SyncError::QueueFull);
+        }
+        let id = existing_id.unwrap_or_else(|| conflict_id(&mut state));
         state.conflicts.insert(
             id.clone(),
             ConflictRecord {
@@ -674,5 +679,59 @@ mod tests {
         let restored = SyncEngine::new("a", [7; 32]);
         restored.load_offline_queue(&path, 2).unwrap();
         assert_eq!(restored.offline_queue().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn database_files_and_wal_magic_are_never_transferable() {
+        for id in [
+            "catalog.db",
+            "files.db-wal",
+            "clipboard.db-shm",
+            "audit.db-journal",
+            "secrets.pem",
+            "device.key",
+            ".env",
+        ] {
+            assert!(crate::model::transfer_key_is_allowed(id).is_err(), "{id}");
+        }
+        for magic in [[0x37, 0x7f, 0x06, 0x82], [0x37, 0x7f, 0x06, 0x83]] {
+            assert!(crate::transport::validate_blob_id("attachment", &magic).is_err());
+        }
+        let object = SyncObject::new(
+            "safe",
+            SyncObjectKind::Settings,
+            Value::String("SQLite format 3\0".into()),
+            1,
+            "device-a",
+        );
+        assert!(engine().encrypt_object(&object).is_err());
+        let payload_path = SyncObject::new(
+            "safe-payload",
+            SyncObjectKind::Settings,
+            json!({"path": "catalog.db"}),
+            1,
+            "device-a",
+        );
+        assert!(engine().encrypt_object(&payload_path).is_err());
+    }
+
+    #[test]
+    fn repeated_conflict_polling_updates_one_record() {
+        let transport = InMemoryTransport::default();
+        let engine_a = SyncEngine::new("a", [7; 32]);
+        let engine_b = SyncEngine::new("b", [7; 32]);
+        let base = SyncObject::new("dedup", SyncObjectKind::Settings, json!({"x": 1}), 1, "a");
+        engine_a.put(&transport, &base).unwrap();
+        let mut left_vector = base.version_vector.clone();
+        left_vector.0.insert("a".into(), 2);
+        let left = base.clone().with_version_vector(left_vector);
+        engine_a.put(&transport, &left).unwrap();
+        let mut right_vector = base.version_vector.clone();
+        right_vector.0.insert("b".into(), 1);
+        let right = SyncObject::new("dedup", SyncObjectKind::Settings, json!({"x": 2}), 1, "b")
+            .with_version_vector(right_vector);
+        assert!(engine_b.get(&transport, "dedup", Some(&right)).is_err());
+        assert!(engine_b.get(&transport, "dedup", Some(&right)).is_err());
+        assert_eq!(engine_b.conflicts().unwrap().len(), 1);
     }
 }

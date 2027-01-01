@@ -1,13 +1,18 @@
-use crate::model::{EncryptedBlob, Manifest, SyncError};
+use crate::model::{EncryptedBlob, Manifest, SyncError, contains_forbidden_database_bytes};
 use crate::{model::transfer_key_is_allowed, policy::RemoteEndpointPolicy};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub trait SyncTransport: Send + Sync {
     fn put(&self, blob: EncryptedBlob) -> Result<(), SyncError>;
@@ -186,7 +191,11 @@ impl SyncTransport for LocalFsTransport {
                 ));
             }
         }
-        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let tmp = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::write(
             &tmp,
             serde_json::to_vec(&blob).map_err(|_| SyncError::Encryption)?,
@@ -246,7 +255,7 @@ pub(crate) fn validate_blob_id(blob_id: &str, bytes: &[u8]) -> Result<(), SyncEr
     if blob_id.is_empty() || blob_id.contains('/') || blob_id.contains('\\') {
         return Err(SyncError::Blacklisted("invalid blob identifier".into()));
     }
-    if bytes.starts_with(b"SQLite format 3\0") {
+    if contains_forbidden_database_bytes(bytes) {
         return Err(SyncError::Blacklisted("SQLite content".into()));
     }
     Ok(())
