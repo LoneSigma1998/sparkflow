@@ -1,9 +1,19 @@
 //! Lock-free hot-path search with isolated, bounded plugin enrichment.
 
+mod acronym;
+mod frecency;
+mod scoring;
+
+use acronym::AcronymTable;
 use arc_swap::ArcSwap;
+use frecency::{DYNAMIC_FRECENCY_WEIGHT, FrecencyStore, FrecencyView};
 use lru::LruCache;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use scoring::{
+    acronym_score, content_substring_score, exact_title_score, fuzzy_score, normalize,
+    title_prefix_score, title_substring_score,
+};
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
@@ -13,6 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub use frecency::{FRECENCY_HALF_LIFE_SECS, MAX_FRECENCY_ENTRIES};
+pub use scoring::{CORE_SCORE_BUDGET, PLUGIN_SCORE_BUDGET};
 
 /// A candidate owned by Core. `content` is a searchable projection and never
 /// causes a disk or database read on the hot path.
@@ -41,21 +54,11 @@ impl SearchItem {
             use_count: 0,
         }
     }
-
-    fn searchable(&self) -> String {
-        let mut text =
-            String::with_capacity(self.title.len() + self.content.len() + self.source.len() + 2);
-        text.push_str(&self.title);
-        text.push('\n');
-        text.push_str(&self.content);
-        text.push('\n');
-        text.push_str(&self.source);
-        text
-    }
 }
 
-/// An immutable RCU snapshot. Derived text, frecency, and postings are stored
-/// inside the same Arc as items so readers never observe mixed generations.
+/// An immutable RCU snapshot. Derived text, acronyms, frecency, and postings
+/// are stored inside the same Arc as items so readers never observe mixed
+/// generations.
 #[derive(Clone, Debug)]
 pub struct SearchIndexSnapshot {
     pub generation: u64,
@@ -65,6 +68,8 @@ pub struct SearchIndexSnapshot {
     pub frecencies: Arc<[f64]>,
     pub char_masks: Arc<[u128]>,
     pub exact_postings: Arc<HashMap<String, Arc<[usize]>>>,
+    pub(crate) title_byte_lens: Arc<[u32]>,
+    pub(crate) acronyms: AcronymTable,
 }
 
 impl Default for SearchIndexSnapshot {
@@ -103,24 +108,39 @@ pub struct QueryResponse {
     pub results: Vec<SearchResult>,
 }
 
-pub const CORE_SCORE_BUDGET: f64 = 0.8;
-pub const PLUGIN_SCORE_BUDGET: f64 = 0.2;
 pub const PLUGIN_TIMEOUT: Duration = Duration::from_millis(120);
 const DEFAULT_PLUGIN_WORKERS: usize = 4;
 const PLUGIN_QUEUE_CAPACITY: usize = 64;
 const MAX_FUZZY_CANDIDATES: usize = 1024;
 
-/// Per-thread scratch for ranking. The score and stamp arrays grow only when a
-/// thread first sees a larger snapshot, then are reused by subsequent queries.
-/// Stamps make clearing proportional to the number of matched rows instead of
-/// the full 50k-item index on every keystroke.
-#[derive(Default)]
+/// Per-thread scratch for ranking. Buffers grow only when a thread first sees
+/// a larger snapshot or query, then are reused with zero hot-loop allocations.
 struct SearchScratch {
     best_scores: Vec<f64>,
     stamps: Vec<u64>,
     generation: u64,
     matched_indices: Vec<usize>,
     fuzzy_candidates: Vec<usize>,
+    query_lower: String,
+    query_token_chars: Vec<char>,
+    query_token_spans: Vec<(usize, usize)>,
+    matcher: Matcher,
+}
+
+impl Default for SearchScratch {
+    fn default() -> Self {
+        Self {
+            best_scores: Vec::new(),
+            stamps: Vec::new(),
+            generation: 0,
+            matched_indices: Vec::new(),
+            fuzzy_candidates: Vec::new(),
+            query_lower: String::with_capacity(64),
+            query_token_chars: Vec::with_capacity(64),
+            query_token_spans: Vec::with_capacity(8),
+            matcher: Matcher::new(Config::DEFAULT),
+        }
+    }
 }
 
 impl SearchScratch {
@@ -135,6 +155,36 @@ impl SearchScratch {
         self.fuzzy_candidates.clear();
     }
 
+    fn set_query_lower(&mut self, query: &str) {
+        self.query_lower.clear();
+        if query.is_ascii() {
+            self.query_lower.reserve(query.len());
+            for &byte in query.as_bytes() {
+                self.query_lower.push(byte.to_ascii_lowercase() as char);
+            }
+        } else {
+            for ch in query.chars() {
+                for lower in ch.to_lowercase() {
+                    self.query_lower.push(lower);
+                }
+            }
+        }
+    }
+
+    fn populate_unicode_tokens(&mut self) {
+        self.query_token_chars.clear();
+        self.query_token_spans.clear();
+        for token in self.query_lower.split_whitespace() {
+            let start = self.query_token_chars.len();
+            self.query_token_chars.extend(token.chars());
+            let end = self.query_token_chars.len();
+            if end > start {
+                self.query_token_spans.push((start, end));
+            }
+        }
+    }
+
+    #[inline]
     fn update(&mut self, index: usize, score: f64) {
         if self.stamps[index] != self.generation {
             self.stamps[index] = self.generation;
@@ -320,6 +370,7 @@ pub struct SearchEngine {
     sequence: Arc<AtomicU64>,
     file_cache: Mutex<LruCache<String, Arc<[SearchItem]>>>,
     plugin_pool: PluginPool,
+    frecency: FrecencyStore,
 }
 
 impl SearchEngine {
@@ -339,6 +390,7 @@ impl SearchEngine {
             sequence: Arc::new(AtomicU64::new(0)),
             file_cache: Mutex::new(LruCache::new(capacity)),
             plugin_pool: PluginPool::new(worker_count, PLUGIN_QUEUE_CAPACITY),
+            frecency: FrecencyStore::new(),
         }
     }
 
@@ -357,12 +409,32 @@ impl SearchEngine {
         self.sequence.fetch_add(1, AtomicOrdering::AcqRel) + 1
     }
 
+    /// Records a user selection for `item_id` at `now_secs` (Unix seconds).
+    ///
+    /// Uses exponential half-life decay with logarithmic frequency damping and
+    /// a strictly bounded LRU table (`MAX_FRECENCY_ENTRIES = 4_096`).
+    pub fn record_selection(&self, item_id: &str, now_secs: u64) {
+        self.frecency.record_selection(item_id, now_secs);
+    }
+
+    /// Returns the decayed dynamic frecency score for `item_id` evaluated at
+    /// `now_secs` (Unix seconds), or `0.0` if untracked or evicted.
+    pub fn frecency_score(&self, item_id: &str, now_secs: u64) -> f64 {
+        self.frecency.score(item_id, now_secs)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_frecency_len(&self) -> usize {
+        self.frecency.load_view().len()
+    }
+
     pub fn query(&self, query: &str, limit: usize) -> QueryResponse {
         let sequence = self.next_sequence();
         let snapshot = self.snapshot.load_full();
+        let frecency_view = self.frecency.load_view();
         QueryResponse {
             sequence,
-            results: rank_core(&snapshot, query, limit),
+            results: rank_core(&snapshot, &frecency_view, query, limit),
         }
     }
 
@@ -375,7 +447,8 @@ impl SearchEngine {
         let query = query.into();
         let sequence = self.next_sequence();
         let snapshot = self.snapshot.load_full();
-        let core_results = rank_core(&snapshot, &query, limit);
+        let frecency_view = self.frecency.load_view();
+        let core_results = rank_core(&snapshot, &frecency_view, &query, limit);
         let (sender, receiver) = mpsc::channel();
         let mut cancellations = Vec::with_capacity(plugins.len());
         for plugin in plugins {
@@ -412,102 +485,162 @@ impl SearchEngine {
     }
 }
 
-fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<SearchResult> {
+fn rank_core(
+    snapshot: &SearchIndexSnapshot,
+    frecency_view: &FrecencyView,
+    query: &str,
+    limit: usize,
+) -> Vec<SearchResult> {
     SEARCH_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
-        rank_core_with_scratch(snapshot, query, limit, &mut scratch)
+        rank_core_with_scratch(snapshot, frecency_view, query, limit, &mut scratch)
     })
 }
 
 fn rank_core_with_scratch(
     snapshot: &SearchIndexSnapshot,
+    frecency_view: &FrecencyView,
     query: &str,
     limit: usize,
     scratch: &mut SearchScratch,
 ) -> Vec<SearchResult> {
     let items = snapshot.items.as_ref();
-    let texts = snapshot.normalized_texts.as_ref();
-    let frecencies = snapshot.frecencies.as_ref();
-    if limit == 0 {
+    if limit == 0 || items.is_empty() {
         return Vec::new();
     }
-    if query.trim().is_empty() {
-        return items
-            .iter()
-            .enumerate()
-            .take(limit)
-            .map(|(index, item)| SearchResult {
-                item: item.clone(),
-                score: normalize(frecencies[index], CORE_SCORE_BUDGET),
-                source: ResultSource::Core,
-            })
-            .collect();
+
+    let texts = snapshot.normalized_texts.as_ref();
+    let frecencies = snapshot.frecencies.as_ref();
+    let char_masks = snapshot.char_masks.as_ref();
+    let title_byte_lens = snapshot.title_byte_lens.as_ref();
+    let acronyms = &snapshot.acronyms;
+
+    let has_dynamic = !frecency_view.is_empty();
+    let effective_now = if has_dynamic {
+        frecency_view.effective_now_secs()
+    } else {
+        0
+    };
+    let effective_frecency = |index: usize| -> f64 {
+        let base = frecencies[index];
+        if has_dynamic {
+            base + DYNAMIC_FRECENCY_WEIGHT * frecency_view.score(&items[index].id, effective_now)
+        } else {
+            base
+        }
+    };
+
+    let query_trimmed = query.trim();
+    if query_trimmed.is_empty() {
+        let mut heap = BinaryHeap::with_capacity(limit + 1);
+        for (index, item) in items.iter().enumerate() {
+            let score = normalize(effective_frecency(index), CORE_SCORE_BUDGET);
+            heap.push(ScoredIndex {
+                score,
+                index,
+                id: &item.id,
+            });
+            if heap.len() > limit {
+                heap.pop();
+            }
+        }
+        return finalize_top_k(heap, items);
     }
+
     scratch.prepare(items.len(), limit);
-    let query_lower = query.to_lowercase();
-    let query_mask = query_lower
+    scratch.set_query_lower(query_trimmed);
+
+    let query_is_ascii = scratch.query_lower.is_ascii();
+    let query_len = scratch.query_lower.len();
+    let query_has_whitespace = if query_is_ascii {
+        scratch
+            .query_lower
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace())
+    } else {
+        scratch.query_lower.chars().any(char::is_whitespace)
+    };
+    let query_mask = scratch
+        .query_lower
         .chars()
         .filter(|ch| !ch.is_whitespace())
         .fold(0u128, |mask, ch| mask | char_bit(ch));
-    let query_tokens: Vec<Vec<char>> = query_lower
-        .split_whitespace()
-        .map(|token| token.chars().collect())
-        .collect();
-    if let Some(indices) = snapshot.exact_postings.get(&query_lower) {
-        for &index in indices.iter() {
-            let text = &texts[index];
-            let position = text.find(&query_lower).unwrap_or_default();
-            let score = substring_score(
-                1.0 / (1.0 + position as f64)
-                    + query_lower.len() as f64 / text.len().max(1) as f64
-                    + frecencies[index],
-            );
-            scratch.update(index, score);
-        }
-    }
-    let mut substring_matches = 0usize;
+
+    let mut direct_matches = 0usize;
     for index in 0..items.len() {
-        if query_mask & !snapshot.char_masks[index] != 0 {
+        if query_mask & !char_masks[index] != 0 {
             continue;
         }
         let text = &texts[index];
-        if query_lower.len() > text.len() {
+        if query_len > text.len() {
             continue;
         }
-        scratch.fuzzy_candidates.push(index);
-        if let Some(position) = text.find(&query_lower) {
-            substring_matches += 1;
+        let title_len = title_byte_lens[index] as usize;
+        let title = &text[..title_len];
+        let query_lower = scratch.query_lower.as_str();
+
+        if title == query_lower {
+            direct_matches += 1;
+            let frec = effective_frecency(index);
+            scratch.update(index, exact_title_score(frec));
+        } else if title.starts_with(query_lower) {
+            direct_matches += 1;
+            let frec = effective_frecency(index);
+            scratch.update(index, title_prefix_score(query_len, title_len, frec));
+        } else if !query_has_whitespace
+            && let Some(acronym_match) = acronyms.match_query(index, query_lower)
+        {
+            direct_matches += 1;
+            let frec = effective_frecency(index);
             scratch.update(
                 index,
-                substring_score(
-                    1.0 / (1.0 + position as f64)
-                        + query_lower.len() as f64 / text.len().max(1) as f64
-                        + frecencies[index],
-                ),
+                acronym_score(acronym_match, query_len, title_len, frec),
             );
+        } else if let Some(pos) = title.find(query_lower) {
+            direct_matches += 1;
+            let frec = effective_frecency(index);
+            scratch.update(index, title_substring_score(title, pos, query_len, frec));
+        } else if let Some(rest) = text.get(title_len + 1..)
+            && let Some(pos) = rest.find(query_lower)
+        {
+            direct_matches += 1;
+            let frec = effective_frecency(index);
+            scratch.update(
+                index,
+                content_substring_score(pos, query_len, rest.len(), frec),
+            );
+        } else {
+            scratch.fuzzy_candidates.push(index);
         }
     }
-    if substring_matches <= limit {
-        let (case_matching, normalization) = if query_lower.is_ascii() {
+
+    if direct_matches <= limit && !scratch.fuzzy_candidates.is_empty() {
+        let (case_matching, normalization) = if query_is_ascii {
             (CaseMatching::Respect, Normalization::Never)
         } else {
             (CaseMatching::Ignore, Normalization::Smart)
         };
-        let pattern = Pattern::parse(&query_lower, case_matching, normalization);
-        let mut matcher = Matcher::new(Config::DEFAULT);
-        let mut fuzzy_count = 0;
+        let pattern = Pattern::parse(&scratch.query_lower, case_matching, normalization);
+        let mut unicode_tokens_ready = false;
+        let mut fuzzy_count = 0usize;
+
         for candidate_position in 0..scratch.fuzzy_candidates.len() {
             let index = scratch.fuzzy_candidates[candidate_position];
-            let subsequence_match = if query_lower.is_ascii() && texts[index].is_ascii() {
-                let text = &texts[index];
-                query_lower
+            let subsequence_match = if query_is_ascii && texts[index].is_ascii() {
+                let text = texts[index].as_bytes();
+                scratch
+                    .query_lower
                     .split_whitespace()
-                    .all(|token| is_ascii_subsequence(token.as_bytes(), text.as_bytes()))
+                    .all(|token| is_ascii_subsequence(token.as_bytes(), text))
             } else {
+                if !unicode_tokens_ready {
+                    scratch.populate_unicode_tokens();
+                    unicode_tokens_ready = true;
+                }
                 let utf32 = &snapshot.utf32_texts[index];
-                query_tokens
-                    .iter()
-                    .all(|token| is_subsequence(token, utf32))
+                scratch.query_token_spans.iter().all(|&(start, end)| {
+                    is_subsequence(&scratch.query_token_chars[start..end], utf32)
+                })
             };
             if !subsequence_match {
                 continue;
@@ -516,34 +649,37 @@ fn rank_core_with_scratch(
             fuzzy_count += 1;
         }
         scratch.fuzzy_candidates.truncate(fuzzy_count);
+
         if scratch.fuzzy_candidates.len() > MAX_FUZZY_CANDIDATES {
             // Broad fuzzy queries can match nearly every deep path. Keep the
             // expensive Unicode scorer bounded by the highest-frecency rows
             // after all cheap token and bitmap filters have run.
-            scratch.fuzzy_candidates.sort_unstable_by(|left, right| {
-                frecencies[*right]
-                    .partial_cmp(&frecencies[*left])
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| items[*left].id.cmp(&items[*right].id))
-            });
+            scratch
+                .fuzzy_candidates
+                .select_nth_unstable_by(MAX_FUZZY_CANDIDATES, |left, right| {
+                    effective_frecency(*right)
+                        .partial_cmp(&effective_frecency(*left))
+                        .unwrap_or(Ordering::Equal)
+                        .then_with(|| items[*left].id.cmp(&items[*right].id))
+                });
             scratch.fuzzy_candidates.truncate(MAX_FUZZY_CANDIDATES);
         }
+
         for candidate_position in 0..scratch.fuzzy_candidates.len() {
             let index = scratch.fuzzy_candidates[candidate_position];
-            let (haystack, _) = if query_lower.is_ascii() && texts[index].is_ascii() {
-                (Utf32Str::Ascii(texts[index].as_bytes()), true)
+            let haystack = if query_is_ascii && texts[index].is_ascii() {
+                Utf32Str::Ascii(texts[index].as_bytes())
             } else {
-                (Utf32Str::Unicode(&snapshot.utf32_texts[index]), true)
+                Utf32Str::Unicode(&snapshot.utf32_texts[index])
             };
-            let Some(raw_fuzzy_score) = pattern.score(haystack, &mut matcher) else {
+            let Some(raw_fuzzy) = pattern.score(haystack, &mut scratch.matcher) else {
                 continue;
             };
-            scratch.update(
-                index,
-                fuzzy_score(raw_fuzzy_score as f64 / 100.0 + frecencies[index]),
-            );
+            let frec = effective_frecency(index);
+            scratch.update(index, fuzzy_score(raw_fuzzy, frec));
         }
     }
+
     let mut heap = BinaryHeap::with_capacity(limit + 1);
     for &index in &scratch.matched_indices {
         let score = scratch.best_scores[index];
@@ -556,6 +692,10 @@ fn rank_core_with_scratch(
             heap.pop();
         }
     }
+    finalize_top_k(heap, items)
+}
+
+fn finalize_top_k(heap: BinaryHeap<ScoredIndex<'_>>, items: &[SearchItem]) -> Vec<SearchResult> {
     let mut scored: Vec<_> = heap.into_vec();
     scored.sort_by(|left, right| {
         right
@@ -612,11 +752,17 @@ fn result_order(a: &SearchResult, b: &SearchResult) -> Ordering {
 fn build_snapshot(items: Vec<SearchItem>, generation: u64) -> SearchIndexSnapshot {
     let now = now_ms();
     let items: Arc<[SearchItem]> = items.into();
-    let normalized_texts: Arc<[String]> = items
-        .iter()
-        .map(|item| item.searchable().to_lowercase())
-        .collect::<Vec<_>>()
-        .into();
+    let mut normalized_texts_vec = Vec::with_capacity(items.len());
+    let mut title_byte_lens_vec = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        let (text, title_len) = build_normalized_searchable(item);
+        normalized_texts_vec.push(text);
+        title_byte_lens_vec.push(title_len);
+    }
+    let normalized_texts: Arc<[String]> = normalized_texts_vec.into();
+    let title_byte_lens: Arc<[u32]> = title_byte_lens_vec.into();
+    let acronyms = AcronymTable::from_titles(items.iter().map(|item| item.title.as_str()));
+
     let utf32_texts: Arc<[Vec<char>]> = normalized_texts
         .iter()
         .map(|text| {
@@ -664,30 +810,43 @@ fn build_snapshot(items: Vec<SearchItem>, generation: u64) -> SearchIndexSnapsho
         frecencies,
         char_masks,
         exact_postings: Arc::new(exact_postings),
+        title_byte_lens,
+        acronyms,
+    }
+}
+
+fn build_normalized_searchable(item: &SearchItem) -> (String, u32) {
+    let mut text =
+        String::with_capacity(item.title.len() + item.content.len() + item.source.len() + 2);
+    push_lowercase(&mut text, &item.title);
+    let title_len = text.len().min(u32::MAX as usize) as u32;
+    text.push('\n');
+    push_lowercase(&mut text, &item.content);
+    text.push('\n');
+    push_lowercase(&mut text, &item.source);
+    (text, title_len)
+}
+
+fn push_lowercase(out: &mut String, input: &str) {
+    if input.is_ascii() {
+        for &byte in input.as_bytes() {
+            out.push(byte.to_ascii_lowercase() as char);
+        }
+    } else {
+        out.push_str(&input.to_lowercase());
     }
 }
 
 fn plugin_budget(count: usize) -> usize {
     count.min(16)
 }
-const CONTIGUOUS_SCORE_FLOOR: f64 = 0.5;
-const CONTIGUOUS_SCORE_BUDGET: f64 = CORE_SCORE_BUDGET - CONTIGUOUS_SCORE_FLOOR;
-const FUZZY_SCORE_BUDGET: f64 = CONTIGUOUS_SCORE_FLOOR;
 
-fn substring_score(score: f64) -> f64 {
-    CONTIGUOUS_SCORE_FLOOR + normalize(score, CONTIGUOUS_SCORE_BUDGET)
-}
-fn fuzzy_score(score: f64) -> f64 {
-    normalize(score, FUZZY_SCORE_BUDGET)
-}
-fn normalize(score: f64, budget: f64) -> f64 {
-    (score / (1.0 + score.abs())).clamp(0.0, 1.0) * budget
-}
 fn frecency_at(item: &SearchItem, now: u64) -> f64 {
     let age_hours = now.saturating_sub(item.last_used_unix_ms) as f64 / 3_600_000.0;
     let decay = (-age_hours / 24.0).exp();
     (item.use_count as f64 + 1.0).ln_1p() * decay
 }
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
