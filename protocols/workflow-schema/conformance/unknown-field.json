@@ -1,1 +1,1 @@
-{"schema_version":"1","id":"unknown-field","name":"Unknown","nodes":[{"id":"start","type":"input","effect":"pure"}],"edges":[],"future_field":true}
+{"schema_version":1,"id":"unknown-field","name":"Unknown","nodes":[{"id":"start","type":"input","effect":"pure"}],"edges":[],"future_field":true}

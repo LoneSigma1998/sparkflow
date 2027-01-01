@@ -1,1 +1,1 @@
-{"schema_version":"1","id":"hello-world","name":"Hello","nodes":[{"id":"start","type":"input","effect":"pure"},{"id":"out","type":"output","effect":"pure"}],"edges":[{"from":"start","to":"out"}]}
+{"schema_version":1,"id":"hello-world","name":"Hello","nodes":[{"id":"start","type":"input","effect":"pure"},{"id":"out","type":"output","effect":"pure"}],"edges":[{"from":"start","to":"out"}]}

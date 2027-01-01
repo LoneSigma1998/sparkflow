@@ -6,7 +6,7 @@
   "additionalProperties":false,
   "required":["schema_version","root","theme","limits"],
   "properties":{
-    "schema_version":{"const":"1"},
+    "schema_version":{"const":1},
     "root":{"$ref":"#/$defs/node"},
     "theme":{"$ref":"#/$defs/theme"},
     "limits":{"$ref":"#/$defs/limits"},

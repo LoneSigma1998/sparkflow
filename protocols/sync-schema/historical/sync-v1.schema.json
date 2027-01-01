@@ -5,7 +5,7 @@
   "type":"object","additionalProperties":false,
   "required":["schema_version","object_id","object_type","ciphertext","nonce","key_id","version_vector"],
   "properties":{
-    "schema_version":{"const":"1"},
+    "schema_version":{"const":1},
     "object_id":{"type":"string","pattern":"^[A-Za-z0-9._~-]{1,256}$"},
     "object_type":{"type":"string","enum":["workflow","ui_theme","plugin_manifest","clipboard_entry","file_buffer","audit_record"]},
     "ciphertext":{"type":"string","contentEncoding":"base64","maxLength":4194304},
