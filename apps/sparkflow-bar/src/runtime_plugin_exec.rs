@@ -21,13 +21,13 @@ use crate::plugin_merge::{
     resolve_plugin_execution, resolve_plugin_meta_execution, resolve_quicklook_under_plugin_root,
 };
 use crate::plugins::{
-    InstalledPlugin, MAX_RERUN_SECS, MIN_RERUN_SECS, PluginInvokeRequest, PluginItemMeta,
-    PluginKind, PluginRegistry, WarmPluginBridge,
+    InstalledPlugin, MAX_RERUN_SECS, MAX_SCRIPT_TIMEOUT_MS, MIN_RERUN_SECS, PluginInvokeRequest,
+    PluginItemMeta, PluginKind, PluginRegistry, WarmPluginBridge, verify_plugin_package_integrity,
 };
 use crate::runtime::RuntimeCompletion;
 use sparkflow_core_search::SearchItem;
 
-pub(super) const PLUGIN_INVOKE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const PLUGIN_INVOKE_TIMEOUT: Duration = Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS);
 const MAX_SCRIPT_FILTER_INVOKE_ARG_BYTES: usize = 8 * 1024;
 const MAX_LARGETYPE_BYTES: usize = 4_096;
 pub(super) const MAX_REJECTED_QUICKLOOKS: usize = 64;
@@ -191,6 +191,24 @@ pub(super) fn execute_authorized_plugin(
     inv: &PendingPluginInvocation,
     grant_id: &str,
 ) -> ExecutionOutcome {
+    if let Err(err) = verify_plugin_package_integrity(&inv.plugin) {
+        let outcome = ExecutionOutcome::keep_open(false, format!("插件完整性校验失败: {err}"));
+        let _ = kernel.record_external_execution(
+            &inv.workflow_id,
+            &inv.trust,
+            outcome.clone(),
+            json!({
+                "plugin_id": inv.plugin.id,
+                "kind": kind_label(&inv.plugin.kind),
+                "grant_id": grant_id,
+                "wasm_workflow_hash": inv.plugin.trust.wasm_workflow_hash,
+                "used_wasm_host": matches!(inv.plugin.kind, PluginKind::Wasm { .. }),
+                "error": err.to_string(),
+            }),
+        );
+        return outcome;
+    }
+
     let run_bridge = match &inv.plugin.kind {
         PluginKind::Wasm { .. } | PluginKind::Workflow { .. } => true,
         PluginKind::ScriptFilter { .. } => should_invoke_script_filter(inv),
@@ -282,6 +300,7 @@ pub(super) fn execute_authorized_plugin(
         "plugin_id": inv.plugin.id,
         "kind": kind_label(&inv.plugin.kind),
         "grant_id": grant_id,
+        "wasm_workflow_hash": inv.plugin.trust.wasm_workflow_hash,
         "used_wasm_host": used_wasm_host,
         "output_text": output_text,
         "copy_text": copy_text,
@@ -615,6 +634,18 @@ pub(super) fn prepare_plugin_invocation(
         }
     };
 
+    if let Err(err) = verify_plugin_package_integrity(&plugin) {
+        let _ = kernel.audit_log().append_value(
+            "external_workflow.denied",
+            json!({
+                "workflow_id": workflow_id,
+                "plugin_id": plugin.id,
+                "reason": format!("PackageIntegrityMismatch: {err}"),
+            }),
+        );
+        return PreparedPluginAction::Denied(format!("插件完整性校验失败: {err}"));
+    }
+
     match plugin.trust_metadata() {
         Ok(trust) => PreparedPluginAction::Invoke(Box::new(PendingPluginInvocation {
             plugin,
@@ -658,6 +689,20 @@ pub(super) fn authorize_and_execute_plugin(
     seq: u64,
     inv: Box<PendingPluginInvocation>,
 ) -> ExternalDispatchResult {
+    if let Err(err) = verify_plugin_package_integrity(&inv.plugin) {
+        let _ = kernel.audit_log().append_value(
+            "external_workflow.denied",
+            json!({
+                "workflow_id": inv.workflow_id,
+                "plugin_id": inv.plugin.id,
+                "reason": format!("PackageIntegrityMismatch: {err}"),
+            }),
+        );
+        return ExternalDispatchResult::Denied(ExecutionOutcome::keep_open(
+            false,
+            format!("插件完整性校验失败: {err}"),
+        ));
+    }
     let (effect, resource, params) = build_auth_parameters(&inv.plugin, &inv.request);
     let auth_seq = seq.max(kernel.snapshot().sequence.saturating_add(1));
     match kernel.authorize_external_workflow(

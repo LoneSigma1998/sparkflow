@@ -19,20 +19,23 @@ use sparkflow_core_kernel::ExecutionEffect;
 use sparkflow_core_protocol::{SessionToken, decode_bounded_json};
 
 #[cfg(test)]
+use super::build_wasm_register_manifest;
+#[cfg(test)]
 use super::parse_wasm_manifest;
 use super::plugin_script_exec::kill_process_tree;
 use super::{
-    BridgeCore, ChildPidGuard, ExecTask, build_wasm_register_manifest, load_wasm_manifest_raw,
-    simple_rich_item, try_lock_until,
+    BridgeCore, ChildPidGuard, ExecTask, load_wasm_manifest_raw, simple_rich_item, try_lock_until,
+};
+use crate::plugins::plugin_integrity::{
+    build_wasm_wire_manifest_and_hash, verify_plugin_package_integrity,
 };
 use crate::plugins::plugin_invoke::effect_to_wire_str;
 use crate::plugins::{
     InstalledPlugin, MAX_SCRIPT_TIMEOUT_MS, PluginArg, PluginError, PluginInvokeRequest,
-    PluginInvokeResult, PluginKind, PluginQueryBatch, non_empty, read_bounded,
+    PluginInvokeResult, PluginKind, PluginQueryBatch, non_empty,
 };
 
 const MAX_FRAME: usize = 4 * 1024 * 1024;
-const MAX_WASM: usize = 2 * 1024 * 1024;
 const MAX_INVOKE_PARAMS: usize = 64;
 const SOCK_ENV: &str = "SPARKFLOW_WASM_HOST_SOCKET";
 const TOK_ENV: &str = "SPARKFLOW_WASM_HOST_SESSION_TOKEN";
@@ -110,12 +113,7 @@ enum WasmErr {
 }
 
 pub(super) fn run_wasm_plugin(core: &BridgeCore, task: &ExecTask) -> PluginQueryBatch {
-    let PluginKind::Wasm {
-        wasm_path,
-        manifest_path,
-        host_binary,
-    } = &task.0.kind
-    else {
+    let PluginKind::Wasm { host_binary, .. } = &task.0.kind else {
         return PluginQueryBatch::default();
     };
     let Some(bin) = host_binary.as_deref() else {
@@ -133,6 +131,14 @@ pub(super) fn run_wasm_plugin(core: &BridgeCore, task: &ExecTask) -> PluginQuery
     if Instant::now() >= task.3 || core.is_stale(task.2) || core.is_shutting_down() {
         return PluginQueryBatch::default();
     }
+    if let Err(err) = verify_plugin_package_integrity(&task.0) {
+        if let Some(slot) = core.wasm_session_slot(bin, &task.0.id)
+            && let Ok(mut guard) = slot.try_lock()
+        {
+            *guard = None;
+        }
+        return wasm_error_batch(&task.0, "integrity_mismatch", &err.to_string());
+    }
     // Outer map lock is held strictly for O(1) lookup and released before slot lock or I/O.
     let Some(slot) = core.wasm_session_slot(bin, &task.0.id) else {
         return wasm_error_batch(&task.0, "session_lock", "WASM 宿主会话锁不可用");
@@ -145,7 +151,7 @@ pub(super) fn run_wasm_plugin(core: &BridgeCore, task: &ExecTask) -> PluginQuery
             ..Default::default()
         };
     };
-    match exec_query_slot(&mut guard, bin, core, task, wasm_path, manifest_path) {
+    match exec_query_slot(&mut guard, bin, core, task) {
         Ok(b) => b,
         Err((ph, WasmErr::TimedOut)) => {
             *guard = None;
@@ -170,9 +176,9 @@ pub(crate) fn invoke_wasm_plugin(
     deadline: Instant,
 ) -> Result<PluginInvokeResult, PluginError> {
     let PluginKind::Wasm {
-        wasm_path,
         manifest_path,
         host_binary,
+        ..
     } = &plugin.kind
     else {
         return Err(PluginError::Execution("not a WASM plugin".into()));
@@ -188,9 +194,17 @@ pub(crate) fn invoke_wasm_plugin(
     let rem_ms = deadline
         .saturating_duration_since(Instant::now())
         .as_millis()
-        .max(1) as u64;
+        .clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
     if Instant::now() >= deadline || core.is_shutting_down() {
         return Err(PluginError::TimedOut { timeout_ms: rem_ms });
+    }
+    if let Err(err) = verify_plugin_package_integrity(plugin) {
+        if let Some(slot) = core.wasm_session_slot(bin, &plugin.id)
+            && let Ok(mut guard) = slot.try_lock()
+        {
+            *guard = None;
+        }
+        return Err(err);
     }
     let slot = core
         .wasm_session_slot(bin, &plugin.id)
@@ -202,7 +216,6 @@ pub(crate) fn invoke_wasm_plugin(
         bin,
         core,
         plugin,
-        wasm_path,
         manifest_path,
         req,
         grant_id,
@@ -231,8 +244,6 @@ fn ensure_registered_slot<'a>(
     bin: &Path,
     core: &BridgeCore,
     plugin: &InstalledPlugin,
-    wp: &Path,
-    mp: &Path,
     deadline: Instant,
 ) -> Result<&'a mut WasmHostSession, (&'static str, WasmErr)> {
     if slot.is_none() {
@@ -241,8 +252,7 @@ fn ensure_registered_slot<'a>(
     }
     let s = slot.as_mut().expect("session inserted");
     if !s.registered.contains(&plugin.id) {
-        s.register(plugin, wp, mp, deadline)
-            .map_err(|e| ("register", e))?;
+        s.register(plugin, deadline).map_err(|e| ("register", e))?;
         s.registered.insert(plugin.id.clone());
     }
     Ok(s)
@@ -253,10 +263,8 @@ fn exec_query_slot(
     bin: &Path,
     core: &BridgeCore,
     task: &ExecTask,
-    wp: &Path,
-    mp: &Path,
 ) -> Result<PluginQueryBatch, (&'static str, WasmErr)> {
-    let s = ensure_registered_slot(slot, bin, core, &task.0, wp, mp, task.3)?;
+    let s = ensure_registered_slot(slot, bin, core, &task.0, task.3)?;
     if core.is_stale(task.2) || core.is_shutting_down() {
         return Ok(PluginQueryBatch::default());
     }
@@ -269,13 +277,12 @@ fn exec_invoke_slot(
     bin: &Path,
     core: &BridgeCore,
     plugin: &InstalledPlugin,
-    wp: &Path,
     mp: &Path,
     req: &PluginInvokeRequest,
     grant_id: Option<&str>,
     deadline: Instant,
 ) -> Result<PluginInvokeResult, (&'static str, WasmErr)> {
-    let s = ensure_registered_slot(slot, bin, core, plugin, wp, mp, deadline)?;
+    let s = ensure_registered_slot(slot, bin, core, plugin, deadline)?;
     if core.is_shutting_down() {
         return Err(("invoke", WasmErr::TimedOut));
     }
@@ -382,12 +389,21 @@ impl WasmHostSession {
             cmd.env("SystemRoot", &r)
                 .env("PATH", format!(r"{r}\System32;{r}"));
         }
+        let reservation = core.reserve_child_slot().map_err(|e| {
+            #[cfg(unix)]
+            let _ = std::fs::remove_dir_all(&socket_dir);
+            tr(e.to_string())
+        })?;
         let mut child = cmd.spawn().map_err(|e| {
             #[cfg(unix)]
             let _ = std::fs::remove_dir_all(&socket_dir);
             tr(e.to_string())
         })?;
-        let pid_guard = core.track_child(child.id());
+        let pid_guard = core.bind_child_slot(reservation, &mut child).map_err(|e| {
+            #[cfg(unix)]
+            let _ = std::fs::remove_dir_all(&socket_dir);
+            tr(e.to_string())
+        })?;
         let clean = |c: &mut Child| {
             kill_process_tree(c);
             #[cfg(unix)]
@@ -470,23 +486,32 @@ impl WasmHostSession {
         }
     }
 
-    fn register(
-        &mut self,
-        p: &InstalledPlugin,
-        wp: &Path,
-        mp: &Path,
-        dl: Instant,
-    ) -> Result<(), WasmErr> {
-        let rel = wp.strip_prefix(&p.root_dir).unwrap_or(wp).to_string_lossy();
-        let wasm = read_bounded(&p.root_dir, &rel, MAX_WASM)
-            .map_err(|e| WasmErr::Rejected(e.to_string()))?;
-        let manifest =
-            build_wasm_register_manifest(p, mp).map_err(|e| WasmErr::Rejected(e.to_string()))?;
+    fn register(&mut self, p: &InstalledPlugin, dl: Instant) -> Result<(), WasmErr> {
+        verify_plugin_package_integrity(p).map_err(|e| WasmErr::Rejected(e.to_string()))?;
+        let frozen = p
+            .trust
+            .integrity
+            .wasm_package
+            .as_ref()
+            .ok_or_else(|| WasmErr::Rejected("missing frozen WASM package bytes".into()))?;
+        let (manifest, expected_hash, _) = build_wasm_wire_manifest_and_hash(
+            &p.id,
+            &p.trust.signer,
+            &frozen.manifest_bytes,
+            &frozen.wasm_bytes,
+        )
+        .map_err(|e| WasmErr::Rejected(e.to_string()))?;
+        if expected_hash != frozen.workflow_hash {
+            return Err(WasmErr::Rejected(
+                "plugin package integrity mismatch (modified after scan)".into(),
+            ));
+        }
         let req = json!({
             "Register": {
                 "plugin_id": p.id,
-                "wasm": wasm,
+                "wasm": frozen.wasm_bytes.as_ref(),
                 "manifest": manifest,
+                "expected_workflow_hash": expected_hash,
                 "dependency_lock_hash": p.trust.dependency_lock_sha256,
                 "policy_version": p.trust.policy_version,
             }
@@ -594,6 +619,13 @@ impl WasmHostSession {
             Cancelled,
         }
 
+        verify_plugin_package_integrity(p).map_err(|e| WasmErr::Rejected(e.to_string()))?;
+        let frozen = p
+            .trust
+            .integrity
+            .wasm_package
+            .as_ref()
+            .ok_or_else(|| WasmErr::Rejected("missing frozen WASM package bytes".into()))?;
         let manifest =
             load_wasm_manifest_raw(p, mp).map_err(|e| WasmErr::Rejected(e.to_string()))?;
         self.invoke_seq = self.invoke_seq.saturating_add(1);
@@ -675,6 +707,7 @@ impl WasmHostSession {
                 "batch": batch,
                 "cross_boundary_write": cross_boundary,
                 "resource": resource_scope,
+                "expected_workflow_hash": frozen.workflow_hash,
                 "dependency_lock_hash": p.trust.dependency_lock_sha256,
                 "policy_version": p.trust.policy_version,
             }
@@ -953,17 +986,43 @@ mod tests {
             b.invoke_plugin(&demo, &deny, None, Duration::from_secs(2))
                 .is_err()
         );
-        let t0 = Instant::now();
-        assert_eq!(
-            b.query_batch_sync_bounded("wd fast", 10, Duration::from_millis(120))
-                .items
-                .len(),
-            1
+        // Hanging WASM Invoke must strictly enforce <= 120ms deadline (even when caller requests 5s),
+        // kill/evict the session, and allow subsequent invokes to recover cleanly.
+        let t_hang = Instant::now();
+        let hang_err = b
+            .invoke_plugin(
+                &demo,
+                &PluginInvokeRequest {
+                    query: "hang-invoke".into(),
+                    ..Default::default()
+                },
+                Some("grant-ok"),
+                Duration::from_secs(5),
+            )
+            .expect_err("hanging WASM invoke must time out within 120ms");
+        assert!(
+            matches!(hang_err, PluginError::TimedOut { timeout_ms } if timeout_ms <= 120),
+            "expected <= 120ms timeout, got {hang_err:?}"
         );
-        assert!(t0.elapsed() < Duration::from_millis(120));
+        assert!(
+            t_hang.elapsed() < Duration::from_millis(400),
+            "hanging WASM invoke took {:?}",
+            t_hang.elapsed()
+        );
+        let t0 = Instant::now();
+        let mut recovered = PluginQueryBatch::default();
+        for seq in 10..=15_u64 {
+            recovered = b.query_batch_sync_bounded("wd fast", seq, Duration::from_millis(120));
+            if !recovered.items.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(recovered.items.len(), 1);
+        assert!(t0.elapsed() < Duration::from_millis(600));
         let t1 = Instant::now();
         assert!(
-            b.query_batch_sync_bounded("wd hang", 11, Duration::from_millis(500))
+            b.query_batch_sync_bounded("wd hang", 20, Duration::from_millis(500))
                 .items
                 .is_empty()
                 && t1.elapsed() < Duration::from_millis(300)
@@ -1055,12 +1114,13 @@ mod tests {
             &mut s,
             json!({ "Accepted": { "session_id": vec![7_u8; 32] } }),
         );
-        let mut regd = HashSet::new();
+        let mut regd = BTreeMap::<String, String>::new();
         while let Some(req) = rd(&mut s) {
             if let Some(reg) = req.get("Register") {
                 let id = reg["plugin_id"].as_str().unwrap();
                 let w: Vec<u8> = serde_json::from_value(reg["wasm"].clone()).unwrap();
-                let (lock, pv) = (
+                let (wf_hash, lock, pv) = (
+                    reg["expected_workflow_hash"].as_str().unwrap_or(""),
                     reg["dependency_lock_hash"].as_str().unwrap_or(""),
                     reg["policy_version"].as_str().unwrap_or(""),
                 );
@@ -1068,15 +1128,17 @@ mod tests {
                     w.starts_with(b"\0asm")
                         && reg["manifest"]["id"].as_str() == Some(id)
                         && qv(&reg["manifest"]["quota"]) == CUSTOM_Q
+                        && wf_hash.starts_with("sha256:")
+                        && wf_hash.len() == 71
                         && lock.starts_with("sha256:")
                         && lock.len() == 71
                         && !pv.is_empty()
                 );
-                regd.insert(id.to_owned());
+                regd.insert(id.to_owned(), wf_hash.to_owned());
                 wr(&mut s, Value::String("Registered".into()));
             } else if let Some(q) = req.get("Query") {
                 let pid = q["plugin_id"].as_str().unwrap();
-                assert!(regd.contains(pid));
+                assert!(regd.contains_key(pid));
                 let text = q["request"]["text"].as_str().unwrap_or("");
                 if text == "hang" || (text == "hang-only-first" && pid == "wasm.hang") {
                     thread::sleep(Duration::from_secs(5));
@@ -1089,16 +1151,26 @@ mod tests {
                 );
             } else if let Some(inv) = req.get("Invoke") {
                 let pid = inv["plugin_id"].as_str().unwrap();
-                let (lock, pv) = (
+                let (wf_hash, lock, pv) = (
+                    inv["expected_workflow_hash"].as_str().unwrap_or(""),
                     inv["dependency_lock_hash"].as_str().unwrap_or(""),
                     inv["policy_version"].as_str().unwrap_or(""),
                 );
                 assert!(
-                    regd.contains(pid)
+                    regd.get(pid).map(String::as_str) == Some(wf_hash)
+                        && wf_hash.starts_with("sha256:")
+                        && wf_hash.len() == 71
                         && lock.starts_with("sha256:")
                         && lock.len() == 71
                         && !pv.is_empty()
                 );
+                let is_hang = inv["request"]["parameters"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|p| p[0] == "query" && p[1] == "hang-invoke"));
+                if is_hang {
+                    thread::sleep(Duration::from_secs(5));
+                    break;
+                }
                 let is_deny = inv["request"]["parameters"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|p| p[0] == "query" && p[1] == "deny"));

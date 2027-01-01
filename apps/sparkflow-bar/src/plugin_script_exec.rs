@@ -22,6 +22,7 @@ use sparkflow_core_protocol::decode_bounded_json;
 use super::{BridgeCore, ExecTask, StdoutJob};
 #[cfg(unix)]
 use super::{ChildPidGuard, host_rpc_bounded, try_lock_until};
+use crate::plugins::plugin_integrity::verify_plugin_package_integrity;
 use crate::plugins::plugin_invoke::{
     MAX_INVOKE_TIMEOUT_MS, sanitize_invoke_variables, var_env_name,
 };
@@ -82,6 +83,39 @@ pub(super) fn script_spec_for(kind: &PluginKind) -> Option<ScriptExecSpec<'_>> {
     }
 }
 
+fn drain_stdout_bounded(
+    out_rx: &mpsc::Receiver<Result<Vec<u8>, PluginError>>,
+    child_pid: u32,
+    drain_wait: Duration,
+    is_cancelled: impl Fn() -> bool,
+    timed_out: impl Fn() -> PluginError,
+) -> Result<Vec<u8>, PluginError> {
+    let drain_deadline = Instant::now() + drain_wait;
+    loop {
+        if is_cancelled() {
+            kill_pid_tree(child_pid);
+            return Err(timed_out());
+        }
+        let rem = drain_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            kill_pid_tree(child_pid);
+            return Err(timed_out());
+        }
+        match out_rx.recv_timeout(rem.min(Duration::from_millis(5))) {
+            Ok(Ok(bytes)) => return Ok(bytes),
+            Ok(Err(err)) => {
+                kill_pid_tree(child_pid);
+                return Err(err);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                kill_pid_tree(child_pid);
+                return Err(timed_out());
+            }
+        }
+    }
+}
+
 pub(super) fn run_script_direct(
     core: &BridgeCore,
     task: &ExecTask,
@@ -95,10 +129,18 @@ pub(super) fn run_script_direct(
             spec.interpreter.to_owned(),
         ));
     }
+    verify_plugin_package_integrity(&task.0)?;
     let rem_now = || task.3.saturating_duration_since(Instant::now());
     let budget_ms = rem_now()
         .as_millis()
         .clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
+    let timed_out = || PluginError::TimedOut {
+        timeout_ms: budget_ms,
+    };
+    if rem_now().is_zero() {
+        return Err(timed_out());
+    }
+    let reservation = core.reserve_child_slot()?;
     let mut cmd = Command::new(resolve_interpreter_program(spec.interpreter));
     cmd.args(interp_args(spec.interpreter, spec.script_path, spec.args))
         .arg(&task.1)
@@ -114,7 +156,8 @@ pub(super) fn run_script_direct(
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
-    let _pid_guard = core.track_child(child.id());
+    let child_pid = child.id();
+    let _pid_guard = core.bind_child_slot(reservation, &mut child)?;
     let stdout = child
         .stdout
         .take()
@@ -124,9 +167,6 @@ pub(super) fn run_script_direct(
         kill_process_tree(&mut child);
         return Err(PluginError::Execution("drainer queue full".into()));
     }
-    let timed_out = || PluginError::TimedOut {
-        timeout_ms: budget_ms,
-    };
     let exited_ok = loop {
         if core.is_stale(task.2) || core.is_shutting_down() {
             kill_process_tree(&mut child);
@@ -145,7 +185,14 @@ pub(super) fn run_script_direct(
     let drain_wait = rem_now()
         .max(Duration::from_millis(10))
         .min(Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS));
-    let bytes = out_rx.recv_timeout(drain_wait).map_err(|_| timed_out())??;
+    let bytes = drain_stdout_bounded(
+        &out_rx,
+        child_pid,
+        drain_wait,
+        || core.is_stale(task.2) || core.is_shutting_down(),
+        timed_out,
+    )?;
+    drop(_pid_guard);
     if !exited_ok || core.is_stale(task.2) || core.is_shutting_down() {
         return Ok(PluginQueryBatch::default());
     }
@@ -171,6 +218,7 @@ pub(crate) fn invoke_script_plugin(
             spec.interpreter.to_owned(),
         ));
     }
+    verify_plugin_package_integrity(plugin)?;
     let vars = sanitize_invoke_variables(&req.variables)?;
     let query_env = if !req.query.is_empty() {
         req.query.as_str()
@@ -197,6 +245,13 @@ pub(crate) fn invoke_script_plugin(
     let budget_ms = rem_now()
         .as_millis()
         .clamp(1, MAX_INVOKE_TIMEOUT_MS as u128) as u64;
+    let timed_out = || PluginError::TimedOut {
+        timeout_ms: budget_ms,
+    };
+    if rem_now().is_zero() {
+        return Err(timed_out());
+    }
+    let reservation = core.reserve_child_slot()?;
     let mut cmd = Command::new(resolve_interpreter_program(spec.interpreter));
     cmd.args(interp_args(spec.interpreter, spec.script_path, spec.args));
     if !req.args.is_empty() {
@@ -218,7 +273,8 @@ pub(crate) fn invoke_script_plugin(
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
-    let _pid_guard = core.track_child(child.id());
+    let child_pid = child.id();
+    let _pid_guard = core.bind_child_slot(reservation, &mut child)?;
     let stdout = child
         .stdout
         .take()
@@ -228,9 +284,6 @@ pub(crate) fn invoke_script_plugin(
         kill_process_tree(&mut child);
         return Err(PluginError::Execution("drainer queue full".into()));
     }
-    let timed_out = || PluginError::TimedOut {
-        timeout_ms: budget_ms,
-    };
     let status = loop {
         if core.is_shutting_down() {
             kill_process_tree(&mut child);
@@ -249,7 +302,14 @@ pub(crate) fn invoke_script_plugin(
     let drain_wait = rem_now()
         .max(Duration::from_millis(10))
         .min(Duration::from_millis(MAX_INVOKE_TIMEOUT_MS));
-    let bytes = out_rx.recv_timeout(drain_wait).map_err(|_| timed_out())??;
+    let bytes = drain_stdout_bounded(
+        &out_rx,
+        child_pid,
+        drain_wait,
+        || core.is_shutting_down(),
+        timed_out,
+    )?;
+    drop(_pid_guard);
     if !status.success() {
         return Err(PluginError::Execution(format!(
             "script plugin `{}` exited with {status}",
@@ -268,6 +328,9 @@ pub(super) fn try_script_host(
 ) -> Option<PluginQueryBatch> {
     let bin = core.script_host_binary.as_deref()?;
     let spec = script_spec_for(&task.0.kind)?;
+    if verify_plugin_package_integrity(&task.0).is_err() {
+        return Some(PluginQueryBatch::default());
+    }
     let deadline = task
         .3
         .min(Instant::now() + timeout.min(Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS)));
@@ -349,13 +412,14 @@ fn connect_script_host(
     if Instant::now() >= deadline || core.is_shutting_down() {
         return None;
     }
+    let reservation = core.reserve_child_slot().ok()?;
     let mut cmd = Command::new(bin);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
     let mut child = cmd.spawn().ok()?;
-    let pid_guard = core.track_child(child.id());
+    let pid_guard = core.bind_child_slot(reservation, &mut child).ok()?;
     let out = child.stdout.take()?;
     let (line_tx, line_rx) = mpsc::sync_channel(1);
     if drainer.try_send(StdoutJob::Line(out, line_tx)).is_err() {
@@ -440,29 +504,95 @@ pub(super) fn interp_args(interp: &str, script: &Path, extra: &[String]) -> Vec<
 fn resolve_interpreter_program(interpreter: &str) -> PathBuf {
     #[cfg(windows)]
     {
-        let candidates: &[&str] = match interpreter {
-            "python3" => &["python3.exe", "python.exe"],
-            "node" => &["node.exe"],
-            "pwsh" => &["pwsh.exe"],
-            "cmd" => &["cmd.exe"],
-            "bash" => &["bash.exe"],
-            _ => &[],
+        let is_valid_exe = |cand: &Path| {
+            std::fs::symlink_metadata(cand)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
         };
-        if let Some(path_var) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                for name in candidates {
+        let is_wsl_bash_shim = |cand: &Path| {
+            let lower = cand.to_string_lossy().to_ascii_lowercase();
+            lower.ends_with(r"\windows\system32\bash.exe")
+        };
+        let find_on_path = |names: &[&str], skip_wsl: bool| -> Option<PathBuf> {
+            let path_var = std::env::var_os("PATH")?;
+            for name in names {
+                for dir in std::env::split_paths(&path_var) {
                     let cand = dir.join(name);
-                    if let Ok(m) = std::fs::symlink_metadata(&cand)
-                        && !m.file_type().is_symlink()
-                        && m.is_file()
-                    {
-                        return cand;
+                    if is_valid_exe(&cand) && (!skip_wsl || !is_wsl_bash_shim(&cand)) {
+                        return Some(cand);
                     }
                 }
             }
+            None
+        };
+        let find_in_git_for_windows = |rels: &[&str]| -> Option<PathBuf> {
+            let mut roots = vec![PathBuf::from(r"C:\Program Files\Git")];
+            for env_var in ["ProgramFiles", "ProgramFiles(x86)"] {
+                if let Some(pf) = std::env::var_os(env_var) {
+                    let p = PathBuf::from(pf).join("Git");
+                    if !roots.contains(&p) {
+                        roots.push(p);
+                    }
+                }
+            }
+            for root in roots {
+                for rel in rels {
+                    let cand = root.join(rel);
+                    if is_valid_exe(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+            None
+        };
+        match interpreter {
+            "/bin/sh" | "sh" => {
+                if let Some(p) = find_on_path(&["sh.exe"], false)
+                    .or_else(|| find_in_git_for_windows(&[r"bin\sh.exe", r"usr\bin\sh.exe"]))
+                    .or_else(|| find_on_path(&["bash.exe"], true))
+                    .or_else(|| find_in_git_for_windows(&[r"bin\bash.exe", r"usr\bin\bash.exe"]))
+                {
+                    return p;
+                }
+            }
+            "bash" => {
+                if let Some(p) = find_on_path(&["bash.exe"], true)
+                    .or_else(|| find_in_git_for_windows(&[r"bin\bash.exe", r"usr\bin\bash.exe"]))
+                    .or_else(|| find_on_path(&["bash.exe"], false))
+                {
+                    return p;
+                }
+            }
+            "python3" => {
+                if let Some(p) = find_on_path(&["python3.exe", "python.exe"], false) {
+                    return p;
+                }
+            }
+            "node" => {
+                if let Some(p) = find_on_path(&["node.exe"], false) {
+                    return p;
+                }
+            }
+            "pwsh" => {
+                if let Some(p) = find_on_path(&["pwsh.exe"], false) {
+                    return p;
+                }
+            }
+            "cmd" => {
+                if let Some(p) = find_on_path(&["cmd.exe"], false) {
+                    return p;
+                }
+            }
+            _ => {}
         }
     }
     PathBuf::from(interpreter)
+}
+
+/// Resolves the `%SystemRoot%`-anchored absolute `System32\taskkill.exe` path
+/// so Windows process-tree termination never relies on bare `PATH` lookup.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn resolved_windows_taskkill_path() -> String {
+    sparkflow_core_kernel::trusted_windows_system_exe(r"System32\taskkill.exe")
 }
 
 /// Terminates an OS process group (Unix) or process tree (Windows) by PID without
@@ -490,12 +620,16 @@ pub(super) fn kill_pid_tree(pid: u32) {
     }
     #[cfg(windows)]
     if pid > 0 {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let taskkill = resolved_windows_taskkill_path();
+        let taskkill_path = Path::new(&taskkill);
+        if sparkflow_core_kernel::validate_windows_system_executable(taskkill_path).is_ok() {
+            let _ = Command::new(taskkill_path)
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
     }
 }
 
@@ -511,11 +645,35 @@ pub(super) fn sanitized_env(plugin_id: &str, query_arg: &str) -> BTreeMap<String
     #[cfg(windows)]
     {
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let mut path_parts = vec![format!(r"{root}\System32"), root.clone()];
+        let mut git_roots = vec![PathBuf::from(r"C:\Program Files\Git")];
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            let p = PathBuf::from(pf).join("Git");
+            if !git_roots.contains(&p) {
+                git_roots.push(p);
+            }
+        }
+        for git_root in git_roots {
+            for sub in ["cmd", "bin", r"usr\bin"] {
+                let dir = git_root.join(sub);
+                if std::fs::symlink_metadata(&dir)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                {
+                    let s = dir.to_string_lossy().into_owned();
+                    if !path_parts.contains(&s) {
+                        path_parts.push(s);
+                    }
+                }
+            }
+        }
+        let temp_dir = std::env::temp_dir().to_string_lossy().into_owned();
         BTreeMap::from([
-            ("PATH".into(), format!(r"{root}\System32;{root}")),
+            ("PATH".into(), path_parts.join(";")),
             ("SystemRoot".into(), root.clone()),
             ("COMSPEC".into(), format!(r"{root}\System32\cmd.exe")),
             ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()),
+            ("TEMP".into(), temp_dir.clone()),
+            ("TMP".into(), temp_dir),
             ("PYTHONUTF8".into(), "1".into()),
             ("PYTHONIOENCODING".into(), "utf-8".into()),
             ("SPARKFLOW_PLUGIN_ID".into(), plugin_id.to_owned()),
@@ -711,6 +869,120 @@ mod tests {
         );
         assert!(
             r1.items[1].search_item.title.len() == 12 && r1.items[2].search_item.title.len() == 64
+        );
+    }
+
+    #[test]
+    fn resolved_windows_taskkill_path_is_systemroot_anchored_and_validator_rejects_symlinks() {
+        let path = resolved_windows_taskkill_path();
+        assert_ne!(path.to_ascii_lowercase(), "taskkill");
+        assert_ne!(path.to_ascii_lowercase(), "taskkill.exe");
+        assert!(
+            path.to_ascii_lowercase()
+                .ends_with(r"\system32\taskkill.exe"),
+            "expected SystemRoot-anchored System32\\taskkill.exe, got {path}"
+        );
+        let bytes = path.as_bytes();
+        assert!(
+            bytes.len() > 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\',
+            "expected absolute Windows drive path, got {path}"
+        );
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let regular = tmp.path().join("taskkill.exe");
+        std::fs::write(&regular, b"stub").expect("write regular");
+        sparkflow_core_kernel::validate_windows_system_executable(&regular)
+            .expect("regular non-symlink file passes");
+        assert!(sparkflow_core_kernel::validate_windows_system_executable(tmp.path()).is_err());
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("symlink_taskkill.exe");
+            std::os::unix::fs::symlink(&regular, &link).expect("symlink");
+            assert!(
+                sparkflow_core_kernel::validate_windows_system_executable(&link).is_err(),
+                "symlinked taskkill.exe must be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_exit_zero_with_grandchild_holding_stdout_kills_grandchild_and_never_hangs_drop() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("stdout-leak");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let pid_file = tmp.path().join("leaked_grandchild.pid");
+        // Parent prints partial output and exits 0 immediately while background grandchild
+        // inherits stdout and keeps the pipe write-end open for 30s!
+        fs::write(
+            dir.join("leak.sh"),
+            format!(
+                "#!/bin/sh\nprintf 'partial'\n(/bin/sleep 30) &\nprintf '%s' \"$!\" > \"{}\"\nexit 0\n",
+                pid_file.display()
+            ),
+        )
+        .expect("script");
+        fs::write(
+            dir.join("plugin.json"),
+            r#"{"id":"stdout.leak","name":"Leak","keyword":"lk","script":"leak.sh","interpreter":"/bin/sh","timeout_ms":120}"#,
+        )
+        .expect("manifest");
+        let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+        let plugin = reg.plugins()[0].clone();
+        let bridge = WarmPluginBridge::with_options(reg, 2, None);
+
+        let t0 = Instant::now();
+        let err = bridge
+            .invoke_plugin(
+                &plugin,
+                &PluginInvokeRequest {
+                    query: "go".into(),
+                    ..Default::default()
+                },
+                None,
+                Duration::from_millis(120),
+            )
+            .expect_err("grandchild holding stdout must time out cleanly");
+        assert!(
+            matches!(err, PluginError::TimedOut { .. }),
+            "expected TimedOut, got {err:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(450),
+            "invoke took too long: {:?}",
+            t0.elapsed()
+        );
+
+        let raw_pid = fs::read_to_string(&pid_file).expect("grandchild pid file");
+        let pid_str = raw_pid.trim();
+        assert!(!pid_str.is_empty(), "grandchild pid must be recorded");
+        let mut alive = true;
+        for _ in 0..30 {
+            alive = Command::new("/bin/kill")
+                .args(["-0", pid_str])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !alive,
+            "grandchild pid {pid_str} holding stdout survived timeout kill!"
+        );
+
+        let drop_start = Instant::now();
+        drop(bridge);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(500),
+            "WarmPluginBridge::drop hung for {:?} after stdout-holding grandchild!",
+            drop_start.elapsed()
         );
     }
 }

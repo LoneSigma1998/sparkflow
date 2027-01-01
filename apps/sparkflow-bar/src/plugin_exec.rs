@@ -11,13 +11,17 @@ use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+#[cfg(any(unix, test))]
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use sparkflow_core_protocol::decode_bounded_json;
 use sparkflow_core_search::SearchItem;
 
@@ -25,11 +29,15 @@ pub(crate) use plugin_script_exec::invoke_script_plugin;
 #[cfg(unix)]
 use plugin_script_exec::read_bounded_line;
 use plugin_script_exec::{
-    ScriptHostSession, kill_pid_tree, read_bounded_stdout, run_script_direct, try_script_host,
+    ScriptHostSession, kill_pid_tree, kill_process_tree, read_bounded_stdout, run_script_direct,
+    try_script_host,
 };
 pub(crate) use plugin_wasm_exec::invoke_wasm_plugin;
 use plugin_wasm_exec::{WasmHostSession, run_wasm_plugin};
 
+use super::plugin_integrity::ResolvedWasmQuota;
+#[cfg(test)]
+use super::plugin_integrity::build_wasm_wire_manifest_and_hash;
 use super::{
     DEFAULT_SCRIPT_TIMEOUT_MS, InstalledPlugin, MAX_MANIFEST_BYTES, MAX_SCRIPT_TIMEOUT_MS,
     PluginArg, PluginBatchCallback, PluginError, PluginItemMeta, PluginKind, PluginQueryBatch,
@@ -39,7 +47,7 @@ use super::{
 
 const MAX_CACHED_META: usize = 256;
 const MAX_SESSION_SLOTS: usize = 64;
-const MAX_TRACKED_CHILDREN: usize = 128;
+pub(super) const MAX_ACTIVE_CHILDREN: usize = 128;
 
 type ScriptSessionSlot = Arc<Mutex<Option<ScriptHostSession>>>;
 type WasmSessionSlot = Arc<Mutex<Option<WasmHostSession>>>;
@@ -182,37 +190,86 @@ pub(super) fn workflow_keyword(wf: &WorkflowToml) -> String {
 #[derive(Clone, Default)]
 pub(super) struct ActiveChildRegistry {
     next_token: Arc<AtomicU64>,
-    pids: Arc<Mutex<BTreeMap<u64, u32>>>,
+    pids: Arc<Mutex<BTreeMap<u64, Option<u32>>>>,
 }
 
 impl ActiveChildRegistry {
-    pub(super) fn register(&self, pid: u32) -> ChildPidGuard {
+    /// Reserves a slot BEFORE spawning an OS child process, failing closed at
+    /// `MAX_ACTIVE_CHILDREN` without ever silently evicting a live PID.
+    pub(super) fn try_reserve(&self) -> Result<ChildSlotReservation, PluginError> {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        if pid > 0
-            && let Ok(mut map) = self.pids.lock()
-        {
-            if map.len() >= MAX_TRACKED_CHILDREN {
-                let oldest = map.keys().next().copied();
-                if let Some(k) = oldest {
-                    map.remove(&k);
-                }
-            }
-            map.insert(token, pid);
+        let mut map = self
+            .pids
+            .lock()
+            .map_err(|_| PluginError::Execution("active child registry lock poisoned".into()))?;
+        if map.len() >= MAX_ACTIVE_CHILDREN {
+            return Err(PluginError::Execution(
+                "active child process registry capacity reached".into(),
+            ));
         }
-        ChildPidGuard {
+        map.insert(token, None);
+        Ok(ChildSlotReservation {
             token,
+            bound: false,
             registry: self.clone(),
+        })
+    }
+
+    /// Registers a live child PID, failing closed at `MAX_ACTIVE_CHILDREN` without
+    /// evicting any existing tracked PID.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn register(&self, pid: u32) -> Result<ChildPidGuard, PluginError> {
+        if pid == 0 {
+            return Err(PluginError::Execution("invalid child process id".into()));
         }
+        let reservation = self.try_reserve()?;
+        reservation.bind(pid)
+    }
+
+    pub(super) fn active_pids(&self) -> Vec<u32> {
+        self.pids
+            .lock()
+            .map(|m| m.values().filter_map(|p| *p).collect())
+            .unwrap_or_default()
     }
 
     pub(super) fn kill_all(&self) {
-        let pids: Vec<u32> = self
-            .pids
-            .lock()
-            .map(|m| m.values().copied().collect())
-            .unwrap_or_default();
-        for pid in pids {
+        for pid in self.active_pids() {
             kill_pid_tree(pid);
+        }
+    }
+}
+
+pub(super) struct ChildSlotReservation {
+    token: u64,
+    bound: bool,
+    registry: ActiveChildRegistry,
+}
+
+impl ChildSlotReservation {
+    pub(super) fn bind(mut self, pid: u32) -> Result<ChildPidGuard, PluginError> {
+        if pid == 0 {
+            return Err(PluginError::Execution("invalid child process id".into()));
+        }
+        let mut map =
+            self.registry.pids.lock().map_err(|_| {
+                PluginError::Execution("active child registry lock poisoned".into())
+            })?;
+        map.insert(self.token, Some(pid));
+        self.bound = true;
+        Ok(ChildPidGuard {
+            token: self.token,
+            registry: self.registry.clone(),
+        })
+    }
+}
+
+impl Drop for ChildSlotReservation {
+    fn drop(&mut self) {
+        if !self.bound
+            && let Ok(mut map) = self.registry.pids.lock()
+        {
+            map.remove(&self.token);
         }
     }
 }
@@ -429,12 +486,31 @@ impl BridgeCore {
         self.shutting_down.load(Ordering::Acquire)
     }
 
-    pub(super) fn track_child(&self, pid: u32) -> ChildPidGuard {
-        let guard = self.active_children.register(pid);
+    pub(super) fn reserve_child_slot(&self) -> Result<ChildSlotReservation, PluginError> {
         if self.is_shutting_down() {
-            kill_pid_tree(pid);
+            return Err(PluginError::Execution("plugin bridge shutting down".into()));
         }
-        guard
+        self.active_children.try_reserve()
+    }
+
+    pub(super) fn bind_child_slot(
+        &self,
+        reservation: ChildSlotReservation,
+        child: &mut Child,
+    ) -> Result<ChildPidGuard, PluginError> {
+        let pid = child.id();
+        let guard = match reservation.bind(pid) {
+            Ok(g) => g,
+            Err(err) => {
+                kill_process_tree(child);
+                return Err(err);
+            }
+        };
+        if self.is_shutting_down() {
+            kill_process_tree(child);
+            return Err(PluginError::Execution("plugin bridge shutting down".into()));
+        }
+        Ok(guard)
     }
 
     pub(super) fn kill_active_children(&self) {
@@ -703,7 +779,7 @@ pub(crate) struct WasmQuotaRaw {
 }
 
 impl WasmQuotaRaw {
-    pub(crate) fn to_wire(self) -> Result<Value, PluginError> {
+    pub(crate) fn to_resolved(self) -> Result<ResolvedWasmQuota, PluginError> {
         let q = |raw: Option<u64>, max: u64| match raw {
             Some(0) => Err(PluginError::InvalidManifest("quota must be > 0".into())),
             Some(v) => Ok(v.min(max)),
@@ -716,12 +792,24 @@ impl WasmQuotaRaw {
             q(self.max_fuel, 50_000_000)?,
             q(self.max_output_bytes, 256 * 1024)?,
         );
+        Ok(ResolvedWasmQuota {
+            max_memory_bytes: mem,
+            max_fuel: fuel,
+            max_output_bytes: out,
+            max_duration_ms: dur,
+            max_concurrent_requests: conc,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_wire(self) -> Result<Value, PluginError> {
+        let resolved = self.to_resolved()?;
         Ok(json!({
-            "max_memory_bytes": mem,
-            "max_fuel": fuel,
-            "max_output_bytes": out,
-            "max_duration_ms": dur,
-            "max_concurrent_requests": conc,
+            "max_memory_bytes": resolved.max_memory_bytes,
+            "max_fuel": resolved.max_fuel,
+            "max_output_bytes": resolved.max_output_bytes,
+            "max_duration_ms": resolved.max_duration_ms,
+            "max_concurrent_requests": resolved.max_concurrent_requests,
         }))
     }
 }
@@ -749,7 +837,7 @@ pub(crate) fn parse_wasm_manifest(bytes: &[u8]) -> Result<WasmManifestRaw, Plugi
         return Err(PluginError::InvalidManifest("missing manifest id".into()));
     }
     if let Some(q) = m.quota {
-        q.to_wire()?;
+        q.to_resolved()?;
     }
     Ok(m)
 }
@@ -758,6 +846,9 @@ pub(super) fn load_wasm_manifest_raw(
     p: &InstalledPlugin,
     mp: &Path,
 ) -> Result<WasmManifestRaw, PluginError> {
+    if let Some(ref frozen) = p.trust.integrity.wasm_package {
+        return parse_wasm_manifest(&frozen.manifest_bytes);
+    }
     let name = mp
         .file_name()
         .and_then(|n| n.to_str())
@@ -765,10 +856,20 @@ pub(super) fn load_wasm_manifest_raw(
     parse_wasm_manifest(&read_bounded(&p.root_dir, name, MAX_MANIFEST_BYTES)?)
 }
 
+#[cfg(test)]
 pub(crate) fn build_wasm_register_manifest(
     p: &InstalledPlugin,
     mp: &Path,
 ) -> Result<Value, PluginError> {
+    if let Some(ref frozen) = p.trust.integrity.wasm_package {
+        let (wire, _, _) = build_wasm_wire_manifest_and_hash(
+            &p.id,
+            &p.trust.signer,
+            &frozen.manifest_bytes,
+            &frozen.wasm_bytes,
+        )?;
+        return Ok(wire);
+    }
     let m = load_wasm_manifest_raw(p, mp)?;
     let quota = m.quota.unwrap_or_default().to_wire()?;
     let caps: Vec<WasmCapabilityRaw> = m.capabilities.into_iter().take(128).collect();
@@ -781,143 +882,52 @@ pub(super) fn default_async_timeout() -> Duration {
     Duration::from_millis(DEFAULT_SCRIPT_TIMEOUT_MS.min(MAX_SCRIPT_TIMEOUT_MS))
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 hex digest (`#![forbid(unsafe_code)]`, zero extra deps).
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-    use std::fmt::Write as _;
-    const INIT: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0_u32; 64];
-        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*chunk);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *slot = slot.wrapping_add(delta);
-        }
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let mut state = INIT;
-    let (blocks, rem) = data.as_chunks::<64>();
-    for block in blocks {
-        compress(&mut state, block);
+    #[test]
+    fn active_child_registry_fails_closed_at_capacity_without_evicting_existing_pids() {
+        let reg = ActiveChildRegistry::default();
+        let mut guards = Vec::with_capacity(MAX_ACTIVE_CHILDREN);
+        for i in 1..=(MAX_ACTIVE_CHILDREN as u32) {
+            let guard = reg
+                .register(10_000 + i)
+                .expect("registration within capacity must succeed");
+            guards.push(guard);
+        }
+        assert_eq!(reg.active_pids().len(), MAX_ACTIVE_CHILDREN);
+
+        // 129th registration MUST fail closed and MUST NOT evict any existing PID!
+        let err = match reg.register(99_999) {
+            Ok(_) => panic!("129th registration must fail closed"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("capacity reached"),
+            "unexpected error: {err}"
+        );
+        let tracked = reg.active_pids();
+        assert_eq!(tracked.len(), MAX_ACTIVE_CHILDREN);
+        assert!(tracked.contains(&10_001), "oldest PID must not be evicted");
+        assert!(
+            tracked.contains(&(10_000 + MAX_ACTIVE_CHILDREN as u32)),
+            "newest valid PID must remain tracked"
+        );
+        assert!(!tracked.contains(&99_999));
+
+        // Dropping one guard releases exactly one slot, permitting a new registration.
+        guards.remove(0);
+        assert_eq!(reg.active_pids().len(), MAX_ACTIVE_CHILDREN - 1);
+        let extra = reg
+            .register(88_888)
+            .expect("slot released after guard drop");
+        assert_eq!(reg.active_pids().len(), MAX_ACTIVE_CHILDREN);
+        assert!(reg.active_pids().contains(&88_888));
+
+        // Dropping all guards clears 100% of active PIDs.
+        drop(extra);
+        drop(guards);
+        assert!(reg.active_pids().is_empty());
     }
-    let mut tail = [0_u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let total = if rem.len() < 56 { 64 } else { 128 };
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    tail[total - 8..total].copy_from_slice(&bit_len.to_be_bytes());
-    let (tail_blocks, _) = tail.as_chunks::<64>();
-    compress(&mut state, &tail_blocks[0]);
-    if total == 128 {
-        compress(&mut state, &tail_blocks[1]);
-    }
-    let mut hex = String::with_capacity(64);
-    for word in state {
-        let _ = write!(&mut hex, "{word:08x}");
-    }
-    hex
 }

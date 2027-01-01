@@ -3,6 +3,8 @@
 
 #[path = "plugin_exec.rs"]
 mod plugin_exec;
+#[path = "plugin_integrity.rs"]
+mod plugin_integrity;
 #[path = "plugin_invoke.rs"]
 mod plugin_invoke;
 
@@ -11,8 +13,8 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use serde::Deserialize;
@@ -26,6 +28,9 @@ pub use crate::plugin_merge::{
     resolve_plugin_autocomplete, resolve_plugin_copy,
     resolve_plugin_meta_execution as resolve_plugin_execution, resolve_plugin_quicklook,
     validate_plugin_icon, validate_quicklook_url, validate_variables,
+};
+pub use plugin_integrity::{
+    FrozenFileDigest, FrozenWasmPackage, PackageIntegrity, verify_plugin_package_integrity,
 };
 pub use plugin_invoke::{
     PackageTrustInfo, PluginInvokeRequest, PluginInvokeResult, WorkflowCapabilityIr,
@@ -550,6 +555,7 @@ fn load_dir(dir: &Path, wasm_host: Option<&Path>) -> Result<Option<InstalledPlug
             let spec = validate_script_spec(dir, &p.interpreter, &p.script, p.args, p.timeout_ms)?;
             let trust = build_script_trust(
                 dir,
+                name,
                 &p.id,
                 p.signer.as_deref(),
                 p.dependency_lock_hash.as_deref(),
@@ -597,7 +603,13 @@ fn load_dir(dir: &Path, wasm_host: Option<&Path>) -> Result<Option<InstalledPlug
             ));
         }
         let ir = build_workflow_ir(&p, raw_bytes)?;
-        let trust = build_workflow_trust(dir, &p.id, &ir, command.is_some() || script.is_some())?;
+        let trust = build_workflow_trust(
+            dir,
+            &p.id,
+            &ir,
+            script.as_ref().map(|s| s.script_path.as_path()),
+            command.is_some() || script.is_some(),
+        )?;
         return make_plugin(
             p.id,
             &p.name,
@@ -833,18 +845,36 @@ impl WarmPluginBridge {
     }
 }
 
+fn join_bounded(handles: &mut Vec<JoinHandle<()>>, budget: Duration) {
+    let deadline = Instant::now() + budget;
+    for handle in handles.drain(..) {
+        while !handle.is_finished() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            thread::sleep(rem.min(Duration::from_millis(2)));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl Drop for WarmPluginBridge {
     fn drop(&mut self) {
         self.core.begin_shutdown();
-        let join = |v: &mut Vec<JoinHandle<()>>| v.drain(..).for_each(|h| _ = h.join());
         drop(self.async_tx.take());
-        join(&mut self.stages[0]);
+        join_bounded(&mut self.stages[0], Duration::from_millis(300));
         drop(self.exec_tx.take());
         self.core.kill_active_children();
-        join(&mut self.stages[1]);
-        drop(self.stdout_tx.take());
-        join(&mut self.stages[2]);
+        join_bounded(&mut self.stages[1], Duration::from_millis(300));
+        // Terminate all remaining host sessions and tracked child process trees
+        // BEFORE joining stdout drainer threads so inherited pipe write-ends close immediately.
         self.core.shutdown_hosts();
+        self.core.kill_active_children();
+        drop(self.stdout_tx.take());
+        join_bounded(&mut self.stages[2], Duration::from_millis(400));
     }
 }
 

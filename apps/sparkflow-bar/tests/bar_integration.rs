@@ -265,13 +265,20 @@ fn warmup_starter_python(dir: &Path) -> bool {
     } else {
         "/usr/bin:/bin:/usr/local/bin"
     };
+    let py_bins: &[&str] = if cfg!(windows) {
+        &["python", "python3"]
+    } else {
+        &["python3"]
+    };
     let run = |script: &str, arg: &str| {
-        let mut cmd = Command::new("python3");
-        cmd.arg(dir.join(script)).arg(arg);
-        if !cfg!(windows) {
-            cmd.env_clear().env("PATH", path);
-        }
-        cmd.output().is_ok_and(|o| o.status.success())
+        py_bins.iter().any(|bin| {
+            let mut cmd = Command::new(bin);
+            cmd.arg(dir.join(script)).arg(arg);
+            if !cfg!(windows) {
+                cmd.env_clear().env("PATH", path);
+            }
+            cmd.output().is_ok_and(|o| o.status.success())
+        })
     };
     let ok = run("smart-dev-tools/run.py", "url warmup");
     if ok {
@@ -474,18 +481,7 @@ fn real_examples_plugins_smart_dev_tools_and_timestamp_converter_e2e() {
     let (rt, rec) = open_rt(data_dir.path(), reg);
 
     let py_ok = warmup_starter_python(&dir);
-    if cfg!(windows) && !py_ok {
-        return;
-    }
-    assert!(py_ok, "python3 required on Unix");
-    if cfg!(windows)
-        && rt
-            .plugin_bridge()
-            .query_sync_bounded("ts 1700000000", 1, Duration::from_millis(250))
-            .is_empty()
-    {
-        return;
-    }
+    assert!(py_ok, "python3/python required for starter Python plugins");
 
     let mut seq = 7u64;
     search_select(&rt, &mut seq, "dev", |id, _| {
@@ -741,8 +737,9 @@ fn smart_clipboard_e2e_capture_filter_chips_copy_keep_open_and_delete_next() {
 #[test]
 fn real_starter_uuid_generator_and_wasm_unit_converter_execute_end_to_end() {
     let dir = examples_plugins_dir();
-    let wasm_bin = locate_wasm_host_binary();
-    let reg = PluginRegistry::scan_with_wasm_host(&dir, wasm_bin.as_deref());
+    let wasm_bin = locate_wasm_host_binary()
+        .expect("sparkflow-wasm-host binary must be built for bar_integration");
+    let reg = PluginRegistry::scan_with_wasm_host(&dir, Some(&wasm_bin));
     assert!(
         reg.plugins()
             .iter()
@@ -760,37 +757,31 @@ fn real_starter_uuid_generator_and_wasm_unit_converter_execute_end_to_end() {
     let data_dir = tempfile::tempdir().unwrap();
     let (rt, _) = open_rt(data_dir.path(), reg);
 
-    let py_ok = Command::new("python3")
-        .arg(dir.join("uuid-generator/run.py"))
-        .arg("")
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let py_ok = warmup_starter_python(&dir);
+    assert!(py_ok, "python3/python required for starter.uuid-generator");
     let mut seq = 0u64;
-    if !cfg!(windows) || py_ok {
-        assert!(py_ok);
-        search_select(&rt, &mut seq, "uuid", |id, t| {
-            id.starts_with("plugin:starter.uuid-generator:") && t.len() >= 36
-        });
-    }
-    if wasm_bin.is_some() {
-        search_select(&rt, &mut seq, "unit 100 km", |id, t| {
-            id.starts_with("plugin:starter.wasm-unit-converter:")
-                && !id.ends_with(":error")
-                && t.contains("mi")
-        });
-    }
+    search_select(&rt, &mut seq, "uuid", |id, t| {
+        id.starts_with("plugin:starter.uuid-generator:") && t.len() >= 36
+    });
+    search_select(&rt, &mut seq, "unit 100 km", |id, t| {
+        id.starts_with("plugin:starter.wasm-unit-converter:")
+            && !id.ends_with(":error")
+            && t.contains("mi")
+    });
 }
 
 #[test]
 fn all_five_starter_plugins_select_and_enter_execute_with_real_side_effects_and_audit() {
     let dir = examples_plugins_dir();
-    let wasm_bin = locate_wasm_host_binary();
-    let reg = PluginRegistry::scan_with_wasm_host(&dir, wasm_bin.as_deref());
+    let wasm_bin = locate_wasm_host_binary()
+        .expect("sparkflow-wasm-host binary must be built for bar_integration");
+    let reg = PluginRegistry::scan_with_wasm_host(&dir, Some(&wasm_bin));
     assert_eq!(reg.len(), 5, "warnings: {:?}", reg.warnings());
     let data_dir = tempfile::tempdir().unwrap();
     let (rt, rec) = open_rt(data_dir.path(), reg);
 
     let py_ok = warmup_starter_python(&dir);
+    assert!(py_ok, "python3/python required for starter Python plugins");
     let mut seq = 0u64;
     let check_audit = |plugin_id: &str, expect_wasm: bool| {
         let evs = audit_events(&rt, "external_workflow.executed");
@@ -839,52 +830,53 @@ fn all_five_starter_plugins_select_and_enter_execute_with_real_side_effects_and_
                 )),
                 "got {events:?}"
             );
+            assert!(
+                p.pointer("/details/wasm_workflow_hash")
+                    .and_then(Value::as_str)
+                    .is_some_and(|h| h.starts_with("sha256:") && h.len() == 71),
+                "expected canonical wasm_workflow_hash in audit details: {p:?}"
+            );
         }
     };
 
-    if !cfg!(windows) {
-        search_select(&rt, &mut seq, "gs", |id, _| {
-            id.starts_with("plugin:starter.git-status:") && !id.ends_with(".error")
-        });
-        send_key(&rt, &mut seq, "Enter");
-        assert!(rt.should_hide_after_action() && !last_copy(&rec).trim().is_empty());
-        check_audit("starter.git-status", false);
-    }
-    if !cfg!(windows) || py_ok {
-        assert!(py_ok, "python3 required on Unix");
-        search_select(&rt, &mut seq, "ts 1700000000", |id, t| {
-            id == "plugin:starter.timestamp:starter.timestamp.iso-utc"
-                && t == "2023-11-14T22:13:20Z"
-        });
-        send_key(&rt, &mut seq, "Enter");
-        assert!(rt.should_hide_after_action() && last_copy(&rec) == "2023-11-14T22:13:20Z");
-        check_audit("starter.timestamp", false);
+    search_select(&rt, &mut seq, "gs", |id, _| {
+        id.starts_with("plugin:starter.git-status:") && !id.ends_with(".error")
+    });
+    send_key(&rt, &mut seq, "Enter");
+    assert!(rt.should_hide_after_action() && !last_copy(&rec).trim().is_empty());
+    check_audit("starter.git-status", false);
 
-        search_select(&rt, &mut seq, "dev url hello world", |id, t| {
-            id == "plugin:starter.dev-tools:starter.dev-tools.url.encode" && t == "hello%20world"
-        });
-        send_key(&rt, &mut seq, "Enter");
-        assert!(rt.should_hide_after_action() && last_copy(&rec) == "hello%20world");
-        check_audit("starter.dev-tools", false);
+    search_select(&rt, &mut seq, "ts 1700000000", |id, t| {
+        id == "plugin:starter.timestamp:starter.timestamp.iso-utc" && t == "2023-11-14T22:13:20Z"
+    });
+    send_key(&rt, &mut seq, "Enter");
+    assert!(rt.should_hide_after_action() && last_copy(&rec) == "2023-11-14T22:13:20Z");
+    check_audit("starter.timestamp", false);
 
-        search_select(&rt, &mut seq, "uuid", |id, t| {
-            id == "plugin:starter.uuid-generator:starter.uuid-generator.uuid-v4" && t.len() == 36
-        });
-        send_key(&rt, &mut seq, "Enter");
-        let uuid = last_copy(&rec);
-        assert!(rt.should_hide_after_action() && uuid.len() == 36 && uuid.as_bytes()[14] == b'4');
-        check_audit("starter.uuid-generator", false);
-    }
-    if wasm_bin.is_some() {
-        search_select(&rt, &mut seq, "unit 100 km", |id, t| {
-            id.starts_with("plugin:starter.wasm-unit-converter:")
-                && !id.ends_with(":error")
-                && t.contains("mi")
-        });
-        send_key(&rt, &mut seq, "Enter");
-        assert!(rt.should_hide_after_action() && last_copy(&rec).contains("mi"));
-        check_audit("starter.wasm-unit-converter", true);
-    }
+    search_select(&rt, &mut seq, "dev url hello world", |id, t| {
+        id == "plugin:starter.dev-tools:starter.dev-tools.url.encode" && t == "hello%20world"
+    });
+    send_key(&rt, &mut seq, "Enter");
+    assert!(rt.should_hide_after_action() && last_copy(&rec) == "hello%20world");
+    check_audit("starter.dev-tools", false);
+
+    search_select(&rt, &mut seq, "uuid", |id, t| {
+        id == "plugin:starter.uuid-generator:starter.uuid-generator.uuid-v4" && t.len() == 36
+    });
+    send_key(&rt, &mut seq, "Enter");
+    let uuid = last_copy(&rec);
+    assert!(rt.should_hide_after_action() && uuid.len() == 36 && uuid.as_bytes()[14] == b'4');
+    check_audit("starter.uuid-generator", false);
+
+    search_select(&rt, &mut seq, "unit 100 km", |id, t| {
+        id.starts_with("plugin:starter.wasm-unit-converter:")
+            && !id.ends_with(":error")
+            && t.contains("mi")
+    });
+    send_key(&rt, &mut seq, "Enter");
+    assert!(rt.should_hide_after_action() && last_copy(&rec).contains("mi"));
+    check_audit("starter.wasm-unit-converter", true);
+
     rt.kernel().audit_log().verify_chain().expect("audit valid");
 }
 
