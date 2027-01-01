@@ -1,12 +1,22 @@
 mod common;
 
 use common::numbered_items;
+use sparkflow_core_capability::ResourceScope;
+use sparkflow_core_ir::parse_workflow;
 use sparkflow_core_kernel::{KernelConfig, KernelError, SparkflowKernel};
 use sparkflow_ui_protocol::{UiIntent, UiIntentKind};
 use tempfile::tempdir;
 
 #[test]
 fn burst_queries_keep_sequences_monotonic_and_cache_bounded() {
+    let workflow = parse_workflow(include_str!(
+        "../../../protocols/workflow-schema/golden/workflow-v1.toml"
+    ))
+    .expect("workflow IR fixture parses");
+    assert_eq!(workflow.id, "daily-backup");
+    let search_scope = ResourceScope::exact(["search.query"]).expect("search scope");
+    assert!(search_scope.contains("search.query"));
+
     let directory = tempdir().expect("kernel data directory");
     let mut config = KernelConfig::new(directory.path());
     config.blob_key = [0x42; 32];
