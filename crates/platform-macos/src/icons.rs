@@ -358,12 +358,15 @@ mod tests {
 
     #[test]
     fn resolves_existing_filesystem_path_and_falls_back_to_symbols() {
-        let temp_dir = std::env::temp_dir();
-        let existing = temp_dir.to_string_lossy().into_owned();
-        assert_eq!(
-            resolve_icon_descriptor("Temp", None, Some(&existing)),
-            IconDescriptor::FilePath(existing)
-        );
+        #[cfg(unix)]
+        {
+            let temp_dir = std::env::temp_dir();
+            let existing = temp_dir.to_string_lossy().into_owned();
+            assert_eq!(
+                resolve_icon_descriptor("Temp", None, Some(&existing)),
+                IconDescriptor::FilePath(existing)
+            );
+        }
         assert_eq!(
             resolve_icon_descriptor("计算器 · 2 + 2", Some("calc:4"), Some("= 4")),
             IconDescriptor::Symbol("number")

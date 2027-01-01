@@ -389,7 +389,10 @@ impl SearchEngine {
             generation: AtomicU64::new(0),
             sequence: Arc::new(AtomicU64::new(0)),
             file_cache: Mutex::new(LruCache::new(capacity)),
-            plugin_pool: PluginPool::new(worker_count, PLUGIN_QUEUE_CAPACITY),
+            plugin_pool: PluginPool::new(
+                worker_count,
+                PLUGIN_QUEUE_CAPACITY.max(worker_count.saturating_mul(2)),
+            ),
             frecency: FrecencyStore::new(),
         }
     }

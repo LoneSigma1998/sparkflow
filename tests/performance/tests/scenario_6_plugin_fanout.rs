@@ -73,7 +73,7 @@ fn one_hundred_plugin_fanout_is_bounded_and_drops_stale_batches() {
     let engine = SearchEngine::with_plugin_workers(
         vec![SearchItem::new("local", "local result", "query")],
         100,
-        256,
+        100,
     );
     let cancel_seen = Arc::new(AtomicBool::new(false));
     let (entered_tx, entered_rx) = sync_channel(1);
