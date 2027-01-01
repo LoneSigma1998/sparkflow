@@ -26,7 +26,10 @@ mod dispatch;
 mod helpers;
 mod transport;
 
-pub use dispatch::{canonical_dependency_lock_hash, canonical_workflow_hash, clamp_query_timeout};
+pub use dispatch::{
+    canonical_dependency_lock_hash, canonical_workflow_hash, clamp_query_timeout,
+    validate_workflow_hash,
+};
 pub use transport::validate_windows_pipe_name;
 
 use dispatch::{build_trust_binding, dispatch_request};
@@ -105,6 +108,8 @@ enum HostRequest {
         wasm: Vec<u8>,
         manifest: PluginManifest,
         #[serde(default)]
+        expected_workflow_hash: Option<String>,
+        #[serde(default)]
         dependency_lock_hash: Option<String>,
         #[serde(default)]
         policy_version: Option<String>,
@@ -125,6 +130,8 @@ enum HostRequest {
         cross_boundary_write: bool,
         #[serde(default)]
         resource: Option<String>,
+        #[serde(default)]
+        expected_workflow_hash: Option<String>,
         #[serde(default)]
         dependency_lock_hash: Option<String>,
         #[serde(default)]
@@ -154,7 +161,11 @@ enum HostReply {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginRegistrationMetadata {
+    #[serde(default)]
+    pub expected_workflow_hash: Option<String>,
+    #[serde(default)]
     pub dependency_lock_hash: Option<String>,
+    #[serde(default)]
     pub policy_version: Option<String>,
 }
 
@@ -168,6 +179,8 @@ pub struct CapabilityAuthorization {
     pub cross_boundary_write: bool,
     #[serde(default)]
     pub resource: Option<String>,
+    #[serde(default)]
+    pub expected_workflow_hash: Option<String>,
     #[serde(default)]
     pub dependency_lock_hash: Option<String>,
     #[serde(default)]
@@ -420,6 +433,24 @@ impl WasmHostClient {
         )
     }
 
+    pub fn register_with_trust(
+        &mut self,
+        plugin_id: impl Into<String>,
+        wasm: Vec<u8>,
+        manifest: PluginManifest,
+        expected_workflow_hash: impl Into<Option<String>>,
+    ) -> Result<(), HostError> {
+        self.register_with_metadata(
+            plugin_id,
+            wasm,
+            manifest,
+            PluginRegistrationMetadata {
+                expected_workflow_hash: expected_workflow_hash.into(),
+                ..PluginRegistrationMetadata::default()
+            },
+        )
+    }
+
     pub fn register_with_metadata(
         &mut self,
         plugin_id: impl Into<String>,
@@ -431,6 +462,7 @@ impl WasmHostClient {
             plugin_id: plugin_id.into(),
             wasm,
             manifest,
+            expected_workflow_hash: metadata.expected_workflow_hash,
             dependency_lock_hash: metadata.dependency_lock_hash,
             policy_version: metadata.policy_version,
         })? {
@@ -503,6 +535,7 @@ impl WasmHostClient {
             batch: authorization.batch,
             cross_boundary_write: authorization.cross_boundary_write,
             resource: authorization.resource,
+            expected_workflow_hash: authorization.expected_workflow_hash,
             dependency_lock_hash: authorization.dependency_lock_hash,
             policy_version: authorization.policy_version,
         })? {

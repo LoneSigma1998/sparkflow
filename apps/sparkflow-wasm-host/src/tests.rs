@@ -2,7 +2,9 @@ use super::*;
 use crate::dispatch::{
     build_trust_binding, effective_query_timeout, quota_engine_config,
     validate_dependency_lock_hash, validate_manifest_metadata, validate_policy_version,
+    validate_workflow_hash,
 };
+use sparkflow_core_audit::AuditQuery;
 use sparkflow_core_capability::ResourceScope;
 use sparkflow_plugin_sdk::{CapabilityClaim, ExecutionRequest, PluginManifest, ResourceQuota};
 use std::io::Cursor;
@@ -197,6 +199,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
             plugin_id: "demo".to_owned(),
             wasm: wasm.clone(),
             manifest: manifest.clone(),
+            expected_workflow_hash: None,
             dependency_lock_hash: Some(explicit_lock),
             policy_version: Some(custom_policy.clone()),
         },
@@ -239,6 +242,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
             batch: false,
             cross_boundary_write: false,
             resource: Some("https://api.example.test/v1".to_owned()),
+            expected_workflow_hash: None,
             dependency_lock_hash: Some(normalized_lock.clone()),
             policy_version: Some(custom_policy.clone()),
         },
@@ -286,6 +290,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
             batch: false,
             cross_boundary_write: false,
             resource: Some("https://api.example.test/v1".to_owned()),
+            expected_workflow_hash: None,
             dependency_lock_hash: Some(normalized_lock.clone()),
             policy_version: Some(custom_policy.clone()),
         },
@@ -309,6 +314,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
             batch: false,
             cross_boundary_write: false,
             resource: Some("https://api.example.test/v1".to_owned()),
+            expected_workflow_hash: None,
             dependency_lock_hash: Some(format!("sha256:{}", "ff".repeat(32))),
             policy_version: Some(custom_policy.clone()),
         },
@@ -335,6 +341,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
             batch: false,
             cross_boundary_write: false,
             resource: Some("https://api.example.test/v1".to_owned()),
+            expected_workflow_hash: None,
             dependency_lock_hash: None,
             policy_version: None,
         },
@@ -361,6 +368,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
             batch: false,
             cross_boundary_write: false,
             resource: Some("https://api.example.test/v2".to_owned()),
+            expected_workflow_hash: None,
             dependency_lock_hash: None,
             policy_version: None,
         },
@@ -388,6 +396,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
                 batch: false,
                 cross_boundary_write: false,
                 resource: Some(bad_resource.to_owned()),
+                expected_workflow_hash: None,
                 dependency_lock_hash: None,
                 policy_version: None,
             },
@@ -416,6 +425,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
                 batch: false,
                 cross_boundary_write: false,
                 resource: Some("https://api.example.test/v1".to_owned()),
+                expected_workflow_hash: None,
                 dependency_lock_hash: None,
                 policy_version: Some(bad_policy.to_owned()),
             },
@@ -442,6 +452,7 @@ fn register_rejects_empty_signer_and_malformed_trust_metadata() {
                 plugin_id: "demo".to_owned(),
                 wasm: wasm.clone(),
                 manifest,
+                expected_workflow_hash: None,
                 dependency_lock_hash: None,
                 policy_version: None,
             },
@@ -478,6 +489,7 @@ fn register_rejects_empty_signer_and_malformed_trust_metadata() {
                 plugin_id: "demo".to_owned(),
                 wasm: wasm.clone(),
                 manifest: test_manifest(),
+                expected_workflow_hash: None,
                 dependency_lock_hash: Some(bad_lock.to_owned()),
                 policy_version: None,
             },
@@ -499,6 +511,7 @@ fn register_rejects_empty_signer_and_malformed_trust_metadata() {
                 plugin_id: "demo".to_owned(),
                 wasm: wasm.clone(),
                 manifest: test_manifest(),
+                expected_workflow_hash: None,
                 dependency_lock_hash: None,
                 policy_version: Some(bad_policy.to_owned()),
             },
@@ -564,6 +577,7 @@ fn strict_120ms_timeout_clamping_is_enforced_everywhere() {
             plugin_id: "spinner".to_owned(),
             wasm: spinning_plugin(),
             manifest: spin_manifest,
+            expected_workflow_hash: None,
             dependency_lock_hash: None,
             policy_version: None,
         },
@@ -650,9 +664,17 @@ fn assert_authenticated_roundtrip_and_trust(path: &Path) {
     client.ping().expect("ping");
     let wasm = tiny_plugin();
     let manifest = test_manifest();
+    let expected_wf = canonical_workflow_hash(&manifest, &wasm);
+    let wrong_wf = format!("sha256:{}", "11".repeat(32));
+    assert!(
+        client
+            .register_with_trust("demo", wasm.clone(), manifest.clone(), wrong_wf.clone())
+            .is_err(),
+        "mismatched expected_workflow_hash register was accepted"
+    );
     client
-        .register("demo", wasm.clone(), manifest.clone())
-        .expect("register");
+        .register_with_trust("demo", wasm.clone(), manifest.clone(), expected_wf.clone())
+        .expect("register with expected_workflow_hash");
 
     let items = client
         .query_with_timeout(
@@ -717,12 +739,36 @@ fn assert_authenticated_roundtrip_and_trust(path: &Path) {
             grant_id: Some("live-trust".to_owned()),
             effect: CoreEffectClass::Irreversible,
             resource: Some("plugin://demo/demo.run".to_owned()),
+            expected_workflow_hash: Some(expected_wf),
             dependency_lock_hash: Some(canonical_dependency_lock_hash(&manifest, &wasm)),
             policy_version: Some(DEFAULT_POLICY_VERSION.to_owned()),
             ..CapabilityAuthorization::default()
         },
     );
     assert!(irreversible_ok.is_ok(), "scoped trust invoke failed");
+
+    let tampered_wf = client.invoke_with_authorization(
+        "demo",
+        ExecutionRequest {
+            request_id: "r-trust-bad-wf".to_owned(),
+            capability: "demo.run".to_owned(),
+            parameters: vec![("value".to_owned(), "tampered-wf".to_owned())],
+            cancel_token: None,
+        },
+        CapabilityAuthorization {
+            grant_id: Some("live-trust".to_owned()),
+            effect: CoreEffectClass::Irreversible,
+            resource: Some("plugin://demo/demo.run".to_owned()),
+            expected_workflow_hash: Some(wrong_wf),
+            dependency_lock_hash: Some(canonical_dependency_lock_hash(&manifest, &wasm)),
+            policy_version: Some(DEFAULT_POLICY_VERSION.to_owned()),
+            ..CapabilityAuthorization::default()
+        },
+    );
+    assert!(
+        tampered_wf.is_err(),
+        "tampered expected_workflow_hash was accepted"
+    );
 
     let tampered_lock = client.invoke_with_authorization(
         "demo",
@@ -811,6 +857,7 @@ fn pure_zero_capability_invoke_executes_and_capability_bearing_pure_spoof_fails_
             plugin_id: pure_manifest.id.clone(),
             wasm: wasm.clone(),
             manifest: pure_manifest.clone(),
+            expected_workflow_hash: None,
             dependency_lock_hash: Some(lock_hash.clone()),
             policy_version: Some("sparkflow.wasm-host.policy.v1".to_owned()),
         },
@@ -833,6 +880,7 @@ fn pure_zero_capability_invoke_executes_and_capability_bearing_pure_spoof_fails_
             batch: false,
             cross_boundary_write: false,
             resource: Some("plugin://starter.wasm-unit-converter/pure.compute".to_owned()),
+            expected_workflow_hash: None,
             dependency_lock_hash: Some(lock_hash.clone()),
             policy_version: Some("sparkflow.wasm-host.policy.v1".to_owned()),
         },
@@ -864,6 +912,7 @@ fn pure_zero_capability_invoke_executes_and_capability_bearing_pure_spoof_fails_
             batch: false,
             cross_boundary_write: false,
             resource: None,
+            expected_workflow_hash: None,
             dependency_lock_hash: Some(format!("sha256:{}", "00".repeat(32))),
             policy_version: Some("sparkflow.wasm-host.policy.v1".to_owned()),
         },
@@ -879,6 +928,7 @@ fn pure_zero_capability_invoke_executes_and_capability_bearing_pure_spoof_fails_
             plugin_id: cap_manifest.id.clone(),
             wasm,
             manifest: cap_manifest.clone(),
+            expected_workflow_hash: None,
             dependency_lock_hash: None,
             policy_version: None,
         },
@@ -900,6 +950,7 @@ fn pure_zero_capability_invoke_executes_and_capability_bearing_pure_spoof_fails_
             batch: false,
             cross_boundary_write: false,
             resource: None,
+            expected_workflow_hash: None,
             dependency_lock_hash: None,
             policy_version: None,
         },
@@ -952,4 +1003,184 @@ fn invalid_token_over_named_pipe_is_rejected_without_stopping_server() {
     client.ping().expect("ping after rejected probe");
     drop(client);
     handle.stop();
+}
+
+#[test]
+fn validate_workflow_hash_normalizes_and_rejects_malformed_values() {
+    let upper_hex = "AB".repeat(32);
+    let lower_prefixed = format!("sha256:{}", "ab".repeat(32));
+    assert_eq!(
+        validate_workflow_hash(&format!("sha256:{upper_hex}")).expect("prefixed upper"),
+        lower_prefixed
+    );
+    assert_eq!(
+        validate_workflow_hash(&upper_hex).expect("raw upper"),
+        lower_prefixed
+    );
+
+    let prefixed_ws = format!(" sha256:{}", "ab".repeat(32));
+    let non_hex = format!("sha256:{}", "gg".repeat(32));
+    let upper_prefix = format!("SHA256:{}", "ab".repeat(32));
+    for bad in [
+        "",
+        "   ",
+        "local",
+        "LOCAL",
+        "none",
+        "unknown",
+        "sha256:short",
+        &non_hex,
+        &prefixed_ws,
+        &upper_prefix,
+    ] {
+        assert!(
+            validate_workflow_hash(bad).is_err(),
+            "accepted malformed expected_workflow_hash {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn register_and_invoke_enforce_expected_workflow_hash_and_audit_denials() {
+    let state = test_state();
+    let wasm = tiny_plugin();
+    let manifest = test_manifest();
+    let actual_wf = canonical_workflow_hash(&manifest, &wasm);
+    let wrong_wf = format!("sha256:{}", "de".repeat(32));
+
+    // 1. Register with mismatched expected_workflow_hash fails closed, does NOT register, and audits.
+    let reg_mismatch = dispatch_request(
+        HostRequest::Register {
+            plugin_id: "demo".to_owned(),
+            wasm: wasm.clone(),
+            manifest: manifest.clone(),
+            expected_workflow_hash: Some(wrong_wf.clone()),
+            dependency_lock_hash: None,
+            policy_version: None,
+        },
+        &state,
+    );
+    assert!(matches!(
+        reg_mismatch,
+        HostReply::Error { ref message } if message == "workflow_hash mismatch"
+    ));
+    {
+        let guard = state.lock().expect("lock");
+        assert!(
+            !guard.plugins.contains_key("demo"),
+            "mismatched plugin must not be inserted into state.plugins"
+        );
+        assert!(
+            !guard.brokers.contains_key("demo"),
+            "mismatched plugin must not be inserted into state.brokers"
+        );
+        let denied = guard
+            .audit
+            .query(&AuditQuery::with_event_type("wasm.register.denied"))
+            .expect("query register denied audit");
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].payload["plugin_id"], "demo");
+        assert_eq!(denied[0].payload["expected_workflow_hash"], wrong_wf);
+        assert_eq!(denied[0].payload["actual_workflow_hash"], actual_wf);
+        guard.audit.verify_chain().expect("audit chain intact");
+    }
+
+    // 2. Register with matching expected_workflow_hash (raw uppercase 64-hex normalized) succeeds.
+    let raw_upper_wf = actual_wf
+        .strip_prefix("sha256:")
+        .expect("prefixed")
+        .to_ascii_uppercase();
+    let reg_ok = dispatch_request(
+        HostRequest::Register {
+            plugin_id: "demo".to_owned(),
+            wasm,
+            manifest: manifest.clone(),
+            expected_workflow_hash: Some(raw_upper_wf.clone()),
+            dependency_lock_hash: None,
+            policy_version: None,
+        },
+        &state,
+    );
+    assert!(matches!(reg_ok, HostReply::Registered));
+    assert!(state.lock().expect("lock").plugins.contains_key("demo"));
+
+    // 3. Invoke with matching expected_workflow_hash succeeds.
+    let invoke_ok = dispatch_request(
+        HostRequest::Invoke {
+            plugin_id: "demo".to_owned(),
+            request: ExecutionRequest {
+                request_id: "wf-ok".to_owned(),
+                capability: "demo.run".to_owned(),
+                parameters: vec![("value".to_owned(), "matched".to_owned())],
+                cancel_token: None,
+            },
+            grant_id: None,
+            effect: CoreEffectClass::Reversible,
+            sensitive: false,
+            batch: false,
+            cross_boundary_write: false,
+            resource: None,
+            expected_workflow_hash: Some(actual_wf.clone()),
+            dependency_lock_hash: None,
+            policy_version: None,
+        },
+        &state,
+    );
+    assert!(matches!(invoke_ok, HostReply::Invoke { .. }));
+
+    // 4. Invoke with mismatched expected_workflow_hash fails closed and writes wasm.invoke.denied.
+    let invoke_mismatch = dispatch_request(
+        HostRequest::Invoke {
+            plugin_id: "demo".to_owned(),
+            request: ExecutionRequest {
+                request_id: "wf-bad".to_owned(),
+                capability: "demo.run".to_owned(),
+                parameters: vec![("value".to_owned(), "tampered".to_owned())],
+                cancel_token: None,
+            },
+            grant_id: None,
+            effect: CoreEffectClass::Reversible,
+            sensitive: false,
+            batch: false,
+            cross_boundary_write: false,
+            resource: None,
+            expected_workflow_hash: Some(wrong_wf.clone()),
+            dependency_lock_hash: None,
+            policy_version: None,
+        },
+        &state,
+    );
+    assert!(matches!(
+        invoke_mismatch,
+        HostReply::Error { ref message } if message == "workflow_hash mismatch"
+    ));
+    {
+        let guard = state.lock().expect("lock");
+        let denied = guard
+            .audit
+            .query(&AuditQuery::with_event_type("wasm.invoke.denied"))
+            .expect("query invoke denied audit");
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].payload["plugin_id"], "demo");
+        assert_eq!(denied[0].payload["expected_workflow_hash"], wrong_wf);
+        assert_eq!(denied[0].payload["actual_workflow_hash"], actual_wf);
+        guard.audit.verify_chain().expect("audit chain intact");
+    }
+
+    // 5. Wire JSON without expected_workflow_hash remains backwards compatible.
+    let legacy_json = serde_json::json!({
+        "Register": {
+            "plugin_id": "demo",
+            "wasm": [0, 97, 115, 109],
+            "manifest": manifest,
+        }
+    });
+    let parsed: HostRequest = serde_json::from_value(legacy_json).expect("legacy register json");
+    assert!(matches!(
+        parsed,
+        HostRequest::Register {
+            expected_workflow_hash: None,
+            ..
+        }
+    ));
 }

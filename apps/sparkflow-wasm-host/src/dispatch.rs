@@ -148,6 +148,28 @@ pub(super) fn canonical_capability_parameters(
     serde_json::Value::Object(map)
 }
 
+/// Validates and normalizes an expected canonical workflow hash.
+///
+/// Accepts either `"sha256:<64-hex>"` or raw `"<64-hex>"` (ASCII hex, any case)
+/// and returns canonical lowercase `"sha256:<64-hex>"` matching
+/// [`canonical_workflow_hash`]. Rejects empty, whitespace-padded, malformed,
+/// and sentinel inputs.
+pub fn validate_workflow_hash(raw: &str) -> Result<String, String> {
+    if raw.is_empty()
+        || raw != raw.trim()
+        || raw.eq_ignore_ascii_case("local")
+        || raw.eq_ignore_ascii_case("none")
+        || raw.eq_ignore_ascii_case("unknown")
+    {
+        return Err("expected_workflow_hash must be a valid sha256 digest".to_owned());
+    }
+    let hex_part = raw.strip_prefix(SHA256_PREFIX).unwrap_or(raw);
+    if hex_part.len() != 64 || !hex_part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("expected_workflow_hash must use sha256:<64-hex> or <64-hex>".to_owned());
+    }
+    Ok(format!("{SHA256_PREFIX}{}", hex_part.to_ascii_lowercase()))
+}
+
 pub(super) fn validate_dependency_lock_hash(raw: &str) -> Result<String, String> {
     if raw.is_empty() || raw != raw.trim() || raw.eq_ignore_ascii_case("local") {
         return Err("dependency_lock_hash must be a valid sha256 digest".to_owned());
@@ -266,6 +288,7 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             plugin_id,
             wasm,
             manifest,
+            expected_workflow_hash,
             dependency_lock_hash,
             policy_version,
         } => {
@@ -283,6 +306,37 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                 return HostReply::Error { message };
             }
             let workflow_hash = canonical_workflow_hash(&manifest, &wasm);
+            if let Some(raw) = expected_workflow_hash {
+                let expected = match validate_workflow_hash(&raw) {
+                    Ok(validated) => validated,
+                    Err(message) => {
+                        append_audit(
+                            &mut state,
+                            "wasm.register.denied",
+                            serde_json::json!({
+                                "plugin_id": plugin_id,
+                                "actual_workflow_hash": workflow_hash,
+                                "reason": message,
+                            }),
+                        );
+                        return HostReply::Error { message };
+                    }
+                };
+                if expected != workflow_hash {
+                    let message = "workflow_hash mismatch".to_owned();
+                    append_audit(
+                        &mut state,
+                        "wasm.register.denied",
+                        serde_json::json!({
+                            "plugin_id": plugin_id,
+                            "expected_workflow_hash": expected,
+                            "actual_workflow_hash": workflow_hash,
+                            "reason": message,
+                        }),
+                    );
+                    return HostReply::Error { message };
+                }
+            }
             let dependency_lock_hash = match dependency_lock_hash {
                 Some(raw) => match validate_dependency_lock_hash(&raw) {
                     Ok(validated) => validated,
@@ -435,6 +489,7 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             batch,
             cross_boundary_write,
             resource,
+            expected_workflow_hash,
             dependency_lock_hash,
             policy_version,
         } => {
@@ -448,6 +503,41 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             let workflow_hash = plugin.workflow_hash.clone();
             let registered_lock_hash = plugin.dependency_lock_hash.clone();
             let registered_policy_version = plugin.policy_version.clone();
+            if let Some(raw) = expected_workflow_hash {
+                let expected = match validate_workflow_hash(&raw) {
+                    Ok(validated) => validated,
+                    Err(message) => {
+                        append_audit(
+                            &mut state,
+                            "wasm.invoke.denied",
+                            serde_json::json!({
+                                "plugin_id": plugin_id,
+                                "capability": request.capability,
+                                "actual_workflow_hash": workflow_hash,
+                                "workflow_hash": workflow_hash,
+                                "reason": message,
+                            }),
+                        );
+                        return HostReply::Error { message };
+                    }
+                };
+                if expected != workflow_hash {
+                    let message = "workflow_hash mismatch".to_owned();
+                    append_audit(
+                        &mut state,
+                        "wasm.invoke.denied",
+                        serde_json::json!({
+                            "plugin_id": plugin_id,
+                            "capability": request.capability,
+                            "expected_workflow_hash": expected,
+                            "actual_workflow_hash": workflow_hash,
+                            "workflow_hash": workflow_hash,
+                            "reason": message,
+                        }),
+                    );
+                    return HostReply::Error { message };
+                }
+            }
             let (capability, claim_sensitive) = if matches!(effect, CoreEffectClass::Pure) {
                 if !manifest.capabilities.is_empty()
                     || request.capability != "pure.compute"
