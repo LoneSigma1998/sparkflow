@@ -1,10 +1,8 @@
-[workspace]
-# Standalone during M0 parallel dev; unified into root Cargo.toml on merge
-
 [package]
 name = "sparkflow-core-sync"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 publish = false
 
 [dependencies]

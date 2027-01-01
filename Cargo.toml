@@ -5,6 +5,11 @@ members = [
     "crates/core-protocol",
     "crates/core-ir",
     "crates/core-capability",
+    "crates/core-index",
+    "crates/core-search",
+    "crates/core-audit",
+    "crates/core-sync",
+    "tools/alfred-importer",
 ]
 
 [workspace.package]

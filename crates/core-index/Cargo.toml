@@ -1,6 +1,3 @@
-[workspace]
-# Standalone during M0 parallel dev; unified into root Cargo.toml on merge
-
 [package]
 name = "sparkflow-core-index"
 version = "0.1.0"

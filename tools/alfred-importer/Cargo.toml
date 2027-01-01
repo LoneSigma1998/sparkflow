@@ -1,6 +1,3 @@
-# Standalone during M0 parallel dev; unified into root Cargo.toml on merge
-[workspace]
-
 [package]
 name = "sparkflow-alfred-importer"
 version = "0.1.0"
