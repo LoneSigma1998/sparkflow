@@ -1,0 +1,146 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SandboxError {
+    #[error("sandbox path must be absolute: {0}")]
+    RelativePath(PathBuf),
+    #[error("sandbox limits must be non-zero")]
+    ZeroLimit,
+}
+
+/// macOS Seatbelt profile inputs. The rendered profile starts with a default
+/// deny and only grants read access to runtime files and access to one private
+/// Unix socket path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatbeltProfile {
+    runtime_paths: Vec<PathBuf>,
+    uds_path: PathBuf,
+}
+
+impl SeatbeltProfile {
+    pub fn new(
+        runtime_paths: impl IntoIterator<Item = PathBuf>,
+        uds_path: PathBuf,
+    ) -> Result<Self, SandboxError> {
+        if !uds_path.is_absolute() {
+            return Err(SandboxError::RelativePath(uds_path));
+        }
+        let runtime_paths = runtime_paths.into_iter().collect::<Vec<_>>();
+        if let Some(path) = runtime_paths.iter().find(|path| !path.is_absolute()) {
+            return Err(SandboxError::RelativePath(path.clone()));
+        }
+        Ok(Self {
+            runtime_paths,
+            uds_path,
+        })
+    }
+
+    pub fn runtime_paths(&self) -> &[PathBuf] {
+        &self.runtime_paths
+    }
+
+    pub fn uds_path(&self) -> &Path {
+        &self.uds_path
+    }
+
+    /// Returns a Seatbelt `.sb` profile with no network or arbitrary filesystem
+    /// access. Paths are escaped before being inserted into the profile.
+    pub fn render(&self) -> String {
+        let mut profile = String::from("(version 1)\n(deny default)\n");
+        for path in &self.runtime_paths {
+            profile.push_str("(allow file-read* (subpath \"");
+            profile.push_str(&escape(path));
+            profile.push_str("\"))\n");
+        }
+        profile.push_str("(allow file-read* (literal \"");
+        profile.push_str(&escape(&self.uds_path));
+        profile.push_str("\"))\n");
+        profile.push_str("(allow unix-domain-connect (literal \"");
+        profile.push_str(&escape(&self.uds_path));
+        profile.push_str("\"))\n");
+        profile
+    }
+}
+
+fn escape(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+/// Windows Job Object limits. The host applies these values when it creates
+/// the worker process. Keeping this data platform-neutral lets policy review
+/// run on every build host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobObjectLimits {
+    pub process_memory_bytes: u64,
+    pub active_process_limit: u32,
+    pub process_count_limit: u32,
+}
+
+impl JobObjectLimits {
+    pub fn new(
+        process_memory_bytes: u64,
+        active_process_limit: u32,
+        process_count_limit: u32,
+    ) -> Result<Self, SandboxError> {
+        if process_memory_bytes == 0 || active_process_limit == 0 || process_count_limit == 0 {
+            return Err(SandboxError::ZeroLimit);
+        }
+        Ok(Self {
+            process_memory_bytes,
+            active_process_limit,
+            process_count_limit,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SandboxPolicy {
+    pub seatbelt: SeatbeltProfile,
+    pub job_object: JobObjectLimits,
+}
+
+impl SandboxPolicy {
+    pub fn new(seatbelt: SeatbeltProfile, job_object: JobObjectLimits) -> Self {
+        Self {
+            seatbelt,
+            job_object,
+        }
+    }
+
+    pub fn seatbelt_script(&self) -> String {
+        self.seatbelt.render()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seatbelt_is_default_deny_and_scoped_to_runtime_and_socket() {
+        let profile = SeatbeltProfile::new(
+            [PathBuf::from("/usr/lib/sparkflow")],
+            PathBuf::from("/private/tmp/sparkflow.sock"),
+        )
+        .expect("profile");
+        let rendered = profile.render();
+        assert!(rendered.contains("(deny default)"));
+        assert!(rendered.contains("/usr/lib/sparkflow"));
+        assert!(rendered.contains("sparkflow.sock"));
+        assert!(!rendered.contains("network-outbound"));
+    }
+
+    #[test]
+    fn relative_paths_are_rejected() {
+        assert!(matches!(
+            SeatbeltProfile::new([], PathBuf::from("relative.sock")),
+            Err(SandboxError::RelativePath(_))
+        ));
+    }
+}

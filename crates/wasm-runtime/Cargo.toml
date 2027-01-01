@@ -4,16 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Isolated WASM Component sandbox runtime with fuel, memory, and timeout quotas"
+description = "Isolated WASM sandbox runtime with fuel, memory, and timeout quotas"
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-sparkflow-core-audit = { version = "0.1.0", path = "../core-audit" }
-sparkflow-core-capability = { version = "0.1.0", path = "../core-capability" }
-sparkflow-core-protocol = { version = "0.1.0", path = "../core-protocol" }
 sparkflow-plugin-sdk = { version = "0.1.0", path = "../plugin-sdk" }
 thiserror.workspace = true
+wasmtime = { version = "27.0.0", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [dev-dependencies]
 tempfile = "3"
+wat = "1.219.1"
