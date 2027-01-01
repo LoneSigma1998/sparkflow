@@ -24,6 +24,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-deny
       - name: Governance unit tests
         shell: bash
         run: node --test tools/check-workspace-bounds/*.test.mjs tools/lint/*.test.mjs
@@ -33,39 +35,10 @@ jobs:
       - name: Check workspace dependency bounds
         shell: bash
         run: node tools/check-workspace-bounds/index.mjs
-      - name: Supply-chain audit with cargo-deny
+      - name: Rust format, lint, and test workspace
         shell: bash
         run: |
-          if [ -f Cargo.toml ]; then
-            cargo install cargo-deny --locked
-            cargo deny check
-          else
-            echo "Root Cargo workspace is absent; skipping cargo-deny"
-          fi
-      - name: Rust format and lint importer
-        shell: bash
-        run: |
-          if [ -f tools/alfred-importer/Cargo.toml ]; then
-            cargo fmt --manifest-path tools/alfred-importer/Cargo.toml -- --check
-            cargo clippy --manifest-path tools/alfred-importer/Cargo.toml --all-targets -- -D warnings
-          else
-            echo "No importer manifest yet; skipping Rust importer checks"
-          fi
-      - name: Rust unit tests
-        shell: bash
-        run: |
-          if [ -f tools/alfred-importer/Cargo.toml ]; then
-            cargo test --manifest-path tools/alfred-importer/Cargo.toml
-          else
-            echo "No importer manifest yet; skipping Rust tests"
-          fi
-      - name: Root Rust checks when workspace exists
-        shell: bash
-        run: |
-          if [ -f Cargo.toml ] && grep -q '^\[workspace\]' Cargo.toml; then
-            cargo fmt --all -- --check
-            cargo clippy --workspace --all-targets -- -D warnings
-            cargo test --workspace
-          else
-            echo "Root Cargo workspace is absent; importer-only M0 layout"
-          fi
+          cargo deny check
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -14,7 +14,12 @@ function loadConfig(root) {
   const parsed = JSON.parse(readFileSync(path, 'utf8'));
   return { maxLines: 1500, skip: [], exemptions: {}, ...parsed };
 }
-function shouldSkip(path, config) { return config.skip.some((segment) => segment && path.split('/').includes(segment)); }
+function shouldSkip(path, config) {
+  return config.skip.some((segment) => {
+    const prefix = String(segment).replace(/^\/+|\/+$/g, '');
+    return prefix && (path === prefix || path.startsWith(`${prefix}/`));
+  });
+}
 function walk(root, directory, config, output = []) {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
     const full = join(directory, entry.name);

@@ -6,7 +6,12 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
-const FORBIDDEN_UI = new Set(['rusqlite', 'reqwest', 'wasmtime', 'tokio', 'objc2', 'windows']);
+const UI_PROTOCOL_FORBIDDEN = [
+  'rusqlite', 'libsqlite3-sys', 'reqwest', 'ureq', 'hyper', 'tokio',
+  'wasmtime', 'wasm-runtime', 'script-runtime', 'mcp-runtime',
+  'objc2', 'windows',
+];
+const BAR_HOT_PATH_FORBIDDEN = [...UI_PROTOCOL_FORBIDDEN, 'sparkflow-studio'];
 
 function rel(root, path) {
   return relative(root, path).split(sep).join('/');
@@ -22,7 +27,20 @@ function dependencyNames(pkg) {
 
 function isExternalPlugin(name, path) {
   if (path && (path.startsWith('plugins/') || path.startsWith('external-plugins/'))) return true;
-  return /(?:^|[-_])(plugin|extension)(?:$|[-_])/i.test(name) && name !== 'plugin-sdk';
+  return /(?:^|[-_])(plugin|extension)(?:$|[-_])/i.test(name) && name !== 'sparkflow-plugin-sdk';
+}
+
+function startsWithAny(name, prefixes) {
+  return prefixes.some((prefix) => name === prefix || name.startsWith(`${prefix}-`));
+}
+
+function isUiOrPlatformDependency(dependency) {
+  const name = dependency.name ?? '';
+  return name === 'gpui' || startsWithAny(name, ['objc2', 'windows']);
+}
+
+function isForbiddenName(name, list) {
+  return list.some((item) => name === item || name.startsWith(`${item}-`));
 }
 
 /** Return every violated bound. Kept pure so fixtures can exercise the gate without Cargo. */
@@ -39,11 +57,14 @@ export function validateMetadata(metadata, { root = ROOT } = {}) {
     if (path.startsWith('crates/core-')) {
       for (const dep of deps) {
         if (dep.path?.startsWith('apps/')) add('core-no-app-dependency', pkg, dep.name, 'core crates cannot depend on apps');
+        if (dep.name === 'sparkflow-bar' || dep.name === 'sparkflow-studio') add('core-no-ui-shell', pkg, dep.name, 'core crates cannot depend on UI shells');
+        if (dep.path?.startsWith('crates/platform-') || startsWithAny(dep.name, ['platform'])) add('core-no-platform-dependency', pkg, dep.name, 'core crates cannot depend on platform crates');
+        if (isUiOrPlatformDependency(dep)) add('core-no-ui-platform-dependency', pkg, dep.name, 'core crates cannot depend on UI or platform libraries');
         if (isExternalPlugin(dep.name, dep.path)) add('core-no-external-plugin', pkg, dep.name, 'core crates cannot depend on concrete plugins');
       }
     }
-    if (path === 'crates/ui-protocol' || pkg.name === 'ui-protocol') {
-      for (const dep of names) if (FORBIDDEN_UI.has(dep)) add('ui-protocol-pure', pkg, dep, 'ui-protocol may not depend on IO or platform libraries');
+    if (path === 'crates/ui-protocol' || pkg.name === 'ui-protocol' || pkg.name === 'sparkflow-ui-protocol') {
+      for (const dep of names) if (isForbiddenName(dep, UI_PROTOCOL_FORBIDDEN)) add('ui-protocol-pure', pkg, dep, 'ui-protocol may not depend on IO or platform libraries');
     }
     if (path.startsWith('crates/platform-') || pkg.name.startsWith('platform-')) {
       for (const dep of deps) {
@@ -52,7 +73,10 @@ export function validateMetadata(metadata, { root = ROOT } = {}) {
     }
     const isBar = path === 'apps/sparkflow-bar' || pkg.name === 'sparkflow-bar' || path.endsWith('/sparkflow-bar');
     if (isBar) {
-      for (const dep of names) if (FORBIDDEN_UI.has(dep) && ['rusqlite', 'reqwest', 'wasmtime'].includes(dep)) add('bar-hot-path-pure', pkg, dep, 'bar must access heavy IO through core-*');
+      for (const dep of names) if (isForbiddenName(dep, BAR_HOT_PATH_FORBIDDEN)) add('bar-hot-path-pure', pkg, dep, 'bar must access heavy IO through core-*');
+    }
+    if (path.startsWith('plugins/')) {
+      for (const dep of names) if (dep !== 'sparkflow-plugin-sdk') add('plugin-sdk-only', pkg, dep, 'plugins may depend only on sparkflow-plugin-sdk');
     }
   }
   return violations;

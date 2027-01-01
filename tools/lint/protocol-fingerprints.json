@@ -1,4 +1,18 @@
 {
   "version": 1,
-  "files": {}
+  "files": {
+    "protocols/control-plane/current/control-plane.proto": "73e96bbed7705e8631d90f40c495e9c554838b24c308c732da7a7ca47308008b",
+    "protocols/control-plane/historical/control-plane-v1.proto": "73e96bbed7705e8631d90f40c495e9c554838b24c308c732da7a7ca47308008b",
+    "protocols/plugin-wit/current/plugin.wit": "5584928238f5660b96578d1d1e6de7bd7132cb3531fe0ed0ede05418f79be486",
+    "protocols/plugin-wit/historical/plugin-v1.wit": "5584928238f5660b96578d1d1e6de7bd7132cb3531fe0ed0ede05418f79be486",
+    "protocols/sync-schema/current/sync-schema.v1.json": "6a8a49b911593b234fd1ca294b703746a0b3e9bfb32656bbc0eaedf9b5fc0985",
+    "protocols/sync-schema/current/sync.schema.json": "6a8a49b911593b234fd1ca294b703746a0b3e9bfb32656bbc0eaedf9b5fc0985",
+    "protocols/sync-schema/historical/sync-v1.schema.json": "6a8a49b911593b234fd1ca294b703746a0b3e9bfb32656bbc0eaedf9b5fc0985",
+    "protocols/ui-schema/current/ui.json.schema.json": "0b053ba4f60270610bb5ea74778a02d74164433b166a0e0f1af7bb823ffb146f",
+    "protocols/ui-schema/current/ui.schema.json": "0b053ba4f60270610bb5ea74778a02d74164433b166a0e0f1af7bb823ffb146f",
+    "protocols/ui-schema/historical/ui-v1.schema.json": "4bfd1bea84a1c5ca2628b83610c1bbe156f1e7c7fa009e1b112fa066b9537fbc",
+    "protocols/workflow-schema/current/workflow.schema.json": "9cbfd1d8d6462b0d619bd2ccfcb0d4417aa4c4f5bb09c10bf090ab6ece2eb288",
+    "protocols/workflow-schema/current/workflow.toml.schema.json": "9cbfd1d8d6462b0d619bd2ccfcb0d4417aa4c4f5bb09c10bf090ab6ece2eb288",
+    "protocols/workflow-schema/historical/workflow-v1.schema.json": "9cbfd1d8d6462b0d619bd2ccfcb0d4417aa4c4f5bb09c10bf090ab6ece2eb288"
+  }
 }

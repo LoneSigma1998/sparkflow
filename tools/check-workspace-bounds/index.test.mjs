@@ -20,7 +20,7 @@ test('accepts a layered workspace', () => {
 test('blocks core to app and concrete plugin edges', () => {
   const value = metadata(pkg('sparkflow-core', 'crates/core-kernel', ['sparkflow-bar', 'calendar-plugin']), pkg('sparkflow-bar', 'apps/sparkflow-bar'), pkg('calendar-plugin', 'plugins/calendar'));
   const rules = validateMetadata(value, { root }).map((item) => item.rule);
-  assert.deepEqual(rules.sort(), ['core-no-app-dependency', 'core-no-external-plugin']);
+  assert.deepEqual(rules.sort(), ['core-no-app-dependency', 'core-no-external-plugin', 'core-no-ui-shell']);
 });
 
 test('blocks impure ui protocol dependencies', () => {
@@ -32,4 +32,27 @@ test('blocks platform to studio and bar heavy dependencies', () => {
   const value = metadata(pkg('platform-windows', 'crates/platform-windows', ['sparkflow-studio']), pkg('sparkflow-studio', 'apps/sparkflow-studio'), pkg('sparkflow-bar', 'apps/sparkflow-bar', ['reqwest']));
   const rules = validateMetadata(value, { root }).map((item) => item.rule);
   assert.deepEqual(rules.sort(), ['bar-hot-path-pure', 'platform-no-studio']);
+});
+
+test('blocks core UI/platform edges and keeps plugin SDK as the only plugin dependency', () => {
+  const value = metadata(
+    pkg('sparkflow-core-ir', 'crates/core-ir', ['gpui', 'platform-macos', 'sparkflow-plugin-sdk', 'calendar-plugin']),
+    pkg('platform-macos', 'crates/platform-macos'),
+    pkg('sparkflow-plugin-sdk', 'crates/plugin-sdk'),
+    pkg('calendar-plugin', 'plugins/calendar', ['sparkflow-plugin-sdk']),
+    pkg('unsafe-plugin', 'plugins/unsafe', ['serde']),
+  );
+  const rules = validateMetadata(value, { root }).map((item) => item.rule);
+  assert.deepEqual(rules.sort(), ['core-no-platform-dependency', 'core-no-ui-platform-dependency', 'core-no-external-plugin', 'plugin-sdk-only'].sort());
+});
+
+test('blocks expanded hot-path and ui-protocol dependency sets', () => {
+  const value = metadata(
+    pkg('sparkflow-ui-protocol', 'crates/ui-protocol', ['objc2-foundation', 'windows-sys', 'wasmtime-runtime']),
+    pkg('sparkflow-bar', 'apps/sparkflow-bar', ['libsqlite3-sys', 'ureq', 'wasm-runtime', 'script-runtime', 'mcp-runtime', 'sparkflow-studio']),
+    pkg('sparkflow-studio', 'apps/sparkflow-studio'),
+  );
+  const rules = validateMetadata(value, { root }).map((item) => item.rule);
+  assert.equal(rules.filter((rule) => rule === 'ui-protocol-pure').length, 3);
+  assert.equal(rules.filter((rule) => rule === 'bar-hot-path-pure').length, 6);
 });
