@@ -1,0 +1,43 @@
+schema_version = 1
+id = "starter.wasm-unit-converter"
+name = "WASM Unit Converter"
+description = "Offline unit converter (length, temperature, mass, data) running inside the isolated sparkflow-wasm-host sandbox."
+signer = "sparkflow.starter"
+dependencies_lock_hash = "e07ba5f257339dbf5b14532eee9540b139184b87cdead7b9a674110bea90d01e"
+entrypoints = ["input"]
+policy_version = "v1"
+
+[metadata]
+author = "Sparkflow Starter Pack"
+tags = ["starter", "wasm", "unit", "converter", "pure"]
+
+[[triggers]]
+kind = "keyword"
+value = "unit"
+
+[[nodes]]
+id = "input"
+type = "input"
+label = "Quantity and unit query (e.g. 100 km, 37 c, 2.5 gb)"
+effect = "pure"
+
+[[nodes]]
+id = "convert"
+type = "wasm"
+label = "Convert units inside isolated WASM sandbox"
+effect = "pure"
+config = { module = "plugin.wasm", manifest = "manifest.json", export = "query", max_duration_ms = 120 }
+
+[[nodes]]
+id = "results"
+type = "output"
+label = "Return converted QueryItem list"
+effect = "pure"
+
+[[edges]]
+from = "input"
+to = "convert"
+
+[[edges]]
+from = "convert"
+to = "results"

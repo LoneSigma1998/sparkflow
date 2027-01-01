@@ -1,0 +1,6 @@
+# Sparkflow dependency lockfile
+format = "sparkflow-dependency-lock-v1"
+package = "starter.wasm-unit-converter"
+version = "1.0.0"
+runtime = "wasm32-unknown-unknown"
+dependencies = []
