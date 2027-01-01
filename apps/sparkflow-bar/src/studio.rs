@@ -859,19 +859,19 @@ mod tests {
         // Wrong token must be rejected.
         let wrong = [0xFF_u8; 32];
         assert!(
-            sparkflow_core_control_plane::ControlPlaneClient::connect(&pipe_path, &wrong).is_err(),
+            sparkflow_core_control_plane::ControlPlaneClient::connect(&pipe_path, wrong).is_err(),
             "wrong session token must be rejected over Windows Named Pipe"
         );
 
         // Valid 32-byte token decoded from hex must authenticate and serve workflow.list.
         let mut valid_bytes = [0_u8; 32];
-        for (idx, chunk) in token_hex.as_bytes().chunks_exact(2).enumerate() {
+        for (idx, chunk) in token_hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let hi = (chunk[0] as char).to_digit(16).expect("hex hi") as u8;
             let lo = (chunk[1] as char).to_digit(16).expect("hex lo") as u8;
             valid_bytes[idx] = (hi << 4) | lo;
         }
         let mut client =
-            sparkflow_core_control_plane::ControlPlaneClient::connect(&pipe_path, &valid_bytes)
+            sparkflow_core_control_plane::ControlPlaneClient::connect(&pipe_path, valid_bytes)
                 .expect("valid session token handshake over Windows Named Pipe");
         let reply = client
             .call("req-1", "workflow.list", serde_json::json!({}))

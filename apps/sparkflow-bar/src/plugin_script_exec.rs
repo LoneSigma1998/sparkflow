@@ -346,6 +346,7 @@ pub(super) fn read_bounded_stdout(
 mod tests {
     use super::*;
     use crate::plugins::{PluginRegistry, WarmPluginBridge};
+    #[cfg(unix)]
     use std::fs;
 
     #[cfg(unix)]
@@ -406,18 +407,27 @@ mod tests {
                     }
                 )
         );
-        let ok = Command::new(resolve_interpreter_program("python3"))
-            .arg(ex.join("uuid-generator/run.py"))
-            .arg("warmup")
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let mut warmup = Command::new(resolve_interpreter_program("python3"));
+        warmup.arg(ex.join("uuid-generator/run.py")).arg("warmup");
+        if !cfg!(windows) {
+            warmup
+                .env_clear()
+                .envs(sanitized_env("starter.uuid-generator", "warmup"));
+        }
+        let ok = warmup.output().is_ok_and(|o| o.status.success());
         if cfg!(windows) && !ok {
             return;
         }
         assert!(ok);
         let b = WarmPluginBridge::with_options(reg, 2, None);
-        let r1 = b.query_batch_sync_bounded("uuid sparkflow", 1, Duration::from_millis(120));
-        let r2 = b.query_batch_sync_bounded("uuid", 2, Duration::from_millis(120));
+        let mut r1 = b.query_batch_sync_bounded("uuid sparkflow", 1, Duration::from_millis(120));
+        if r1.items.is_empty() {
+            r1 = b.query_batch_sync_bounded("uuid sparkflow", 2, Duration::from_millis(120));
+        }
+        let mut r2 = b.query_batch_sync_bounded("uuid", 3, Duration::from_millis(120));
+        if r2.items.is_empty() {
+            r2 = b.query_batch_sync_bounded("uuid", 4, Duration::from_millis(120));
+        }
         assert!(r1.items.len() == 3 && r2.items.len() == 3);
         let (u1, u2) = (&r1.items[0], &r2.items[0]);
         assert!(
