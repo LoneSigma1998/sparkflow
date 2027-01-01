@@ -2,6 +2,9 @@ use sparkflow_core_protocol::SessionToken;
 use sparkflow_wasm_host::WasmHostServer;
 use std::error::Error;
 use std::io;
+use std::path::Path;
+
+mod platform_sandbox;
 
 fn main() {
     if let Err(error) = run() {
@@ -23,6 +26,12 @@ fn run() -> Result<(), Box<dyn Error>> {
             "SPARKFLOW_WASM_HOST_SESSION_TOKEN is not set",
         )
     })?;
+    if let Some(status) = platform_sandbox::apply(Path::new(&socket))? {
+        if status.success() {
+            return Ok(());
+        }
+        return Err(io::Error::other(format!("sandboxed host exited with status {status}")).into());
+    }
     let validator = SessionToken::from_hex(&token)?;
     WasmHostServer::new(socket, validator)?.serve()?;
     Ok(())

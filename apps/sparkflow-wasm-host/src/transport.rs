@@ -9,10 +9,49 @@ const FRAME_PREFIX_BYTES: usize = 4;
 pub(crate) enum UnixStreamCompat {
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
+    #[cfg(not(unix))]
+    NamedPipeUnsupported,
 }
 
-pub(crate) fn write_json_frame(
-    stream: &mut UnixStreamCompat,
+impl Read for UnixStreamCompat {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.read(bytes),
+            #[cfg(not(unix))]
+            Self::NamedPipeUnsupported => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "named pipes are unavailable in this build",
+            )),
+        }
+    }
+}
+
+impl Write for UnixStreamCompat {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.write(bytes),
+            #[cfg(not(unix))]
+            Self::NamedPipeUnsupported => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "named pipes are unavailable in this build",
+            )),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.flush(),
+            #[cfg(not(unix))]
+            Self::NamedPipeUnsupported => Ok(()),
+        }
+    }
+}
+
+pub(crate) fn write_json_frame<W: Write>(
+    stream: &mut W,
     value: &impl Serialize,
     max: usize,
 ) -> Result<(), HostError> {
@@ -20,16 +59,16 @@ pub(crate) fn write_json_frame(
     write_frame(stream, &payload, max)
 }
 
-pub(crate) fn read_json_frame<T: for<'de> Deserialize<'de>>(
-    stream: &mut UnixStreamCompat,
+pub(crate) fn read_json_frame<R: Read, T: for<'de> Deserialize<'de>>(
+    stream: &mut R,
     max: usize,
 ) -> Result<T, HostError> {
     let payload = read_frame(stream, max)?;
     Ok(serde_json::from_slice(&payload)?)
 }
 
-pub(crate) fn write_frame(
-    stream: &mut UnixStreamCompat,
+pub(crate) fn write_frame<W: Write>(
+    stream: &mut W,
     payload: &[u8],
     max: usize,
 ) -> Result<(), HostError> {
@@ -37,18 +76,13 @@ pub(crate) fn write_frame(
         return Err(HostError::FrameTooLarge { limit: max });
     }
     let length = u32::try_from(payload.len()).map_err(|_| HostError::InvalidFrameLength)?;
-    match stream {
-        #[cfg(unix)]
-        UnixStreamCompat::Unix(stream) => {
-            stream.write_all(&length.to_be_bytes())?;
-            stream.write_all(payload)?;
-            stream.flush()?;
-        }
-    }
+    stream.write_all(&length.to_be_bytes())?;
+    stream.write_all(payload)?;
+    stream.flush()?;
     Ok(())
 }
 
-pub(crate) fn read_frame(stream: &mut UnixStreamCompat, max: usize) -> Result<Vec<u8>, HostError> {
+pub(crate) fn read_frame<R: Read>(stream: &mut R, max: usize) -> Result<Vec<u8>, HostError> {
     let mut prefix = [0_u8; FRAME_PREFIX_BYTES];
     read_exact(stream, &mut prefix)?;
     let length =
@@ -61,13 +95,10 @@ pub(crate) fn read_frame(stream: &mut UnixStreamCompat, max: usize) -> Result<Ve
     Ok(payload)
 }
 
-fn read_exact(stream: &mut UnixStreamCompat, destination: &mut [u8]) -> Result<(), HostError> {
+fn read_exact<R: Read>(stream: &mut R, destination: &mut [u8]) -> Result<(), HostError> {
     let mut offset = 0;
     while offset < destination.len() {
-        let count = match stream {
-            #[cfg(unix)]
-            UnixStreamCompat::Unix(stream) => stream.read(&mut destination[offset..])?,
-        };
+        let count = stream.read(&mut destination[offset..])?;
         if count == 0 {
             return Err(HostError::TruncatedFrame);
         }
@@ -113,8 +144,14 @@ pub(crate) fn prepare_socket_parent(path: &Path) -> Result<(), HostError> {
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(HostError::UnsafeSocketPath);
     }
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let uid = unsafe { libc::geteuid() };
+    if metadata.uid() != uid {
+        return Err(HostError::UnsafeSocketPath);
+    }
+    if metadata.permissions().mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    }
     Ok(())
 }
 
@@ -136,6 +173,9 @@ pub(crate) fn bind_listener(path: &Path) -> Result<std::os::unix::net::UnixListe
     use std::os::unix::fs::FileTypeExt;
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         if metadata.file_type().is_symlink() || !metadata.file_type().is_socket() {
+            return Err(HostError::UnsafeSocketPath);
+        }
+        if std::os::unix::net::UnixStream::connect(path).is_ok() {
             return Err(HostError::UnsafeSocketPath);
         }
         std::fs::remove_file(path)?;

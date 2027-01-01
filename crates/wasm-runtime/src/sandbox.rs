@@ -9,6 +9,8 @@ pub enum SandboxError {
     RelativePath(PathBuf),
     #[error("sandbox limits must be non-zero")]
     ZeroLimit,
+    #[error("sandbox path contains a control character")]
+    UnsafePath,
 }
 
 /// macOS Seatbelt profile inputs. The rendered profile starts with a default
@@ -28,9 +30,15 @@ impl SeatbeltProfile {
         if !uds_path.is_absolute() {
             return Err(SandboxError::RelativePath(uds_path));
         }
+        if has_control_character(&uds_path) {
+            return Err(SandboxError::UnsafePath);
+        }
         let runtime_paths = runtime_paths.into_iter().collect::<Vec<_>>();
         if let Some(path) = runtime_paths.iter().find(|path| !path.is_absolute()) {
             return Err(SandboxError::RelativePath(path.clone()));
+        }
+        if runtime_paths.iter().any(|path| has_control_character(path)) {
+            return Err(SandboxError::UnsafePath);
         }
         Ok(Self {
             runtime_paths,
@@ -58,7 +66,16 @@ impl SeatbeltProfile {
         profile.push_str("(allow file-read* (literal \"");
         profile.push_str(&escape(&self.uds_path));
         profile.push_str("\"))\n");
-        profile.push_str("(allow unix-domain-connect (literal \"");
+        profile.push_str("(allow file-write* (literal \"");
+        profile.push_str(&escape(&self.uds_path));
+        profile.push_str("\"))\n");
+        // Seatbelt models AF_UNIX connects as a scoped network-outbound rule.
+        // Keep the literal path so no internet or arbitrary socket access is
+        // granted by this profile.
+        profile.push_str("(allow network-outbound (literal \"");
+        profile.push_str(&escape(&self.uds_path));
+        profile.push_str("\"))\n");
+        profile.push_str("(allow network-bind (literal \"");
         profile.push_str(&escape(&self.uds_path));
         profile.push_str("\"))\n");
         profile
@@ -69,6 +86,12 @@ fn escape(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
+}
+
+fn has_control_character(path: &Path) -> bool {
+    path.to_string_lossy()
+        .chars()
+        .any(|character| matches!(character, '\0' | '\n' | '\r'))
 }
 
 /// Windows Job Object limits. The host applies these values when it creates
@@ -133,7 +156,10 @@ mod tests {
         assert!(rendered.contains("(deny default)"));
         assert!(rendered.contains("/usr/lib/sparkflow"));
         assert!(rendered.contains("sparkflow.sock"));
-        assert!(!rendered.contains("network-outbound"));
+        assert!(
+            rendered.contains("(allow network-outbound (literal \"/private/tmp/sparkflow.sock\"))")
+        );
+        assert!(!rendered.contains("(allow network-outbound)"));
     }
 
     #[test]
@@ -142,5 +168,38 @@ mod tests {
             SeatbeltProfile::new([], PathBuf::from("relative.sock")),
             Err(SandboxError::RelativePath(_))
         ));
+    }
+
+    #[test]
+    fn seatbelt_paths_reject_profile_injection_controls() {
+        assert!(matches!(
+            SeatbeltProfile::new([], PathBuf::from("/tmp/bad\npath")),
+            Err(SandboxError::UnsafePath)
+        ));
+        assert!(matches!(
+            SeatbeltProfile::new([PathBuf::from("/tmp/bad\0path")], PathBuf::from("/tmp/ok")),
+            Err(SandboxError::UnsafePath)
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_denies_an_unapproved_file_read_in_a_real_process() {
+        let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
+        if !sandbox_exec.is_file() {
+            return;
+        }
+        let profile = SeatbeltProfile::new([], PathBuf::from("/tmp/sparkflow-host.sock"))
+            .expect("profile")
+            .render();
+        let profile = format!(
+            "{profile}(allow process-exec (literal \"/bin/cat\"))\n\
+             (allow file-read* (literal \"/bin/cat\"))\n"
+        );
+        let status = std::process::Command::new(sandbox_exec)
+            .args(["-p", profile.as_str(), "/bin/cat", "/etc/hosts"])
+            .status()
+            .expect("sandbox-exec should start");
+        assert!(!status.success(), "Seatbelt allowed an unapproved read");
     }
 }

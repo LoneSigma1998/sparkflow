@@ -7,25 +7,24 @@
 
 use serde::{Deserialize, Serialize};
 use sparkflow_core_audit::AuditLog;
-use sparkflow_core_capability::{
-    AuthorizationDecision, AuthorizationRequest, Capability, CapabilityBroker,
-    EffectClass as CoreEffectClass,
-};
+use sparkflow_core_capability::{CapabilityBroker, EffectClass as CoreEffectClass};
 use sparkflow_core_protocol::SessionToken;
 use sparkflow_plugin_sdk::{
-    EffectClass as PluginEffectClass, ExecutionEvent, ExecutionRequest, PluginManifest, QueryItem,
-    QueryRequest, validate_manifest,
+    ExecutionEvent, ExecutionRequest, PluginManifest, QueryItem, QueryRequest,
 };
-use sparkflow_wasm_runtime::{ExecutionInput, WasmEngine};
-use std::collections::{HashMap, HashSet};
+use sparkflow_wasm_runtime::{EngineConfig, PoolConfig, WasmEngine, WorkerPool};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
 mod helpers;
 mod transport;
-use helpers::{default_broker, new_session_id, unix_now_ms};
+use helpers::{SessionCredential, generate_session, unix_now_ms};
 use std::thread;
 use thiserror::Error;
 #[cfg(unix)]
@@ -43,6 +42,10 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// A frame is checked before allocation. This also bounds a malicious probe.
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_AUTH_FAILURES_PER_CONNECTION: usize = 4;
+const MAX_CONNECTIONS: usize = 32;
+const MAX_PLUGINS: usize = 128;
+const MAX_AUDIT_ENTRIES: usize = 4096;
+const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum HostError {
@@ -94,7 +97,7 @@ enum HostRequest {
     Register {
         plugin_id: String,
         wasm: Vec<u8>,
-        manifest: Option<PluginManifest>,
+        manifest: PluginManifest,
     },
     Query {
         plugin_id: String,
@@ -141,18 +144,20 @@ pub struct CapabilityAuthorization {
 
 #[derive(Debug)]
 struct HostState {
-    engine: WasmEngine,
+    pool: WorkerPool,
+    engine_config: EngineConfig,
     plugins: HashMap<String, RegisteredPlugin>,
     latest_query: HashMap<String, u64>,
-    broker: CapabilityBroker,
+    brokers: HashMap<String, CapabilityBroker>,
     audit: AuditLog,
-    sessions: HashSet<Vec<u8>>,
+    session: Option<SessionCredential>,
+    audit_entries: usize,
 }
 
 #[derive(Debug)]
 struct RegisteredPlugin {
     wasm: Vec<u8>,
-    _manifest: Option<PluginManifest>,
+    manifest: PluginManifest,
 }
 
 #[derive(Clone, Debug)]
@@ -209,20 +214,24 @@ impl WasmHostServer {
     ) -> Result<Self, HostError> {
         let path = path.into();
         prepare_socket_parent(&path)?;
-        let broker = default_broker();
         let audit =
             AuditLog::open_in_memory().map_err(|error| HostError::Runtime(error.to_string()))?;
+        let engine_config = engine.config().clone();
+        let pool = WorkerPool::new(engine_config.clone(), PoolConfig::default())
+            .map_err(|error| HostError::Runtime(error.to_string()))?;
         Ok(Self {
             path,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             token: Arc::new(token),
             state: Arc::new(Mutex::new(HostState {
-                engine,
+                pool,
+                engine_config,
                 plugins: HashMap::new(),
                 latest_query: HashMap::new(),
-                broker,
+                brokers: HashMap::new(),
                 audit,
-                sessions: HashSet::new(),
+                session: None,
+                audit_entries: 0,
             })),
         })
     }
@@ -245,19 +254,31 @@ impl WasmHostServer {
         let state = Arc::clone(&self.state);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
+        let path_for_cleanup = self.path.clone();
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        let worker_connections = Arc::clone(&active_connections);
         let join = thread::Builder::new()
             .name("sparkflow-wasm-host".to_owned())
             .spawn(move || {
                 #[cfg(unix)]
-                let result = accept_loop(listener, max_frame_bytes, token, state, worker_stop);
+                let result = accept_loop(
+                    listener,
+                    max_frame_bytes,
+                    token,
+                    state,
+                    worker_stop,
+                    worker_connections,
+                );
                 #[cfg(not(unix))]
                 let result = accept_loop(
                     &path,
                     max_frame_bytes,
                     token,
                     state,
-                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    worker_stop,
+                    worker_connections,
                 );
+                let _ = std::fs::remove_file(&path_for_cleanup);
                 if let Err(error) = result {
                     eprintln!("sparkflow-wasm-host stopped: {error}");
                 }
@@ -276,20 +297,25 @@ impl WasmHostServer {
         #[cfg(unix)]
         let listener = bind_listener(&self.path)?;
         #[cfg(unix)]
-        return accept_loop(
+        let result = accept_loop(
             listener,
             self.max_frame_bytes,
             Arc::clone(&self.token),
             Arc::clone(&self.state),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
         );
         #[cfg(not(unix))]
-        accept_loop(
+        let result = accept_loop(
             &self.path,
             self.max_frame_bytes,
             Arc::clone(&self.token),
             Arc::clone(&self.state),
-        )
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let _ = std::fs::remove_file(&self.path);
+        result
     }
 }
 
@@ -339,7 +365,7 @@ impl WasmHostClient {
         &mut self,
         plugin_id: impl Into<String>,
         wasm: Vec<u8>,
-        manifest: Option<PluginManifest>,
+        manifest: PluginManifest,
     ) -> Result<(), HostError> {
         match self.request(HostRequest::Register {
             plugin_id: plugin_id.into(),
@@ -458,8 +484,8 @@ impl WasmHostClient {
                 HandshakeReply::Accepted { session_id } => {
                     self.session_id = session_id;
                     let UnixStreamCompat::Unix(stream) = &compat;
-                    stream.set_read_timeout(None)?;
-                    stream.set_write_timeout(None)?;
+                    stream.set_read_timeout(Some(CONNECTION_IO_TIMEOUT))?;
+                    stream.set_write_timeout(Some(CONNECTION_IO_TIMEOUT))?;
                     self.stream = Some(compat);
                     Ok(())
                 }
@@ -481,6 +507,7 @@ fn accept_loop(
     token: Arc<SessionToken>,
     state: Arc<Mutex<HostState>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    active_connections: Arc<AtomicUsize>,
 ) -> Result<(), HostError> {
     loop {
         if stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -488,14 +515,25 @@ fn accept_loop(
         }
         match listener.accept() {
             Ok((stream, _)) => {
+                if active_connections
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        (count < MAX_CONNECTIONS).then_some(count + 1)
+                    })
+                    .is_err()
+                {
+                    drop(stream);
+                    continue;
+                }
                 let token = Arc::clone(&token);
                 let state = Arc::clone(&state);
+                let active = Arc::clone(&active_connections);
                 thread::spawn(move || {
                     if let Err(error) = handle_connection(stream, max_frame_bytes, token, state)
                         && !matches!(error, HostError::Authentication(_))
                     {
                         eprintln!("sparkflow-wasm-host connection ended: {error}");
                     }
+                    active.fetch_sub(1, Ordering::AcqRel);
                 });
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -511,6 +549,7 @@ fn accept_loop(
     _token: Arc<SessionToken>,
     _state: Arc<Mutex<HostState>>,
     _stop: Arc<std::sync::atomic::AtomicBool>,
+    _active_connections: Arc<AtomicUsize>,
 ) -> Result<(), HostError> {
     Err(HostError::UnsupportedPlatform)
 }
@@ -534,27 +573,34 @@ fn handle_connection(
             token: candidate,
             session_id,
         } = handshake;
-        let accepted = if !session_id.is_empty() {
-            state
-                .lock()
-                .map_err(|_| HostError::StateUnavailable)?
-                .sessions
-                .contains(&session_id)
-        } else {
-            token.consume(&candidate).is_ok()
-        };
-        if accepted {
-            let id = if session_id.is_empty() {
-                let id = new_session_id();
+        let rotated = if session_id.is_empty() {
+            if token.consume(&candidate).is_err() {
+                None
+            } else {
+                let generated = generate_session(unix_now_ms())
+                    .map_err(|error| HostError::Runtime(error.to_string()))?;
                 state
                     .lock()
                     .map_err(|_| HostError::StateUnavailable)?
-                    .sessions
-                    .insert(id.clone());
-                id
+                    .session = Some(generated.1.clone());
+                Some(generated)
+            }
+        } else {
+            let mut guard = state.lock().map_err(|_| HostError::StateUnavailable)?;
+            let valid = guard
+                .session
+                .as_ref()
+                .is_some_and(|credential| credential.matches(&session_id, unix_now_ms()));
+            if valid {
+                let generated = generate_session(unix_now_ms())
+                    .map_err(|error| HostError::Runtime(error.to_string()))?;
+                guard.session = Some(generated.1.clone());
+                Some(generated)
             } else {
-                session_id
-            };
+                None
+            }
+        };
+        if let Some((id, _credential)) = rotated {
             let reply = HandshakeReply::Accepted {
                 session_id: id.clone(),
             };
@@ -563,8 +609,8 @@ fn handle_connection(
                 &reply,
                 max_frame_bytes,
             )?;
-            stream.set_read_timeout(None)?;
-            stream.set_write_timeout(None)?;
+            stream.set_read_timeout(Some(CONNECTION_IO_TIMEOUT))?;
+            stream.set_write_timeout(Some(CONNECTION_IO_TIMEOUT))?;
             break id;
         }
         failures += 1;
@@ -611,186 +657,8 @@ fn handle_connection(
     Ok(())
 }
 
-fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState>>) -> HostReply {
-    let mut state = match state.lock() {
-        Ok(state) => state,
-        Err(_) => {
-            return HostReply::Error {
-                message: "state unavailable".to_owned(),
-            };
-        }
-    };
-    match request {
-        HostRequest::Ping => HostReply::Pong,
-        HostRequest::Register {
-            plugin_id,
-            wasm,
-            manifest,
-        } => {
-            if plugin_id.trim().is_empty() || wasm.is_empty() {
-                return HostReply::Error {
-                    message: "plugin_id and wasm are required".to_owned(),
-                };
-            }
-            if let Some(ref manifest) = manifest {
-                if manifest.id != plugin_id {
-                    return HostReply::Error {
-                        message: "manifest id does not match plugin_id".to_owned(),
-                    };
-                }
-                if let Err(error) = validate_manifest(manifest) {
-                    return HostReply::Error {
-                        message: error.to_string(),
-                    };
-                }
-            }
-            state.plugins.insert(
-                plugin_id,
-                RegisteredPlugin {
-                    wasm,
-                    _manifest: manifest,
-                },
-            );
-            HostReply::Registered
-        }
-        HostRequest::Query { plugin_id, request } => {
-            let Some(plugin) = state.plugins.get(&plugin_id) else {
-                return HostReply::Error {
-                    message: format!("plugin is not registered: {plugin_id}"),
-                };
-            };
-            let wasm = plugin.wasm.clone();
-            let previous = state.latest_query.get(&plugin_id).copied().unwrap_or(0);
-            if request.sequence < previous {
-                return HostReply::Query {
-                    sequence: request.sequence,
-                    items: Vec::new(),
-                    stale: true,
-                };
-            }
-            state
-                .latest_query
-                .insert(plugin_id.clone(), request.sequence);
-            let input = ExecutionInput::query(&wasm, &request.text, request.limit);
-            match state.engine.execute(input, QUERY_TIMEOUT) {
-                Ok(output) => {
-                    let items = if output.query_items.is_empty() {
-                        let score = output
-                            .values
-                            .first()
-                            .copied()
-                            .map_or(0.0, |value| value as f32);
-                        vec![QueryItem {
-                            id: format!("{plugin_id}:query"),
-                            title: request.text,
-                            subtitle: "WASM plugin result".to_owned(),
-                            score,
-                            effect: PluginEffectClass::Pure,
-                        }]
-                    } else {
-                        output.query_items
-                    };
-                    HostReply::Query {
-                        sequence: request.sequence,
-                        items,
-                        stale: false,
-                    }
-                }
-                Err(error) => HostReply::Error {
-                    message: error.to_string(),
-                },
-            }
-        }
-        HostRequest::Invoke {
-            plugin_id,
-            request,
-            grant_id,
-            effect,
-            sensitive,
-            batch,
-            cross_boundary_write,
-        } => {
-            let Some(plugin) = state.plugins.get(&plugin_id) else {
-                return HostReply::Error {
-                    message: format!("plugin is not registered: {plugin_id}"),
-                };
-            };
-            let wasm = plugin.wasm.clone();
-            let manifest = plugin._manifest.clone();
-            if let Some(manifest) = manifest.as_ref()
-                && !manifest
-                    .capabilities
-                    .iter()
-                    .any(|claim| claim.name == request.capability)
-            {
-                return HostReply::Error {
-                    message: format!("capability is not declared: {}", request.capability),
-                };
-            }
-            let capability = Capability {
-                name: request.capability.clone(),
-                parameters: match serde_json::to_value(&request.parameters) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return HostReply::Error {
-                            message: error.to_string(),
-                        };
-                    }
-                },
-            };
-            state.broker.register_capability(capability.clone());
-            let authorization = AuthorizationRequest {
-                capability,
-                resource: format!("plugin:{plugin_id}"),
-                effect,
-                sensitive,
-                batch,
-                cross_boundary_write,
-                workflow_hash: plugin_id.clone(),
-                dependency_lock_hash: "local".to_owned(),
-                signer: "sparkflow-host".to_owned(),
-                policy_version: "1".to_owned(),
-            };
-            let decision = state.broker.authorize(
-                grant_id.as_deref().unwrap_or(""),
-                &authorization,
-                unix_now_ms(),
-            );
-            if !matches!(decision, AuthorizationDecision::Allowed) {
-                let message = format!("{decision:?}");
-                let _ = state.audit.append("wasm.invoke.denied", &serde_json::json!({"plugin_id": plugin_id, "capability": request.capability, "reason": message}));
-                return HostReply::Error { message };
-            }
-            let _ = state.audit.append(
-                "wasm.invoke",
-                &serde_json::json!({"plugin_id": plugin_id, "capability": request.capability}),
-            );
-            let input = ExecutionInput::invoke(&wasm, &request);
-            match state.engine.execute(input, QUERY_TIMEOUT) {
-                Ok(output) => {
-                    let rendered = if output.output.is_empty() {
-                        output
-                            .values
-                            .first()
-                            .map_or_else(String::new, |value| value.to_string())
-                    } else {
-                        String::from_utf8_lossy(&output.output).into_owned()
-                    };
-                    HostReply::Invoke {
-                        events: vec![
-                            ExecutionEvent::Started(request.request_id.clone()),
-                            ExecutionEvent::Output(rendered),
-                            ExecutionEvent::Completed(true),
-                        ],
-                    }
-                }
-                Err(error) => HostReply::Error {
-                    message: error.to_string(),
-                },
-            }
-        }
-    }
-}
+mod dispatch;
+use dispatch::dispatch_request;
 
 #[cfg(test)]
 mod tests;
