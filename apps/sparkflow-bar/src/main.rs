@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use sparkflow_bar::{BarRuntime, CliOptions, KernelRuntime, ScreenshotMode, demo_runtime};
+#[cfg(target_os = "macos")]
+use sparkflow_bar::ScreenshotMode;
+use sparkflow_bar::{BarRuntime, CliOptions, KernelRuntime, demo_runtime};
 use sparkflow_core_kernel::KernelConfig;
 
 #[cfg(target_os = "macos")]

@@ -122,7 +122,11 @@ impl Win32Shell {
         crate::DpiScale::from_dpi(self.config.dpi)
     }
     /// Applies rounded corners. The Edit control is focused after this call by the host.
-    pub fn configure_dwm(hwnd: HWND) -> Result<(), i32> {
+    ///
+    /// # Safety
+    ///
+    /// `hwnd` must be a valid Win32 window handle owned by the calling process.
+    pub unsafe fn configure_dwm(hwnd: HWND) -> Result<(), i32> {
         let preference = DWMWCP_ROUND;
         let result = unsafe {
             DwmSetWindowAttribute(

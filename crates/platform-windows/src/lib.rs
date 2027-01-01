@@ -163,3 +163,5 @@ pub use render_plan::{
 };
 pub use uia::{UiaControlType, UiaNode, UiaTree, build_uia_tree};
 pub use win32_shell::{ImeCompositionState, ImeKey, Win32Shell, Win32ShellConfig};
+#[cfg(windows)]
+pub use win32_shell::{SHELL_WINDOW_CLASS, VK_PROCESSKEY};
