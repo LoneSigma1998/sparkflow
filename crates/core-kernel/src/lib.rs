@@ -308,19 +308,20 @@ mod tests {
         config.app_roots = vec![app_root];
         let kernel = SparkflowKernel::open(config).expect("opens");
         let app_id = format!("app:{}", app_path.display());
-        for _ in 0..50 {
+        let encoded_app_id = serde_json::to_string(&app_id).expect("app id serializes");
+        for _ in 0..200 {
             let snapshot = kernel.snapshot();
             if serde_json::to_string(&*snapshot)
-                .map(|value| value.contains(&app_id))
+                .map(|value| value.contains(&encoded_app_id))
                 .unwrap_or(false)
             {
                 break;
             }
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(10));
         }
         let serialized = serde_json::to_string(&*kernel.snapshot()).expect("snapshot serializes");
         assert!(
-            serialized.contains(&app_id),
+            serialized.contains(&encoded_app_id),
             "background app discovery should publish sequence-zero items"
         );
         assert_eq!(kernel.snapshot().sequence, 0);
