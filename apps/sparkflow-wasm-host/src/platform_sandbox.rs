@@ -33,6 +33,7 @@ pub(crate) fn apply(socket: &Path) -> io::Result<Option<ExitStatus>> {
     }
     #[cfg(windows)]
     {
+        let _ = socket;
         let limits = JobObjectLimits::new(64 * 1024 * 1024, 32, 32)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
         apply_windows_job_object(limits)?;
@@ -149,18 +150,20 @@ fn apply_windows_job_object(limits: JobObjectLimits) -> io::Result<()> {
             unsafe { CloseHandle(job) };
             io::Error::new(io::ErrorKind::InvalidInput, "job memory limit is too large")
         })?;
+    let info_size =
+        u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).map_err(|_| {
+            unsafe { CloseHandle(job) };
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "job limit structure is too large",
+            )
+        })?;
     let set_ok = unsafe {
         SetInformationJobObject(
             job,
             JobObjectExtendedLimitInformation,
             (&information as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).map_err(|_| {
-                unsafe { CloseHandle(job) };
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "job limit structure is too large",
-                )
-            })?,
+            info_size,
         )
     };
     if set_ok == 0 {
