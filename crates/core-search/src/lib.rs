@@ -60,7 +60,6 @@ pub struct SearchIndexSnapshot {
     pub generation: u64,
     pub items: Arc<[SearchItem]>,
     pub normalized_texts: Arc<[String]>,
-    pub ascii_texts: Arc<[Vec<u8>]>,
     pub utf32_texts: Arc<[Vec<char>]>,
     pub frecencies: Arc<[f64]>,
     pub char_masks: Arc<[u128]>,
@@ -108,6 +107,7 @@ pub const PLUGIN_SCORE_BUDGET: f64 = 0.2;
 pub const PLUGIN_TIMEOUT: Duration = Duration::from_millis(120);
 const DEFAULT_PLUGIN_WORKERS: usize = 4;
 const PLUGIN_QUEUE_CAPACITY: usize = 64;
+const MAX_FUZZY_CANDIDATES: usize = 1024;
 
 pub trait SearchPlugin: Send + Sync + 'static {
     fn id(&self) -> &str;
@@ -239,29 +239,16 @@ impl PluginMergeHandle {
     pub fn collect(mut self) -> QueryResponse {
         let deadline = Instant::now() + PLUGIN_TIMEOUT;
         let mut merged = std::mem::take(&mut self.core_results);
-        let mut received_batch = false;
-        while Instant::now() < deadline {
-            match self.receiver.try_recv() {
-                Ok(mut rows) => {
-                    merged.append(&mut rows);
-                    received_batch = true;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match self.receiver.recv_timeout(remaining) {
+                Ok(mut rows) => merged.append(&mut rows),
+                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
+                    break;
                 }
-                Err(mpsc::TryRecvError::Empty) if received_batch => break,
-                Err(mpsc::TryRecvError::Empty) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    match self
-                        .receiver
-                        .recv_timeout(remaining.min(Duration::from_millis(2)))
-                    {
-                        Ok(mut rows) => {
-                            merged.append(&mut rows);
-                            received_batch = true;
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => break,
             }
         }
         self.cancel();
@@ -406,19 +393,22 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
     let query_lower = query.to_lowercase();
     let query_mask = query_lower
         .chars()
+        .filter(|ch| !ch.is_whitespace())
         .fold(0u128, |mask, ch| mask | char_bit(ch));
-    let query_chars: Vec<char> = query_lower.chars().collect();
+    let query_tokens: Vec<Vec<char>> = query_lower
+        .split_whitespace()
+        .map(|token| token.chars().collect())
+        .collect();
     let mut best_scores = vec![f64::NEG_INFINITY; items.len()];
     let mut matched_indices = Vec::with_capacity(limit.min(items.len()));
     if let Some(indices) = snapshot.exact_postings.get(&query_lower) {
         for &index in indices.iter() {
             let text = &texts[index];
             let position = text.find(&query_lower).unwrap_or_default();
-            let score = normalize(
+            let score = substring_score(
                 1.0 / (1.0 + position as f64)
                     + query_lower.len() as f64 / text.len().max(1) as f64
                     + frecencies[index],
-                CORE_SCORE_BUDGET,
             );
             update_score(&mut best_scores, &mut matched_indices, index, score);
         }
@@ -438,11 +428,10 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
                 &mut best_scores,
                 &mut matched_indices,
                 index,
-                normalize(
+                substring_score(
                     1.0 / (1.0 + position as f64)
                         + query_lower.len() as f64 / text.len().max(1) as f64
                         + frecencies[index],
-                    CORE_SCORE_BUDGET,
                 ),
             );
         }
@@ -455,41 +444,53 @@ fn rank_core(snapshot: &SearchIndexSnapshot, query: &str, limit: usize) -> Vec<S
         };
         let pattern = Pattern::parse(&query_lower, case_matching, normalization);
         let mut matcher = Matcher::new(Config::DEFAULT);
+        let mut fuzzy_candidates = Vec::new();
         for index in 0..items.len() {
             if query_mask & !snapshot.char_masks[index] != 0 {
                 continue;
             }
-            if best_scores[index].is_finite() {
-                continue;
-            }
-            let (haystack, subsequence_match) = if query_lower.is_ascii() {
-                let query_bytes = query_lower.as_bytes();
-                let text_bytes = &snapshot.ascii_texts[index];
-                (
-                    Utf32Str::Ascii(text_bytes.as_slice()),
-                    is_ascii_subsequence(query_bytes, text_bytes),
-                )
+            let subsequence_match = if query_lower.is_ascii() && texts[index].is_ascii() {
+                let text = &texts[index];
+                query_lower
+                    .split_whitespace()
+                    .all(|token| is_ascii_subsequence(token.as_bytes(), text.as_bytes()))
             } else {
                 let utf32 = &snapshot.utf32_texts[index];
-                (
-                    Utf32Str::Unicode(utf32),
-                    is_subsequence(&query_chars, utf32),
-                )
+                query_tokens
+                    .iter()
+                    .all(|token| is_subsequence(token, utf32))
             };
             if !subsequence_match {
                 continue;
             }
-            let Some(fuzzy_score) = pattern.score(haystack, &mut matcher) else {
+            fuzzy_candidates.push(index);
+        }
+        if fuzzy_candidates.len() > MAX_FUZZY_CANDIDATES {
+            // Broad fuzzy queries can match nearly every deep path. Keep the
+            // expensive Unicode scorer bounded by the highest-frecency rows
+            // after all cheap token and bitmap filters have run.
+            fuzzy_candidates.sort_unstable_by(|left, right| {
+                frecencies[*right]
+                    .partial_cmp(&frecencies[*left])
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| items[*left].id.cmp(&items[*right].id))
+            });
+            fuzzy_candidates.truncate(MAX_FUZZY_CANDIDATES);
+        }
+        for index in fuzzy_candidates {
+            let (haystack, _) = if query_lower.is_ascii() && texts[index].is_ascii() {
+                (Utf32Str::Ascii(texts[index].as_bytes()), true)
+            } else {
+                (Utf32Str::Unicode(&snapshot.utf32_texts[index]), true)
+            };
+            let Some(raw_fuzzy_score) = pattern.score(haystack, &mut matcher) else {
                 continue;
             };
             update_score(
                 &mut best_scores,
                 &mut matched_indices,
                 index,
-                normalize(
-                    fuzzy_score as f64 / 100.0 + frecencies[index],
-                    CORE_SCORE_BUDGET,
-                ),
+                fuzzy_score(raw_fuzzy_score as f64 / 100.0 + frecencies[index]),
             );
         }
     }
@@ -566,11 +567,6 @@ fn build_snapshot(items: Vec<SearchItem>, generation: u64) -> SearchIndexSnapsho
         .map(|item| item.searchable().to_lowercase())
         .collect::<Vec<_>>()
         .into();
-    let ascii_texts: Arc<[Vec<u8>]> = normalized_texts
-        .iter()
-        .map(|text| text.bytes().filter(u8::is_ascii).collect())
-        .collect::<Vec<_>>()
-        .into();
     let utf32_texts: Arc<[Vec<char>]> = normalized_texts
         .iter()
         .map(|text| {
@@ -614,7 +610,6 @@ fn build_snapshot(items: Vec<SearchItem>, generation: u64) -> SearchIndexSnapsho
         generation,
         items,
         normalized_texts,
-        ascii_texts,
         utf32_texts,
         frecencies,
         char_masks,
@@ -624,6 +619,16 @@ fn build_snapshot(items: Vec<SearchItem>, generation: u64) -> SearchIndexSnapsho
 
 fn plugin_budget(count: usize) -> usize {
     count.min(16)
+}
+const CONTIGUOUS_SCORE_FLOOR: f64 = 0.5;
+const CONTIGUOUS_SCORE_BUDGET: f64 = CORE_SCORE_BUDGET - CONTIGUOUS_SCORE_FLOOR;
+const FUZZY_SCORE_BUDGET: f64 = CONTIGUOUS_SCORE_FLOOR;
+
+fn substring_score(score: f64) -> f64 {
+    CONTIGUOUS_SCORE_FLOOR + normalize(score, CONTIGUOUS_SCORE_BUDGET)
+}
+fn fuzzy_score(score: f64) -> f64 {
+    normalize(score, FUZZY_SCORE_BUDGET)
 }
 fn normalize(score: f64, budget: f64) -> f64 {
     (score / (1.0 + score.abs())).clamp(0.0, 1.0) * budget
@@ -816,6 +821,46 @@ mod tests {
     }
 
     #[test]
+    fn multi_word_and_mixed_language_queries_keep_all_tokens() {
+        let items = vec![
+            SearchItem::new("sparkflow", "Sparkflow cargo workflow", "build"),
+            SearchItem::new("terminal", "打开终端 terminal", "command"),
+            SearchItem::new("release", "Build release workflow", "pipeline"),
+            SearchItem::new("noise", "unrelated candidate", "other"),
+        ];
+        let engine = SearchEngine::new(items, 4);
+        for (query, expected) in [
+            ("sparkflow cargo", "sparkflow"),
+            ("终端 term", "terminal"),
+            ("release build", "release"),
+        ] {
+            let results = engine.query(query, 10).results;
+            assert!(
+                results.iter().any(|result| result.item.id == expected),
+                "query {query:?} did not return {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn contiguous_substring_outranks_scattered_fuzzy_match() {
+        let items = [
+            ("exact", "My Code Editor"),
+            ("fuzzy", "Cloud Storage Daemon"),
+        ]
+        .into_iter()
+        .map(|(id, title)| {
+            let mut item = SearchItem::new(id, title, "candidate");
+            item.last_used_unix_ms = 1_000_000;
+            item
+        })
+        .collect();
+        let engine = SearchEngine::new(items, 2);
+        let results = engine.query("code", 2).results;
+        assert_eq!(results[0].item.id, "exact");
+    }
+
+    #[test]
     fn sequence_is_monotonic_and_cache_is_bounded() {
         let engine = SearchEngine::new(Vec::new(), 2);
         assert!(engine.query("", 1).sequence < engine.query("", 1).sequence);
@@ -854,6 +899,39 @@ mod tests {
                 .iter()
                 .all(|r| r.score <= CORE_SCORE_BUDGET)
         );
+    }
+
+    #[test]
+    fn plugin_collection_waits_for_later_batches_after_empty_result() {
+        struct FastEmpty;
+        impl SearchPlugin for FastEmpty {
+            fn id(&self) -> &str {
+                "fast-empty"
+            }
+            fn query(&self, _: &str, _: &CancellationToken) -> Result<Vec<SearchResult>, String> {
+                Ok(Vec::new())
+            }
+        }
+        struct Normal;
+        impl SearchPlugin for Normal {
+            fn id(&self) -> &str {
+                "normal"
+            }
+            fn query(&self, _: &str, _: &CancellationToken) -> Result<Vec<SearchResult>, String> {
+                thread::sleep(Duration::from_millis(15));
+                Ok(vec![SearchResult {
+                    item: SearchItem::new("normal-result", "normal", "plugin"),
+                    score: 1.0,
+                    source: ResultSource::Core,
+                }])
+            }
+        }
+        let engine = SearchEngine::new(Vec::new(), 2);
+        let response = engine
+            .query_with_plugins("normal", 10, vec![Arc::new(FastEmpty), Arc::new(Normal)])
+            .collect();
+        assert_eq!(response.results.len(), 1);
+        assert_eq!(response.results[0].item.id, "normal-result");
     }
 
     #[test]

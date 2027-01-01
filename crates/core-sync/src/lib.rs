@@ -84,6 +84,45 @@ mod tests {
     }
 
     #[test]
+    fn shared_key_id_supports_cross_device_decryption_and_conflict_detection() {
+        let device_a = SyncEngine::new("device-a", [7u8; 32]);
+        let device_b = SyncEngine::new("device-b", [7u8; 32]);
+        assert_eq!(device_a.key_id, device_b.key_id);
+        let transport = InMemoryTransport::default();
+        let base = SyncObject::new(
+            "workflow.shared",
+            SyncObjectKind::Workflow,
+            json!({"name":"shared"}),
+            1,
+            "device-a",
+        );
+        device_a.put(&transport, &base).unwrap();
+        assert_eq!(
+            device_b.get(&transport, "workflow.shared", None).unwrap(),
+            Some(base.clone())
+        );
+
+        let mut left_vector = base.version_vector.clone();
+        left_vector.0.insert("device-a".into(), 2);
+        let left = base.clone().with_version_vector(left_vector);
+        device_a.put(&transport, &left).unwrap();
+        let mut right_vector = base.version_vector.clone();
+        right_vector.0.insert("device-b".into(), 1);
+        let right = SyncObject::new(
+            "workflow.shared",
+            SyncObjectKind::Workflow,
+            json!({"name":"right"}),
+            1,
+            "device-b",
+        )
+        .with_version_vector(right_vector);
+        assert!(matches!(
+            device_b.get(&transport, "workflow.shared", Some(&right)),
+            Err(SyncError::Conflict(_))
+        ));
+    }
+
+    #[test]
     fn recovery_key_is_salted_and_argon2id_is_reproducible_with_same_salt() {
         let salt = [3u8; 16];
         let a = derive_recovery_key(b"correct horse battery staple", &salt).unwrap();
@@ -243,5 +282,54 @@ mod tests {
         let local = object.clone();
         assert!(e.get(&transport, "x", Some(&local)).is_err());
         assert_eq!(local.payload, json!({"ok":true}));
+    }
+
+    #[test]
+    fn sync_schema_conformance_files_are_fail_closed() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocols/sync-schema");
+        for relative in [
+            "conformance/valid.json",
+            "golden/manifest-v1.json",
+            "golden/sync-object-v1.json",
+        ] {
+            let json = std::fs::read_to_string(root.join(relative)).unwrap();
+            let blob: EncryptedBlob = serde_json::from_str(&json).unwrap();
+            assert_eq!(blob.schema_version, SCHEMA_VERSION);
+        }
+        for relative in [
+            "conformance/invalid.json",
+            "conformance/unknown-field.json",
+            "conformance/oversized.json",
+        ] {
+            let json = std::fs::read_to_string(root.join(relative)).unwrap();
+            assert!(
+                serde_json::from_str::<EncryptedBlob>(&json).is_err(),
+                "{relative}"
+            );
+        }
+        let manifest: Manifest = serde_json::from_str(
+            r#"{"schema_version":1,"manifest_id":"settings.manifest","objects":["x"],"root_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.objects, vec!["x"]);
+        assert!(serde_json::from_str::<Manifest>(
+            r#"{"schema_version":1,"manifest_id":"x","objects":[],"root_hash":"","unknown":true}"#,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn unknown_kind_and_jwt_secret_detection_fail_closed() {
+        assert!(SyncObjectKind::try_from("keyjump").is_err());
+        assert!(SyncObjectKind::try_from("surveyjson").is_err());
+        assert!(!crate::model::contains_secret("keyjump"));
+        assert!(!crate::model::contains_secret("surveyjson"));
+        assert!(crate::model::contains_secret(
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature"
+        ));
+        assert!(crate::model::contains_secret(
+            "prefix eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature suffix"
+        ));
     }
 }
