@@ -1,27 +1,31 @@
 //! AppKit event forwarding primitives for the Sparkflow bar.
 //!
-//! Text input is delegated to the native `NSTextField` delegate in the view layer.
-//! This module only translates physical command keys and owns the monitor token so
-//! closing a panel always unregisters its monitor.
+//! Text editing stays owned by the native `NSTextField` field editor so macOS
+//! CJK IME composition works natively. This module inspects live field-editor
+//! marked-text and cursor positions before delegating shortcut arbitration to
+//! the pure Rust `shortcuts::classify_key_event` engine.
 
 use std::cell::Cell;
-use std::ptr::NonNull;
+use std::ptr::{NonNull, null_mut};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use block2::RcBlock;
+use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags};
-use sparkflow_ui_protocol::{UiIntent, UiIntentKind};
+use objc2_app_kit::{
+    NSEvent, NSEventMask, NSEventModifierFlags, NSTextField, NSTextInputClient, NSTextView,
+    NSWindow,
+};
+use sparkflow_ui_protocol::{KeyboardMode, UiIntent, UiIntentKind};
 
-pub type RefreshCallback = Arc<dyn Fn() + Send + Sync + 'static>;
-pub type IntentSink = Arc<dyn Fn(UiIntent, RefreshCallback) + Send + Sync + 'static>;
+use crate::shortcuts::{CursorState, KeyAction, KeyModifiers, classify_key_event};
+
+pub use crate::types::{IntentSink, RefreshCallback};
 
 /// A local monitor token that unregisters itself when the panel closes.
 #[must_use]
 pub struct EventMonitor {
-    token: objc2::rc::Retained<AnyObject>,
+    token: Retained<AnyObject>,
 }
 
 impl std::fmt::Debug for EventMonitor {
@@ -37,28 +41,33 @@ impl Drop for EventMonitor {
     }
 }
 
-/// Installs a key-only monitor. Search text remains owned by the native field
-/// editor and is intentionally excluded here so IME composition is untouched.
+/// Installs an Alfred 6 local `KeyDown` monitor that protects CJK IME
+/// composition, respects search-field cursor position for `→`, and consumes
+/// handled shortcuts so `NSTextField` neither beeps nor double-dispatches.
 pub(crate) fn install_keyboard_monitor(
-    sequence: Arc<AtomicU64>,
-    sink: IntentSink,
-    completion: RefreshCallback,
+    panel: Retained<NSWindow>,
+    search: Retained<NSTextField>,
     search_focused: Rc<Cell<bool>>,
+    current_mode: Rc<dyn Fn() -> KeyboardMode>,
+    on_action: Rc<dyn Fn(KeyAction)>,
 ) -> Option<EventMonitor> {
     let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit supplies a live event pointer for the duration of the callback.
         let event = unsafe { event_ptr.as_ref() };
-        if search_focused.get() {
+        if !panel.isVisible() || !panel.isKeyWindow() {
             return event_ptr.as_ptr();
         }
-        if let Some(key) = key_name_for_event(event) {
-            let next = sequence.fetch_add(1, Ordering::AcqRel).saturating_add(1);
-            sink(
-                UiIntent::new(next, UiIntentKind::KeyPress { key: key.into() }),
-                Arc::clone(&completion),
-            );
+        let cursor = read_cursor_state(&search, search_focused.get());
+        let search_is_empty = search.stringValue().is_empty();
+        let mode = current_mode();
+        let modifiers = modifiers_from_flags(event.modifierFlags());
+        let action = classify_key_event(event.keyCode(), modifiers, cursor, mode, search_is_empty);
+        if action == KeyAction::PassThrough {
+            return event_ptr.as_ptr();
         }
-        event_ptr.as_ptr()
+        on_action(action);
+        // Returning NULL consumes the event so NSTextField does not beep or double-fire.
+        null_mut()
     });
     let token = unsafe {
         NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
@@ -66,32 +75,58 @@ pub(crate) fn install_keyboard_monitor(
     Some(EventMonitor { token })
 }
 
-/// Converts a native command key to the protocol key name.
-///
-/// The caller owns sequence allocation because text delegates and button targets
-/// share the same monotonic intent stream. Command-modified shortcuts are left to
-/// AppKit, and private-use function-key characters never become search text.
-pub(crate) fn key_name_for_event(event: &NSEvent) -> Option<&'static str> {
-    let flags = event.modifierFlags();
-    if flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control) {
-        return None;
+pub(crate) fn read_cursor_state(search: &NSTextField, focused: bool) -> CursorState {
+    if let Some(editor) = search.currentEditor() {
+        let range = editor.selectedRange();
+        let text_len = editor.string().length();
+        let has_marked_text = editor
+            .downcast::<NSTextView>()
+            .is_ok_and(|view| view.hasMarkedText());
+        return CursorState {
+            focused: true,
+            text_len,
+            cursor_pos: range.location,
+            selection_len: range.length,
+            has_marked_text,
+        };
     }
-    let key = match event.keyCode() {
-        126 => "up",
-        125 => "down",
-        124 => "right",
-        53 => "escape",
-        48 => "tab",
-        36 if flags.contains(NSEventModifierFlags::Shift) => "shift+enter",
-        36 => "enter",
-        _ => return None,
-    };
-    Some(key)
+    let text_len = search.stringValue().length();
+    CursorState {
+        focused,
+        text_len,
+        cursor_pos: text_len,
+        selection_len: 0,
+        has_marked_text: false,
+    }
+}
+
+pub(crate) fn modifiers_from_flags(flags: NSEventModifierFlags) -> KeyModifiers {
+    KeyModifiers {
+        command: flags.contains(NSEventModifierFlags::Command),
+        control: flags.contains(NSEventModifierFlags::Control),
+        option: flags.contains(NSEventModifierFlags::Option),
+        shift: flags.contains(NSEventModifierFlags::Shift),
+    }
 }
 
 #[must_use]
 pub(crate) fn search_intent(sequence: u64, query: String) -> UiIntent {
     UiIntent::new(sequence, UiIntentKind::SearchChanged { query })
+}
+
+#[must_use]
+pub(crate) fn open_studio_intent(sequence: u64) -> UiIntent {
+    UiIntent::new(
+        sequence,
+        UiIntentKind::OpenStudio {
+            workflow_id: String::new(),
+        },
+    )
+}
+
+#[must_use]
+pub(crate) fn dismiss_intent(sequence: u64) -> UiIntent {
+    UiIntent::new(sequence, UiIntentKind::Dismiss)
 }
 
 #[must_use]
@@ -104,12 +139,6 @@ pub(crate) fn permission_intent(sequence: u64, allowed: bool) -> UiIntent {
 #[allow(dead_code)]
 pub(crate) fn execute_intent(sequence: u64, workflow_id: String) -> UiIntent {
     UiIntent::new(sequence, UiIntentKind::Execute { workflow_id })
-}
-
-#[must_use]
-#[allow(dead_code)]
-pub(crate) fn dismiss_intent(sequence: u64) -> UiIntent {
-    UiIntent::new(sequence, UiIntentKind::Dismiss)
 }
 
 #[must_use]
@@ -152,5 +181,9 @@ mod tests {
             UiIntentKind::Execute { .. }
         ));
         assert!(matches!(dismiss_intent(4).kind, UiIntentKind::Dismiss));
+        assert!(matches!(
+            open_studio_intent(5).kind,
+            UiIntentKind::OpenStudio { .. }
+        ));
     }
 }

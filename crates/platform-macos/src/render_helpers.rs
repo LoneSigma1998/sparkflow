@@ -1,18 +1,26 @@
-//! Reusable AppKit views and semantic snapshot helpers.
+//! Reusable AppKit views, clipboard, multi-monitor positioning, status-bar, and
+//! semantic snapshot helpers.
 #![allow(deprecated)]
 
 use std::path::Path;
 
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSButton, NSButtonType, NSColor, NSFont, NSImage, NSImageScaling, NSImageView,
-    NSTextAlignment, NSTextField, NSView,
+    NSAccessibility, NSButton, NSButtonType, NSColor, NSEvent, NSFont, NSImage, NSImageScaling,
+    NSImageView, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSScreen, NSStatusBar,
+    NSStatusItem, NSTextAlignment, NSTextField, NSVariableStatusItemLength, NSView, NSWindow,
 };
 use objc2_foundation::{NSData, NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
     ButtonKind, Component, Resource, RiskLevel, SemanticNode, StatusState, UiStateSnapshot,
 };
 
+use crate::controls::StatusMenuTarget;
+use crate::layout::{
+    PanelLayout, ScreenPoint, ScreenRect, panel_origin_for_screen, select_screen_for_cursor,
+};
 use crate::theme::{PlainSurfaceTheme, RgbColor};
 
 pub(crate) fn render_badge(
@@ -106,7 +114,7 @@ pub(crate) fn native_button(
     _kind: ButtonKind,
     focused: bool,
     mtm: MainThreadMarker,
-) -> objc2::rc::Retained<NSButton> {
+) -> Retained<NSButton> {
     let button = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
     button.setTitle(&NSString::from_str(text));
     button.setButtonType(NSButtonType::MomentaryPushIn);
@@ -128,7 +136,7 @@ pub(crate) fn transparent_button(
     frame: NSRect,
     tag: isize,
     mtm: MainThreadMarker,
-) -> objc2::rc::Retained<NSButton> {
+) -> Retained<NSButton> {
     let button = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
     button.setTitle(&NSString::from_str(""));
     button.setBordered(false);
@@ -146,7 +154,7 @@ pub(crate) fn transparent_container(
     frame: NSRect,
     mtm: MainThreadMarker,
     accessibility: &str,
-) -> objc2::rc::Retained<NSView> {
+) -> Retained<NSView> {
     let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
     view.setAccessibilityLabel(Some(&NSString::from_str(accessibility)));
     content.addSubview(&view);
@@ -157,6 +165,124 @@ pub(crate) fn clear_container(container: &NSView) {
     while let Some(view) = container.subviews().lastObject() {
         view.removeFromSuperview();
     }
+}
+
+/// Positions the launcher on the display containing the current mouse cursor
+/// at the Alfred 6 horizontal-center, upper-middle-third golden origin.
+pub(crate) fn position_panel_on_cursor_screen(
+    panel: &NSWindow,
+    layout: PanelLayout,
+    mtm: MainThreadMarker,
+) {
+    let cursor = NSEvent::mouseLocation();
+    let screens = NSScreen::screens(mtm);
+    let mut frames = Vec::with_capacity(screens.count());
+    let mut visible_frames = Vec::with_capacity(screens.count());
+    for screen in screens {
+        let frame = screen.frame();
+        let visible = screen.visibleFrame();
+        frames.push(ScreenRect::new(
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ));
+        visible_frames.push(ScreenRect::new(
+            visible.origin.x,
+            visible.origin.y,
+            visible.size.width,
+            visible.size.height,
+        ));
+    }
+    if let Some(index) = select_screen_for_cursor(&frames, ScreenPoint::new(cursor.x, cursor.y))
+        && let Some(visible) = visible_frames.get(index).copied()
+    {
+        let origin = panel_origin_for_screen(visible, layout);
+        panel.setFrameOrigin(NSPoint::new(origin.x, origin.y));
+        return;
+    }
+    panel.center();
+}
+
+/// Writes plain UTF-8 text to the macOS general pasteboard (`⌘C`).
+pub(crate) fn write_string_to_pasteboard(text: &str) -> bool {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // SAFETY: `NSPasteboardTypeString` is a static AppKit pasteboard type constant.
+    let string_type = unsafe { NSPasteboardTypeString };
+    pasteboard.setString_forType(&NSString::from_str(text), string_type)
+}
+
+/// Creates a restrained monochrome macOS `NSStatusBar` item and menu for
+/// resident launcher mode.
+pub(crate) fn build_status_bar_item(
+    mtm: MainThreadMarker,
+    hotkey_display: &str,
+    target: &StatusMenuTarget,
+) -> Retained<NSStatusItem> {
+    let status_bar = NSStatusBar::systemStatusBar();
+    let item = status_bar.statusItemWithLength(NSVariableStatusItemLength);
+    if let Some(button) = item.button(mtm) {
+        let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str("bolt.horizontal.fill"),
+            Some(&NSString::from_str("Sparkflow")),
+        )
+        .or_else(|| {
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("magnifyingglass"),
+                Some(&NSString::from_str("Sparkflow")),
+            )
+        });
+        if let Some(image) = symbol {
+            image.setTemplate(true);
+            button.setImage(Some(&image));
+        } else {
+            button.setTitle(&NSString::from_str("SF"));
+        }
+        button.setAccessibilityLabel(Some(&NSString::from_str("Sparkflow 菜单栏图标")));
+    }
+
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Sparkflow"));
+    let target_obj: &AnyObject = target.as_ref();
+
+    let toggle_title = format!("显示 Sparkflow ({hotkey_display})");
+    let show_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(&toggle_title),
+            Some(sel!(togglePanel:)),
+            &NSString::from_str(""),
+        )
+    };
+    unsafe { show_item.setTarget(Some(target_obj)) };
+    menu.addItem(&show_item);
+
+    let studio_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str("打开 Sparkflow Studio"),
+            Some(sel!(openStudio:)),
+            &NSString::from_str(""),
+        )
+    };
+    unsafe { studio_item.setTarget(Some(target_obj)) };
+    menu.addItem(&studio_item);
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let quit_item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str("退出 Sparkflow"),
+            Some(sel!(quitApp:)),
+            &NSString::from_str("q"),
+        )
+    };
+    unsafe { quit_item.setTarget(Some(target_obj)) };
+    menu.addItem(&quit_item);
+
+    item.setMenu(Some(&menu));
+    item
 }
 
 pub(crate) fn find_left_list(node: &SemanticNode) -> Option<&sparkflow_ui_protocol::List> {
@@ -236,18 +362,6 @@ pub(crate) fn status_color(state: StatusState, theme: PlainSurfaceTheme) -> RgbC
     }
 }
 
-pub(crate) fn icon_for_title(title: &str) -> &str {
-    if title.contains("计算") || title.to_ascii_lowercase().contains("calc") {
-        "number"
-    } else if title.contains("剪贴板") || title.to_ascii_lowercase().contains("clipboard") {
-        "doc.on.clipboard"
-    } else if title.contains("锁") || title.to_ascii_lowercase().contains("command") {
-        "lock.shield"
-    } else {
-        "terminal"
-    }
-}
-
 pub(crate) fn search_query(snapshot: &UiStateSnapshot) -> &str {
     if !snapshot.keyboard.search_query.is_empty() {
         return &snapshot.keyboard.search_query;
@@ -262,6 +376,15 @@ pub(crate) fn find_search(node: &SemanticNode) -> Option<&str> {
     node.children.iter().find_map(find_search)
 }
 
+pub(crate) fn find_search_placeholder(node: &SemanticNode) -> Option<&str> {
+    if let Component::SearchField(search) = &node.component
+        && !search.placeholder.trim().is_empty()
+    {
+        return Some(search.placeholder.as_str());
+    }
+    node.children.iter().find_map(find_search_placeholder)
+}
+
 pub(crate) fn label(
     text: &str,
     frame: NSRect,
@@ -269,7 +392,7 @@ pub(crate) fn label(
     text_color: RgbColor,
     accessibility: &str,
     mtm: MainThreadMarker,
-) -> objc2::rc::Retained<NSTextField> {
+) -> Retained<NSTextField> {
     let view = NSTextField::labelWithString(&NSString::from_str(text), mtm);
     view.setFrame(frame);
     view.setFont(Some(&NSFont::systemFontOfSize(size)));
@@ -299,7 +422,7 @@ pub(crate) fn style_view(
     }
 }
 
-pub(crate) fn color(value: RgbColor) -> objc2::rc::Retained<NSColor> {
+pub(crate) fn color(value: RgbColor) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(
         f64::from(value.red) / 255.0,
         f64::from(value.green) / 255.0,
@@ -316,9 +439,9 @@ pub(crate) fn export_png(view: &NSView, path: &Path) -> Result<usize, String> {
     view.cacheDisplayInRect_toBitmapImageRep(rect, &bitmap);
     let properties = objc2_foundation::NSDictionary::<
         objc2_app_kit::NSBitmapImageRepPropertyKey,
-        objc2::runtime::AnyObject,
+        AnyObject,
     >::new();
-    let data: objc2::rc::Retained<NSData> = unsafe {
+    let data: Retained<NSData> = unsafe {
         bitmap
             .representationUsingType_properties(
                 objc2_app_kit::NSBitmapImageFileType::PNG,
