@@ -350,6 +350,7 @@ pub fn browse_directory_query(query: &str, limit: usize) -> Option<DirectoryBrow
             .unwrap_or_default();
         (parent, prefix)
     };
+    let directory: PathBuf = directory.components().collect();
     let cap = limit.clamp(1, MAX_DIR_BROWSE_ITEMS);
     let entries = read_filtered_directory(&directory, &prefix, cap);
     Some(DirectoryBrowseResult {
