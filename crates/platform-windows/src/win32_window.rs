@@ -5,6 +5,7 @@
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::time::Duration;
 
 use sparkflow_ui_protocol::{
     Component, KeyboardMode, SemanticNode, UiIntent, UiIntentKind, UiStateSnapshot,
@@ -54,6 +55,8 @@ use crate::win32_wndproc::{
 
 /// System tray icon callback message (`NOTIFYICONDATAW.uCallbackMessage`).
 pub(crate) const WM_APP_TRAY: u32 = WM_APP + 2;
+/// Strictly bounded clipboard worker teardown budget on the Win32 UI thread (`WM_DESTROY`).
+const CLIPBOARD_UI_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(50);
 
 pub(crate) const IDC_SEARCH_EDIT: usize = 101;
 pub(crate) const TRAY_ICON_ID: u32 = 1;
@@ -470,7 +473,7 @@ impl PanelRuntimeState {
         }
         self.clipboard_tick_sender = None;
         if let Some(mut worker) = self.clipboard_worker.take() {
-            worker.shutdown();
+            let _ = worker.shutdown_bounded(CLIPBOARD_UI_SHUTDOWN_TIMEOUT);
         }
 
         for id in self.registered_hotkeys.drain(..) {
@@ -714,7 +717,7 @@ impl PanelWindowGuard {
                     let state = guard.state_mut();
                     state.clipboard_tick_sender = None;
                     if let Some(mut worker) = state.clipboard_worker.take() {
-                        worker.shutdown();
+                        let _ = worker.shutdown_bounded(CLIPBOARD_UI_SHUTDOWN_TIMEOUT);
                     }
                 }
             }
@@ -729,7 +732,7 @@ impl PanelWindowGuard {
         let state = self.state_mut();
         state.clipboard_tick_sender = Some(tick_sender);
         if let Some(mut previous) = state.clipboard_worker.replace(worker) {
-            previous.shutdown();
+            let _ = previous.shutdown_bounded(CLIPBOARD_UI_SHUTDOWN_TIMEOUT);
         }
     }
 

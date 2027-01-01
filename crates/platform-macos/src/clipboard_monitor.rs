@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicI32, Ordering};
 #[cfg(any(target_os = "macos", test))]
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 #[cfg(any(target_os = "macos", test))]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 #[cfg(any(target_os = "macos", test))]
 use std::thread::{self, JoinHandle};
+#[cfg(any(target_os = "macos", test))]
+use std::time::Duration;
 
 #[cfg(any(target_os = "macos", test))]
 use crate::types::ClipboardEventSink;
@@ -28,6 +30,27 @@ const CLIPBOARD_TICK_CHANNEL_CAPACITY: usize = 4;
 /// Dedicated OS thread name for off-main-thread macOS clipboard capture.
 #[cfg(any(target_os = "macos", test))]
 const CLIPBOARD_WORKER_THREAD_NAME: &str = "sparkflow-macos-clipboard";
+/// Strictly bounded clipboard worker teardown budget on the main UI thread.
+#[cfg(target_os = "macos")]
+const CLIPBOARD_UI_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(50);
+/// Default bounded wait used by `Drop` when `shutdown_bounded` was not called explicitly.
+#[cfg(any(target_os = "macos", test))]
+const CLIPBOARD_DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
+
+#[cfg(any(target_os = "macos", test))]
+struct WorkerExitGuard {
+    finished: Arc<(Mutex<bool>, Condvar)>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.finished;
+        let mut done = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *done = true;
+        cvar.notify_all();
+    }
+}
 
 /// Standard macOS concealed pasteboard type markers (1Password, Keychain, etc.).
 pub const CONCEALED_PASTEBOARD_TYPES: &[&str] = &[
@@ -268,9 +291,9 @@ enum TickDispatch {
 /// `changeCount` ticks to [`ClipboardWorker`].
 ///
 /// Holds an `Arc<Mutex<Option<SyncSender<isize>>>>` rather than a cloned
-/// `SyncSender` directly so [`ClipboardWorker::shutdown`] can drop the sole
-/// channel sender synchronously on `Drop` even if an Objective-C autorelease
-/// pool briefly retains the timer block.
+/// `SyncSender` directly so [`ClipboardWorker::shutdown_bounded`] can drop the
+/// sole channel sender synchronously on `Drop` even if an Objective-C
+/// autorelease pool briefly retains the timer block.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone)]
 struct ClipboardTickSender {
@@ -305,27 +328,45 @@ struct ClipboardWorker {
     sender_slot: Arc<Mutex<Option<SyncSender<isize>>>>,
     latest_change_count: Arc<AtomicIsize>,
     stop_flag: Arc<AtomicBool>,
+    finished: Arc<(Mutex<bool>, Condvar)>,
+    shutdown_attempted: bool,
     join_handle: Option<JoinHandle<()>>,
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl ClipboardWorker {
-    fn spawn<F>(capture: F, on_event: ClipboardEventSink) -> Result<Self, String>
+    #[cfg(test)]
+    fn spawn<F>(mut capture: F, on_event: ClipboardEventSink) -> Result<Self, String>
     where
         F: FnMut(isize) -> Option<NativeClipboardEvent> + Send + 'static,
+    {
+        Self::spawn_with_stop(move |change_count, _stop| capture(change_count), on_event)
+    }
+
+    fn spawn_with_stop<F>(capture: F, on_event: ClipboardEventSink) -> Result<Self, String>
+    where
+        F: FnMut(isize, &AtomicBool) -> Option<NativeClipboardEvent> + Send + 'static,
     {
         let (tx, rx) = mpsc::sync_channel::<isize>(CLIPBOARD_TICK_CHANNEL_CAPACITY);
         let sender_slot = Arc::new(Mutex::new(Some(tx)));
         let latest_change_count = Arc::new(AtomicIsize::new(isize::MIN));
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new((Mutex::new(false), Condvar::new()));
 
         let worker_latest = Arc::clone(&latest_change_count);
         let worker_stop = Arc::clone(&stop_flag);
-        let mut capture = capture;
+        let worker_finished = Arc::clone(&finished);
 
         let join_handle = thread::Builder::new()
             .name(CLIPBOARD_WORKER_THREAD_NAME.to_owned())
             .spawn(move || {
+                // Declared first so `_exit_guard` drops last (after `capture`
+                // and `on_event`), signaling completion even on panic unwind.
+                let _exit_guard = WorkerExitGuard {
+                    finished: worker_finished,
+                };
+                let mut capture = capture;
+                let on_event = on_event;
                 let mut last_processed: Option<isize> = None;
                 while let Ok(mut change_count) = rx.recv() {
                     if worker_stop.load(Ordering::Acquire) {
@@ -350,7 +391,7 @@ impl ClipboardWorker {
                     }
                     last_processed = Some(effective_count);
 
-                    if let Some(event) = capture(effective_count)
+                    if let Some(event) = capture(effective_count, &worker_stop)
                         && !event.should_ignore()
                         && !worker_stop.load(Ordering::Acquire)
                     {
@@ -364,6 +405,8 @@ impl ClipboardWorker {
             sender_slot,
             latest_change_count,
             stop_flag,
+            finished,
+            shutdown_attempted: false,
             join_handle: Some(join_handle),
         })
     }
@@ -375,7 +418,8 @@ impl ClipboardWorker {
         }
     }
 
-    fn shutdown(&mut self) {
+    fn shutdown_bounded(&mut self, timeout: Duration) -> bool {
+        self.shutdown_attempted = true;
         self.stop_flag.store(true, Ordering::Release);
         {
             let mut guard = self
@@ -384,10 +428,31 @@ impl ClipboardWorker {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.take();
         }
-        if let Some(handle) = self.join_handle.take()
-            && handle.thread().id() != thread::current().id()
-        {
-            let _ = handle.join();
+
+        let Some(handle_ref) = self.join_handle.as_ref() else {
+            let (lock, _) = &*self.finished;
+            return *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        };
+        if handle_ref.thread().id() == thread::current().id() {
+            let _ = self.join_handle.take();
+            return false;
+        }
+
+        let (lock, cvar) = &*self.finished;
+        let done = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (done, _) = cvar
+            .wait_timeout_while(done, timeout, |finished| !*finished)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let is_finished = *done;
+        drop(done);
+
+        if is_finished {
+            if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
+            }
+            true
+        } else {
+            false
         }
     }
 }
@@ -395,7 +460,9 @@ impl ClipboardWorker {
 #[cfg(any(target_os = "macos", test))]
 impl Drop for ClipboardWorker {
     fn drop(&mut self) {
-        self.shutdown();
+        if !self.shutdown_attempted {
+            let _ = self.shutdown_bounded(CLIPBOARD_DROP_SHUTDOWN_TIMEOUT);
+        }
     }
 }
 
@@ -406,6 +473,7 @@ pub use native::ClipboardMonitor;
 mod native {
     use std::cell::Cell;
     use std::ptr::NonNull;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use block2::RcBlock;
     use objc2::MainThreadMarker;
@@ -416,9 +484,9 @@ mod native {
     use objc2_foundation::{NSTimer, NSURL};
 
     use super::{
-        ClipboardWorker, DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS, MAX_CLIPBOARD_TEXT_BYTES,
-        NativeClipboardEvent, build_clipboard_event, is_internal_change_count,
-        is_supported_media_file_path,
+        CLIPBOARD_UI_SHUTDOWN_TIMEOUT, ClipboardWorker, DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS,
+        MAX_CLIPBOARD_TEXT_BYTES, NativeClipboardEvent, build_clipboard_event,
+        is_internal_change_count, is_supported_media_file_path,
     };
     use crate::types::ClipboardEventSink;
 
@@ -459,17 +527,22 @@ mod native {
             let initial_count = NSPasteboard::generalPasteboard().changeCount();
             let last_count = Cell::new(initial_count);
 
-            let worker = ClipboardWorker::spawn(
-                |tick_change_count| {
-                    if is_internal_change_count(tick_change_count) {
+            let worker = ClipboardWorker::spawn_with_stop(
+                |tick_change_count, stop| {
+                    if stop.load(Ordering::Acquire) || is_internal_change_count(tick_change_count) {
                         return None;
                     }
                     autoreleasepool(|_| {
-                        let pasteboard = NSPasteboard::generalPasteboard();
-                        if is_internal_change_count(pasteboard.changeCount()) {
+                        if stop.load(Ordering::Acquire) {
                             return None;
                         }
-                        read_pasteboard_event(&pasteboard)
+                        let pasteboard = NSPasteboard::generalPasteboard();
+                        if stop.load(Ordering::Acquire)
+                            || is_internal_change_count(pasteboard.changeCount())
+                        {
+                            return None;
+                        }
+                        read_pasteboard_event(&pasteboard, stop)
                     })
                 },
                 on_event,
@@ -500,13 +573,22 @@ mod native {
     impl Drop for ClipboardMonitor {
         fn drop(&mut self) {
             self.timer.invalidate();
-            self.worker.shutdown();
+            let _ = self.worker.shutdown_bounded(CLIPBOARD_UI_SHUTDOWN_TIMEOUT);
         }
     }
 
-    fn read_pasteboard_event(pasteboard: &NSPasteboard) -> Option<NativeClipboardEvent> {
+    fn read_pasteboard_event(
+        pasteboard: &NSPasteboard,
+        stop: &AtomicBool,
+    ) -> Option<NativeClipboardEvent> {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
         let workspace = NSWorkspace::sharedWorkspace();
         let frontmost = workspace.frontmostApplication();
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
         let source_app = frontmost
             .as_ref()
             .and_then(|app| app.localizedName())
@@ -517,6 +599,9 @@ mod native {
             .and_then(|app| app.bundleIdentifier())
             .map(|bundle| bundle.to_string());
 
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
         let owned_types: Vec<String> = pasteboard
             .types()
             .map(|array| {
@@ -527,11 +612,14 @@ mod native {
                 out
             })
             .unwrap_or_default();
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
         let type_refs: Vec<&str> = owned_types.iter().map(String::as_str).collect();
 
         let (type_concealed, type_transient) = super::is_sensitive_pasteboard_types(&type_refs);
         let password_mgr = super::is_password_manager_bundle(source_bundle_id.as_deref());
-        if type_concealed || type_transient || password_mgr {
+        if type_concealed || type_transient || password_mgr || stop.load(Ordering::Acquire) {
             return None;
         }
 
@@ -546,11 +634,17 @@ mod native {
             .and_then(|url| url.path())
             .map(|path| path.to_string())
             .filter(|path| is_supported_media_file_path(path));
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
 
         let text = pasteboard
             .stringForType(string_type)
             .map(|raw| raw.to_string())
             .filter(|value| !value.is_empty() && value.len() <= MAX_CLIPBOARD_TEXT_BYTES);
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
 
         let event =
             build_clipboard_event(source_app, source_bundle_id, &type_refs, text, media_path);
@@ -639,9 +733,6 @@ mod tests {
 
     #[test]
     fn bounded_channel_coalesces_burst_ticks_without_blocking() {
-        use std::sync::Condvar;
-        use std::time::Duration;
-
         let entered_first = Arc::new((Mutex::new(false), Condvar::new()));
         let release_first = Arc::new((Mutex::new(false), Condvar::new()));
         let captured_counts = Arc::new(Mutex::new(Vec::<isize>::new()));
@@ -732,7 +823,6 @@ mod tests {
     #[test]
     fn worker_executes_capture_and_callback_off_caller_thread() {
         use std::thread::ThreadId;
-        use std::time::Duration;
 
         let caller_id = thread::current().id();
         let (capture_info_tx, capture_info_rx) = mpsc::channel::<(ThreadId, Option<String>)>();
@@ -774,8 +864,6 @@ mod tests {
 
     #[test]
     fn worker_shuts_down_cleanly_on_drop() {
-        use std::time::Duration;
-
         struct ExitGuard(Arc<AtomicBool>);
         impl Drop for ExitGuard {
             fn drop(&mut self) {
@@ -821,8 +909,6 @@ mod tests {
 
     #[test]
     fn worker_drops_sensitive_concealed_and_transient_entries_without_emitting() {
-        use std::time::Duration;
-
         let (processed_tx, processed_rx) = mpsc::channel::<isize>();
         let (delivered_tx, delivered_rx) = mpsc::channel::<()>();
         let emitted = Arc::new(Mutex::new(Vec::<NativeClipboardEvent>::new()));
@@ -901,5 +987,111 @@ mod tests {
         assert_eq!(delivered[0].text.as_deref(), Some("https://sparkflow.dev"));
         assert!(!delivered[0].is_concealed);
         assert!(!delivered[0].is_transient);
+    }
+
+    #[test]
+    fn shutdown_bounded_returns_promptly_when_capture_is_stalled() {
+        use std::time::Instant;
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let saw_stop = Arc::new(AtomicBool::new(false));
+        let sink_called = Arc::new(AtomicBool::new(false));
+
+        let entered_worker = Arc::clone(&entered);
+        let release_worker = Arc::clone(&release);
+        let saw_stop_worker = Arc::clone(&saw_stop);
+        let sink_called_cb = Arc::clone(&sink_called);
+
+        let mut stalled_worker = ClipboardWorker::spawn_with_stop(
+            move |change_count, stop| {
+                let (lock, cvar) = &*entered_worker;
+                *lock.lock().expect("lock") = true;
+                cvar.notify_all();
+
+                // Simulate a pasteboard/AppKit call stalled for 500ms.
+                let (gate_lock, gate_cvar) = &*release_worker;
+                let released = gate_lock.lock().expect("lock");
+                let _ = gate_cvar
+                    .wait_timeout_while(released, Duration::from_millis(500), |done| !*done)
+                    .expect("wait");
+                saw_stop_worker.store(stop.load(Ordering::Acquire), Ordering::Release);
+                Some(build_clipboard_event(
+                    "Notes",
+                    Some("com.apple.Notes".to_owned()),
+                    &["public.utf8-plain-text"],
+                    Some(format!("stalled-{change_count}")),
+                    None,
+                ))
+            },
+            Arc::new(move |_event| {
+                sink_called_cb.store(true, Ordering::Release);
+            }),
+        )
+        .expect("spawn stalled worker");
+
+        let sender = stalled_worker.tick_sender();
+        assert_eq!(sender.try_notify(1), TickDispatch::Queued);
+        {
+            let (lock, cvar) = &*entered;
+            let guard = lock.lock().expect("lock");
+            let (guard, timeout) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(2), |started| !*started)
+                .expect("wait");
+            assert!(
+                !timeout.timed_out() && *guard,
+                "stalled worker never entered capture"
+            );
+        }
+
+        let started = Instant::now();
+        let joined = stalled_worker.shutdown_bounded(Duration::from_millis(40));
+        let elapsed = started.elapsed();
+        assert!(!joined, "stalled capture should hit bounded timeout");
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "shutdown_bounded stalled for {elapsed:?} (expected < 100ms)"
+        );
+        assert_eq!(sender.try_notify(2), TickDispatch::Closed);
+
+        // Unblock and verify clean finish + no stale sink callback after stop.
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().expect("lock") = true;
+            cvar.notify_all();
+        }
+        assert!(stalled_worker.shutdown_bounded(Duration::from_secs(2)));
+        assert!(saw_stop.load(Ordering::Acquire));
+        assert!(!sink_called.load(Ordering::Acquire));
+
+        // Normal (non-stalled) worker joins cleanly and returns `true`.
+        let (normal_tx, normal_rx) = mpsc::channel::<NativeClipboardEvent>();
+        let mut normal_worker = ClipboardWorker::spawn(
+            move |change_count| {
+                Some(build_clipboard_event(
+                    "Safari",
+                    Some("com.apple.Safari".to_owned()),
+                    &["public.utf8-plain-text"],
+                    Some(format!("normal-{change_count}")),
+                    None,
+                ))
+            },
+            Arc::new(move |event| {
+                let _ = normal_tx.send(event);
+            }),
+        )
+        .expect("spawn normal worker");
+        let normal_sender = normal_worker.tick_sender();
+        assert_eq!(normal_sender.try_notify(1), TickDispatch::Queued);
+        assert_eq!(
+            normal_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("normal event")
+                .text
+                .as_deref(),
+            Some("normal-1")
+        );
+        assert!(normal_worker.shutdown_bounded(Duration::from_millis(100)));
+        assert_eq!(normal_sender.try_notify(2), TickDispatch::Closed);
     }
 }
