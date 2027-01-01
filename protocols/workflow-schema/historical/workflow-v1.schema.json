@@ -41,7 +41,7 @@
       "required": ["id", "type", "effect"],
       "properties": {
         "id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,127}$"},
-        "type": {"type": "string", "enum": ["input", "transform", "condition", "action", "output", "approval", "compensation"]},
+        "type": {"type": "string", "enum": ["input", "start", "end", "transform", "condition", "action", "output", "approval", "compensation", "command", "script", "wasm", "http", "write_file", "delete", "publish", "payment", "merge", "external_network", "exfiltrate"]},
         "effect": {"type": "string", "enum": ["pure", "reversible", "compensable", "irreversible"]},
         "config": {"type": "object", "maxProperties": 64},
         "capabilities": {"type": "array", "maxItems": 32, "items": {"type": "string", "pattern": "^[a-z][a-z0-9._:/-]{1,127}$"}},
