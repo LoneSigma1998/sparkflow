@@ -16,15 +16,31 @@ export function normalizeProtocol(content, extension = '') {
   return content.replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim().replace(/[ \t]+/g, ' ')).filter(Boolean).join('\n');
 }
 export function fingerprint(content, extension = '') { return createHash('sha256').update(normalizeProtocol(content, extension)).digest('hex'); }
-function protocolFiles(root) {
-  const base = join(root, 'protocols/current'); if (!existsSync(base)) return [];
-  const output = []; const walk = (dir) => { for (const entry of readdirSync(dir, { withFileTypes: true })) { const file = join(dir, entry.name); if (entry.isDirectory()) walk(file); else if (entry.isFile()) output.push(file); } }; walk(base); return output;
+export function protocolFiles(root) {
+  const base = join(root, 'protocols');
+  if (!existsSync(base)) return [];
+  const output = [];
+  const walk = (dir, relativeDir = '') => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const file = join(dir, entry.name);
+      const child = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        const inProtocolTree = /^(?:[^/]+)\/(?:current|historical)(?:\/|$)/.test(relativeDir);
+        if (inProtocolTree || !relativeDir || relativeDir.split('/').length < 2) walk(file, child);
+      } else if (entry.isFile() && /^(?:[^/]+)\/(?:current|historical)\/.+/.test(child)) {
+        output.push(file);
+      }
+    }
+  };
+  walk(base);
+  return output;
 }
 export function collectFingerprints({ root = ROOT } = {}) {
   const files = {}; for (const file of protocolFiles(root)) { const path = slash(relative(root, file)); files[path] = fingerprint(readFileSync(file, 'utf8'), extname(file)); } return files;
 }
 export function checkProtocols({ root = ROOT, update = false } = {}) {
   const configPath = join(root, CONFIG); const prior = existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8')) : { version: 1, files: {} }; const current = collectFingerprints({ root });
+  if (Object.keys(current).length === 0) throw new Error('protocol-check: no files found under protocols/*/{current,historical}');
   if (update) { writeFileSync(configPath, `${JSON.stringify({ version: 1, files: current }, null, 2)}\n`); return { updated: true, files: current }; }
   const errors = [];
   for (const [path, hash] of Object.entries(current)) {

@@ -21,10 +21,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Keep this probe keyless and network-light. Add curated fixtures as they land.
-          test -d tools/alfred-importer
-          test -f docs/ENGINEERING_PLAYBOOK.md
-          echo "Harness fixtures and migration contract are present"
+          cargo test --locked -p sparkflow-alfred-importer
       - name: Open an issue only after two consecutive failures
         if: steps.probe.outcome == 'failure'
         env:
@@ -36,12 +33,15 @@ jobs:
           previous=$(gh api "repos/$REPOSITORY/actions/workflows/harness-checks.yml/runs?per_page=5" \
             --jq '[.workflow_runs[] | select(.id != ('"$GITHUB_RUN_ID"'|tonumber)) | select(.event == "schedule" or .event == "workflow_dispatch")][0].conclusion // ""')
           if [ "$previous" = "failure" ]; then
+            if ! gh label list --repo "$REPOSITORY" --json name --jq '.[].name' | grep -Fxq "harness-drift"; then
+              gh label create harness-drift --repo "$REPOSITORY" --color "B60205" --description "Repeated external ecosystem harness failures"
+            fi
             existing=$(gh issue list --repo "$REPOSITORY" --state open --search "[harness-drift] in:title" --json number --jq 'length')
             if [ "$existing" -eq 0 ]; then
               gh issue create --repo "$REPOSITORY" \
                 --title "[harness-drift] External ecosystem checks failed twice" \
                 --body "The scheduled harness check failed in two consecutive runs. Review the workflow logs and update fixtures or compatibility mappings." \
-                --label "harness-drift" || true
+                --label "harness-drift"
             fi
           else
             echo "Only one consecutive failure is recorded without opening an issue"

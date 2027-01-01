@@ -25,17 +25,15 @@ jobs:
           set -euo pipefail
           rm -rf dist-release
           mkdir -p dist-release/bin dist-release/resources
-          if [ -f tools/alfred-importer/Cargo.toml ]; then
-            cargo build --manifest-path tools/alfred-importer/Cargo.toml --release
-            find tools/alfred-importer/target/release -maxdepth 1 -type f -perm -111 -exec cp {} dist-release/bin/ \; || true
-          fi
+          cargo build --release --locked -p sparkflow-fixture-generator
+          cp target/release/sparkflow-fixture-generator dist-release/bin/
           cp -R tools dist-release/resources/tools
-          test -d dist-release/bin
+          test -n "$(find dist-release/bin -maxdepth 1 -type f -print -quit)"
           test -d dist-release/resources/tools
       - name: Verify install layout skeleton
         shell: bash
         run: |
           set -euo pipefail
-          test -d dist-release/bin
+          test -n "$(find dist-release/bin -maxdepth 1 -type f -print -quit)"
           test -d dist-release/resources
           find dist-release -type f -print | sort
