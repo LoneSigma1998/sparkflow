@@ -114,7 +114,13 @@ pub fn normalize_tree(mut root: SemanticNode) -> SemanticNode {
 
 fn normalize_node(node: &mut SemanticNode) {
     if let Component::Unknown(unknown) = &node.component {
-        let fallback = unknown.clone().into_fallback(node.id.clone());
+        let mut unknown = unknown.clone();
+        if unknown.fallback_label == "Unsupported component"
+            && !node.accessibility_label.trim().is_empty()
+        {
+            unknown.fallback_label = node.accessibility_label.clone();
+        }
+        let fallback = unknown.into_fallback(node.id.clone());
         node.accessibility_label = fallback.accessibility_label;
         node.component = fallback.component;
     }

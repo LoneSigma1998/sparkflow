@@ -198,7 +198,7 @@ impl SemanticNode {
 }
 
 /// The fixed semantic primitive vocabulary. `Unknown` is retained only long enough to produce a safe fallback.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum Component {
     SearchField(SearchField),
@@ -220,6 +220,98 @@ pub enum Component {
     Stream(Stream),
     Notice(Notice),
     Unknown(UnknownComponent),
+}
+
+impl<'de> Deserialize<'de> for Component {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let known = matches!(
+            kind,
+            "search_field"
+                | "list"
+                | "list_item"
+                | "status_dot"
+                | "action_card"
+                | "code_block"
+                | "resource_list"
+                | "risk_badge"
+                | "button"
+                | "keyboard_hint"
+                | "metric"
+                | "media_preview"
+                | "chip"
+                | "form"
+                | "field"
+                | "progress"
+                | "stream"
+                | "notice"
+        );
+        if !known {
+            let fallback_label = value
+                .get("accessibility_label")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    value
+                        .get("value")
+                        .and_then(|inner| inner.get("fallback_label"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("Unsupported component")
+                .to_owned();
+            return Ok(Self::Unknown(UnknownComponent::new(kind, fallback_label)));
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "type", content = "value", rename_all = "snake_case")]
+        enum KnownComponent {
+            SearchField(SearchField),
+            List(List),
+            ListItem(ListItem),
+            StatusDot(StatusDot),
+            ActionCard(ActionCard),
+            CodeBlock(CodeBlock),
+            ResourceList(ResourceList),
+            RiskBadge(RiskBadge),
+            Button(Button),
+            KeyboardHint(KeyboardHintPrimitive),
+            Metric(Metric),
+            MediaPreview(MediaPreview),
+            Chip(Chip),
+            Form(Form),
+            Field(Field),
+            Progress(Progress),
+            Stream(Stream),
+            Notice(Notice),
+        }
+        let component =
+            serde_json::from_value::<KnownComponent>(value).map_err(serde::de::Error::custom)?;
+        Ok(match component {
+            KnownComponent::SearchField(value) => Self::SearchField(value),
+            KnownComponent::List(value) => Self::List(value),
+            KnownComponent::ListItem(value) => Self::ListItem(value),
+            KnownComponent::StatusDot(value) => Self::StatusDot(value),
+            KnownComponent::ActionCard(value) => Self::ActionCard(value),
+            KnownComponent::CodeBlock(value) => Self::CodeBlock(value),
+            KnownComponent::ResourceList(value) => Self::ResourceList(value),
+            KnownComponent::RiskBadge(value) => Self::RiskBadge(value),
+            KnownComponent::Button(value) => Self::Button(value),
+            KnownComponent::KeyboardHint(value) => Self::KeyboardHint(value),
+            KnownComponent::Metric(value) => Self::Metric(value),
+            KnownComponent::MediaPreview(value) => Self::MediaPreview(value),
+            KnownComponent::Chip(value) => Self::Chip(value),
+            KnownComponent::Form(value) => Self::Form(value),
+            KnownComponent::Field(value) => Self::Field(value),
+            KnownComponent::Progress(value) => Self::Progress(value),
+            KnownComponent::Stream(value) => Self::Stream(value),
+            KnownComponent::Notice(value) => Self::Notice(value),
+        })
+    }
 }
 
 impl Component {

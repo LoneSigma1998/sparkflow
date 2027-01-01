@@ -110,6 +110,17 @@ mod tests {
     }
 
     #[test]
+    fn unknown_wire_component_deserializes_to_fallback_marker() {
+        let node: SemanticNode = serde_json::from_str(
+            r#"{"id":"vendor","accessibility_label":"Vendor widget","component":{"type":"vendor_widget","value":{}}}"#,
+        )
+        .expect("unknown component is tolerated");
+        let normalized = normalize_tree(node);
+        assert!(matches!(normalized.component, Component::Notice(_)));
+        assert_eq!(normalized.accessibility_label, "Vendor widget");
+    }
+
+    #[test]
     fn protocol_conformance_and_golden_vectors_are_loaded() {
         let valid: serde_json::Value = serde_json::from_str(include_str!(
             "../../../protocols/ui-schema/conformance/valid.json"
