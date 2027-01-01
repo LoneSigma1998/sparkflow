@@ -561,13 +561,25 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                 command.stdin(Stdio::null());
                 command.spawn()?
             };
+            // Drain stderr concurrently so a verbose child cannot deadlock on a
+            // full OS pipe buffer (4 KiB on Windows) while we poll `try_wait`.
+            let stderr_handle = child.stderr.take().map(|mut stderr| {
+                thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = stderr.by_ref().take(MAX_STDERR_BYTES).read_to_end(&mut buf);
+                    let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+                    String::from_utf8_lossy(&buf).trim().to_owned()
+                })
+            });
             let deadline = Instant::now() + timeout;
             loop {
                 if let Some(status) = child.try_wait()? {
+                    let stderr_text = stderr_handle
+                        .and_then(|handle| handle.join().ok())
+                        .unwrap_or_default();
                     if status.success() {
                         return Ok(());
                     }
-                    let stderr_text = read_bounded_stderr(&mut child);
                     let detail = if stderr_text.is_empty() {
                         format!("{} exited with status {}", spec.program, status)
                     } else {
@@ -581,6 +593,9 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(handle) = stderr_handle {
+                        let _ = handle.join();
+                    }
                     return Err(ActionError::ExecutionFailed(format!(
                         "{} timed out after {}ms",
                         spec.program,
@@ -604,15 +619,6 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
             Ok(())
         }
     }
-}
-
-fn read_bounded_stderr(child: &mut std::process::Child) -> String {
-    let Some(stderr) = child.stderr.take() else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    let _ = stderr.take(MAX_STDERR_BYTES).read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).trim().to_owned()
 }
 
 pub fn default_outcome(request: &ActionRequest) -> ExecutionOutcome {

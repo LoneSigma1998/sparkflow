@@ -565,10 +565,14 @@ fn p1_6_launch_mode_surfaces_sync_exit_failures_and_enforces_timeouts() {
     }
 
     // 2. Real process execution: failing synchronous command MUST return Err with stderr/status!
+    let self_bin = std::env::current_exe()
+        .expect("current test exe")
+        .to_string_lossy()
+        .into_owned();
     let failing_spec = if cfg!(windows) {
         CommandSpec {
-            program: "where.exe".into(),
-            args: vec!["sparkflow-nonexistent-sync-boom-99999".into()],
+            program: self_bin.clone(),
+            args: vec!["--sparkflow-nonexistent-sync-boom".into()],
             stdin: None,
             env: Vec::new(),
             current_dir: None,
@@ -587,15 +591,16 @@ fn p1_6_launch_mode_surfaces_sync_exit_failures_and_enforces_timeouts() {
     let err = execute_command_spec(&failing_spec).expect_err("exit 1 must return Err");
     let msg = err.to_string();
     assert!(
-        msg.contains("exited with status") && (cfg!(windows) || msg.contains("sync-boom")),
+        msg.contains("exited with status")
+            && (msg.contains("sync-boom") || msg.contains("Unrecognized option")),
         "expected stderr and status in error, got: {msg}"
     );
 
     // 3. Succeeding synchronous command returns Ok(()).
     let ok_spec = if cfg!(windows) {
         CommandSpec {
-            program: "where.exe".into(),
-            args: vec!["where.exe".into()],
+            program: self_bin,
+            args: vec!["--help".into()],
             stdin: None,
             env: Vec::new(),
             current_dir: None,
