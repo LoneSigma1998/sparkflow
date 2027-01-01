@@ -1,39 +1,54 @@
-//! Isolated warm-path plugin discovery, keyword matching, and bounded async execution bridge.
+//! Isolated warm-path plugin discovery, keyword matching, Alfred Script Filter v2
+//! parsing, and bounded async execution bridge.
 //!
 //! Strictly obeys `bar-hot-path-pure`: no `wasmtime`, `tokio`, `rusqlite`, or in-process
 //! script/WASM runtimes. External plugins execute across OS process boundaries with scrubbed
 //! environments, hard deadlines, bounded stdout, and monotonic sequence drop semantics.
 
+#[path = "plugin_exec.rs"]
+mod plugin_exec;
+
 use std::collections::{BTreeMap, HashSet};
-#[cfg(unix)]
-use std::io::Write;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread::JoinHandle;
+use std::time::Duration;
 use std::{env, fs};
 
 use serde::Deserialize;
-#[cfg(unix)]
-use serde_json::Value;
 use sparkflow_core_protocol::decode_bounded_json;
 use sparkflow_core_search::SearchItem;
 use thiserror::Error;
 
+pub use crate::plugin_merge::{
+    PluginMetaAction, build_plugin_detail_nodes, format_modifier_hints,
+    merge_plugin_items_with_meta, normalize_modifier_key, resolve_plugin_autocomplete,
+    resolve_plugin_copy, resolve_plugin_meta_execution as resolve_plugin_execution,
+    resolve_plugin_quicklook, validate_plugin_icon, validate_quicklook_url, validate_variables,
+};
+
+use plugin_exec::{
+    AsyncRequest, AsyncSink, BridgeChannels, BridgeCore, ExecTask, StdoutJob,
+    build_bridge_channels, default_async_timeout,
+};
+
 pub const MAX_PLUGINS: usize = 256;
 const MAX_SCAN_ENTRIES: usize = 1_024;
-const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const DEFAULT_SCRIPT_TIMEOUT_MS: u64 = 120;
 pub const MAX_SCRIPT_TIMEOUT_MS: u64 = 500;
 pub const MAX_STDOUT_BYTES: usize = 256 * 1024;
 pub const MAX_ALFRED_ITEMS: usize = 128;
+pub const MAX_ALFRED_VARIABLES: usize = 32;
+pub const MAX_ALFRED_VARIABLE_VALUE_BYTES: usize = 4 * 1024;
+pub const MAX_ALFRED_MODS: usize = 16;
+pub const MAX_ALFRED_ARG_ARRAY_LEN: usize = 64;
+pub const MIN_RERUN_SECS: f64 = 0.1;
+pub const MAX_RERUN_SECS: f64 = 5.0;
 pub const WORKER_THREADS: usize = 4;
 pub const WORKER_QUEUE_CAPACITY: usize = 64;
-#[cfg(unix)]
-const MAX_HOST_FRAME_BYTES: usize = 1024 * 1024;
 pub const ALLOWED_INTERPRETERS: &[&str] = &["/bin/sh", "python3", "node", "bash", "pwsh", "cmd"];
 
 #[derive(Debug, Error)]
@@ -85,6 +100,138 @@ pub struct InstalledPlugin {
     pub kind: PluginKind,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginArg {
+    Single(String),
+    Array(Vec<String>),
+}
+
+impl PluginArg {
+    #[must_use]
+    pub fn joined(&self) -> String {
+        match self {
+            Self::Single(s) => s.clone(),
+            Self::Array(items) => items.join(" "),
+        }
+    }
+
+    #[must_use]
+    pub fn as_vec(&self) -> Vec<String> {
+        match self {
+            Self::Single(s) => vec![s.clone()],
+            Self::Array(items) => items.clone(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Single(s) => s.trim().is_empty(),
+            Self::Array(items) => items.iter().all(|s| s.trim().is_empty()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginIconKind {
+    Image,
+    FileIcon,
+    FileType,
+}
+
+impl PluginIconKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::FileIcon => "fileicon",
+            Self::FileType => "filetype",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginIcon {
+    pub path: String,
+    pub kind: PluginIconKind,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginText {
+    pub copy: Option<String>,
+    pub largetype: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginMod {
+    pub subtitle: Option<String>,
+    pub arg: Option<PluginArg>,
+    pub valid: Option<bool>,
+    pub variables: BTreeMap<String, String>,
+    pub icon: Option<PluginIcon>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginItemMeta {
+    pub plugin_id: String,
+    pub item_id: String,
+    pub keyword: Option<String>,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub arg: Option<PluginArg>,
+    pub valid: bool,
+    pub autocomplete: Option<String>,
+    pub icon: Option<PluginIcon>,
+    pub mods: BTreeMap<String, PluginMod>,
+    pub text: Option<PluginText>,
+    pub quicklook_url: Option<String>,
+    pub variables: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginRichItem {
+    pub search_item: SearchItem,
+    pub meta: PluginItemMeta,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PluginQueryBatch {
+    pub items: Vec<PluginRichItem>,
+    pub rerun_secs: Option<f64>,
+    pub variables: BTreeMap<String, String>,
+    pub warnings: Vec<String>,
+}
+
+impl PluginQueryBatch {
+    #[must_use]
+    pub fn into_search_items(self) -> Vec<SearchItem> {
+        self.items.into_iter().map(|it| it.search_item).collect()
+    }
+
+    #[must_use]
+    pub fn meta_map(&self) -> BTreeMap<String, PluginItemMeta> {
+        self.items
+            .iter()
+            .map(|it| (it.meta.item_id.clone(), it.meta.clone()))
+            .collect()
+    }
+
+    pub(crate) fn merge_from(&mut self, mut other: Self) {
+        let cap = MAX_ALFRED_ITEMS.saturating_sub(self.items.len());
+        self.items.extend(other.items.into_iter().take(cap));
+        if let Some(secs) = other.rerun_secs {
+            self.rerun_secs = Some(self.rerun_secs.map_or(secs, |prev| prev.min(secs)));
+        }
+        for (k, v) in other.variables {
+            if self.variables.len() >= MAX_ALFRED_VARIABLES && !self.variables.contains_key(&k) {
+                break;
+            }
+            self.variables.insert(k, v);
+        }
+        self.warnings.append(&mut other.warnings);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PluginRegistry {
     plugins: Vec<InstalledPlugin>,
@@ -107,6 +254,12 @@ impl PluginRegistry {
 
     #[must_use]
     pub fn scan(plugins_dir: &Path) -> Self {
+        let wasm_host = find_sibling_binary("sparkflow-wasm-host");
+        Self::scan_with_wasm_host(plugins_dir, wasm_host.as_deref())
+    }
+
+    #[must_use]
+    pub fn scan_with_wasm_host(plugins_dir: &Path, wasm_host: Option<&Path>) -> Self {
         let mut reg = Self::default();
         let w = &mut reg.warnings;
         match fs::symlink_metadata(plugins_dir) {
@@ -131,7 +284,6 @@ impl PluginRegistry {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .collect();
         paths.sort();
-        let wasm_host = find_sibling_binary("sparkflow-wasm-host");
         let mut seen = HashSet::new();
         for path in paths {
             if reg.plugins.len() >= MAX_PLUGINS {
@@ -150,7 +302,7 @@ impl PluginRegistry {
                     .filter(|d| d.starts_with(&root))
                 {
                     None => w.push(format!("escapes root: {}", path.display())),
-                    Some(dir) => match load_dir(&dir, wasm_host.as_deref()) {
+                    Some(dir) => match load_dir(&dir, wasm_host) {
                         Ok(Some(p)) if seen.insert(p.id.clone()) => reg.plugins.push(p),
                         Ok(Some(dup)) => w.push(format!("duplicate `{}`", dup.id)),
                         Ok(None) => w.push(format!("no manifest: {}", dir.display())),
@@ -338,7 +490,7 @@ fn make_plugin(
     })
 }
 
-fn non_empty(raw: Option<&str>) -> Option<&str> {
+pub(crate) fn non_empty(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
@@ -378,7 +530,7 @@ fn resolve_safe_path(plugin_dir: &Path, raw: &str) -> Result<PathBuf, PluginErro
     target.starts_with(&root).then_some(target).ok_or_else(err)
 }
 
-fn read_bounded(root: &Path, name: &str, max: usize) -> Result<Vec<u8>, PluginError> {
+pub(crate) fn read_bounded(root: &Path, name: &str, max: usize) -> Result<Vec<u8>, PluginError> {
     let path = resolve_safe_path(root, name)?;
     let too_big = || PluginError::InvalidManifest(format!("exceeds {max}"));
     let len = fs::metadata(&path)?.len();
@@ -402,127 +554,234 @@ fn find_sibling_binary(name: &str) -> Option<PathBuf> {
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum AlfredArg {
+enum AlfredArgRaw {
     Single(String),
     Array(Vec<String>),
 }
 
+impl AlfredArgRaw {
+    fn into_plugin_arg(self) -> PluginArg {
+        match self {
+            Self::Single(s) => PluginArg::Single(strip_nul(&s)),
+            Self::Array(v) => PluginArg::Array(
+                v.into_iter()
+                    .take(MAX_ALFRED_ARG_ARRAY_LEN)
+                    .map(|s| strip_nul(&s))
+                    .collect(),
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-struct AlfredItem {
+struct AlfredIconRaw {
+    path: String,
+    #[serde(rename = "type")]
+    icon_type: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct AlfredTextRaw {
+    copy: Option<String>,
+    largetype: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct AlfredModRaw {
+    subtitle: Option<String>,
+    arg: Option<AlfredArgRaw>,
+    valid: Option<bool>,
+    variables: BTreeMap<String, String>,
+    icon: Option<AlfredIconRaw>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct AlfredItemRaw {
     uid: Option<String>,
     title: String,
     subtitle: Option<String>,
-    arg: Option<AlfredArg>,
+    arg: Option<AlfredArgRaw>,
     valid: Option<bool>,
     autocomplete: Option<String>,
+    icon: Option<AlfredIconRaw>,
+    mods: BTreeMap<String, AlfredModRaw>,
+    text: Option<AlfredTextRaw>,
+    quicklookurl: Option<String>,
+    variables: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct AlfredResponse {
-    items: Vec<AlfredItem>,
+struct AlfredResponseRaw {
+    items: Vec<AlfredItemRaw>,
+    #[serde(default)]
+    rerun: Option<f64>,
+    #[serde(default)]
+    variables: BTreeMap<String, String>,
 }
 
-/// Parses bounded Alfred Script Filter JSON v1/v2 into `SearchItem`s (`source = "plugin:<id>"`).
-pub fn parse_alfred_json(plugin_id: &str, bytes: &[u8]) -> Result<Vec<SearchItem>, PluginError> {
+fn strip_nul(s: &str) -> String {
+    s.chars().filter(|c| *c != '\0').collect()
+}
+
+fn parse_optional_icon(
+    raw: Option<AlfredIconRaw>,
+    item_id: &str,
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> Option<PluginIcon> {
+    let ic = raw?;
+    if ic.path.trim().is_empty() {
+        return None;
+    }
+    match validate_plugin_icon(&ic.path, ic.icon_type.as_deref()) {
+        Ok(valid_icon) => Some(valid_icon),
+        Err(err) => {
+            warnings.push(format!("{item_id}: rejected {label}: {err}"));
+            None
+        }
+    }
+}
+
+/// Parses bounded Alfred Script Filter JSON v1/v2 into a full [`PluginQueryBatch`] preserving
+/// `arg` (`String | Vec<String>`), `icon`, `mods`, `text`, `quicklookurl`, `rerun`, and `variables`.
+pub fn parse_alfred_batch(plugin_id: &str, bytes: &[u8]) -> Result<PluginQueryBatch, PluginError> {
     if bytes.len() > MAX_STDOUT_BYTES {
         return Err(PluginError::OutputTooLarge {
             limit: MAX_STDOUT_BYTES,
         });
     }
-    let resp: AlfredResponse = decode_bounded_json(bytes, MAX_STDOUT_BYTES)
+    let resp: AlfredResponseRaw = decode_bounded_json(bytes, MAX_STDOUT_BYTES)
         .map_err(|e| PluginError::InvalidAlfredJson(e.to_string()))?;
+    validate_variables(&resp.variables)?;
+    let rerun_secs = match resp.rerun {
+        Some(v) if v.is_finite() => Some(v.clamp(MIN_RERUN_SECS, MAX_RERUN_SECS)),
+        Some(_) => {
+            return Err(PluginError::InvalidAlfredJson(
+                "rerun must be finite".into(),
+            ));
+        }
+        None => None,
+    };
     let source = format!("plugin:{plugin_id}");
-    Ok(resp
-        .items
-        .into_iter()
-        .take(MAX_ALFRED_ITEMS)
-        .enumerate()
-        .filter_map(|(i, it)| {
-            let title = non_empty(Some(&it.title))?.to_owned();
-            let uid = trim_or(it.uid.as_deref(), &i.to_string());
-            let sub = non_empty(it.subtitle.as_deref());
-            let arg_s = it.arg.map(|a| match a {
-                AlfredArg::Single(s) => s,
-                AlfredArg::Array(v) => v.join(" "),
-            });
-            let auto = non_empty(it.autocomplete.as_deref());
-            let mut parts: Vec<String> = sub.into_iter().map(str::to_owned).collect();
-            if let Some(a) = non_empty(arg_s.as_deref()).filter(|a| sub != Some(*a)) {
-                parts.push(a.to_owned());
-            }
-            if let Some(a) = auto {
-                if it.valid == Some(false) {
-                    parts.push(format!("autocomplete:{a}"));
-                } else if parts.is_empty() {
-                    parts.push(a.to_owned());
+    let (mut warnings, mut items) = (Vec::new(), Vec::new());
+    for (idx, raw) in resp.items.into_iter().take(MAX_ALFRED_ITEMS).enumerate() {
+        let Some(title_raw) = non_empty(Some(&raw.title)) else {
+            continue;
+        };
+        let title = strip_nul(title_raw);
+        let uid = strip_nul(&trim_or(raw.uid.as_deref(), &idx.to_string()));
+        let item_id = format!("plugin:{plugin_id}:{uid}");
+        let subtitle = non_empty(raw.subtitle.as_deref()).map(strip_nul);
+        let arg = raw.arg.map(AlfredArgRaw::into_plugin_arg);
+        let valid = raw.valid.unwrap_or(true);
+        let autocomplete = non_empty(raw.autocomplete.as_deref()).map(strip_nul);
+
+        validate_variables(&raw.variables)?;
+        let mut merged_vars = resp.variables.clone();
+        merged_vars.extend(raw.variables);
+        validate_variables(&merged_vars)?;
+
+        let icon = parse_optional_icon(raw.icon, &item_id, "icon", &mut warnings);
+        let quicklook_url = raw
+            .quicklookurl
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .and_then(|u| match validate_quicklook_url(u) {
+                Ok(safe) => Some(safe),
+                Err(err) => {
+                    warnings.push(format!("{item_id}: rejected quicklookurl: {err}"));
+                    None
                 }
-            }
-            let mut item = SearchItem::new(
-                format!("plugin:{plugin_id}:{uid}"),
-                title,
-                parts.join(" — "),
+            });
+
+        let mut mods = BTreeMap::new();
+        for (raw_key, raw_mod) in raw.mods.into_iter().take(MAX_ALFRED_MODS) {
+            validate_variables(&raw_mod.variables)?;
+            let Some(norm_key) = normalize_modifier_key(&raw_key) else {
+                warnings.push(format!("{item_id}: ignored unknown mod `{raw_key}`"));
+                continue;
+            };
+            let mod_icon = parse_optional_icon(raw_mod.icon, &item_id, "mod icon", &mut warnings);
+            mods.insert(
+                norm_key,
+                PluginMod {
+                    subtitle: non_empty(raw_mod.subtitle.as_deref()).map(strip_nul),
+                    arg: raw_mod.arg.map(AlfredArgRaw::into_plugin_arg),
+                    valid: raw_mod.valid,
+                    variables: raw_mod.variables,
+                    icon: mod_icon,
+                },
             );
-            item.source = source.clone();
-            item.last_used_unix_ms = 0;
-            Some(item)
-        })
-        .collect())
+        }
+
+        let text = raw.text.and_then(|t| {
+            let copy = non_empty(t.copy.as_deref()).map(strip_nul);
+            let largetype = non_empty(t.largetype.as_deref()).map(strip_nul);
+            (copy.is_some() || largetype.is_some()).then_some(PluginText { copy, largetype })
+        });
+
+        let arg_joined = arg.as_ref().map(PluginArg::joined);
+        let mut parts: Vec<String> = subtitle.iter().cloned().collect();
+        if let Some(a) =
+            non_empty(arg_joined.as_deref()).filter(|a| subtitle.as_deref() != Some(*a))
+        {
+            parts.push(a.to_owned());
+        }
+        if let Some(auto) = autocomplete.as_deref() {
+            if !valid {
+                parts.push(format!("autocomplete:{auto}"));
+            } else if parts.is_empty() {
+                parts.push(auto.to_owned());
+            }
+        }
+        let mut search_item = SearchItem::new(item_id.clone(), title.clone(), parts.join(" — "));
+        search_item.source = source.clone();
+        search_item.last_used_unix_ms = 0;
+
+        let meta = PluginItemMeta {
+            plugin_id: plugin_id.to_owned(),
+            item_id,
+            keyword: None,
+            title,
+            subtitle,
+            arg,
+            valid,
+            autocomplete,
+            icon,
+            mods,
+            text,
+            quicklook_url,
+            variables: merged_vars,
+        };
+        items.push(PluginRichItem { search_item, meta });
+    }
+    Ok(PluginQueryBatch {
+        items,
+        rerun_secs,
+        variables: resp.variables,
+        warnings,
+    })
 }
 
-fn workflow_item(p: &InstalledPlugin) -> SearchItem {
-    let content = match &p.kind {
-        _ if !p.description.is_empty() => p.description.clone(),
-        PluginKind::Workflow {
-            command: Some(c), ..
-        } => c.clone(),
-        PluginKind::Workflow { node_count, .. } => format!("workflow ({node_count} nodes)"),
-        _ => p.keyword.clone(),
-    };
-    let mut item = SearchItem::new(format!("plugin:{}", p.id), &p.name, content);
-    item.source = item.id.clone();
-    item.last_used_unix_ms = 0;
-    item
+/// Parses bounded Alfred Script Filter JSON v1/v2 into `SearchItem`s (`source = "plugin:<id>"`).
+pub fn parse_alfred_json(plugin_id: &str, bytes: &[u8]) -> Result<Vec<SearchItem>, PluginError> {
+    parse_alfred_batch(plugin_id, bytes).map(PluginQueryBatch::into_search_items)
 }
 
 pub type PluginResultCallback = Arc<dyn Fn(u64, Vec<SearchItem>) + Send + Sync>;
-
-type OutTx = mpsc::SyncSender<Result<Vec<u8>, PluginError>>;
-struct StdoutJob(std::process::ChildStdout, OutTx);
-struct ExecTask(
-    InstalledPlugin,
-    String,
-    u64,
-    Instant,
-    mpsc::Sender<Vec<SearchItem>>,
-);
-struct AsyncJob(String, u64, Duration, PluginResultCallback);
-
-#[cfg(unix)]
-struct HostSession(Child, std::os::unix::net::UnixStream, u64);
-#[cfg(unix)]
-impl Drop for HostSession {
-    fn drop(&mut self) {
-        kill_child(&mut self.0);
-    }
-}
-#[cfg(not(unix))]
-struct HostSession;
-
-#[derive(Clone)]
-struct BridgeCore {
-    registry: Arc<PluginRegistry>,
-    latest_sequence: Arc<AtomicU64>,
-    script_host_binary: Option<PathBuf>,
-    script_host_session: Arc<Mutex<Option<HostSession>>>,
-}
+pub type PluginBatchCallback = Arc<dyn Fn(u64, PluginQueryBatch) + Send + Sync>;
 
 /// Non-blocking warm-path plugin bridge backed by a fixed 4-thread bounded worker pool.
 pub struct WarmPluginBridge {
     core: BridgeCore,
-    async_tx: Option<mpsc::SyncSender<AsyncJob>>,
-    exec_tx: Option<mpsc::SyncSender<ExecTask>>,
-    stdout_tx: Option<mpsc::SyncSender<StdoutJob>>,
+    async_tx: Option<std::sync::mpsc::SyncSender<AsyncRequest>>,
+    exec_tx: Option<std::sync::mpsc::SyncSender<ExecTask>>,
+    stdout_tx: Option<std::sync::mpsc::SyncSender<StdoutJob>>,
     stages: [Vec<JoinHandle<()>>; 3],
 }
 
@@ -533,28 +792,6 @@ impl std::fmt::Debug for WarmPluginBridge {
             .field("latest_sequence", &self.latest_sequence())
             .finish_non_exhaustive()
     }
-}
-
-fn spawn_pool<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
-    prefix: &str,
-    count: usize,
-    rx: mpsc::Receiver<T>,
-    handler: F,
-) -> Vec<JoinHandle<()>> {
-    let (rx, h) = (Arc::new(Mutex::new(rx)), Arc::new(handler));
-    (0..count)
-        .filter_map(|i| {
-            let (rx, h) = (Arc::clone(&rx), Arc::clone(&h));
-            thread::Builder::new()
-                .name(format!("{prefix}-{i}"))
-                .spawn(move || {
-                    while let Some(job) = rx.lock().ok().and_then(|g| g.recv().ok()) {
-                        h(job);
-                    }
-                })
-                .ok()
-        })
-        .collect()
 }
 
 impl WarmPluginBridge {
@@ -574,43 +811,19 @@ impl WarmPluginBridge {
         worker_count: usize,
         script_host_binary: Option<PathBuf>,
     ) -> Self {
-        let n = worker_count.clamp(1, WORKER_THREADS);
-        let (stdout_tx, stdout_rx) = mpsc::sync_channel::<StdoutJob>(WORKER_QUEUE_CAPACITY);
-        let (exec_tx, exec_rx) = mpsc::sync_channel::<ExecTask>(WORKER_QUEUE_CAPACITY);
-        let (async_tx, async_rx) = mpsc::sync_channel::<AsyncJob>(WORKER_QUEUE_CAPACITY);
-        let core = BridgeCore {
-            registry: Arc::new(registry),
-            latest_sequence: Arc::new(AtomicU64::new(0)),
-            script_host_binary,
-            script_host_session: Arc::new(Mutex::new(None)),
-        };
-        let drainers = spawn_pool("sf-out", n, stdout_rx, |StdoutJob(out, tx)| {
-            let _ = tx.try_send(read_bounded_stdout(out));
-        });
-        let (wc, wo) = (core.clone(), stdout_tx.clone());
-        let workers = spawn_pool("sf-wrk", n, exec_rx, move |t: ExecTask| {
-            let items = if wc.is_stale(t.2) || Instant::now() >= t.3 {
-                Vec::new()
-            } else {
-                wc.execute_task(&t, &wo)
-            };
-            let _ = t.4.send(if wc.is_stale(t.2) { Vec::new() } else { items });
-        });
-        let (cc, ce) = (core.clone(), exec_tx.clone());
-        let coord = spawn_pool("sf-crd", 1, async_rx, move |AsyncJob(q, seq, to, cb)| {
-            if !cc.is_stale(seq) {
-                let items = cc.run_bounded(&q, seq, to, &ce);
-                if !cc.is_stale(seq) {
-                    cb(seq, items);
-                }
-            }
-        });
+        let BridgeChannels {
+            core,
+            async_tx,
+            exec_tx,
+            stdout_tx,
+            stages,
+        } = build_bridge_channels(registry, worker_count, script_host_binary);
         Self {
             core,
-            async_tx: Some(async_tx),
-            exec_tx: Some(exec_tx),
-            stdout_tx: Some(stdout_tx),
-            stages: [coord, workers, drainers],
+            async_tx,
+            exec_tx,
+            stdout_tx,
+            stages,
         }
     }
 
@@ -622,6 +835,26 @@ impl WarmPluginBridge {
     pub fn latest_sequence(&self) -> u64 {
         self.core.latest_sequence.load(Ordering::Acquire)
     }
+    #[must_use]
+    pub fn item_meta(&self, item_id: &str) -> Option<PluginItemMeta> {
+        self.core.item_meta(item_id)
+    }
+
+    #[must_use]
+    pub fn query_batch_sync_bounded(
+        &self,
+        query: &str,
+        sequence: u64,
+        timeout: Duration,
+    ) -> PluginQueryBatch {
+        if !self.core.advance_sequence(sequence) {
+            return PluginQueryBatch::default();
+        }
+        self.exec_tx
+            .as_ref()
+            .map(|tx| self.core.run_bounded_batch(query, sequence, timeout, tx))
+            .unwrap_or_default()
+    }
 
     #[must_use]
     pub fn query_sync_bounded(
@@ -630,13 +863,8 @@ impl WarmPluginBridge {
         sequence: u64,
         timeout: Duration,
     ) -> Vec<SearchItem> {
-        if !self.core.advance_sequence(sequence) {
-            return Vec::new();
-        }
-        self.exec_tx
-            .as_ref()
-            .map(|tx| self.core.run_bounded(query, sequence, timeout, tx))
-            .unwrap_or_default()
+        self.query_batch_sync_bounded(query, sequence, timeout)
+            .into_search_items()
     }
 
     pub fn query_async(
@@ -649,18 +877,33 @@ impl WarmPluginBridge {
             return;
         }
         if let Some(tx) = self.async_tx.as_ref() {
-            let to = Duration::from_millis(DEFAULT_SCRIPT_TIMEOUT_MS);
-            let _ = tx.try_send(AsyncJob(query.to_owned(), sequence, to, on_results));
+            let _ = tx.try_send(AsyncRequest(
+                query.to_owned(),
+                sequence,
+                default_async_timeout(),
+                AsyncSink::Items(on_results),
+            ));
+        }
+    }
+
+    pub fn query_batch_async(&self, query: &str, sequence: u64, on_results: PluginBatchCallback) {
+        if !self.core.advance_sequence(sequence) {
+            return;
+        }
+        if let Some(tx) = self.async_tx.as_ref() {
+            let _ = tx.try_send(AsyncRequest(
+                query.to_owned(),
+                sequence,
+                default_async_timeout(),
+                AsyncSink::Batch(on_results),
+            ));
         }
     }
 }
 
 impl Drop for WarmPluginBridge {
     fn drop(&mut self) {
-        self.core.latest_sequence.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut g) = self.core.script_host_session.lock() {
-            *g = None;
-        }
+        self.core.shutdown_hosts();
         let join = |v: &mut Vec<JoinHandle<()>>| v.drain(..).for_each(|h| _ = h.join());
         drop(self.async_tx.take());
         join(&mut self.stages[0]);
@@ -671,300 +914,14 @@ impl Drop for WarmPluginBridge {
     }
 }
 
-impl BridgeCore {
-    fn advance_sequence(&self, seq: u64) -> bool {
-        seq >= self.latest_sequence.fetch_max(seq, Ordering::AcqRel)
-    }
-    fn is_stale(&self, seq: u64) -> bool {
-        self.latest_sequence.load(Ordering::Acquire) > seq
-    }
-
-    fn run_bounded(
-        &self,
-        query: &str,
-        sequence: u64,
-        timeout: Duration,
-        exec_tx: &mpsc::SyncSender<ExecTask>,
-    ) -> Vec<SearchItem> {
-        let matched = self.registry.match_query(query);
-        if matched.is_empty() || self.is_stale(sequence) {
-            return Vec::new();
-        }
-        let cap = timeout.min(Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS));
-        let deadline = Instant::now() + cap;
-        let (reply_tx, reply_rx) = mpsc::channel();
-        let (mut results, mut pending) = (Vec::new(), 0usize);
-        for (plugin, query_arg) in matched {
-            if self.is_stale(sequence) {
-                return Vec::new();
-            }
-            if matches!(plugin.kind, PluginKind::Workflow { .. }) {
-                results.push(workflow_item(plugin));
-                continue;
-            }
-            let pd = match plugin.kind {
-                PluginKind::ScriptFilter { timeout: pt, .. } => (Instant::now() + pt).min(deadline),
-                _ => deadline,
-            };
-            let task = ExecTask(plugin.clone(), query_arg, sequence, pd, reply_tx.clone());
-            pending += usize::from(exec_tx.try_send(task).is_ok());
-        }
-        drop(reply_tx);
-        let mut got = 0usize;
-        while got < pending && !self.is_stale(sequence) {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            match reply_rx.recv_timeout(rem.min(Duration::from_millis(5))) {
-                Ok(mut batch) => {
-                    got += 1;
-                    results.append(&mut batch);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        if self.is_stale(sequence) {
-            Vec::new()
-        } else {
-            results
-        }
-    }
-
-    fn execute_task(&self, t: &ExecTask, drainer: &mpsc::SyncSender<StdoutJob>) -> Vec<SearchItem> {
-        let rem = t.3.saturating_duration_since(Instant::now());
-        if rem.is_zero()
-            || self.is_stale(t.2)
-            || !matches!(t.0.kind, PluginKind::ScriptFilter { .. })
-        {
-            return Vec::new();
-        }
-        self.try_script_host(t, rem)
-            .unwrap_or_else(|| self.run_script_direct(t, drainer).unwrap_or_default())
-    }
-
-    fn run_script_direct(
-        &self,
-        t: &ExecTask,
-        drainer: &mpsc::SyncSender<StdoutJob>,
-    ) -> Result<Vec<SearchItem>, PluginError> {
-        let PluginKind::ScriptFilter {
-            script_path,
-            interpreter,
-            args,
-            ..
-        } = &t.0.kind
-        else {
-            return Ok(Vec::new());
-        };
-        if !ALLOWED_INTERPRETERS.contains(&interpreter.as_str()) {
-            return Err(PluginError::DisallowedInterpreter(interpreter.clone()));
-        }
-        let rem_now = || t.3.saturating_duration_since(Instant::now());
-        let budget_ms = rem_now()
-            .as_millis()
-            .clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
-        let mut child = Command::new(interpreter)
-            .args(interp_args(interpreter, script_path, args))
-            .arg(&t.1)
-            .current_dir(&t.0.root_dir)
-            .env_clear()
-            .envs(sanitized_env(&t.0.id, &t.1))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| PluginError::Execution("no stdout".into()))?;
-        let (out_tx, out_rx) = mpsc::sync_channel(1);
-        if drainer.try_send(StdoutJob(stdout, out_tx)).is_err() {
-            kill_child(&mut child);
-            return Err(PluginError::Execution("drainer queue full".into()));
-        }
-        let timed_out = || PluginError::TimedOut {
-            timeout_ms: budget_ms,
-        };
-        let exited_ok = loop {
-            if self.is_stale(t.2) {
-                kill_child(&mut child);
-                return Ok(Vec::new());
-            }
-            if let Some(status) = child.try_wait()? {
-                break status.success();
-            }
-            let rem = rem_now();
-            if rem.is_zero() {
-                kill_child(&mut child);
-                return Err(timed_out());
-            }
-            thread::sleep(rem.min(Duration::from_millis(2)));
-        };
-        let wait = rem_now().max(Duration::from_millis(20));
-        let bytes = out_rx.recv_timeout(wait).map_err(|_| timed_out())??;
-        if !exited_ok || self.is_stale(t.2) {
-            return Ok(Vec::new());
-        }
-        parse_alfred_json(&t.0.id, &bytes)
-    }
-
-    #[cfg(unix)]
-    fn try_script_host(&self, t: &ExecTask, timeout: Duration) -> Option<Vec<SearchItem>> {
-        let bin = self.script_host_binary.as_deref()?;
-        let PluginKind::ScriptFilter {
-            script_path,
-            interpreter,
-            args,
-            ..
-        } = &t.0.kind
-        else {
-            return None;
-        };
-        let mut guard = self.script_host_session.lock().ok()?;
-        if guard.is_none() {
-            *guard = connect_script_host(bin);
-        }
-        let s = guard.as_mut()?;
-        s.2 = s.2.saturating_add(1);
-        let ms = timeout.as_millis().clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
-        let req = serde_json::json!({ "QueryAlfredFilter": {
-            "request_id": format!("bar-{}", s.2),
-            "spec": {
-                "program": interpreter, "args": interp_args(interpreter, script_path, args),
-                "env": sanitized_env(&t.0.id, &t.1), "query": t.1, "timeout_ms": ms,
-                "quarantined": false, "enabled": true, "explicitly_allowed": false
-            }
-        }});
-        let io_t = Some(timeout.saturating_add(Duration::from_millis(50)));
-        if s.1.set_read_timeout(io_t).is_err() || s.1.set_write_timeout(io_t).is_err() {
-            *guard = None;
-            return None;
-        }
-        let Ok(resp) = host_rpc(&mut s.1, &req) else {
-            *guard = None;
-            return Some(Vec::new());
-        };
-        let res = resp.get("Result")?;
-        if res.pointer("/output/timed_out") == Some(&Value::Bool(true)) {
-            return Some(Vec::new());
-        }
-        let bytes = serde_json::to_vec(res.get("alfred")?).ok()?;
-        Some(parse_alfred_json(&t.0.id, &bytes).unwrap_or_default())
-    }
-
-    #[cfg(not(unix))]
-    fn try_script_host(&self, _task: &ExecTask, _timeout: Duration) -> Option<Vec<SearchItem>> {
-        let _ = (&self.script_host_binary, &self.script_host_session);
-        None
-    }
-}
-
-fn interp_args(interp: &str, script: &Path, extra: &[String]) -> Vec<String> {
-    let mut args: Vec<String> = match interp {
-        "pwsh" => vec!["-NoProfile".into(), "-File".into()],
-        "cmd" => vec!["/C".into()],
-        _ => Vec::new(),
-    };
-    args.push(script.to_string_lossy().into_owned());
-    args.extend(extra.iter().cloned());
-    args
-}
-
-fn kill_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn sanitized_env(plugin_id: &str, query_arg: &str) -> BTreeMap<String, String> {
-    #[cfg(windows)]
-    let path = std::env::var("SystemRoot")
-        .map(|r| format!("{r}\\System32;{r}"))
-        .unwrap_or_else(|_| "C:\\Windows\\System32".to_owned());
-    #[cfg(not(windows))]
-    let path = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".to_owned();
-    BTreeMap::from([
-        ("PATH".into(), path),
-        ("SPARKFLOW_PLUGIN_ID".into(), plugin_id.to_owned()),
-        ("SPARKFLOW_QUERY".into(), query_arg.to_owned()),
-        ("LANG".into(), "C.UTF-8".into()),
-        ("LC_ALL".into(), "C.UTF-8".into()),
-    ])
-}
-
-fn read_bounded_stdout(stdout: std::process::ChildStdout) -> Result<Vec<u8>, PluginError> {
-    let mut buf = Vec::new();
-    stdout
-        .take(MAX_STDOUT_BYTES as u64 + 1)
-        .read_to_end(&mut buf)?;
-    (buf.len() <= MAX_STDOUT_BYTES)
-        .then_some(buf)
-        .ok_or(PluginError::OutputTooLarge {
-            limit: MAX_STDOUT_BYTES,
-        })
-}
-
-#[cfg(unix)]
-fn connect_script_host(bin: &Path) -> Option<HostSession> {
-    use std::io::BufRead;
-    use std::os::unix::net::UnixStream;
-    let mut child = Command::new(bin)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut line = String::new();
-    let stream = child.stdout.take().and_then(|out| {
-        io::BufReader::new(out).read_line(&mut line).ok()?;
-        let ep: Value = decode_bounded_json(line.as_bytes(), 8 * 1024).ok()?;
-        let mut s = UnixStream::connect(ep.get("socket")?.as_str()?).ok()?;
-        let hs = Some(Duration::from_secs(2));
-        s.set_read_timeout(hs).ok()?;
-        s.set_write_timeout(hs).ok()?;
-        let req = serde_json::json!({ "Handshake": { "token": ep.get("token")?.as_str()? } });
-        let ack = host_rpc(&mut s, &req).ok()?;
-        (ack.pointer("/Handshake/accepted") == Some(&Value::Bool(true))).then_some(s)
-    });
-    if let Some(stream) = stream {
-        return Some(HostSession(child, stream, 0));
-    }
-    kill_child(&mut child);
-    None
-}
-
-#[cfg(unix)]
-fn host_rpc(
-    stream: &mut std::os::unix::net::UnixStream,
-    req: &Value,
-) -> Result<Value, PluginError> {
-    let over = || PluginError::OutputTooLarge {
-        limit: MAX_HOST_FRAME_BYTES,
-    };
-    let data = serde_json::to_vec(req).map_err(|e| PluginError::Execution(e.to_string()))?;
-    if data.len() > MAX_HOST_FRAME_BYTES || data.len() > u32::MAX as usize {
-        return Err(over());
-    }
-    stream.write_all(&(data.len() as u32).to_be_bytes())?;
-    stream.write_all(&data)?;
-    stream.flush()?;
-    let mut len = [0_u8; 4];
-    stream.read_exact(&mut len)?;
-    let size = u32::from_be_bytes(len) as usize;
-    if size > MAX_HOST_FRAME_BYTES {
-        return Err(over());
-    }
-    let mut resp = vec![0_u8; size];
-    stream.read_exact(&mut resp)?;
-    decode_bounded_json(&resp, MAX_HOST_FRAME_BYTES)
-        .map_err(|e| PluginError::Execution(e.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
+    use std::thread;
+    use std::time::Instant;
 
     fn put(dir: &Path, name: &str, body: impl AsRef<[u8]>) {
         fs::create_dir_all(dir).expect("mkdir");
@@ -987,7 +944,7 @@ mod tests {
     }
 
     fn bridge_for(dir: &Path) -> WarmPluginBridge {
-        WarmPluginBridge::with_options(PluginRegistry::scan(dir), 4, None)
+        WarmPluginBridge::with_options(PluginRegistry::scan_with_wasm_host(dir, None), 4, None)
     }
 
     #[test]
@@ -1013,12 +970,11 @@ mod tests {
         let reg = b.registry();
         assert_eq!(reg.len(), 3, "{:?}", reg.warnings());
         assert!(reg.warnings().is_empty());
-        let has_w = reg
-            .plugins()
-            .iter()
-            .any(|p| matches!(p.kind, PluginKind::Wasm { .. }));
-        assert!(has_w);
-
+        assert!(
+            reg.plugins()
+                .iter()
+                .any(|p| matches!(p.kind, PluginKind::Wasm { .. }))
+        );
         let wf_res = b.query_sync_bounded("dep", 1, Duration::from_millis(120));
         assert!(wf_res.len() == 1 && wf_res[0].source == "plugin:deploy.staging");
         let items = b.query_sync_bounded("af hello", 2, Duration::from_millis(300));
@@ -1160,7 +1116,7 @@ mod tests {
         let (bsh, bcmd) = ("#!/bin/sh\nprintf '{bad'\n", "@echo off\r\necho {bad\r\n");
         add_script(root, "bad.output", "bo", bsh, bcmd, None);
 
-        let reg = PluginRegistry::scan(root);
+        let reg = PluginRegistry::scan_with_wasm_host(root, None);
         assert_eq!(reg.len(), 2, "warnings: {:?}", reg.warnings());
         assert!(reg.warnings().len() >= if cfg!(unix) { 6 } else { 4 });
         let t_of = |id: &str| {
@@ -1182,8 +1138,10 @@ mod tests {
         let bo = b.query_sync_bounded("bo test", 1, Duration::from_millis(200));
         assert!(bo.is_empty() && parse_alfred_json("bad", b"{broken").is_err());
         let big = vec![b' '; MAX_STDOUT_BYTES + 1];
-        let over = parse_alfred_json("bad", &big);
-        assert!(matches!(over, Err(PluginError::OutputTooLarge { .. })));
+        assert!(matches!(
+            parse_alfred_json("bad", &big),
+            Err(PluginError::OutputTooLarge { .. })
+        ));
         let v2_raw =
             br#"{"items":[{"title":"V2","arg":["a","b"],"valid":false,"autocomplete":"v2-auto"}]}"#;
         let v2 = parse_alfred_json("demo", v2_raw).expect("v2");
