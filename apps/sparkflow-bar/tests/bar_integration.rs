@@ -471,7 +471,7 @@ fn real_examples_plugins_smart_dev_tools_and_timestamp_converter_e2e() {
     let mut warmup_cmd = Command::new("python3");
     warmup_cmd
         .arg(examples_dir.join("smart-dev-tools/run.py"))
-        .arg("");
+        .arg("url warmup");
     if !cfg!(windows) {
         warmup_cmd.env_clear().env("PATH", warmup_path);
     }
@@ -480,6 +480,15 @@ fn real_examples_plugins_smart_dev_tools_and_timestamp_converter_e2e() {
         return;
     }
     assert!(python_available, "python3 must be available on Unix CI");
+    // Also warm up timestamp-converter stdlib imports (datetime/math) so cold CI disk doesn't trip 120ms cap.
+    let mut ts_warmup = Command::new("python3");
+    ts_warmup
+        .arg(examples_dir.join("timestamp-converter/run.py"))
+        .arg("1700000000");
+    if !cfg!(windows) {
+        ts_warmup.env_clear().env("PATH", warmup_path);
+    }
+    let _ = ts_warmup.output();
 
     // On Windows sanitized_env only includes System32, so verify python3 runs via bridge before
     // asserting child output; on Unix this must always succeed.

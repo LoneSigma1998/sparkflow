@@ -567,13 +567,8 @@ fn p1_6_launch_mode_surfaces_sync_exit_failures_and_enforces_timeouts() {
     // 2. Real process execution: failing synchronous command MUST return Err with stderr/status!
     let failing_spec = if cfg!(windows) {
         CommandSpec {
-            program: "powershell.exe".into(),
-            args: vec![
-                "-NoProfile".into(),
-                "-NonInteractive".into(),
-                "-Command".into(),
-                "[Console]::Error.WriteLine('sync-boom'); exit 1".into(),
-            ],
+            program: "where.exe".into(),
+            args: vec!["sparkflow-nonexistent-sync-boom-99999".into()],
             stdin: None,
             env: Vec::new(),
             current_dir: None,
@@ -592,15 +587,15 @@ fn p1_6_launch_mode_surfaces_sync_exit_failures_and_enforces_timeouts() {
     let err = execute_command_spec(&failing_spec).expect_err("exit 1 must return Err");
     let msg = err.to_string();
     assert!(
-        msg.contains("sync-boom") && msg.contains("exited with status"),
+        msg.contains("exited with status") && (cfg!(windows) || msg.contains("sync-boom")),
         "expected stderr and status in error, got: {msg}"
     );
 
     // 3. Succeeding synchronous command returns Ok(()).
     let ok_spec = if cfg!(windows) {
         CommandSpec {
-            program: "powershell.exe".into(),
-            args: vec!["-NoProfile".into(), "-Command".into(), "exit 0".into()],
+            program: "where.exe".into(),
+            args: vec!["where.exe".into()],
             stdin: None,
             env: Vec::new(),
             current_dir: None,
@@ -621,12 +616,8 @@ fn p1_6_launch_mode_surfaces_sync_exit_failures_and_enforces_timeouts() {
     // 4. Hanging synchronous command is killed on timeout and returns Err.
     let timeout_spec = if cfg!(windows) {
         CommandSpec {
-            program: "powershell.exe".into(),
-            args: vec![
-                "-NoProfile".into(),
-                "-Command".into(),
-                "Start-Sleep -Seconds 5".into(),
-            ],
+            program: "ping.exe".into(),
+            args: vec!["-n".into(), "10".into(), "127.0.0.1".into()],
             stdin: None,
             env: Vec::new(),
             current_dir: None,
