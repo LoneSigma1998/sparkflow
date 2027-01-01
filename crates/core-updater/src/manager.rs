@@ -12,12 +12,17 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
 };
 use thiserror::Error;
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const ARTIFACT_FILE: &str = "artifact.bin";
 const STAGED_MANIFEST_FILE: &str = "manifest.json";
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheckResult {
@@ -97,7 +102,7 @@ struct ManualRollbackAudit<'a> {
 
 pub struct UpdateManager {
     root: PathBuf,
-    audit: AuditLog,
+    audit: Arc<AuditLog>,
     current_version: SemVer,
     previous_version: Option<SemVer>,
     channel: ReleaseChannel,
@@ -123,7 +128,34 @@ impl UpdateManager {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, UpdateError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
-        let audit = AuditLog::open(root.join("audit.sqlite"))?;
+        let audit = Arc::new(AuditLog::open(root.join("audit.sqlite"))?);
+        Self::initialize(root, audit)
+    }
+
+    pub fn with_audit_log(
+        root: impl AsRef<Path>,
+        current_version: SemVer,
+        channel: ReleaseChannel,
+        trust: TrustStore,
+        audit: Arc<AuditLog>,
+    ) -> Result<Self, UpdateError> {
+        let root = root.as_ref().to_path_buf();
+        fs::create_dir_all(&root)?;
+        let mut manager = Self::initialize(root, audit)?;
+        if current_version < manager.current_version {
+            return Err(UpdateError::Manifest(ManifestError::Downgrade {
+                current: Box::new(manager.current_version),
+                candidate: Box::new(current_version),
+            }));
+        }
+        manager.current_version = current_version;
+        manager.channel = channel;
+        manager.trust = trust;
+        manager.persist_state()?;
+        Ok(manager)
+    }
+
+    fn initialize(root: PathBuf, audit: Arc<AuditLog>) -> Result<Self, UpdateError> {
         let state_path = root.join("state.json");
         let state = if state_path.exists() {
             read_state(&state_path)?
@@ -141,7 +173,6 @@ impl UpdateManager {
             return Err(UpdateError::UnsafePath);
         }
         fs::create_dir_all(root.join("current"))?;
-        fs::create_dir_all(root.join("previous"))?;
         fs::create_dir_all(root.join("staging"))?;
         let current_manifest_path = root.join("current").join(STAGED_MANIFEST_FILE);
         let current_version = if current_manifest_path.is_file() {
@@ -291,20 +322,7 @@ impl UpdateManager {
             UpdateCheckResult::Available(artifact) => artifact,
             UpdateCheckResult::UpToDate => return Err(UpdateError::NoStagedUpdate),
         };
-        let actual_size = u64::try_from(artifact_bytes.len()).unwrap_or(u64::MAX);
-        if actual_size != artifact.size_bytes {
-            return Err(UpdateError::ArtifactLengthMismatch {
-                expected: artifact.size_bytes,
-                actual: actual_size,
-            });
-        }
-        let actual_digest = hex::encode(Sha256::digest(artifact_bytes));
-        if !artifact.sha256.eq_ignore_ascii_case(&actual_digest) {
-            return Err(UpdateError::ArtifactDigestMismatch {
-                expected: artifact.sha256,
-                actual: actual_digest,
-            });
-        }
+        verify_artifact_bytes(&artifact, artifact_bytes)?;
         let staging = self.staging_path();
         validate_fixed_path(&self.root, &staging)?;
         if staging.exists() {
@@ -325,7 +343,7 @@ impl UpdateManager {
         let manifest = self
             .load_staged_manifest()?
             .ok_or(UpdateError::NoStagedUpdate)?;
-        let _artifact = manifest.validate_for(
+        let artifact = manifest.validate_for(
             &self.current_version,
             self.channel,
             self.platform,
@@ -337,15 +355,19 @@ impl UpdateManager {
         if !staging.is_dir() || !staging.join(ARTIFACT_FILE).is_file() {
             return Err(UpdateError::NoStagedUpdate);
         }
+        let staged_bytes = fs::read(staging.join(ARTIFACT_FILE))?;
+        verify_artifact_bytes(&artifact, &staged_bytes)?;
         validate_fixed_path(&self.root, &staging)?;
         validate_fixed_path(&self.root, &current)?;
         validate_fixed_path(&self.root, &previous)?;
         if previous.exists() {
-            fs::remove_dir_all(&previous)?;
+            remove_path(&previous)?;
         }
-        let had_current = current.exists();
+        let had_current = current.join(ARTIFACT_FILE).is_file();
         if had_current {
             fs::rename(&current, &previous)?;
+        } else if current.exists() {
+            remove_path(&current)?;
         }
         if let Err(error) = fs::rename(&staging, &current) {
             if had_current {
@@ -403,21 +425,21 @@ impl UpdateManager {
         let current = self.current_path();
         let previous = self.previous_path();
         let staging = self.staging_path();
-        if !previous.is_dir() {
+        if !previous.is_dir() || !previous.join(ARTIFACT_FILE).is_file() {
             return Err(UpdateError::RollbackUnavailable);
         }
+        let to_version = read_manifest_from_dir(&previous)
+            .ok()
+            .map(|manifest| manifest.manifest.version)
+            .or_else(|| self.previous_version.clone())
+            .ok_or(UpdateError::RollbackUnavailable)?;
         validate_fixed_path(&self.root, &current)?;
         validate_fixed_path(&self.root, &previous)?;
         validate_fixed_path(&self.root, &staging)?;
         if staging.exists() {
-            fs::remove_dir_all(&staging)?;
+            remove_path(&staging)?;
         }
         let from_version = self.current_version.clone();
-        let to_version = self.previous_version.clone().or_else(|| {
-            read_manifest_from_dir(&previous)
-                .ok()
-                .map(|manifest| manifest.manifest.version)
-        });
         if current.exists() {
             fs::rename(&current, &staging)?;
         }
@@ -430,14 +452,14 @@ impl UpdateManager {
         if staging.exists() {
             fs::rename(&staging, &previous)?;
         }
-        self.current_version = to_version.clone().ok_or(UpdateError::UnsafePath)?;
+        self.current_version = to_version.clone();
         self.previous_version = Some(from_version.clone());
         self.persist_state()?;
         self.audit.append(
             "updater.manual_rollback",
             &ManualRollbackAudit {
                 from_version: &from_version,
-                to_version: to_version.as_ref(),
+                to_version: Some(&to_version),
             },
         )?;
         Ok(())
@@ -445,6 +467,10 @@ impl UpdateManager {
 
     pub fn audit_log(&self) -> &AuditLog {
         &self.audit
+    }
+
+    pub fn audit(&self) -> Arc<AuditLog> {
+        Arc::clone(&self.audit)
     }
 
     fn load_staged_manifest(&self) -> Result<Option<SignedReleaseManifest>, UpdateError> {
@@ -484,10 +510,36 @@ fn read_manifest_from_dir(path: &Path) -> Result<SignedReleaseManifest, UpdateEr
 
 fn restore_previous(current: &Path, previous: &Path, had_current: bool) -> Result<(), io::Error> {
     if current.exists() {
-        fs::remove_dir_all(current)?;
+        remove_path(current)?;
     }
     if had_current {
         fs::rename(previous, current)?;
+    }
+    Ok(())
+}
+
+fn remove_path(path: &Path) -> Result<(), io::Error> {
+    if path.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn verify_artifact_bytes(artifact: &ReleaseArtifact, bytes: &[u8]) -> Result<(), UpdateError> {
+    let actual_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if actual_size != artifact.size_bytes {
+        return Err(UpdateError::ArtifactLengthMismatch {
+            expected: artifact.size_bytes,
+            actual: actual_size,
+        });
+    }
+    let actual_digest = hex::encode(Sha256::digest(bytes));
+    if !artifact.sha256.eq_ignore_ascii_case(&actual_digest) {
+        return Err(UpdateError::ArtifactDigestMismatch {
+            expected: artifact.sha256.clone(),
+            actual: actual_digest,
+        });
     }
     Ok(())
 }
@@ -525,7 +577,8 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), UpdateE
 
 fn temporary_path(path: &Path) -> PathBuf {
     let mut temporary = path.as_os_str().to_os_string();
-    temporary.push(format!(".tmp-{}", std::process::id()));
+    let counter = TEMP_FILE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    temporary.push(format!(".tmp-{}-{counter}", std::process::id()));
     PathBuf::from(temporary)
 }
 
@@ -542,245 +595,5 @@ fn replace_file(from: &Path, to: &Path) -> Result<(), io::Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::manifest::{ManifestError, ReleaseManifest};
-    use ed25519_dalek::{Signer, SigningKey};
-    use sha2::{Digest, Sha256};
-    use sparkflow_core_audit::{AuditQuery, AuditRecord};
-    use std::{collections::HashMap, fs, path::Path};
-    use tempfile::TempDir;
-
-    fn version(value: &str) -> SemVer {
-        value.parse().expect("valid test version")
-    }
-
-    fn signed_manifest(
-        key: &SigningKey,
-        version_text: &str,
-        bytes: &[u8],
-    ) -> SignedReleaseManifest {
-        let artifact = ReleaseArtifact {
-            platform: TargetPlatform::current().expect("supported test platform"),
-            url: "https://updates.example.com/releases/sparkflow.bin".to_owned(),
-            sha256: hex::encode(Sha256::digest(bytes)),
-            size_bytes: bytes.len() as u64,
-        };
-        SignedReleaseManifest::sign(
-            ReleaseManifest {
-                schema_version: 1,
-                version: version(version_text),
-                channel: ReleaseChannel::Stable,
-                published_at_unix_ms: 1,
-                min_supported_version: version("0.0.0"),
-                release_notes: "test".to_owned(),
-                artifacts: vec![artifact],
-            },
-            "release-key",
-            key,
-        )
-    }
-
-    fn manager(temp: &TempDir, key: &SigningKey) -> UpdateManager {
-        let mut keys = HashMap::new();
-        keys.insert("release-key".to_owned(), key.verifying_key());
-        UpdateManager::with_policy(
-            temp.path(),
-            version("1.0.0"),
-            ReleaseChannel::Stable,
-            TrustStore::new(keys),
-        )
-        .expect("manager")
-    }
-
-    fn make_current(manager: &UpdateManager, bytes: &[u8]) {
-        fs::create_dir_all(manager.current_path()).expect("current directory");
-        fs::write(manager.current_path().join(ARTIFACT_FILE), bytes).expect("old artifact");
-    }
-
-    fn event_types(records: Vec<AuditRecord>) -> Vec<String> {
-        records
-            .into_iter()
-            .map(|record| record.event_type)
-            .collect()
-    }
-
-    #[test]
-    fn signed_manifest_rejects_tampering_revocation_and_policy_errors() {
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let temp = TempDir::new().expect("temp");
-        let manager = manager(&temp, &key);
-        let bytes = b"new version";
-        let mut manifest = signed_manifest(&key, "1.1.0", bytes);
-        assert!(matches!(
-            manager.check_update(&manifest),
-            Ok(UpdateCheckResult::Available(_))
-        ));
-
-        manifest.manifest.release_notes.push('!');
-        assert!(matches!(
-            manager.check_update(&manifest),
-            Err(UpdateError::Manifest(
-                ManifestError::SignatureVerificationFailed
-            ))
-        ));
-
-        let revoked = TrustStore::new(HashMap::from([(
-            "release-key".to_owned(),
-            key.verifying_key(),
-        )]))
-        .with_revoked_key_id("release-key");
-        let revoked_manager = UpdateManager::with_policy(
-            temp.path().join("revoked"),
-            version("1.0.0"),
-            ReleaseChannel::Stable,
-            revoked,
-        )
-        .expect("revoked manager");
-        let manifest = signed_manifest(&key, "1.1.0", bytes);
-        assert!(matches!(
-            revoked_manager.check_update(&manifest),
-            Err(UpdateError::Manifest(ManifestError::RevokedKey(_)))
-        ));
-
-        let downgrade = signed_manifest(&key, "1.0.0", bytes);
-        assert!(matches!(
-            manager.check_update(&downgrade),
-            Err(UpdateError::Manifest(ManifestError::Downgrade { .. }))
-        ));
-        let prerelease = signed_manifest(&key, "1.0.0-beta.1", bytes);
-        assert!(matches!(
-            manager.check_update(&prerelease),
-            Err(UpdateError::Manifest(ManifestError::Downgrade { .. }))
-        ));
-
-        let mut beta = signed_manifest(&key, "1.1.0", bytes);
-        beta.manifest.channel = ReleaseChannel::Beta;
-        beta.signature_hex = hex::encode(
-            key.sign(&beta.manifest.canonical_json().expect("json"))
-                .to_bytes(),
-        );
-        assert!(matches!(
-            manager.check_update(&beta),
-            Err(UpdateError::Manifest(ManifestError::ChannelMismatch { .. }))
-        ));
-
-        let revoked_public = TrustStore::new(HashMap::from([(
-            "release-key".to_owned(),
-            key.verifying_key(),
-        )]))
-        .with_revoked_public_key(key.verifying_key());
-        let revoked_public_manager = UpdateManager::with_policy(
-            temp.path().join("revoked-public"),
-            version("1.0.0"),
-            ReleaseChannel::Stable,
-            revoked_public,
-        )
-        .expect("revoked public manager");
-        let manifest = signed_manifest(&key, "1.1.0", bytes);
-        assert!(matches!(
-            revoked_public_manager.check_update(&manifest),
-            Err(UpdateError::Manifest(ManifestError::RevokedKey(_)))
-        ));
-    }
-
-    #[test]
-    fn stage_rejects_length_and_digest_mismatches() {
-        let key = SigningKey::from_bytes(&[8; 32]);
-        let temp = TempDir::new().expect("temp");
-        let mut manager = manager(&temp, &key);
-        let manifest = signed_manifest(&key, "1.1.0", b"expected");
-        assert!(matches!(
-            manager.stage_update(&manifest, b"wrong"),
-            Err(UpdateError::ArtifactLengthMismatch { .. })
-        ));
-        let mut wrong_digest = signed_manifest(&key, "1.1.0", b"expected");
-        wrong_digest.manifest.artifacts[0].sha256 = hex::encode([0_u8; 32]);
-        wrong_digest.signature_hex = hex::encode(
-            key.sign(&wrong_digest.manifest.canonical_json().expect("json"))
-                .to_bytes(),
-        );
-        assert!(matches!(
-            manager.stage_update(&wrong_digest, b"expected"),
-            Err(UpdateError::ArtifactDigestMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn health_success_switches_real_files_and_manual_rollback_restores_them() {
-        let key = SigningKey::from_bytes(&[9; 32]);
-        let temp = TempDir::new().expect("temp");
-        let mut manager = manager(&temp, &key);
-        make_current(&manager, b"old version");
-        let manifest = signed_manifest(&key, "1.1.0", b"new version");
-        manager
-            .stage_update(&manifest, b"new version")
-            .expect("stage");
-        manager
-            .apply_with_health_probe(|path: &Path| {
-                assert_eq!(
-                    fs::read(path.join(ARTIFACT_FILE)).expect("new file"),
-                    b"new version"
-                );
-                Ok(())
-            })
-            .expect("apply");
-        assert_eq!(
-            fs::read(manager.current_path().join(ARTIFACT_FILE)).expect("current"),
-            b"new version"
-        );
-        assert_eq!(
-            fs::read(manager.previous_path().join(ARTIFACT_FILE)).expect("previous"),
-            b"old version"
-        );
-        manager.rollback().expect("manual rollback");
-        assert_eq!(
-            fs::read(manager.current_path().join(ARTIFACT_FILE)).expect("restored"),
-            b"old version"
-        );
-        manager.audit_log().verify_chain().expect("audit chain");
-        let records = manager
-            .audit_log()
-            .query(&AuditQuery::default())
-            .expect("audit records");
-        assert_eq!(
-            event_types(records),
-            vec![
-                "updater.applied".to_owned(),
-                "updater.manual_rollback".to_owned()
-            ]
-        );
-    }
-
-    #[test]
-    fn health_failure_atomically_restores_old_files_and_records_diagnostic() {
-        let key = SigningKey::from_bytes(&[10; 32]);
-        let temp = TempDir::new().expect("temp");
-        let mut manager = manager(&temp, &key);
-        make_current(&manager, b"old version");
-        let manifest = signed_manifest(&key, "1.1.0", b"broken version");
-        manager
-            .stage_update(&manifest, b"broken version")
-            .expect("stage");
-        let result = manager.apply_with_health_probe(|_: &Path| Err("startup failed".to_owned()));
-        assert!(matches!(
-            result,
-            Err(UpdateError::HealthProbeFailedRolledBack { ref reason }) if reason == "startup failed"
-        ));
-        assert_eq!(
-            fs::read(manager.current_path().join(ARTIFACT_FILE)).expect("restored"),
-            b"old version"
-        );
-        assert!(
-            manager
-                .root_path()
-                .join("health_probe_failure.json")
-                .is_file()
-        );
-        manager.audit_log().verify_chain().expect("audit chain");
-        let records = manager
-            .audit_log()
-            .query(&AuditQuery::with_event_type("updater.auto_rollback"))
-            .expect("rollback audit");
-        assert_eq!(records.len(), 1);
-    }
+    include!("manager_tests.rs");
 }

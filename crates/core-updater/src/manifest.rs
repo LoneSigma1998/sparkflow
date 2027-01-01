@@ -30,6 +30,7 @@ pub enum TargetPlatform {
     WindowsX64,
     WindowsArm64,
     LinuxX64,
+    LinuxArm64,
 }
 
 impl TargetPlatform {
@@ -55,12 +56,16 @@ impl TargetPlatform {
         {
             return Some(Self::LinuxX64);
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            return Some(Self::LinuxArm64);
+        }
         #[allow(unreachable_code)]
         None
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SemVer {
     pub major: u64,
     pub minor: u64,
@@ -157,6 +162,14 @@ impl PartialOrd for SemVer {
         Some(self.cmp(other))
     }
 }
+
+impl PartialEq for SemVer {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for SemVer {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -313,6 +326,10 @@ impl SignedReleaseManifest {
                 candidate: self.manifest.channel,
             });
         }
+        if self.manifest.channel == ReleaseChannel::Stable && self.manifest.version.is_prerelease()
+        {
+            return Err(ManifestError::StablePrerelease);
+        }
         if *current_version < self.manifest.min_supported_version {
             return Err(ManifestError::UnsupportedCurrentVersion {
                 current: Box::new(current_version.clone()),
@@ -383,6 +400,8 @@ pub enum ManifestError {
         client: ReleaseChannel,
         candidate: ReleaseChannel,
     },
+    #[error("stable releases must not use a pre-release version")]
+    StablePrerelease,
     #[error("current version {current} is below the release minimum {minimum}")]
     UnsupportedCurrentVersion {
         current: Box<SemVer>,
@@ -526,7 +545,7 @@ fn validate_download_url(url: &str) -> Result<(), ManifestError> {
             let port = authority[end + 1..]
                 .strip_prefix(':')
                 .ok_or_else(|| ManifestError::InvalidDownloadUrl("invalid port".to_owned()))?;
-            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            if port.parse::<u16>().is_err() {
                 return Err(ManifestError::InvalidDownloadUrl("invalid port".to_owned()));
             }
         }
@@ -535,7 +554,7 @@ fn validate_download_url(url: &str) -> Result<(), ManifestError> {
         authority
             .rsplit_once(':')
             .map_or(authority, |(host, port)| {
-                if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                if port.parse::<u16>().is_err() {
                     ""
                 } else {
                     host
@@ -546,6 +565,9 @@ fn validate_download_url(url: &str) -> Result<(), ManifestError> {
         return Err(ManifestError::InvalidDownloadUrl("invalid host".to_owned()));
     }
     let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err(ManifestError::InvalidDownloadUrl("empty host".to_owned()));
+    }
     if normalized == "localhost"
         || normalized.ends_with(".localhost")
         || normalized.ends_with(".internal")
@@ -560,15 +582,43 @@ fn validate_download_url(url: &str) -> Result<(), ManifestError> {
                 "private or local IP is forbidden".to_owned(),
             ));
         }
-        _ => {}
-    }
-    if !normalized
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-    {
-        return Err(ManifestError::InvalidDownloadUrl(
-            "invalid host characters".to_owned(),
-        ));
+        Ok(_) => {}
+        Err(_) => {
+            if normalized.len() > 253 {
+                return Err(ManifestError::InvalidDownloadUrl(
+                    "host is too long".to_owned(),
+                ));
+            }
+            let labels: Vec<&str> = normalized.split('.').collect();
+            if labels
+                .last()
+                .is_some_and(|label| label.as_bytes().first().is_some_and(u8::is_ascii_digit))
+            {
+                return Err(ManifestError::InvalidDownloadUrl(
+                    "non-standard numeric host is forbidden".to_owned(),
+                ));
+            }
+            for label in labels {
+                if label.is_empty()
+                    || label.len() > 63
+                    || !label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    || !label
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                    || !label
+                        .as_bytes()
+                        .last()
+                        .is_some_and(u8::is_ascii_alphanumeric)
+                {
+                    return Err(ManifestError::InvalidDownloadUrl(
+                        "invalid RFC 1123 DNS label".to_owned(),
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -581,6 +631,7 @@ fn is_forbidden_ip(address: IpAddr) -> bool {
                 || ip.is_unspecified()
                 || ip.is_link_local()
                 || ip.octets()[0] == 0
+                || ip.octets()[0] >= 224
                 || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
                 || (ip.octets()[0] == 169 && ip.octets()[1] == 254)
         }
@@ -610,6 +661,10 @@ mod tests {
         let release: SemVer = "1.0.0".parse().expect("valid version");
         assert!(beta < release);
         assert!("1.10.0".parse::<SemVer>().expect("valid") > "1.2.0".parse().expect("valid"));
+        let build_a: SemVer = "1.0.0+build-a".parse().expect("valid version");
+        let build_b: SemVer = "1.0.0+build-b".parse().expect("valid version");
+        assert_eq!(build_a, build_b);
+        assert_eq!(build_a.cmp(&build_b), Ordering::Equal);
     }
 
     #[test]
@@ -622,8 +677,22 @@ mod tests {
             "https://100.64.0.1/a",
             "https://169.254.169.254/a",
             "https://[::1]:443/a",
+            "https://[::ffff:127.0.0.1]/a",
+            "https://[::ffff:169.254.169.254]/a",
+            "https://224.0.0.1/a",
+            "https://2130706433/a",
+            "https://2852039166/a",
+            "https://0x7f000001/a",
+            "https://0177.0.0.1/a",
+            "https://127.1/a",
+            "https://127.0.0x0.1/a",
+            "https://foo_bar.example/a",
+            "https://-bad.example/a",
+            "https://bad-.example/a",
             "https://foo.localhost/a",
+            "https://localhost./a",
             "https://foo.internal/a",
+            "https://foo.internal./a",
         ] {
             assert!(validate_download_url(url).is_err(), "{url}");
         }
