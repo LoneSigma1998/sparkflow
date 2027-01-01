@@ -1,44 +1,45 @@
-//! AppKit Plain Surface shell. Objective-C access stays inside this module and controls.rs.
+//! AppKit Plain Surface shell. Objective-C access stays inside this module,
+//! controls.rs, events.rs, hotkey.rs, icons.rs, and render_helpers.rs.
 #![allow(deprecated)]
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSApplication,
-    NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSFont, NSImage, NSImageScaling,
-    NSImageView, NSTextAlignment, NSTextField, NSView, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
+    NSFont, NSImage, NSImageScaling, NSImageView, NSRunningApplication, NSStatusItem,
+    NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
     Component, KeyboardMode, ListItem, StatusState, UiIntent, UiIntentKind, UiStateSnapshot,
 };
 
-use crate::controls::{SearchDelegate, SparkflowPanel};
-use crate::events::{EventMonitor, install_keyboard_monitor};
-use crate::layout::PanelLayout;
+use crate::controls::{PanelWindowDelegate, SearchDelegate, SparkflowPanel, StatusMenuTarget};
+use crate::events::{
+    EventMonitor, dismiss_intent, install_keyboard_monitor, open_studio_intent, search_intent,
+};
+use crate::hotkey::GlobalHotKey;
+use crate::icons::native::NativeIconResolver;
+use crate::layout::{PanelLayout, ViewportWindow};
 use crate::metrics::RenderMetrics;
 use crate::render_helpers::*;
+use crate::shortcuts::{
+    KeyAction, extract_copy_text, format_hotkey_display, is_executable_key_action,
+};
 use crate::theme::PlainSurfaceTheme;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RenderMode {
-    List,
-    Confirm,
-    Calc,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScreenshotResult {
-    pub path: Option<String>,
-    pub bytes: usize,
-}
+pub use crate::types::{
+    DecisionSink, IntentSink, OpenStudioCallback, RefreshCallback, RenderMode, ResidentOptions,
+    ScreenshotResult, ShouldHideHook, SnapshotSource,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelAction {
@@ -46,26 +47,55 @@ pub enum PanelAction {
     Decision(usize),
 }
 
-pub use crate::events::{IntentSink, RefreshCallback};
-pub type SnapshotSource = Arc<dyn Fn() -> Arc<UiStateSnapshot> + Send + Sync + 'static>;
-pub type DecisionSink = Arc<dyn Fn(usize, RefreshCallback) + Send + Sync + 'static>;
 type RefreshSink = Rc<dyn Fn()>;
 
 struct RenderState {
-    content: objc2::rc::Retained<NSView>,
-    left: objc2::rc::Retained<NSView>,
-    right: objc2::rc::Retained<NSView>,
-    footer: objc2::rc::Retained<NSView>,
-    search: objc2::rc::Retained<NSTextField>,
-    hint: objc2::rc::Retained<NSTextField>,
+    content: Retained<NSView>,
+    left: Retained<NSView>,
+    right: Retained<NSView>,
+    footer: Retained<NSView>,
+    search: Retained<NSTextField>,
+    hint: Retained<NSTextField>,
     search_focused: Rc<Cell<bool>>,
+    viewport: RefCell<ViewportWindow>,
+    icons: RefCell<NativeIconResolver>,
 }
 
 struct PanelSession {
-    panel: objc2::rc::Retained<SparkflowPanel>,
+    panel: Retained<SparkflowPanel>,
     state: Rc<RenderState>,
-    delegate: Option<objc2::rc::Retained<SearchDelegate>>,
+    delegate: Option<Retained<SearchDelegate>>,
+    window_delegate: Option<Retained<PanelWindowDelegate>>,
     monitor: Option<EventMonitor>,
+}
+
+struct FocusTracker {
+    previous_app: RefCell<Option<Retained<NSRunningApplication>>>,
+}
+
+impl FocusTracker {
+    fn new() -> Self {
+        Self {
+            previous_app: RefCell::new(None),
+        }
+    }
+
+    fn capture_frontmost(&self) {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let current_pid = NSRunningApplication::currentApplication().processIdentifier();
+        if let Some(frontmost) = workspace.frontmostApplication()
+            && frontmost.processIdentifier() != current_pid
+        {
+            *self.previous_app.borrow_mut() = Some(frontmost);
+        }
+    }
+
+    fn restore_previous(&self) {
+        if let Some(previous) = self.previous_app.borrow_mut().take() {
+            let _ = previous
+                .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        }
+    }
 }
 
 pub fn measure_panel(
@@ -118,14 +148,175 @@ pub fn run_panel_with_source(
         MainThreadMarker::new().ok_or_else(|| "AppKit requires the main thread".to_owned())?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    if let Some(path) = screenshot {
+        let session = make_session(snapshot, mode, mtm, Rc::new(|_| {}))?;
+        session.panel.center();
+        session.panel.makeKeyAndOrderFront(None);
+        session.panel.displayIfNeeded();
+        let bytes = export_png(&session.state.content, path)?;
+        session.panel.orderOut(None);
+        return Ok(ScreenshotResult {
+            path: Some(path.display().to_string()),
+            bytes,
+        });
+    }
+
+    let focus = Rc::new(FocusTracker::new());
+    let session = build_interactive_session(
+        snapshot,
+        mode,
+        source,
+        sink,
+        decisions,
+        None,
+        Rc::clone(&focus),
+        mtm,
+    )?;
+    focus.capture_frontmost();
+    position_panel_on_cursor_screen(&session.panel, PanelLayout::plain_surface(), mtm);
+    session.panel.makeKeyAndOrderFront(None);
+    if session.delegate.is_some() {
+        session
+            .panel
+            .makeFirstResponder(Some(&session.state.search));
+        session.state.search_focused.set(true);
+        session.state.hint.setHidden(true);
+    }
+    session.panel.displayIfNeeded();
+    app.run();
+    drop(session);
+    Ok(ScreenshotResult {
+        path: None,
+        bytes: 0,
+    })
+}
+
+/// Runs Sparkflow as a resident macOS accessory launcher with a monochrome
+/// `NSStatusBar` icon, menu (`显示 Sparkflow`, `打开 Sparkflow Studio`,
+/// `退出 Sparkflow`), optional Carbon global hotkey (default `⌥Space`),
+/// auto-hide on resign key or action completion, and multi-monitor cursor placement.
+pub fn run_resident_panel(
+    snapshot: &UiStateSnapshot,
+    mode: RenderMode,
+    source: SnapshotSource,
+    sink: IntentSink,
+    decisions: Option<DecisionSink>,
+    options: ResidentOptions,
+) -> Result<(), String> {
+    let mtm =
+        MainThreadMarker::new().ok_or_else(|| "AppKit requires the main thread".to_owned())?;
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    let focus = Rc::new(FocusTracker::new());
+    let session = build_interactive_session(
+        snapshot,
+        mode,
+        Some(Arc::clone(&source)),
+        Some(Arc::clone(&sink)),
+        decisions,
+        options.should_hide_hook.clone(),
+        Rc::clone(&focus),
+        mtm,
+    )?;
+
+    let panel_for_toggle = session.panel.clone();
+    let state_for_toggle = Rc::clone(&session.state);
+    let source_for_toggle = Arc::clone(&source);
+    let focus_for_toggle = Rc::clone(&focus);
+    let toggle_panel: Rc<dyn Fn()> = Rc::new(move || {
+        if panel_for_toggle.isVisible() {
+            panel_for_toggle.orderOut(None);
+            state_for_toggle.search_focused.set(false);
+            focus_for_toggle.restore_previous();
+        } else {
+            focus_for_toggle.capture_frontmost();
+            position_panel_on_cursor_screen(&panel_for_toggle, PanelLayout::plain_surface(), mtm);
+            refresh_session(&state_for_toggle, &source_for_toggle(), mode, mtm);
+            panel_for_toggle.makeKeyAndOrderFront(None);
+            panel_for_toggle.makeFirstResponder(Some(&state_for_toggle.search));
+            state_for_toggle.search_focused.set(true);
+            state_for_toggle.hint.setHidden(true);
+            panel_for_toggle.displayIfNeeded();
+        }
+    });
+
+    let panel_for_studio = session.panel.clone();
+    let state_for_studio = Rc::clone(&session.state);
+    let open_studio_cb = options.open_studio.clone();
+    let sink_for_studio = Arc::clone(&sink);
+    let studio_sequence = Arc::new(AtomicU64::new(snapshot.sequence.saturating_add(1_000_000)));
+    let on_open_studio: Rc<dyn Fn()> = Rc::new(move || {
+        if panel_for_studio.isVisible() {
+            panel_for_studio.orderOut(None);
+            state_for_studio.search_focused.set(false);
+        }
+        if let Some(callback) = &open_studio_cb {
+            callback();
+        } else {
+            let next = studio_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+            sink_for_studio(open_studio_intent(next), Arc::new(|| {}));
+        }
+    });
+
+    let on_quit: Rc<dyn Fn()> = Rc::new(move || {
+        NSApplication::sharedApplication(mtm).terminate(None);
+    });
+
+    let hotkey_display = format_hotkey_display(&options.hotkey);
+    let status_target =
+        StatusMenuTarget::new(mtm, Rc::clone(&toggle_panel), on_open_studio, on_quit);
+    let _status_item: Retained<NSStatusItem> =
+        build_status_bar_item(mtm, &hotkey_display, &status_target);
+
+    let _hotkey_guard: Option<GlobalHotKey> = if options.enable_hotkey {
+        let toggle_for_hotkey = Rc::clone(&toggle_panel);
+        match GlobalHotKey::register(&options.hotkey, Box::new(move || toggle_for_hotkey())) {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                eprintln!(
+                    "sparkflow-platform-macos: global hotkey '{}' unavailable ({error}); continuing with menu bar icon",
+                    options.hotkey
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Show the panel immediately on initial resident launch positioned on the active cursor screen.
+    toggle_panel();
+    app.run();
+    drop(_hotkey_guard);
+    drop(_status_item);
+    drop(status_target);
+    drop(session);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_interactive_session(
+    snapshot: &UiStateSnapshot,
+    mode: RenderMode,
+    source: Option<SnapshotSource>,
+    sink: Option<IntentSink>,
+    decisions: Option<DecisionSink>,
+    should_hide_hook: Option<ShouldHideHook>,
+    focus: Rc<FocusTracker>,
+    mtm: MainThreadMarker,
+) -> Result<PanelSession, String> {
     let refresh_slot: Rc<RefCell<Option<RefreshCallback>>> = Rc::new(RefCell::new(None));
+    let pending_hide_check = Rc::new(Cell::new(false));
     let sink_for_action = sink.clone();
     let decisions_for_action = decisions.clone();
     let refresh_for_action = Rc::clone(&refresh_slot);
+    let pending_for_action = Rc::clone(&pending_hide_check);
     let event_sequence = Arc::new(AtomicU64::new(snapshot.sequence));
     let action_sequence = Arc::clone(&event_sequence);
     let action = Rc::new(move |event: PanelAction| {
-        let sequence = action_sequence.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let sequence = action_sequence.fetch_add(1, Ordering::AcqRel) + 1;
         let completion = refresh_for_action
             .borrow()
             .as_ref()
@@ -141,6 +332,7 @@ pub fn run_panel_with_source(
                 }
             }
             PanelAction::Decision(index) => {
+                pending_for_action.set(true);
                 if let Some(decisions) = &decisions_for_action {
                     decisions(index, Arc::clone(&completion));
                 } else if let Some(sink) = &sink_for_action {
@@ -157,14 +349,118 @@ pub fn run_panel_with_source(
             }
         }
     });
+
     let mut session = make_session(snapshot, mode, mtm, action)?;
-    if let (Some(source), Some(sink)) = (source, sink.clone()) {
+
+    let panel_for_resign = session.panel.clone();
+    let state_for_resign = Rc::clone(&session.state);
+    let window_delegate = PanelWindowDelegate::new(
+        mtm,
+        Rc::new(move || {
+            if panel_for_resign.isVisible() {
+                panel_for_resign.orderOut(None);
+                state_for_resign.search_focused.set(false);
+            }
+        }),
+    );
+    session
+        .panel
+        .setDelegate(Some(ProtocolObject::from_ref(&*window_delegate)));
+    session.window_delegate = Some(window_delegate);
+
+    if let (Some(source), Some(sink)) = (source, sink) {
         let state = Rc::clone(&session.state);
         let source_for_refresh = Arc::clone(&source);
-        let refresh: RefreshSink =
-            Rc::new(move || refresh_session(&state, &source_for_refresh(), mode, mtm));
+        let panel_for_hide = session.panel.clone();
+        let focus_for_hide = Rc::clone(&focus);
+        let pending_for_refresh = Rc::clone(&pending_hide_check);
+        let hide_hook_for_refresh = should_hide_hook.clone();
+        let refresh: RefreshSink = Rc::new(move || {
+            let latest = source_for_refresh();
+            refresh_session(&state, &latest, mode, mtm);
+            if pending_for_refresh.replace(false)
+                && panel_for_hide.isVisible()
+                && latest.keyboard.mode == KeyboardMode::List
+                && hide_hook_for_refresh.as_ref().is_some_and(|hook| hook())
+            {
+                panel_for_hide.orderOut(None);
+                state.search_focused.set(false);
+                focus_for_hide.restore_previous();
+            }
+        });
         let completion = make_main_refresh(Rc::clone(&refresh), mtm);
         *refresh_slot.borrow_mut() = Some(Arc::clone(&completion));
+
+        let source_for_mode = Arc::clone(&source);
+        let current_mode: Rc<dyn Fn() -> KeyboardMode> =
+            Rc::new(move || source_for_mode().keyboard.mode);
+
+        let panel_for_keys = session.panel.clone();
+        let search_for_keys = session.state.search.clone();
+        let focused_for_keys = Rc::clone(&session.state.search_focused);
+        let hint_for_keys = session.state.hint.clone();
+        let source_for_keys = Arc::clone(&source);
+        let sink_for_keys = Arc::clone(&sink);
+        let seq_for_keys = Arc::clone(&event_sequence);
+        let completion_for_keys = Arc::clone(&completion);
+        let pending_for_keys = Rc::clone(&pending_hide_check);
+        let focus_for_keys = Rc::clone(&focus);
+
+        let on_key_action: Rc<dyn Fn(KeyAction)> = Rc::new(move |key_action| {
+            let next = || {
+                seq_for_keys
+                    .fetch_add(1, Ordering::AcqRel)
+                    .saturating_add(1)
+            };
+            match key_action {
+                KeyAction::PassThrough => {}
+                KeyAction::KeyPress(key) => {
+                    if is_executable_key_action(key_action) {
+                        pending_for_keys.set(true);
+                    }
+                    sink_for_keys(
+                        UiIntent::new(next(), UiIntentKind::KeyPress { key: key.into() }),
+                        Arc::clone(&completion_for_keys),
+                    );
+                }
+                KeyAction::OpenStudio => {
+                    pending_for_keys.set(true);
+                    sink_for_keys(open_studio_intent(next()), Arc::clone(&completion_for_keys));
+                }
+                KeyAction::CopySelection => {
+                    let latest = source_for_keys();
+                    if let Some(text) = extract_copy_text(&latest) {
+                        let _ = write_string_to_pasteboard(&text);
+                    }
+                }
+                KeyAction::ExitModalMode => {
+                    sink_for_keys(
+                        UiIntent::new(
+                            next(),
+                            UiIntentKind::KeyPress {
+                                key: "escape".into(),
+                            },
+                        ),
+                        Arc::clone(&completion_for_keys),
+                    );
+                }
+                KeyAction::ClearSearch => {
+                    search_for_keys.setStringValue(&NSString::from_str(""));
+                    hint_for_keys.setHidden(focused_for_keys.get());
+                    sink_for_keys(
+                        search_intent(next(), String::new()),
+                        Arc::clone(&completion_for_keys),
+                    );
+                }
+                KeyAction::HidePanel => {
+                    panel_for_keys.orderOut(None);
+                    focused_for_keys.set(false);
+                    focus_for_keys.restore_previous();
+                    sink_for_keys(dismiss_intent(next()), Arc::clone(&completion_for_keys));
+                }
+            }
+        });
+
         let hint = session.state.hint.clone();
         let hint_visibility: Rc<dyn Fn(bool)> = Rc::new(move |hidden| hint.setHidden(hidden));
         let delegate = SearchDelegate::new(
@@ -175,6 +471,8 @@ pub fn run_panel_with_source(
             hint_visibility,
             Arc::clone(&completion),
             Rc::clone(&session.state.search_focused),
+            Rc::clone(&current_mode),
+            Rc::clone(&on_key_action),
         );
         unsafe {
             session
@@ -183,34 +481,19 @@ pub fn run_panel_with_source(
                 .setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         }
         session.delegate = Some(delegate);
+
+        let window_ref: Retained<NSWindow> =
+            Retained::into_super(Retained::into_super(session.panel.clone()));
         session.monitor = install_keyboard_monitor(
-            Arc::clone(&event_sequence),
-            sink,
-            completion,
+            window_ref,
+            session.state.search.clone(),
             Rc::clone(&session.state.search_focused),
+            current_mode,
+            on_key_action,
         );
-        session
-            .panel
-            .makeFirstResponder(Some(&session.state.search));
-        session.state.search_focused.set(true);
-        session.state.hint.setHidden(true);
     }
-    session.panel.center();
-    session.panel.makeKeyAndOrderFront(None);
-    session.panel.displayIfNeeded();
-    if let Some(path) = screenshot {
-        let bytes = export_png(&session.state.content, path)?;
-        session.panel.orderOut(None);
-        return Ok(ScreenshotResult {
-            path: Some(path.display().to_string()),
-            bytes,
-        });
-    }
-    app.run();
-    Ok(ScreenshotResult {
-        path: None,
-        bytes: 0,
-    })
+
+    Ok(session)
 }
 
 fn make_main_refresh(refresh: RefreshSink, mtm: MainThreadMarker) -> RefreshCallback {
@@ -293,12 +576,15 @@ fn make_session(
         search,
         hint,
         search_focused: Rc::new(Cell::new(false)),
+        viewport: RefCell::new(ViewportWindow::default_plain_surface()),
+        icons: RefCell::new(NativeIconResolver::new()),
     });
     refresh_session(&state, snapshot, mode, mtm);
     Ok(PanelSession {
         panel,
         state,
         delegate: None,
+        window_delegate: None,
         monitor: None,
     })
 }
@@ -315,12 +601,12 @@ fn refresh_session(
     }
     state
         .hint
-        .setHidden(state.search_focused.get() || !search_query(snapshot).is_empty());
+        .setHidden(state.search_focused.get() || !next_query.is_empty());
     clear_container(&state.left);
     clear_container(&state.right);
     clear_container(&state.footer);
     let theme = PlainSurfaceTheme::from_tokens(&snapshot.capabilities.theme);
-    render_list(&state.left, snapshot, theme, mtm);
+    render_list(state, snapshot, theme, mtm);
     render_right(&state.right, snapshot, theme, mtm);
     render_footer(&state.footer, snapshot, theme, mtm);
     state.content.displayIfNeeded();
@@ -332,10 +618,7 @@ fn render_search_static(
     theme: PlainSurfaceTheme,
     layout: PanelLayout,
     mtm: MainThreadMarker,
-) -> (
-    objc2::rc::Retained<NSTextField>,
-    objc2::rc::Retained<NSTextField>,
-) {
+) -> (Retained<NSTextField>, Retained<NSTextField>) {
     let background = NSView::initWithFrame(
         NSView::alloc(mtm),
         NSRect::new(
@@ -353,7 +636,9 @@ fn render_search_static(
             NSSize::new(layout.left_width - 96.0, 24.0),
         ),
     );
-    search.setPlaceholderString(Some(&NSString::from_str("搜索工作流")));
+    let placeholder =
+        find_search_placeholder(&snapshot.root).unwrap_or("搜索应用、文件、命令或工作流");
+    search.setPlaceholderString(Some(&NSString::from_str(placeholder)));
     search.setStringValue(&NSString::from_str(search_query(snapshot)));
     search.setFont(Some(&NSFont::systemFontOfSize(14.0)));
     search.setTextColor(Some(&color(theme.text)));
@@ -363,7 +648,7 @@ fn render_search_static(
     search.setEditable(true);
     search.setSelectable(true);
     search.setUsesSingleLineMode(true);
-    search.setAccessibilityLabel(Some(&NSString::from_str("搜索工作流")));
+    search.setAccessibilityLabel(Some(&NSString::from_str(placeholder)));
     search.setAccessibilityHelp(Some(&NSString::from_str(
         "原生输入框，支持 macOS 中文输入法",
     )));
@@ -413,11 +698,12 @@ fn render_search_static(
 }
 
 fn render_list(
-    container: &NSView,
+    state: &RenderState,
     snapshot: &UiStateSnapshot,
     theme: PlainSurfaceTheme,
     mtm: MainThreadMarker,
 ) {
+    let container = &state.left;
     let Some(list) = find_left_list(&snapshot.root) else {
         return;
     };
@@ -431,16 +717,23 @@ fn render_list(
             items.push(item.title.clone());
         }
     }
+    if items.is_empty() {
+        return;
+    }
     let selected = list.selected_index.min(items.len().saturating_sub(1));
+    let visible_range = state.viewport.borrow_mut().sync(items.len(), selected);
     let status = first_status(&snapshot.root);
     let status_row = if snapshot.keyboard.mode == KeyboardMode::PermissionConfirm {
         selected
     } else {
         0
     };
+    let mut icons = state.icons.borrow_mut();
     let mut top = 350.0;
-    for (index, title) in items.iter().take(7).enumerate() {
-        let is_selected = index == selected;
+
+    for (visible_row, global_index) in visible_range.enumerate() {
+        let title = &items[global_index];
+        let is_selected = global_index == selected;
         let height = if is_selected { 52.0 } else { 38.0 };
         let y = top - height;
         if is_selected {
@@ -452,9 +745,17 @@ fn render_list(
             bg.setAccessibilityLabel(Some(&NSString::from_str("当前选中工作流")));
             container.addSubview(&bg);
         }
-        if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str(icon_for_title(title)),
-            Some(&NSString::from_str("工作流线性图标")),
+
+        let detail = list_items
+            .get(global_index)
+            .copied()
+            .filter(|item| item.title == *title)
+            .or_else(|| list_items.iter().copied().find(|item| item.title == *title));
+
+        if let Some(resolved) = icons.resolve(
+            title,
+            detail.map(|item| item.common.id.as_str()),
+            detail.and_then(|item| item.subtitle.as_deref()),
         ) {
             let icon = NSImageView::initWithFrame(
                 NSImageView::alloc(mtm),
@@ -463,17 +764,19 @@ fn render_list(
                     NSSize::new(18.0, 18.0),
                 ),
             );
-            icon.setImage(Some(&image));
+            icon.setImage(Some(&resolved.image));
             icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            icon.setContentTintColor(Some(&color(theme.text_muted)));
+            if !resolved.is_native_file {
+                icon.setContentTintColor(Some(&color(theme.text_muted)));
+            }
             icon.setAccessibilityLabel(Some(&NSString::from_str("工作流图标")));
             container.addSubview(&icon);
         }
-        let detail = list_items.iter().find(|item| item.title == *title);
+
         let title_y = if is_selected { y + 28.0 } else { y + 10.0 };
         container.addSubview(&label(
             title,
-            NSRect::new(NSPoint::new(50.0, title_y), NSSize::new(190.0, 18.0)),
+            NSRect::new(NSPoint::new(50.0, title_y), NSSize::new(178.0, 18.0)),
             14.0,
             theme.text,
             "工作流项目",
@@ -482,16 +785,17 @@ fn render_list(
         if is_selected && let Some(subtitle) = detail.and_then(|item| item.subtitle.as_deref()) {
             container.addSubview(&label(
                 subtitle,
-                NSRect::new(NSPoint::new(50.0, y + 8.0), NSSize::new(190.0, 15.0)),
+                NSRect::new(NSPoint::new(50.0, y + 8.0), NSSize::new(178.0, 15.0)),
                 11.5,
                 theme.text_muted,
                 "选中工作流副信息",
                 mtm,
             ));
         }
-        if let Some(state) = status.filter(|_| index == status_row)
-            && state != StatusState::Idle
-        {
+
+        let active_status =
+            status.filter(|state| *state != StatusState::Idle && global_index == status_row);
+        if let Some(dot_state) = active_status {
             let dot = NSView::initWithFrame(
                 NSView::alloc(mtm),
                 NSRect::new(
@@ -499,14 +803,29 @@ fn render_list(
                     NSSize::new(6.0, 6.0),
                 ),
             );
-            let tint = status_color(state, theme);
+            let tint = status_color(dot_state, theme);
             style_view(&dot, tint, tint, 3.0, false);
             dot.setAccessibilityLabel(Some(&NSString::from_str("工作流状态")));
             container.addSubview(&dot);
+        } else if let Some(badge) = ViewportWindow::shortcut_badge(visible_row) {
+            let badge_view = label(
+                badge,
+                NSRect::new(
+                    NSPoint::new(232.0, y + height / 2.0 - 8.0),
+                    NSSize::new(32.0, 16.0),
+                ),
+                11.0,
+                theme.text_muted,
+                "快捷执行编号",
+                mtm,
+            );
+            badge_view.setAlignment(NSTextAlignment::Right);
+            container.addSubview(&badge_view);
         }
+
         container.addSubview(&transparent_button(
             NSRect::new(NSPoint::new(8.0, y), NSSize::new(268.0, height)),
-            index as isize,
+            global_index as isize,
             mtm,
         ));
         top = y - 2.0;

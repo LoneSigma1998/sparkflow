@@ -1,4 +1,5 @@
-//! Main-thread AppKit control subclasses used by the Plain Surface shell.
+//! Main-thread AppKit control, window, and status-bar delegates used by the
+//! Plain Surface shell.
 #![allow(deprecated)]
 
 use std::cell::Cell;
@@ -9,19 +10,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use objc2::{
     DefinedClass, MainThreadOnly, define_class, msg_send,
     rc::Retained,
-    runtime::{NSObjectProtocol, Sel},
+    runtime::{AnyObject, NSObjectProtocol, Sel},
     sel,
 };
 use objc2_app_kit::{
     NSButton, NSControl, NSControlTextEditingDelegate, NSPanel, NSTextField, NSTextFieldDelegate,
-    NSTextInputClient, NSTextView,
+    NSTextInputClient, NSTextView, NSWindowDelegate,
 };
 use objc2_foundation::NSNotification;
-use sparkflow_ui_protocol::{UiIntent, UiIntentKind};
+use sparkflow_ui_protocol::KeyboardMode;
 
 use crate::appkit::PanelAction;
-use crate::events::{IntentSink, RefreshCallback};
-use crate::events::{search_intent, should_ignore_search_text};
+use crate::events::{IntentSink, RefreshCallback, search_intent, should_ignore_search_text};
+use crate::shortcuts::{KeyAction, classify_escape};
 
 pub struct PanelIvars {
     pub action: Rc<dyn Fn(PanelAction)>,
@@ -51,6 +52,58 @@ define_class!(
     }
 );
 
+pub struct PanelWindowDelegateIvars {
+    pub on_resign_key: Rc<dyn Fn()>,
+}
+
+define_class!(
+    #[unsafe(super(objc2_foundation::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = PanelWindowDelegateIvars]
+    pub struct PanelWindowDelegate;
+
+    unsafe impl NSObjectProtocol for PanelWindowDelegate {}
+
+    unsafe impl NSWindowDelegate for PanelWindowDelegate {
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            (self.ivars().on_resign_key)();
+        }
+    }
+);
+
+pub struct StatusMenuTargetIvars {
+    pub on_toggle: Rc<dyn Fn()>,
+    pub on_open_studio: Rc<dyn Fn()>,
+    pub on_quit: Rc<dyn Fn()>,
+}
+
+define_class!(
+    #[unsafe(super(objc2_foundation::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = StatusMenuTargetIvars]
+    pub struct StatusMenuTarget;
+
+    unsafe impl NSObjectProtocol for StatusMenuTarget {}
+
+    impl StatusMenuTarget {
+        #[unsafe(method(togglePanel:))]
+        fn toggle_panel(&self, _sender: Option<&AnyObject>) {
+            (self.ivars().on_toggle)();
+        }
+
+        #[unsafe(method(openStudio:))]
+        fn open_studio(&self, _sender: Option<&AnyObject>) {
+            (self.ivars().on_open_studio)();
+        }
+
+        #[unsafe(method(quitApp:))]
+        fn quit_app(&self, _sender: Option<&AnyObject>) {
+            (self.ivars().on_quit)();
+        }
+    }
+);
+
 pub struct SearchDelegateIvars {
     pub search: Retained<NSTextField>,
     pub sink: IntentSink,
@@ -58,6 +111,8 @@ pub struct SearchDelegateIvars {
     pub hint_visibility: Rc<dyn Fn(bool)>,
     pub completion: RefreshCallback,
     pub focused: Rc<Cell<bool>>,
+    pub current_mode: Rc<dyn Fn() -> KeyboardMode>,
+    pub on_key_action: Rc<dyn Fn(KeyAction)>,
 }
 
 define_class!(
@@ -115,30 +170,32 @@ define_class!(
             text_view: &NSTextView,
             selector: Sel,
         ) -> bool {
+            // Strict CJK IME guard: never hijack commands during composition.
             if text_view.hasMarkedText() {
                 return false.into();
             }
-            let key = if selector == sel!(moveUp:) {
-                Some("up")
+            let mode = (self.ivars().current_mode)();
+            let action = if selector == sel!(moveUp:) {
+                Some(KeyAction::KeyPress("up"))
             } else if selector == sel!(moveDown:) {
-                Some("down")
+                Some(KeyAction::KeyPress("down"))
             } else if selector == sel!(moveRight:) {
-                Some("right")
+                let text_len = text_view.string().length();
+                let range = text_view.selectedRange();
+                let at_end = text_len == 0 || (range.length == 0 && range.location >= text_len);
+                (mode != KeyboardMode::List || at_end).then_some(KeyAction::KeyPress("right"))
             } else if selector == sel!(insertTab:) {
-                Some("tab")
+                Some(KeyAction::KeyPress("tab"))
             } else if selector == sel!(insertNewline:) {
-                Some("enter")
+                Some(KeyAction::KeyPress("enter"))
             } else if selector == sel!(cancelOperation:) {
-                Some("escape")
+                let is_empty = self.ivars().search.stringValue().is_empty();
+                Some(classify_escape(mode, is_empty))
             } else {
                 None
             };
-            if let Some(key) = key {
-                let sequence = self.ivars().sequence.fetch_add(1, Ordering::AcqRel) + 1;
-                (self.ivars().sink)(
-                    UiIntent::new(sequence, UiIntentKind::KeyPress { key: key.into() }),
-                    Arc::clone(&self.ivars().completion),
-                );
+            if let Some(action) = action {
+                (self.ivars().on_key_action)(action);
                 return true.into();
             }
             false
@@ -162,7 +219,33 @@ impl SparkflowPanel {
     }
 }
 
+impl PanelWindowDelegate {
+    pub fn new(mtm: objc2::MainThreadMarker, on_resign_key: Rc<dyn Fn()>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PanelWindowDelegateIvars { on_resign_key });
+        // SAFETY: NSObject's designated initializer is used for this delegate.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+impl StatusMenuTarget {
+    pub fn new(
+        mtm: objc2::MainThreadMarker,
+        on_toggle: Rc<dyn Fn()>,
+        on_open_studio: Rc<dyn Fn()>,
+        on_quit: Rc<dyn Fn()>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(StatusMenuTargetIvars {
+            on_toggle,
+            on_open_studio,
+            on_quit,
+        });
+        // SAFETY: NSObject's designated initializer is used for this target.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
 impl SearchDelegate {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         mtm: objc2::MainThreadMarker,
         search: Retained<NSTextField>,
@@ -171,6 +254,8 @@ impl SearchDelegate {
         hint_visibility: Rc<dyn Fn(bool)>,
         completion: RefreshCallback,
         focused: Rc<Cell<bool>>,
+        current_mode: Rc<dyn Fn() -> KeyboardMode>,
+        on_key_action: Rc<dyn Fn(KeyAction)>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(SearchDelegateIvars {
             search,
@@ -179,6 +264,8 @@ impl SearchDelegate {
             hint_visibility,
             completion,
             focused,
+            current_mode,
+            on_key_action,
         });
         // SAFETY: NSObject's designated initializer is used for this delegate.
         unsafe { msg_send![super(this), init] }
