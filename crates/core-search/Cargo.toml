@@ -1,0 +1,16 @@
+[workspace]
+# Standalone during M0 parallel dev; unified into root Cargo.toml on merge
+
+[package]
+name = "sparkflow-core-search"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+arc-swap = "1.7"
+lru = "0.12"
+nucleo-matcher = "0.3"
+
+[dev-dependencies]
+criterion = "0.5"

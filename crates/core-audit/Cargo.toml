@@ -1,0 +1,20 @@
+[workspace]
+# Standalone during M0 parallel dev; unified into root Cargo.toml on merge
+
+[package]
+name = "sparkflow-core-audit"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Append-only hash-chain audit log for Sparkflow"
+
+[dependencies]
+regex = "1.11"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+
+[dev-dependencies]
+tempfile = "3.14"

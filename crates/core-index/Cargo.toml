@@ -1,0 +1,20 @@
+[workspace]
+# Standalone during M0 parallel dev; unified into root Cargo.toml on merge
+
+[package]
+name = "sparkflow-core-index"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Local SQLite indexes and encrypted blob storage for Sparkflow"
+
+[dependencies]
+chacha20poly1305 = "0.10"
+rand = "0.8"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
