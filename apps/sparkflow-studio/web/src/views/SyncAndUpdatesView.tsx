@@ -30,7 +30,7 @@ export function SyncAndUpdatesView({bridge}: SyncAndUpdatesViewProps) {
   const loadStatus = async () => setStatus(await rpc.call('sync.status', {}));
   const checkUpdate = async (selectedChannel = channel) => {
     const result = await rpc.call('updater.check', {channel: selectedChannel});
-    setCurrentVersion(result.current_version); setCandidate(result.candidate); setPreviousVersion(result.previous_version);
+    setCurrentVersion(result.current_version); setCandidate(result.candidate ?? undefined); setPreviousVersion(result.previous_version ?? undefined);
   };
   const load = async () => {
     setError('');
@@ -59,7 +59,7 @@ export function SyncAndUpdatesView({bridge}: SyncAndUpdatesViewProps) {
   const applyUpdate = async () => {
     if (!candidate) return;
     setBusy(true); setError('');
-    try { const result = await rpc.call('updater.stage_and_apply', {version: candidate.version}); setMessage(result.message); await checkUpdate(channel); }
+    try { const result = await rpc.call('updater.stage_and_apply', {version: candidate.version}); if (result.applied) { setError(''); setMessage(result.message); } else { setMessage(''); setError(result.message); } await checkUpdate(channel); }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'Update was rejected'); }
     finally { setBusy(false); }
   };
