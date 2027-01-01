@@ -1,7 +1,8 @@
 //! Cross-platform geometry, render planning, accessibility, and Windows shell contracts.
 //!
 //! The pure Rust modules in this crate are deterministic and can be tested on every host.
-//! `win32_shell` contains the small `cfg(windows)` adapter that owns native handles.
+//! `win32_shell`, `win32_paint`, and `win32_clipboard` contain the `cfg(windows)` native
+//! Win32 Plain Surface shell adapter that owns OS handles.
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
 pub mod contrast;
@@ -11,18 +12,37 @@ pub mod layout;
 pub mod os_services;
 pub mod preview;
 pub mod render_plan;
+pub mod types;
 pub mod uia;
 pub mod viewport;
 
 #[cfg(windows)]
+mod win32_clipboard;
+#[cfg(windows)]
+mod win32_paint;
+#[cfg(windows)]
 mod win32_shell;
+#[cfg(windows)]
+mod win32_window;
+#[cfg(windows)]
+mod win32_wndproc;
+
 #[cfg(not(windows))]
 mod win32_shell {
     //! Non-Windows build stub. The real implementation is compiled on Windows only.
+    use std::path::Path;
+
+    use serde::{Deserialize, Serialize};
+    use sparkflow_ui_protocol::UiStateSnapshot;
+
+    use crate::contrast::ThemeMode;
     use crate::keyboard::{KeyModifiers, WindowsKeyCommand, WindowsKeyContext, map_windows_key};
     use crate::layout::{PixelRect, compute_active_monitor_bounds_for_size};
     use crate::os_services::FocusRecoveryState;
-    use serde::{Deserialize, Serialize};
+    use crate::types::{
+        DecisionSink, IntentSink, RenderMetrics, RenderMode, ResidentOptions, ScreenshotResult,
+        SnapshotSource,
+    };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ImeCompositionState {
@@ -188,6 +208,56 @@ mod win32_shell {
             }
         }
     }
+
+    /// Non-Windows compatibility stub for [`run_resident_panel`].
+    pub fn run_resident_panel(
+        _snapshot: &UiStateSnapshot,
+        _mode: RenderMode,
+        _source: SnapshotSource,
+        _sink: IntentSink,
+        _decisions: Option<DecisionSink>,
+        _options: ResidentOptions,
+    ) -> Result<(), String> {
+        Err("resident Windows panel is only supported on Windows".to_owned())
+    }
+
+    /// Non-Windows compatibility stub for [`run_panel_with_theme`].
+    pub fn run_panel_with_theme(
+        _snapshot: &UiStateSnapshot,
+        _mode: RenderMode,
+        _screenshot: Option<&Path>,
+        _theme_mode: ThemeMode,
+    ) -> Result<ScreenshotResult, String> {
+        Err("Windows panel rendering is only supported on Windows".to_owned())
+    }
+
+    /// Non-Windows compatibility stub for [`run_panel`].
+    pub fn run_panel(
+        snapshot: &UiStateSnapshot,
+        mode: RenderMode,
+        screenshot: Option<&Path>,
+    ) -> Result<ScreenshotResult, String> {
+        run_panel_with_theme(snapshot, mode, screenshot, ThemeMode::Auto)
+    }
+
+    /// Non-Windows compatibility stub for [`measure_panel`].
+    pub fn measure_panel(
+        _snapshot: &UiStateSnapshot,
+        _mode: RenderMode,
+    ) -> Result<RenderMetrics, String> {
+        Err("Windows panel measurement is only supported on Windows".to_owned())
+    }
+
+    /// Non-Windows compatibility stub for [`paste_to_previous_app`].
+    pub fn paste_to_previous_app(_text: &str) -> Result<(), String> {
+        Err("paste_to_previous_app is only supported on Windows".to_owned())
+    }
+
+    /// Non-Windows compatibility stub for [`detect_system_dark_mode`].
+    #[must_use]
+    pub const fn detect_system_dark_mode() -> bool {
+        false
+    }
 }
 
 pub use keyboard::{
@@ -221,17 +291,39 @@ pub use render_plan::{
     compile_render_plan_with_viewport, fit_media_rect, is_chip_active,
     light_plain_surface_theme_tokens, obsidian_dark_theme_tokens, validate_media_preview_source,
 };
+pub use types::{
+    ClipboardEventSink, DecisionSink, IntentSink, MAX_CLIPBOARD_TEXT_BYTES, NativeClipboardEvent,
+    OpenStudioCallback, PASSWORD_MANAGER_PROCESSES, RefreshCallback, RenderMetrics, RenderMode,
+    ResidentOptions, SENSITIVE_CLIPBOARD_FORMATS, ScreenshotResult, ShouldHideHook, SnapshotSource,
+    Win32HotkeySpec, build_clipboard_event, encode_rgba_png, extract_copy_text, hotkey_mod,
+    is_password_manager_process, is_sensitive_clipboard_formats, is_supported_media_file_path,
+    parse_hotkey,
+};
 pub use uia::{UiaControlType, UiaNode, UiaToggleState, UiaTree, build_uia_tree};
 pub use viewport::{
     DEFAULT_MAX_VISIBLE_ROWS, MAX_QUICK_SELECT_SLOTS, ShortcutBadge, ViewportWindow,
 };
-pub use win32_shell::{ImeCompositionState, ImeKey, Win32Shell, Win32ShellConfig};
 #[cfg(windows)]
-pub use win32_shell::{SHELL_WINDOW_CLASS, VK_PROCESSKEY};
+pub use win32_clipboard::paste_to_previous_app;
+#[cfg(not(windows))]
+pub use win32_shell::paste_to_previous_app;
+pub use win32_shell::{
+    ImeCompositionState, ImeKey, Win32Shell, Win32ShellConfig, detect_system_dark_mode,
+    measure_panel, run_panel, run_panel_with_theme, run_resident_panel,
+};
+#[cfg(windows)]
+pub use win32_shell::{
+    SHELL_WINDOW_CLASS, VK_PROCESSKEY, WM_APP_REFRESH, query_process_working_set_bytes,
+};
 
 #[cfg(all(test, not(windows)))]
 mod stub_tests {
     use super::*;
+    use sparkflow_ui_protocol::{
+        Component, KeyboardMode, KeyboardState, PrimitiveCommon, SearchField, SemanticNode,
+        UiCapabilities, UiStateSnapshot,
+    };
+    use std::sync::Arc;
 
     #[test]
     fn non_windows_shell_stub_exercises_focus_restore_and_positioning() {
@@ -290,5 +382,45 @@ mod stub_tests {
                 modifier: ExecutionModifier::Alt
             }
         );
+    }
+
+    #[test]
+    fn non_windows_runtime_stubs_return_clean_errors_and_defaults() {
+        let snapshot = UiStateSnapshot {
+            protocol_version: 1,
+            sequence: 1,
+            keyboard: KeyboardState::new(KeyboardMode::List, 0, 0),
+            capabilities: UiCapabilities::default(),
+            root: SemanticNode::new(
+                "search",
+                "Search",
+                Component::SearchField(SearchField {
+                    common: PrimitiveCommon::new("search", "Search"),
+                    placeholder: "Search".into(),
+                    query: String::new(),
+                    shortcut: None,
+                }),
+            ),
+            execution: None,
+        };
+        let snap_arc = Arc::new(snapshot.clone());
+        let source: SnapshotSource = Arc::new(move || Arc::clone(&snap_arc));
+        let sink: IntentSink = Arc::new(|_, _| {});
+        assert!(
+            run_resident_panel(
+                &snapshot,
+                RenderMode::List,
+                source,
+                sink,
+                None,
+                ResidentOptions::default()
+            )
+            .is_err()
+        );
+        assert!(run_panel_with_theme(&snapshot, RenderMode::List, None, ThemeMode::Dark).is_err());
+        assert!(run_panel(&snapshot, RenderMode::List, None).is_err());
+        assert!(measure_panel(&snapshot, RenderMode::List).is_err());
+        assert!(paste_to_previous_app("hello").is_err());
+        assert!(!detect_system_dark_mode());
     }
 }
