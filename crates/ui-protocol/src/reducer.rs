@@ -10,12 +10,14 @@ pub enum KeyboardMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyboardHint {
     pub mode: KeyboardMode,
     pub entries: Vec<KeyboardHintEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyboardHintEntry {
     pub key: String,
     pub label: String,
@@ -78,14 +80,17 @@ pub enum KeyboardAction {
     OpenStudio,
     Close,
     FocusNextField { index: usize },
+    CompleteSearch,
+    ClearSearch,
     SubmitForm,
     FocusDecision { index: usize },
-    Confirm,
-    Reject,
+    Confirm { decision_index: usize },
+    Reject { decision_index: usize },
     Noop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyboardState {
     pub mode: KeyboardMode,
     pub selected_index: usize,
@@ -95,6 +100,7 @@ pub struct KeyboardState {
     pub decision_index: usize,
     pub decision_count: usize,
     pub hint: KeyboardHint,
+    pub search_query: String,
 }
 
 impl KeyboardState {
@@ -111,6 +117,7 @@ impl KeyboardState {
             decision_index: 0,
             decision_count: 2,
             hint: KeyboardHint::for_mode(mode),
+            search_query: String::new(),
         }
     }
 
@@ -126,6 +133,11 @@ impl KeyboardState {
         let mut state = Self::new(KeyboardMode::PermissionConfirm, 1, 0);
         state.decision_count = decision_count.max(2);
         state
+    }
+
+    pub fn with_search_query(mut self, query: impl Into<String>) -> Self {
+        self.search_query = query.into();
+        self
     }
 
     #[must_use]
@@ -145,6 +157,7 @@ impl KeyboardState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Transition {
     pub state: KeyboardState,
     pub action: KeyboardAction,
@@ -178,7 +191,15 @@ fn reduce_list(current: &KeyboardState, next: &mut KeyboardState, key: Key) -> K
             KeyboardAction::OpenPopover
         }
         Key::ShiftEnter => KeyboardAction::OpenStudio,
-        Key::Escape => KeyboardAction::Close,
+        Key::Escape => {
+            if current.search_query.is_empty() {
+                KeyboardAction::Close
+            } else {
+                next.search_query.clear();
+                KeyboardAction::ClearSearch
+            }
+        }
+        Key::Tab => KeyboardAction::CompleteSearch,
         _ => KeyboardAction::Noop,
     }
 }
@@ -187,6 +208,19 @@ fn reduce_form(current: &KeyboardState, next: &mut KeyboardState, key: Key) -> K
     match key {
         Key::Tab => {
             let index = (current.field_index + 1) % current.field_count;
+            next.field_index = index;
+            KeyboardAction::FocusNextField { index }
+        }
+        Key::Up | Key::Down => {
+            let index = if matches!(key, Key::Up) {
+                if current.field_index == 0 {
+                    current.field_count - 1
+                } else {
+                    current.field_index - 1
+                }
+            } else {
+                (current.field_index + 1) % current.field_count
+            };
             next.field_index = index;
             KeyboardAction::FocusNextField { index }
         }
@@ -212,12 +246,23 @@ fn reduce_permission(
         }
         Key::Enter => {
             if current.decision_index == 0 {
-                KeyboardAction::Confirm
+                next.mode = KeyboardMode::List;
+                KeyboardAction::Confirm {
+                    decision_index: current.decision_index,
+                }
             } else {
-                KeyboardAction::Reject
+                next.mode = KeyboardMode::List;
+                KeyboardAction::Reject {
+                    decision_index: current.decision_index,
+                }
             }
         }
-        Key::Escape => KeyboardAction::Reject,
+        Key::Escape => {
+            next.mode = KeyboardMode::List;
+            KeyboardAction::Reject {
+                decision_index: current.decision_index,
+            }
+        }
         _ => KeyboardAction::Noop,
     }
 }
@@ -231,6 +276,7 @@ pub enum DecisionButton {
 
 /// Stateful facade around [`KeyboardState`] for shell event loops.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyboardReducer {
     state: KeyboardState,
 }

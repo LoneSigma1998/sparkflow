@@ -4,6 +4,7 @@ use serde_json::Value;
 
 /// A token-only theme. No CSS, HTML, selectors, or free-form layout values are representable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThemeTokens {
     pub colors: ColorTokens,
     pub typography: TypographyTokens,
@@ -13,6 +14,7 @@ pub struct ThemeTokens {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ColorTokens {
     pub surface: ColorToken,
     pub surface_subtle: ColorToken,
@@ -25,12 +27,14 @@ pub struct ColorTokens {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ColorToken {
     /// `#RRGGBB` or `#RRGGBBAA` only.
     pub value: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TypographyTokens {
     pub family: String,
     pub body_size: u16,
@@ -50,6 +54,7 @@ pub enum FontWeight {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RadiusTokens {
     pub window: u16,
     pub card: u16,
@@ -57,6 +62,7 @@ pub struct RadiusTokens {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SpacingTokens {
     pub x_small: u16,
     pub small: u16,
@@ -70,9 +76,11 @@ pub struct SpacingTokens {
 pub enum Density {
     Compact,
     Comfortable,
+    Spacious,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiCapabilities {
     pub protocol_version: u16,
     pub supported_components: Vec<String>,
@@ -80,6 +88,7 @@ pub struct UiCapabilities {
     pub max_text_bytes: u32,
     pub max_depth: u16,
     pub max_image_pixels: u64,
+    pub max_stream_events: u32,
     pub supports_streaming: bool,
     pub supports_permission_confirmation: bool,
     pub theme: ThemeTokens,
@@ -97,6 +106,7 @@ impl Default for UiCapabilities {
             max_text_bytes: 256 * 1024,
             max_depth: 32,
             max_image_pixels: 20_000_000,
+            max_stream_events: 4_096,
             supports_streaming: true,
             supports_permission_confirmation: true,
             theme: ThemeTokens::default(),
@@ -166,13 +176,214 @@ impl ColorToken {
 }
 
 /// One semantic node in the UI tree. Every node carries an accessibility label.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SemanticNode {
     pub id: String,
     pub accessibility_label: String,
     pub component: Component,
     #[serde(default)]
     pub children: Vec<Self>,
+}
+
+impl<'de> Deserialize<'de> for SemanticNode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let input =
+            serde_json::from_value::<SemanticNodeInput>(value).map_err(serde::de::Error::custom)?;
+        let component = match (input.component, input.kind, input.props) {
+            (Some(component), None, None) => component,
+            (None, Some(kind), Some(props)) => {
+                schema_component(&input.id, &input.accessibility_label, &kind, props)
+                    .map_err(serde::de::Error::custom)?
+            }
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "semantic node must use component or type+props",
+                ));
+            }
+        };
+        Ok(Self {
+            id: input.id,
+            accessibility_label: input.accessibility_label,
+            component,
+            children: input.children,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SemanticNodeInput {
+    id: String,
+    accessibility_label: String,
+    #[serde(default)]
+    component: Option<Component>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    props: Option<Value>,
+    #[serde(default)]
+    children: Vec<SemanticNode>,
+}
+
+fn schema_component(id: &str, label: &str, kind: &str, props: Value) -> Result<Component, String> {
+    let mut props = props
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "semantic props must be an object".to_owned())?;
+    props.insert(
+        "common".to_owned(),
+        serde_json::json!({"id": id, "accessibility_label": label}),
+    );
+    match kind {
+        "risk_badge" => {
+            if !props.contains_key("text") {
+                let text = props
+                    .get("reason")
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(label.to_owned()));
+                props.insert("text".to_owned(), text);
+            }
+        }
+        "button" => {
+            props
+                .entry("kind".to_owned())
+                .or_insert_with(|| Value::String("primary".to_owned()));
+            props
+                .entry("disabled".to_owned())
+                .or_insert(Value::Bool(false));
+        }
+        "keyboard_hint" => {
+            let key = props
+                .remove("keys")
+                .and_then(|value| value.as_array().and_then(|keys| keys.first().cloned()))
+                .unwrap_or_else(|| Value::String("Enter".to_owned()));
+            props.insert("key".to_owned(), key);
+            let label_value = props
+                .remove("text")
+                .unwrap_or_else(|| Value::String(label.to_owned()));
+            props.insert("label".to_owned(), label_value);
+        }
+        "media_preview" => {
+            if let Some(alt) = props.remove("alt") {
+                props.insert("alt_text".to_owned(), alt);
+            }
+            props
+                .entry("mime_type".to_owned())
+                .or_insert_with(|| Value::String("image/png".to_owned()));
+        }
+        "progress" => {
+            props
+                .entry("indeterminate".to_owned())
+                .or_insert_with(|| Value::Bool(false));
+            props
+                .entry("label".to_owned())
+                .or_insert_with(|| Value::String(label.to_owned()));
+            props
+                .entry("cancel_action".to_owned())
+                .or_insert(Value::Null);
+        }
+        "field" => {
+            props
+                .entry("options".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            props.entry("error".to_owned()).or_insert(Value::Null);
+            props
+                .entry("value".to_owned())
+                .or_insert_with(|| Value::String(String::new()));
+            props
+                .entry("input_type".to_owned())
+                .or_insert_with(|| Value::String("text".to_owned()));
+            props
+                .entry("required".to_owned())
+                .or_insert(Value::Bool(false));
+        }
+        "search_field" => {
+            props
+                .entry("query".to_owned())
+                .or_insert_with(|| Value::String(String::new()));
+            props.entry("shortcut".to_owned()).or_insert(Value::Null);
+        }
+        "list" => {
+            props.remove("selection_mode");
+            props
+                .entry("items".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            props
+                .entry("selected_index".to_owned())
+                .or_insert(Value::from(0));
+            props
+                .entry("empty_label".to_owned())
+                .or_insert_with(|| Value::String("No results".to_owned()));
+        }
+        "list_item" => {
+            props
+                .entry("title".to_owned())
+                .or_insert_with(|| Value::String(label.to_owned()));
+            props.entry("subtitle".to_owned()).or_insert(Value::Null);
+            props.entry("status".to_owned()).or_insert(Value::Null);
+        }
+        "action_card" => {
+            props
+                .entry("summary".to_owned())
+                .or_insert_with(|| Value::String(String::new()));
+            props
+                .entry("risk".to_owned())
+                .or_insert_with(|| Value::String("none".to_owned()));
+        }
+        "code_block" => {
+            props
+                .entry("line_numbers".to_owned())
+                .or_insert(Value::Bool(false));
+        }
+        "metric" => {
+            props.entry("unit".to_owned()).or_insert(Value::Null);
+            props.entry("trend".to_owned()).or_insert(Value::Null);
+        }
+        "chip" => {
+            props
+                .entry("tone".to_owned())
+                .or_insert_with(|| Value::String("neutral".to_owned()));
+            props
+                .entry("removable".to_owned())
+                .or_insert(Value::Bool(false));
+        }
+        "form" => {
+            props
+                .entry("field_ids".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            props
+                .entry("submit_label".to_owned())
+                .or_insert_with(|| Value::String("Submit".to_owned()));
+        }
+        "stream" => {
+            props
+                .entry("lines".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            props.entry("done".to_owned()).or_insert(Value::Bool(false));
+        }
+        "notice" => {
+            if let Some(message) = props.remove("message") {
+                props.insert("body".to_owned(), message);
+            }
+            props
+                .entry("body".to_owned())
+                .or_insert_with(|| Value::String(String::new()));
+            props
+                .entry("title".to_owned())
+                .or_insert_with(|| Value::String(label.to_owned()));
+            props
+                .entry("tone".to_owned())
+                .or_insert_with(|| Value::String("info".to_owned()));
+        }
+        _ => return Ok(Component::Unknown(UnknownComponent::new(kind, label))),
+    }
+    let wire = serde_json::json!({"type": kind, "value": Value::Object(props)});
+    serde_json::from_value(wire).map_err(|error| error.to_string())
 }
 
 impl SemanticNode {
@@ -269,6 +480,7 @@ impl<'de> Deserialize<'de> for Component {
         }
         #[derive(Deserialize)]
         #[serde(tag = "type", content = "value", rename_all = "snake_case")]
+        #[serde(deny_unknown_fields)]
         enum KnownComponent {
             SearchField(SearchField),
             List(List),
@@ -391,6 +603,7 @@ impl Component {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PrimitiveCommon {
     pub id: String,
     pub accessibility_label: String,
@@ -418,6 +631,7 @@ impl PrimitiveCommon {
 macro_rules! common_struct {
     ($name:ident { $($field:ident : $ty:ty),* $(,)? }) => {
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
         pub struct $name {
             pub common: PrimitiveCommon,
             $(pub $field: $ty),*
@@ -459,7 +673,8 @@ common_struct!(MediaPreview {
     source: String,
     alt_text: String,
     width: u32,
-    height: u32
+    height: u32,
+    mime_type: String
 });
 common_struct!(Chip {
     text: String,
@@ -472,12 +687,15 @@ common_struct!(Field {
     label: String,
     value: String,
     input_type: FieldType,
-    required: bool
+    required: bool,
+    options: Vec<SelectOption>,
+    error: Option<String>
 });
 common_struct!(Progress {
     value: f32,
     label: String,
-    indeterminate: bool
+    indeterminate: bool,
+    cancel_action: Option<String>
 });
 common_struct!(Stream { label: String, lines: Vec<String>, done: bool });
 common_struct!(Notice {
@@ -487,6 +705,7 @@ common_struct!(Notice {
 });
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Resource {
     pub name: String,
     pub kind: String,
@@ -495,6 +714,14 @@ pub struct Resource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelectOption {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UnknownComponent {
     pub kind: String,
     pub fallback_label: String,
@@ -584,6 +811,7 @@ pub enum FieldType {
     Number,
     Path,
     Url,
+    Select,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -596,7 +824,8 @@ pub enum NoticeTone {
 }
 
 /// Complete immutable state consumed by a shell renderer.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiStateSnapshot {
     pub protocol_version: u16,
     pub sequence: u64,
@@ -607,8 +836,179 @@ pub struct UiStateSnapshot {
     pub execution: Option<ExecutionEvent>,
 }
 
+impl<'de> Deserialize<'de> for UiStateSnapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        if let Ok(snapshot) = serde_json::from_value::<InternalSnapshot>(value.clone()) {
+            return Ok(snapshot.into());
+        }
+        let schema =
+            serde_json::from_value::<SchemaSnapshot>(value).map_err(serde::de::Error::custom)?;
+        let mut capabilities = UiCapabilities::default();
+        capabilities.supported_components = schema.capabilities.unwrap_or_else(|| {
+            Component::known_kinds()
+                .iter()
+                .map(|kind| (*kind).to_owned())
+                .collect()
+        });
+        capabilities.max_nodes = schema.limits.max_nodes as u32;
+        capabilities.max_text_bytes = schema.limits.max_text_bytes as u32;
+        capabilities.max_depth = schema.limits.max_depth as u16;
+        capabilities.max_image_pixels = schema.limits.max_image_pixels;
+        capabilities.max_stream_events = schema.limits.max_stream_events.unwrap_or(4_096) as u32;
+        capabilities.theme = schema.theme.into_theme();
+        Ok(Self {
+            protocol_version: schema.schema_version as u16,
+            sequence: 0,
+            keyboard: crate::reducer::KeyboardState::new(crate::reducer::KeyboardMode::List, 1, 0),
+            capabilities,
+            root: schema.root,
+            execution: None,
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InternalSnapshot {
+    protocol_version: u16,
+    sequence: u64,
+    keyboard: KeyboardState,
+    capabilities: UiCapabilities,
+    root: SemanticNode,
+    #[serde(default)]
+    execution: Option<ExecutionEvent>,
+}
+
+impl From<InternalSnapshot> for UiStateSnapshot {
+    fn from(value: InternalSnapshot) -> Self {
+        Self {
+            protocol_version: value.protocol_version,
+            sequence: value.sequence,
+            keyboard: value.keyboard,
+            capabilities: value.capabilities,
+            root: value.root,
+            execution: value.execution,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaSnapshot {
+    schema_version: u32,
+    root: SemanticNode,
+    theme: SchemaTheme,
+    limits: SchemaLimits,
+    #[serde(default)]
+    capabilities: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaLimits {
+    max_nodes: usize,
+    max_text_bytes: usize,
+    max_depth: usize,
+    max_image_pixels: u64,
+    #[serde(default)]
+    max_stream_events: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaTheme {
+    colors: SchemaColors,
+    typography: SchemaTypography,
+    radii: SchemaRadii,
+    spacing: SchemaSpacing,
+    density: Density,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaColors {
+    surface: String,
+    text: String,
+    accent: String,
+    danger: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaTypography {
+    family: String,
+    size: u16,
+    weight: u16,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaRadii {
+    window: u16,
+    card: u16,
+    control: u16,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SchemaSpacing {
+    xs: u16,
+    sm: u16,
+    md: u16,
+    lg: u16,
+}
+
+impl SchemaTheme {
+    fn into_theme(self) -> ThemeTokens {
+        let weight = match self.typography.weight {
+            0..=400 => FontWeight::Regular,
+            401..=500 => FontWeight::Medium,
+            501..=700 => FontWeight::Semibold,
+            _ => FontWeight::Bold,
+        };
+        ThemeTokens {
+            colors: ColorTokens {
+                surface: ColorToken::new(self.colors.surface),
+                surface_subtle: ColorToken::new("#F5F7FA"),
+                text: ColorToken::new(self.colors.text),
+                text_muted: ColorToken::new("#6B7280"),
+                accent: ColorToken::new(self.colors.accent),
+                risk: ColorToken::new(self.colors.danger),
+                success: ColorToken::new("#15803D"),
+                border: ColorToken::new("#D1D5DB"),
+            },
+            typography: TypographyTokens {
+                family: self.typography.family,
+                body_size: self.typography.size,
+                caption_size: self.typography.size.saturating_sub(2),
+                heading_size: self.typography.size.saturating_add(2),
+                body_weight: weight,
+                heading_weight: weight,
+            },
+            radii: RadiusTokens {
+                window: self.radii.window,
+                card: self.radii.card,
+                control: self.radii.control,
+            },
+            spacing: SpacingTokens {
+                x_small: self.spacing.xs,
+                small: self.spacing.sm,
+                medium: self.spacing.md,
+                large: self.spacing.lg,
+                x_large: self.spacing.lg.saturating_add(self.spacing.md),
+            },
+            density: self.density,
+        }
+    }
+}
+
 /// An input intent sent from a shell to Core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UiIntent {
     pub sequence: u64,
     pub kind: UiIntentKind,
@@ -647,6 +1047,7 @@ pub enum UiIntentKind {
 
 /// Streaming execution events emitted by Core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionEvent {
     pub execution_id: String,
     pub sequence: u64,

@@ -14,3 +14,6 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+wit-parser = "0.264"

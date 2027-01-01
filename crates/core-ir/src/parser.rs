@@ -4,6 +4,7 @@ pub fn parse_workflow(input: &str) -> Result<Workflow, IrError> {
     let workflow: Workflow =
         toml::from_str(input).map_err(|error| IrError::WorkflowParse(error.to_string()))?;
     crate::validation::validate_workflow(&workflow)?;
+    validate_dag(&workflow)?;
     Ok(workflow)
 }
 
