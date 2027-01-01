@@ -35,6 +35,12 @@ export interface ThemeSetResult { saved: true; mode: 'light' | 'dark'; tokens: T
 export interface HotkeyLease { lease_id: string; scope: string; hotkey: string; owner: string }
 export interface HotkeyListResult { leases: HotkeyLease[] }
 export interface HotkeyConflictResult { has_conflicts: boolean; conflicts: HotkeyLease[] }
+export interface StoreCapability { name: string; resources: string[]; effect: WorkflowEffect }
+export interface StorePackage { id: string; name: string; version: string; installed_version?: string; publisher_id: string; signer_key_id: string; verified: boolean; description: string; capabilities: StoreCapability[]; entitlement_product?: string; entitlement_active: boolean; rollback_version?: string }
+export interface StorePreview { package_id: string; from_version?: string; to_version: string; escalated: boolean; added_capabilities: string[]; added_resources: string[]; elevated_effects: Array<{capability: string; from: WorkflowEffect; to: WorkflowEffect}>; requires_reapproval: boolean }
+export interface SyncConflict { id: string; object_id: string; kind: string; base_json: string; local_json: string; remote_json: string; local_device: string; remote_device: string; created_at_ms: number }
+export interface SyncStatus { enabled: boolean; backend: 'git' | 'webdav' | 's3'; endpoint: string; clipboard_sync_enabled: boolean; last_sync_ms?: number; pending_queue_count: number; conflict_count: number; recovery_key_configured: boolean }
+export interface UpdateCandidate { version: string; published_at_ms: number; signer_key_id: string; sha256: string; release_notes: string }
 
 export interface UiRpcMap {
   'workflow.list': { params: { query?: string }; result: { workflows: WorkflowSummary[] } };
@@ -60,6 +66,18 @@ export interface UiRpcMap {
   'theme.set_tokens': { params: { mode?: 'light' | 'dark'; tokens: ThemeTokens }; result: ThemeSetResult };
   'hotkey.list_leases': { params: Record<string, never>; result: HotkeyListResult };
   'hotkey.check_conflicts': { params: { scope: string; hotkey: string }; result: HotkeyConflictResult };
+  'store.list_sources': { params: Record<string, never>; result: { sources: Array<{id: string; name: string; kind: 'official' | 'git' | 'static'; url: string; enabled: boolean}> } };
+  'store.search': { params: { query?: string; source_id?: string }; result: { packages: StorePackage[] } };
+  'store.preview_upgrade': { params: { package_id: string; target_version: string }; result: StorePreview };
+  'store.install': { params: { package_id: string; version: string; reapproved_by_user?: boolean }; result: { package_id: string; version: string; installed: true; audit_hash: string } };
+  'store.rollback': { params: { package_id: string }; result: { package_id: string; active_version: string; rolled_back_from: string; audit_hash: string } };
+  'sync.status': { params: Record<string, never>; result: SyncStatus };
+  'sync.list_conflicts': { params: Record<string, never>; result: { conflicts: SyncConflict[] } };
+  'sync.resolve_conflict': { params: { conflict_id: string; choice: 'keep_local' | 'keep_remote' | 'manual_merge'; merged_json?: string }; result: { conflict_id: string; resolved: true; remaining_conflicts: number } };
+  'sync.trigger_sync': { params: Record<string, never>; result: { synced: true; pushed: number; pulled: number; conflict_count: number } };
+  'updater.check': { params: { channel?: 'stable' | 'beta' }; result: { current_version: string; channel: 'stable' | 'beta'; update_available: boolean; candidate?: UpdateCandidate; previous_version?: string } };
+  'updater.stage_and_apply': { params: { version: string }; result: { applied: boolean; active_version: string; auto_rolled_back: boolean; message: string } };
+  'updater.rollback': { params: Record<string, never>; result: { active_version: string; rolled_back_from: string } };
   'studio.close': { params: Record<string, never>; result: { closed: true } };
 }
 export type RpcMethod = keyof UiRpcMap;
@@ -129,6 +147,20 @@ function parseStored(id: string, workflow_toml: string, layout_json: string): St
   return {id: workflowId, name: field(workflow_toml, 'name'), description: field(workflow_toml, 'description'), workflow_toml, layout_json, content_hash, updated_at_ms: now(), nodes};
 }
 const seedStored = (): Stored => parseStored('clipboard-to-notes', seedToml, seedLayout);
+const seedSources: Array<{id: string; name: string; kind: 'official' | 'git' | 'static'; url: string; enabled: boolean}> = [
+  {id: 'official', name: 'Sparkflow Official', kind: 'official', url: 'https://store.sparkflow.local/index.json', enabled: true},
+  {id: 'team-git', name: 'Team Git mirror', kind: 'git', url: 'https://git.example.local/sparkflow/index', enabled: true},
+  {id: 'static-catalog', name: 'Static catalog', kind: 'static', url: 'https://catalog.example.local/index.json', enabled: false},
+];
+const seedPackages: StorePackage[] = [
+  {id: 'clipboard-notes', name: 'Clipboard Notes', version: '1.2.0', installed_version: '1.1.0', publisher_id: 'sparkflow-labs', signer_key_id: 'ed25519:sf-official-01', verified: true, description: 'Normalize selected text and save it to local notes.', capabilities: [{name: 'clipboard.read', resources: ['active-selection'], effect: 'pure'}, {name: 'filesystem.write', resources: ['/tmp/notes.md'], effect: 'reversible'}, {name: 'network.write', resources: ['https://api.example.com/notes'], effect: 'irreversible'}], entitlement_product: 'sparkflow-pro', entitlement_active: true, rollback_version: '1.1.0'},
+  {id: 'window-tools', name: 'Window Tools', version: '2.0.0', installed_version: '2.0.0', publisher_id: 'community-tools', signer_key_id: 'ed25519:community-04', verified: true, description: 'Arrange local windows with reversible commands.', capabilities: [{name: 'window.manage', resources: ['active-desktop'], effect: 'reversible'}], entitlement_active: false},
+  {id: 'static-snippets', name: 'Static Snippets', version: '0.9.4', publisher_id: 'docs-team', signer_key_id: 'ed25519:docs-02', verified: true, description: 'Offline snippet templates for common workflows.', capabilities: [{name: 'filesystem.read', resources: ['/Users/Shared/Snippets'], effect: 'pure'}], entitlement_product: 'snippets-free', entitlement_active: true},
+];
+const seedConflicts: SyncConflict[] = [
+  {id: 'conflict-clipboard', object_id: 'workflow/clipboard-to-notes', kind: 'workflow', base_json: JSON.stringify({name: 'Clipboard to Notes', enabled: true}, null, 2), local_json: JSON.stringify({name: 'Clipboard to Notes', enabled: true, shortcut: '⌘⇧N'}, null, 2), remote_json: JSON.stringify({name: 'Clipboard to Notes', enabled: false}, null, 2), local_device: 'MacBook Pro', remote_device: 'Windows Desktop', created_at_ms: now() - 86_400_000},
+  {id: 'conflict-theme', object_id: 'theme/plain-surface', kind: 'theme', base_json: JSON.stringify({density: 'comfortable'}, null, 2), local_json: JSON.stringify({density: 'compact'}, null, 2), remote_json: JSON.stringify({density: 'comfortable', accent: '#2563EB'}, null, 2), local_device: 'MacBook Pro', remote_device: 'Windows Desktop', created_at_ms: now() - 43_200_000},
+];
 
 export class MemoryControlPlane implements SparkflowBridge {
   private workflows = new Map<string, Stored>([[seedStored().id, seedStored()]]);
@@ -140,6 +172,11 @@ export class MemoryControlPlane implements SparkflowBridge {
   private tokens = clone(plainTokens);
   private themeMode: 'light' | 'dark' = 'light';
   private leases: HotkeyLease[] = [{lease_id: 'lease-studio', scope: 'global', hotkey: '⌘⇧S', owner: 'Sparkflow Studio'}, {lease_id: 'lease-search', scope: 'workspace', hotkey: '⌘K', owner: 'Kettu'}];
+  private sources = clone(seedSources);
+  private packages = clone(seedPackages);
+  private conflicts = clone(seedConflicts);
+  private syncState: SyncStatus = {enabled: true, backend: 'git', endpoint: 'file:///Users/shared/sparkflow-sync', clipboard_sync_enabled: false, last_sync_ms: now() - 120_000, pending_queue_count: 2, conflict_count: seedConflicts.length, recovery_key_configured: true};
+  private updater = {active_version: '1.0.0', previous_version: undefined as string | undefined, channel: 'stable' as 'stable' | 'beta'};
   constructor() { this.appendAudit('studio.open', 'offline-memory'); }
   async call<M extends RpcMethod>(method: M, params: RpcParams<M>): Promise<RpcResult<M>> { return this.dispatch(method, params) as RpcResult<M> }
   private storedFromInput(input: {id?: string; workflow_toml?: string; layout_json?: string}): Stored { if (input.workflow_toml || input.layout_json) return parseStored(input.id ?? field(input.workflow_toml ?? '', 'id'), input.workflow_toml ?? '', input.layout_json ?? ''); const stored = this.workflows.get(input.id ?? ''); if (!stored) throw new Error('Workflow not found'); return clone(stored); }
@@ -169,6 +206,18 @@ export class MemoryControlPlane implements SparkflowBridge {
       case 'theme.set_tokens': { const input = params as UiRpcMap['theme.set_tokens']['params']; this.assertTokens(input.tokens); this.tokens = clone(input.tokens); this.themeMode = input.mode ?? this.themeMode; this.appendAudit('theme.set_tokens', this.themeMode); return {saved: true, mode: this.themeMode, tokens: clone(this.tokens)}; }
       case 'hotkey.list_leases': return {leases: clone(this.leases)};
       case 'hotkey.check_conflicts': { const input = params as {scope: string; hotkey: string}; const conflicts = this.leases.filter((lease) => lease.scope === input.scope && lease.hotkey.toLowerCase() === input.hotkey.toLowerCase()); return {has_conflicts: conflicts.length > 0, conflicts: clone(conflicts)}; }
+      case 'store.list_sources': return {sources: clone(this.sources)};
+      case 'store.search': { const input = params as UiRpcMap['store.search']['params']; const query = input.query?.trim().toLowerCase() ?? ''; const sourceIds: Record<string, string> = {'official': 'clipboard-notes', 'team-git': 'window-tools', 'static-catalog': 'static-snippets'}; const packages = this.packages.filter((item) => (!input.source_id || sourceIds[input.source_id] === item.id) && (!query || `${item.name} ${item.description} ${item.publisher_id}`.toLowerCase().includes(query))); return {packages: clone(packages)}; }
+      case 'store.preview_upgrade': { const input = params as UiRpcMap['store.preview_upgrade']['params']; const item = this.packages.find((candidate) => candidate.id === input.package_id); if (!item) throw new Error('Package not found'); const from_version = item.installed_version; const escalated = item.id === 'clipboard-notes' && input.target_version === '1.2.0'; return {package_id: item.id, from_version, to_version: input.target_version, escalated, added_capabilities: escalated ? ['network.write'] : [], added_resources: escalated ? ['https://api.example.com/notes'] : [], elevated_effects: escalated ? [{capability: 'network.write', from: 'reversible', to: 'irreversible'}] : [], requires_reapproval: escalated}; }
+      case 'store.install': { const input = params as UiRpcMap['store.install']['params']; const item = this.packages.find((candidate) => candidate.id === input.package_id); if (!item) throw new Error('Package not found'); const preview = this.dispatch('store.preview_upgrade', {package_id: input.package_id, target_version: input.version}) as StorePreview; if (preview.requires_reapproval && input.reapproved_by_user !== true) throw new Error('reapproved_by_user is required for privilege escalation'); item.installed_version = input.version; item.rollback_version = preview.from_version; this.appendAudit('store.install', `${item.id}@${input.version}`); return {package_id: item.id, version: input.version, installed: true as const, audit_hash: this.audit.at(-1)!.hash}; }
+      case 'store.rollback': { const input = params as UiRpcMap['store.rollback']['params']; const item = this.packages.find((candidate) => candidate.id === input.package_id); if (!item || !item.installed_version || !item.rollback_version) throw new Error('No rollback version available'); const rolled_back_from = item.installed_version; item.installed_version = item.rollback_version; item.rollback_version = undefined; this.appendAudit('store.rollback', `${item.id}@${item.installed_version}`); return {package_id: item.id, active_version: item.installed_version, rolled_back_from, audit_hash: this.audit.at(-1)!.hash}; }
+      case 'sync.status': return {...clone(this.syncState), conflict_count: this.conflicts.length};
+      case 'sync.list_conflicts': return {conflicts: clone(this.conflicts)};
+      case 'sync.resolve_conflict': { const input = params as UiRpcMap['sync.resolve_conflict']['params']; const index = this.conflicts.findIndex((conflict) => conflict.id === input.conflict_id); if (index < 0) throw new Error('Conflict not found'); if (input.choice === 'manual_merge') { if (!input.merged_json) throw new Error('merged_json is required'); try { JSON.parse(input.merged_json); } catch { throw new Error('merged_json must be valid JSON'); } } this.conflicts.splice(index, 1); this.syncState.conflict_count = this.conflicts.length; this.appendAudit('sync.resolve_conflict', `${input.conflict_id}:${input.choice}`); return {conflict_id: input.conflict_id, resolved: true as const, remaining_conflicts: this.conflicts.length}; }
+      case 'sync.trigger_sync': { const pulled = this.syncState.pending_queue_count; this.syncState.pending_queue_count = 0; this.syncState.last_sync_ms = now(); this.syncState.conflict_count = this.conflicts.length; this.appendAudit('sync.trigger_sync', this.syncState.backend); return {synced: true as const, pushed: pulled, pulled: 1, conflict_count: this.conflicts.length}; }
+      case 'updater.check': { const input = params as UiRpcMap['updater.check']['params']; this.updater.channel = input.channel ?? this.updater.channel; const version = this.updater.channel === 'beta' ? '1.2.0-beta.1' : '1.1.0'; const candidate: UpdateCandidate = {version, published_at_ms: now() - 3_600_000, signer_key_id: 'ed25519:release-2027-01', sha256: '9c9c6d8bb7f675b2d6f4b1d1a0cf7a8d4d8f8dd4c4d73a4d9d6ef2b4f4e9c321', release_notes: 'Signed runtime improvements and security fixes.'}; return {current_version: this.updater.active_version, channel: this.updater.channel, update_available: this.updater.active_version !== candidate.version, candidate: this.updater.active_version === candidate.version ? undefined : candidate, previous_version: this.updater.previous_version}; }
+      case 'updater.stage_and_apply': { const input = params as UiRpcMap['updater.stage_and_apply']['params']; const previous = this.updater.active_version; this.updater.previous_version = previous; this.updater.active_version = input.version; this.appendAudit('updater.stage_and_apply', input.version); return {applied: true, active_version: this.updater.active_version, auto_rolled_back: false, message: 'Signature verified. Startup health probe passed.'}; }
+      case 'updater.rollback': { if (!this.updater.previous_version) throw new Error('No previous version available'); const rolled_back_from = this.updater.active_version; this.updater.active_version = this.updater.previous_version; this.updater.previous_version = rolled_back_from; this.appendAudit('updater.rollback', this.updater.active_version); return {active_version: this.updater.active_version, rolled_back_from}; }
       case 'studio.close': this.appendAudit('studio.close', 'closed'); return {closed: true};
     }
   }
