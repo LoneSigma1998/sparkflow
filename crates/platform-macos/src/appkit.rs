@@ -45,9 +45,9 @@ pub enum PanelAction {
     Decision(usize),
 }
 
-pub use crate::events::IntentSink;
+pub use crate::events::{IntentSink, RefreshCallback};
 pub type SnapshotSource = Arc<dyn Fn() -> Arc<UiStateSnapshot> + Send + Sync + 'static>;
-pub type DecisionSink = Arc<dyn Fn(usize) + Send + Sync + 'static>;
+pub type DecisionSink = Arc<dyn Fn(usize, RefreshCallback) + Send + Sync + 'static>;
 type RefreshSink = Rc<dyn Fn()>;
 
 struct RenderState {
@@ -117,7 +117,7 @@ pub fn run_panel_with_source(
         MainThreadMarker::new().ok_or_else(|| "AppKit requires the main thread".to_owned())?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let refresh_slot: Rc<RefCell<Option<RefreshSink>>> = Rc::new(RefCell::new(None));
+    let refresh_slot: Rc<RefCell<Option<RefreshCallback>>> = Rc::new(RefCell::new(None));
     let sink_for_action = sink.clone();
     let decisions_for_action = decisions.clone();
     let refresh_for_action = Rc::clone(&refresh_slot);
@@ -125,27 +125,35 @@ pub fn run_panel_with_source(
     let action_sequence = Arc::clone(&event_sequence);
     let action = Rc::new(move |event: PanelAction| {
         let sequence = action_sequence.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let completion = refresh_for_action
+            .borrow()
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::new(|| {}));
         match event {
             PanelAction::Row(index) => {
                 if let Some(sink) = &sink_for_action {
-                    sink(UiIntent::new(sequence, UiIntentKind::Select { index }));
+                    sink(
+                        UiIntent::new(sequence, UiIntentKind::Select { index }),
+                        Arc::clone(&completion),
+                    );
                 }
             }
             PanelAction::Decision(index) => {
                 if let Some(decisions) = &decisions_for_action {
-                    decisions(index);
+                    decisions(index, Arc::clone(&completion));
                 } else if let Some(sink) = &sink_for_action {
-                    sink(UiIntent::new(
-                        sequence,
-                        UiIntentKind::PermissionDecision {
-                            allowed: index != 3,
-                        },
-                    ));
+                    sink(
+                        UiIntent::new(
+                            sequence,
+                            UiIntentKind::PermissionDecision {
+                                allowed: index != 3,
+                            },
+                        ),
+                        completion,
+                    );
                 }
             }
-        }
-        if let Some(refresh) = refresh_for_action.borrow().as_ref() {
-            refresh();
         }
     });
     let mut session = make_session(snapshot, mode, mtm, action)?;
@@ -154,7 +162,8 @@ pub fn run_panel_with_source(
         let source_for_refresh = Arc::clone(&source);
         let refresh: RefreshSink =
             Rc::new(move || refresh_session(&state, &source_for_refresh(), mode, mtm));
-        *refresh_slot.borrow_mut() = Some(Rc::clone(&refresh));
+        let completion = make_main_refresh(Rc::clone(&refresh), mtm);
+        *refresh_slot.borrow_mut() = Some(Arc::clone(&completion));
         let hint = session.state.hint.clone();
         let hint_visibility: Rc<dyn Fn(bool)> = Rc::new(move |hidden| hint.setHidden(hidden));
         let delegate = SearchDelegate::new(
@@ -163,7 +172,7 @@ pub fn run_panel_with_source(
             Arc::clone(&sink),
             Arc::clone(&event_sequence),
             hint_visibility,
-            Rc::clone(&refresh),
+            Arc::clone(&completion),
             Rc::clone(&session.state.search_focused),
         );
         unsafe {
@@ -176,7 +185,7 @@ pub fn run_panel_with_source(
         session.monitor = install_keyboard_monitor(
             Arc::clone(&event_sequence),
             sink,
-            Rc::clone(&refresh),
+            completion,
             Rc::clone(&session.state.search_focused),
         );
         session
@@ -200,6 +209,17 @@ pub fn run_panel_with_source(
     Ok(ScreenshotResult {
         path: None,
         bytes: 0,
+    })
+}
+
+fn make_main_refresh(refresh: RefreshSink, mtm: MainThreadMarker) -> RefreshCallback {
+    let bound = Arc::new(dispatch2::MainThreadBound::new(refresh, mtm));
+    Arc::new(move || {
+        let bound = Arc::clone(&bound);
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue must run on the main thread");
+            (bound.get(mtm))();
+        });
     })
 }
 
@@ -285,9 +305,10 @@ fn refresh_session(
     _mode: RenderMode,
     mtm: MainThreadMarker,
 ) {
-    state
-        .search
-        .setStringValue(&NSString::from_str(search_query(snapshot)));
+    let next_query = search_query(snapshot);
+    if state.search.stringValue().to_string() != next_query {
+        state.search.setStringValue(&NSString::from_str(next_query));
+    }
     state
         .hint
         .setHidden(state.search_focused.get() || !search_query(snapshot).is_empty());
@@ -497,15 +518,10 @@ fn render_right(
     let components = all_components(&snapshot.root);
     let x = 24.0;
     let width = PanelLayout::plain_surface().right_width() - 48.0;
-    let show_metric_primary = snapshot.keyboard.search_query.contains('*')
-        || snapshot.keyboard.search_query.contains('/')
-        || snapshot.keyboard.search_query.contains('+')
-        || snapshot.keyboard.search_query.contains('-')
-        || snapshot
-            .keyboard
-            .search_query
-            .to_ascii_lowercase()
-            .contains("sqrt");
+    let show_metric_primary = snapshot.keyboard.mode != KeyboardMode::PermissionConfirm
+        && components.iter().any(|component| {
+            matches!(component, Component::Metric(metric) if !metric.value.trim().is_empty())
+        });
     let heading = (show_metric_primary
         .then(|| {
             components.iter().find_map(|component| match component {

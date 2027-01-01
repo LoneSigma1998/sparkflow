@@ -15,7 +15,8 @@ use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags};
 use sparkflow_ui_protocol::{UiIntent, UiIntentKind};
 
-pub type IntentSink = Arc<dyn Fn(UiIntent) + Send + Sync + 'static>;
+pub type RefreshCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+pub type IntentSink = Arc<dyn Fn(UiIntent, RefreshCallback) + Send + Sync + 'static>;
 
 /// A local monitor token that unregisters itself when the panel closes.
 #[must_use]
@@ -41,7 +42,7 @@ impl Drop for EventMonitor {
 pub(crate) fn install_keyboard_monitor(
     sequence: Arc<AtomicU64>,
     sink: IntentSink,
-    refresh: Rc<dyn Fn()>,
+    completion: RefreshCallback,
     search_focused: Rc<Cell<bool>>,
 ) -> Option<EventMonitor> {
     let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
@@ -52,11 +53,10 @@ pub(crate) fn install_keyboard_monitor(
         }
         if let Some(key) = key_name_for_event(event) {
             let next = sequence.fetch_add(1, Ordering::AcqRel).saturating_add(1);
-            sink(UiIntent::new(
-                next,
-                UiIntentKind::KeyPress { key: key.into() },
-            ));
-            refresh();
+            sink(
+                UiIntent::new(next, UiIntentKind::KeyPress { key: key.into() }),
+                Arc::clone(&completion),
+            );
         }
         event_ptr.as_ptr()
     });

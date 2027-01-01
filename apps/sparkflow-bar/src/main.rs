@@ -70,17 +70,18 @@ fn main() {
             return;
         }
         let event_runtime = Arc::clone(&runtime);
-        let sink: sparkflow_platform_macos::IntentSink = Arc::new(move |intent| {
-            event_runtime.dispatch(intent);
+        let sink: sparkflow_platform_macos::IntentSink = Arc::new(move |intent, completion| {
+            event_runtime.dispatch_with_refresh(intent, completion);
         });
         let source: sparkflow_platform_macos::SnapshotSource = {
             let source_runtime = Arc::clone(&runtime);
             Arc::new(move || source_runtime.snapshot())
         };
         let decision_runtime = Arc::clone(&runtime);
-        let decisions: sparkflow_platform_macos::DecisionSink = Arc::new(move |index| {
-            decision_runtime.dispatch_decision(index);
-        });
+        let decisions: sparkflow_platform_macos::DecisionSink =
+            Arc::new(move |index, completion| {
+                decision_runtime.dispatch_decision_with_refresh(index, completion);
+            });
         if let Err(error) = sparkflow_platform_macos::run_panel_with_source(
             &snapshot,
             mode,
