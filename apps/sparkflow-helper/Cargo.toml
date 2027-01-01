@@ -1,0 +1,17 @@
+[package]
+name = "sparkflow-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Isolated signed privileged helper for global hotkeys, snippet expansion, and focus restore"
+
+[dependencies]
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sparkflow-core-protocol = { version = "0.1.0", path = "../../crates/core-protocol" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

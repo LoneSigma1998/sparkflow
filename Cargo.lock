@@ -1121,6 +1121,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkflow-bar"
+version = "0.1.0"
+dependencies = [
+ "sparkflow-core-kernel",
+ "sparkflow-platform-macos",
+ "sparkflow-platform-windows",
+ "sparkflow-ui-protocol",
+ "thiserror",
+]
+
+[[package]]
+name = "sparkflow-benchmark-runner"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sparkflow-core-search",
+ "sparkflow-fixture-generator",
+ "sparkflow-ui-protocol",
+ "thiserror",
+]
+
+[[package]]
 name = "sparkflow-core-audit"
 version = "0.1.0"
 dependencies = [
@@ -1173,6 +1196,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkflow-core-kernel"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "serde",
+ "serde_json",
+ "sparkflow-core-audit",
+ "sparkflow-core-capability",
+ "sparkflow-core-index",
+ "sparkflow-core-ir",
+ "sparkflow-core-protocol",
+ "sparkflow-core-search",
+ "sparkflow-ui-protocol",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "sparkflow-core-protocol"
 version = "0.1.0"
 dependencies = [
@@ -1221,6 +1262,38 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "sparkflow-helper"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "serde",
+ "serde_json",
+ "sparkflow-core-protocol",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "sparkflow-platform-macos"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sparkflow-ui-protocol",
+ "thiserror",
+]
+
+[[package]]
+name = "sparkflow-platform-windows"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sparkflow-ui-protocol",
+ "thiserror",
 ]
 
 [[package]]

@@ -1,0 +1,23 @@
+[package]
+name = "sparkflow-core-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Hot-path in-process Sparkflow microkernel and built-in daily-driver providers"
+
+[dependencies]
+arc-swap = "1.7"
+serde.workspace = true
+serde_json.workspace = true
+sparkflow-core-audit = { version = "0.1.0", path = "../core-audit" }
+sparkflow-core-capability = { version = "0.1.0", path = "../core-capability" }
+sparkflow-core-index = { version = "0.1.0", path = "../core-index" }
+sparkflow-core-ir = { version = "0.1.0", path = "../core-ir" }
+sparkflow-core-protocol = { version = "0.1.0", path = "../core-protocol" }
+sparkflow-core-search = { version = "0.1.0", path = "../core-search" }
+sparkflow-ui-protocol = { version = "0.1.0", path = "../ui-protocol" }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

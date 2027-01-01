@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "apps/sparkflow-bar",
+    "apps/sparkflow-helper",
     "crates/ui-protocol",
     "crates/core-protocol",
     "crates/core-ir",
@@ -9,8 +11,12 @@ members = [
     "crates/core-search",
     "crates/core-audit",
     "crates/core-sync",
+    "crates/core-kernel",
+    "crates/platform-macos",
+    "crates/platform-windows",
     "tools/alfred-importer",
     "tools/fixture-generator",
+    "tools/benchmark-runner",
 ]
 
 [workspace.package]
