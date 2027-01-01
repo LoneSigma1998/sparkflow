@@ -521,7 +521,7 @@ impl WasmHostClient {
         }
         #[cfg(not(unix))]
         {
-            let _ = initial;
+            let _ = (initial, &self.path, &self.token, &self.session_id);
             let _ = UnixStreamCompat::NamedPipeUnsupported;
             Err(HostError::UnsupportedPlatform)
         }

@@ -393,7 +393,10 @@ fn terminate_process_tree(child: &mut Child, job_handle: Option<JobHandle>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{env, fs, io::Cursor, time::Duration};
+    use std::io::Cursor;
+    #[cfg(unix)]
+    use std::{env, fs, time::Duration};
+    #[cfg(unix)]
     use tempfile::tempdir;
 
     #[cfg(unix)]

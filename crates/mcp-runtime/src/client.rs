@@ -626,6 +626,7 @@ fn unix_now_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::protocol::{DEFAULT_MAX_FRAME_BYTES, JsonRpcRequest, METHOD_TOOLS_LIST};
+    #[cfg(unix)]
     use crate::stdio::StdioConfig;
     use sparkflow_core_capability::{Capability, Policy, Signature};
     use std::collections::VecDeque;

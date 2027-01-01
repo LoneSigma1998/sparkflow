@@ -28,18 +28,18 @@ impl SeatbeltProfile {
         runtime_paths: impl IntoIterator<Item = PathBuf>,
         uds_path: PathBuf,
     ) -> Result<Self, SandboxError> {
-        if !uds_path.is_absolute() {
-            return Err(SandboxError::RelativePath(uds_path));
-        }
         if has_control_character(&uds_path) {
             return Err(SandboxError::UnsafePath);
         }
-        let runtime_paths = runtime_paths.into_iter().collect::<Vec<_>>();
-        if let Some(path) = runtime_paths.iter().find(|path| !path.is_absolute()) {
-            return Err(SandboxError::RelativePath(path.clone()));
+        if !is_posix_absolute(&uds_path) {
+            return Err(SandboxError::RelativePath(uds_path));
         }
+        let runtime_paths = runtime_paths.into_iter().collect::<Vec<_>>();
         if runtime_paths.iter().any(|path| has_control_character(path)) {
             return Err(SandboxError::UnsafePath);
+        }
+        if let Some(path) = runtime_paths.iter().find(|path| !is_posix_absolute(path)) {
+            return Err(SandboxError::RelativePath(path.clone()));
         }
         Ok(Self {
             runtime_paths,
@@ -56,11 +56,11 @@ impl SeatbeltProfile {
         uds_path: PathBuf,
         executable: PathBuf,
     ) -> Result<Self, SandboxError> {
-        if !executable.is_absolute() {
-            return Err(SandboxError::RelativePath(executable));
-        }
         if has_control_character(&executable) {
             return Err(SandboxError::UnsafePath);
+        }
+        if !is_posix_absolute(&executable) {
+            return Err(SandboxError::RelativePath(executable));
         }
         let mut profile = Self::new(runtime_paths, uds_path)?;
         profile.executable = Some(executable);
@@ -120,6 +120,10 @@ fn escape(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
+}
+
+fn is_posix_absolute(path: &Path) -> bool {
+    path.to_string_lossy().starts_with('/')
 }
 
 fn has_control_character(path: &Path) -> bool {
