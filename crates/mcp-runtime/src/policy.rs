@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashSet, VecDeque},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv6Addr},
     str::FromStr,
     time::{Duration, Instant},
 };
@@ -84,7 +84,7 @@ impl Endpoint {
     }
 
     pub fn is_loopback_or_private(&self) -> bool {
-        is_loopback_or_private_host(&self.host)
+        is_loopback_host(&self.host) || is_forbidden_private_or_special_host(&self.host)
     }
 }
 
@@ -199,14 +199,17 @@ impl ClientPolicy {
         {
             return Err(PolicyError::SchemeNotAllowed(endpoint.scheme));
         }
-        let private = endpoint.is_loopback_or_private();
-        if private && !self.allow_loopback {
+        let loopback = is_loopback_host(&endpoint.host);
+        if loopback && !self.allow_loopback {
             return Err(PolicyError::PrivateAddress(endpoint.host));
         }
-        if endpoint.scheme == "http" && !private {
+        if !loopback && is_forbidden_private_or_special_host(&endpoint.host) {
+            return Err(PolicyError::PrivateAddress(endpoint.host));
+        }
+        if endpoint.scheme == "http" && !loopback {
             return Err(PolicyError::InsecureRemoteHttp);
         }
-        if !private
+        if !loopback
             && !self
                 .allowed_domains
                 .iter()
@@ -215,6 +218,46 @@ impl ClientPolicy {
             return Err(PolicyError::DomainNotAllowed(endpoint.host));
         }
         Ok(endpoint)
+    }
+
+    pub fn validate_resolved_ips(&self, ips: &[IpAddr]) -> Result<(), PolicyError> {
+        if ips.is_empty() {
+            return Err(PolicyError::InvalidEndpoint);
+        }
+        for ip in ips {
+            if is_loopback_ip(*ip) {
+                if !self.allow_loopback {
+                    return Err(PolicyError::PrivateAddress(ip.to_string()));
+                }
+            } else if is_forbidden_private_or_special_ip(*ip) {
+                return Err(PolicyError::PrivateAddress(ip.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_resolved_ips_for_endpoint(
+        &self,
+        endpoint: &Endpoint,
+        ips: &[IpAddr],
+    ) -> Result<(), PolicyError> {
+        if ips.is_empty() {
+            return Err(PolicyError::InvalidEndpoint);
+        }
+        let endpoint_loopback = is_loopback_host(&endpoint.host);
+        if endpoint_loopback && !self.allow_loopback {
+            return Err(PolicyError::PrivateAddress(endpoint.host.clone()));
+        }
+        for ip in ips {
+            if is_loopback_ip(*ip) {
+                if !endpoint_loopback {
+                    return Err(PolicyError::PrivateAddress(ip.to_string()));
+                }
+            } else if is_forbidden_private_or_special_ip(*ip) || endpoint_loopback {
+                return Err(PolicyError::PrivateAddress(ip.to_string()));
+            }
+        }
+        Ok(())
     }
 
     pub fn check_response_size(&self, size: usize) -> Result<(), PolicyError> {
@@ -227,30 +270,62 @@ impl ClientPolicy {
     }
 }
 
-fn is_loopback_or_private_host(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
+fn strip_ipv6_zone(host: &str) -> &str {
+    host.split_once('%').map_or(host, |(address, _)| address)
+}
+
+fn parse_ip_host(host: &str) -> Option<IpAddr> {
+    IpAddr::from_str(strip_ipv6_zone(host.trim_matches(['[', ']']))).ok()
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
         return true;
     }
-    let Ok(address) = IpAddr::from_str(host.trim_matches(['[', ']'])) else {
-        return false;
-    };
-    match address {
-        IpAddr::V4(ip) => is_private_v4(ip),
+    parse_ip_host(&host).is_some_and(is_loopback_ip)
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.octets()[0] == 127,
         IpAddr::V6(ip) => {
-            ip.to_ipv4_mapped().is_some_and(is_private_v4)
-                || ip.is_loopback()
-                || ip.is_unspecified()
-                || is_unique_local(ip)
-                || is_ipv6_link_local(ip)
+            ip.is_loopback()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.octets()[0] == 127)
         }
     }
 }
 
-fn is_private_v4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip == Ipv4Addr::new(169, 254, 169, 254)
+pub fn is_forbidden_private_or_special_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [first, second, _, _] = ip.octets();
+            first == 0
+                || ip.is_private()
+                || (first == 100 && (64..=127).contains(&second))
+                || (first == 169 && second == 254)
+                || (224..=255).contains(&first)
+                || (first == 198 && (18..=19).contains(&second))
+        }
+        IpAddr::V6(ip) => {
+            ip.is_unspecified()
+                || ip.is_multicast()
+                || is_unique_local(ip)
+                || is_ipv6_link_local(ip)
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| is_forbidden_private_or_special_ip(IpAddr::V4(mapped)))
+        }
+    }
+}
+
+fn is_forbidden_private_or_special_host(host: &str) -> bool {
+    parse_ip_host(host).is_some_and(is_forbidden_private_or_special_ip)
 }
 
 fn is_unique_local(ip: Ipv6Addr) -> bool {
@@ -294,28 +369,69 @@ impl SlidingWindowRateLimiter {
 pub fn is_sensitive_capability(name: &str, resource: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let resource = resource.to_ascii_lowercase();
-    ["clipboard.", "keychain.", "secrets.", "fs.root"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix) || resource.starts_with(prefix))
-        || name.contains("clipboard")
-        || name.contains("keychain")
-        || name.contains("secret")
+    [
+        "clipboard",
+        "keychain",
+        "dpapi",
+        "secret",
+        "credential",
+        "password",
+        "private_key",
+    ]
+    .iter()
+    .any(|word| name.contains(word) || resource.contains(word))
+        || name.contains("fs.root")
+        || resource.contains("fs.root")
+        || is_full_disk_path(&name)
         || is_full_disk_path(&resource)
 }
 
 fn is_full_disk_path(resource: &str) -> bool {
-    let bytes = resource.as_bytes();
-    let drive_root = bytes.len() >= 3
+    let stripped = resource.strip_prefix("file://").unwrap_or(resource);
+    let normalized = stripped.replace('\\', "/");
+    if !normalized.is_empty() && normalized.chars().all(|character| character == '/') {
+        return true;
+    }
+    let has_trailing_separator = normalized.ends_with('/');
+    let normalized = normalized.trim_end_matches('/').to_owned();
+    if normalized.is_empty() {
+        return !stripped.is_empty();
+    }
+    let lowercase = normalized.to_ascii_lowercase();
+    if lowercase == "~" || lowercase == "/root" {
+        return true;
+    }
+    let segments = normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    if (lowercase.starts_with("/users/") || lowercase.starts_with("/home/")) && segments.len() == 2
+    {
+        return true;
+    }
+    if ["/etc", "/system", "/volumes"]
+        .iter()
+        .any(|root| lowercase == *root)
+    {
+        return true;
+    }
+    let bytes = normalized.as_bytes();
+    let drive_root = (bytes.len() == 2
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
-        && matches!(bytes[2], b'/' | b'\\');
-    resource == "/"
-        || resource == "\\"
-        || resource.starts_with("/*")
-        || resource.starts_with("//")
-        || resource.starts_with("\\\\")
-        || resource.starts_with("/users/") && resource.split('/').count() <= 3
-        || drive_root
+        && has_trailing_separator)
+        || (bytes.len() == 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'/');
+    let user_drive_root = bytes.len() > 9
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && lowercase
+            .get(2..)
+            .is_some_and(|rest| rest.starts_with("/users/"))
+        && lowercase.get(9..).is_some_and(|rest| !rest.contains('/'));
+    drive_root || user_drive_root || lowercase.starts_with("//")
 }
 
 pub fn exact_allowlist(values: impl IntoIterator<Item = String>) -> HashSet<String> {
@@ -366,8 +482,92 @@ mod tests {
 
     #[test]
     fn windows_and_unc_roots_are_sensitive() {
+        assert!(is_sensitive_capability("fs.root", "resource"));
+        assert!(is_sensitive_capability("fs.read", "/"));
+        for resource in [
+            "/users/alice/",
+            "/home/alice",
+            "/root/",
+            "~",
+            "/etc/",
+            "/system",
+            "/volumes/",
+            "C:/users/alice/",
+        ] {
+            assert!(is_sensitive_capability("fs.read", resource), "{resource}");
+        }
         assert!(is_sensitive_capability("fs.read", "C:\\"));
         assert!(is_sensitive_capability("fs.read", "\\\\server\\share"));
+        assert!(is_sensitive_capability("fs.read", "file:///home/alice/"));
+        assert!(is_sensitive_capability("password.read", "/tmp/safe.txt"));
+        assert!(!is_sensitive_capability("fs.read", "C:"));
+        assert!(!is_sensitive_capability("fs.read", "C:\\dir\\safe.txt"));
+        assert!(!is_sensitive_capability(
+            "fs.read",
+            "/home/alice/docs/file.txt"
+        ));
+    }
+
+    #[test]
+    fn loopback_opt_in_never_allows_private_or_special_ranges() {
+        let policy = ClientPolicy {
+            allow_loopback: true,
+            allowed_schemes: vec!["https".into(), "http".into()],
+            ..ClientPolicy::default()
+        };
+        for endpoint in [
+            "https://169.254.169.254/",
+            "https://192.168.1.1/",
+            "https://10.0.0.1/",
+            "https://0.0.0.0/",
+            "https://100.64.0.1/",
+            "https://[fe80::1%25en0]/",
+            "https://[::ffff:169.254.169.254]/",
+        ] {
+            assert!(
+                matches!(
+                    policy.validate_endpoint(endpoint),
+                    Err(PolicyError::PrivateAddress(_))
+                ),
+                "{endpoint}"
+            );
+        }
+        assert!(policy.validate_endpoint("http://localhost:8080/").is_ok());
+        assert!(
+            policy
+                .validate_endpoint("http://sub.localhost:8080/")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn resolved_ip_validation_rejects_dns_rebinding_targets() {
+        let policy = ClientPolicy {
+            allow_loopback: true,
+            ..ClientPolicy::default()
+        };
+        for text in [
+            "169.254.169.254",
+            "192.168.1.1",
+            "10.0.0.1",
+            "0.0.0.0",
+            "100.64.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            let ip = IpAddr::from_str(text).expect("test IP");
+            assert!(
+                matches!(
+                    policy.validate_resolved_ips(&[ip]),
+                    Err(PolicyError::PrivateAddress(_))
+                ),
+                "{text}"
+            );
+        }
+        assert!(
+            policy
+                .validate_resolved_ips(&[IpAddr::from_str("127.0.0.1").expect("loopback")])
+                .is_ok()
+        );
     }
 
     #[test]

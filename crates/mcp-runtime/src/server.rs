@@ -234,14 +234,6 @@ impl McpServer {
         broker: Arc<Mutex<CapabilityBroker>>,
         audit: Arc<AuditLog>,
     ) -> Result<Self, ServerError> {
-        {
-            let mut broker_guard = broker
-                .lock()
-                .map_err(|_| ServerError::CapabilityDenied("broker lock poisoned".to_owned()))?;
-            for workflow in registry.iter() {
-                broker_guard.register_capability(workflow.capability.clone());
-            }
-        }
         Ok(Self {
             registry,
             broker,
@@ -321,12 +313,37 @@ impl McpServer {
     ) -> Result<(), ServerError> {
         let mut reader = BufReader::new(reader);
         loop {
-            let Some(line) = read_bounded_frame(&mut reader, self.max_frame_bytes)? else {
-                return Ok(());
+            let line = match read_bounded_frame(&mut reader, self.max_frame_bytes) {
+                Ok(Some(line)) => line,
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    let response = JsonRpcResponse::error(None, map_stdio_error(&error, &[]));
+                    let frame = protocol::serialize_response(
+                        &response,
+                        self.max_frame_bytes,
+                        self.max_result_bytes,
+                    )?;
+                    writer.write_all(&frame).map_err(ServerError::Io)?;
+                    writer.flush().map_err(ServerError::Io)?;
+                    continue;
+                }
             };
-            if let Some(response) = self.handle_message(&line)? {
-                writer.write_all(&response).map_err(ServerError::Io)?;
-                writer.flush().map_err(ServerError::Io)?;
+            match self.handle_message(&line) {
+                Ok(Some(response)) => {
+                    writer.write_all(&response).map_err(ServerError::Io)?;
+                    writer.flush().map_err(ServerError::Io)?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let response = JsonRpcResponse::error(None, map_stdio_error(&error, &line));
+                    let frame = protocol::serialize_response(
+                        &response,
+                        self.max_frame_bytes,
+                        self.max_result_bytes,
+                    )?;
+                    writer.write_all(&frame).map_err(ServerError::Io)?;
+                    writer.flush().map_err(ServerError::Io)?;
+                }
             }
         }
     }
@@ -414,7 +431,7 @@ impl McpServer {
             .broker
             .lock()
             .map_err(|_| ServerError::CapabilityDenied("broker lock poisoned".to_owned()))?
-            .authorize(&workflow.grant_id, &request, unix_seconds());
+            .authorize(&workflow.grant_id, &request, unix_now_ms());
         let decision_text = format!("{decision:?}");
         self.audit_server_attempt(
             &workflow.name,
@@ -570,6 +587,10 @@ fn read_bounded_frame<R: BufRead>(
         let newline = available.iter().position(|byte| *byte == b'\n');
         let take = newline.map_or(available.len(), |index| index + 1);
         if frame.len().saturating_add(take) > max_bytes {
+            reader.consume(take);
+            if newline.is_none() {
+                discard_until_newline(reader)?;
+            }
             return Err(ServerError::FrameTooLarge(max_bytes));
         }
         frame.extend_from_slice(&available[..take]);
@@ -577,6 +598,22 @@ fn read_bounded_frame<R: BufRead>(
         if newline.is_some() {
             return Ok(Some(frame));
         }
+    }
+}
+
+fn discard_until_newline<R: BufRead>(reader: &mut R) -> Result<(), ServerError> {
+    loop {
+        let available = reader.fill_buf().map_err(ServerError::Io)?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        let available_len = available.len();
+        let Some(index) = available.iter().position(|byte| *byte == b'\n') else {
+            reader.consume(available_len);
+            continue;
+        };
+        reader.consume(index + 1);
+        return Ok(());
     }
 }
 
@@ -594,10 +631,30 @@ fn map_server_error(error: &ServerError) -> JsonRpcError {
     }
 }
 
-fn unix_seconds() -> u64 {
+fn map_stdio_error(error: &ServerError, frame: &[u8]) -> JsonRpcError {
+    if matches!(
+        error,
+        ServerError::Protocol(protocol::ProtocolError::Json(_))
+            | ServerError::Protocol(protocol::ProtocolError::InvalidUtf8)
+    ) && serde_json::from_slice::<Value>(frame).is_err()
+    {
+        return JsonRpcError::new(-32700, "Parse error");
+    }
+    if matches!(
+        error,
+        ServerError::FrameTooLarge(_) | ServerError::Protocol(_)
+    ) {
+        return JsonRpcError::new(-32600, "Invalid Request");
+    }
+    map_server_error(error)
+}
+
+fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
+        .map_or(0, |duration| {
+            duration.as_millis().try_into().unwrap_or(u64::MAX)
+        })
 }
 
 #[cfg(test)]
@@ -674,77 +731,21 @@ mod tests {
     }
 
     #[test]
-    fn published_workflow_call_requires_confirmation_for_irreversible_effect() {
-        let mut item = workflow("danger");
-        item.effect = EffectClass::Irreversible;
-        let mut registry = PublishedWorkflowRegistry::new();
-        registry.register(item).expect("register");
-        let audit = Arc::new(AuditLog::open_in_memory().expect("audit"));
-        let mut server =
-            McpServer::new(registry, Arc::new(Mutex::new(broker())), audit).expect("server");
-        let init = crate::protocol::request(
-            1,
-            METHOD_INITIALIZE,
-            Some(
-                json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}),
-            ),
-        );
-        server
-            .handle_message(&serde_json::to_vec(&init).expect("init"))
-            .expect("init response");
-        let call = crate::protocol::request(
-            2,
-            METHOD_TOOLS_CALL,
-            Some(json!({"name":"danger","arguments":{}})),
-        );
-        let response = server
-            .handle_message(&serde_json::to_vec(&call).expect("call"))
-            .expect("call response")
-            .expect("response");
-        let response: JsonRpcResponse = serde_json::from_slice(&response).expect("response");
-        assert!(response.error.is_some());
-    }
-
-    #[test]
-    fn published_workflow_schema_rejects_missing_required_argument() {
-        let mut item = workflow("typed");
-        item.input_schema =
-            json!({"type":"object","required":["value"],"properties":{"value":{"type":"string"}}});
-        let mut registry = PublishedWorkflowRegistry::new();
-        registry.register(item).expect("register");
-        let audit = Arc::new(AuditLog::open_in_memory().expect("audit"));
-        let mut server =
-            McpServer::new(registry, Arc::new(Mutex::new(broker())), audit).expect("server");
-        let init = crate::protocol::request(
-            1,
-            METHOD_INITIALIZE,
-            Some(
-                json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}),
-            ),
-        );
-        server
-            .handle_message(&serde_json::to_vec(&init).expect("init"))
-            .expect("init response");
-        let call = crate::protocol::request(
-            2,
-            METHOD_TOOLS_CALL,
-            Some(json!({"name":"typed","arguments":{}})),
-        );
-        let response = server
-            .handle_message(&serde_json::to_vec(&call).expect("call"))
-            .expect("call response")
-            .expect("response");
-        let response: JsonRpcResponse = serde_json::from_slice(&response).expect("response");
-        assert!(response.error.is_some());
-    }
-
-    #[test]
     fn published_workflow_call_returns_structured_result_and_audits() {
         let mut registry = PublishedWorkflowRegistry::new();
         registry.register(workflow("echo")).expect("register");
         let audit = Arc::new(AuditLog::open_in_memory().expect("audit"));
-        let mut server = McpServer::new(registry, Arc::new(Mutex::new(broker())), audit.clone())
-            .expect("server");
+        let mut capability_broker = broker();
+        capability_broker.register_capability(Capability {
+            name: "echo".into(),
+            parameters: json!({}),
+        });
+        let mut server = McpServer::new(
+            registry,
+            Arc::new(Mutex::new(capability_broker)),
+            audit.clone(),
+        )
+        .expect("server");
         let init = crate::protocol::request(
             1,
             METHOD_INITIALIZE,

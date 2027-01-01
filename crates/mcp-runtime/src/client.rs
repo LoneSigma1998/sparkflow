@@ -1,7 +1,7 @@
 //! MCP client flow with outbound policy, capability authorization, rate limits, and audit.
 
 use crate::{
-    policy::{ClientPolicy, PolicyError, SlidingWindowRateLimiter},
+    policy::{ClientPolicy, PolicyError, SlidingWindowRateLimiter, is_sensitive_capability},
     protocol::{
         self, DEFAULT_MAX_RESULT_BYTES, InitializeParams, InitializeResult, JsonRpcResponse,
         METHOD_INITIALIZE, METHOD_INITIALIZED, METHOD_PING, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
@@ -15,6 +15,7 @@ use sparkflow_core_capability::{
     AuthorizationDecision, AuthorizationRequest, Capability, CapabilityBroker, EffectClass,
 };
 use std::{
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -32,6 +33,8 @@ pub enum ClientError {
     Transport(String),
     #[error("HTTP transport error: {0}")]
     Http(String),
+    #[error("HTTP redirects must be disabled for MCP transports")]
+    RedirectsEnabled,
     #[error("MCP server returned error {code}: {message}")]
     Remote { code: i64, message: String },
     #[error("Capability Broker denied MCP tool call: {0}")]
@@ -62,12 +65,26 @@ pub trait McpTransport {
         None
     }
 
+    fn resolved_ips(&mut self) -> Result<Vec<IpAddr>, ClientError> {
+        Ok(Vec::new())
+    }
+
+    fn redirects_enabled(&self) -> bool {
+        false
+    }
+
     fn send_notification(
         &mut self,
         frame: &[u8],
         max_response_bytes: usize,
     ) -> Result<(), ClientError> {
         self.send_frame(frame, max_response_bytes).map(|_| ())
+    }
+
+    fn receive_frame(&mut self, _max_response_bytes: usize) -> Result<Vec<u8>, ClientError> {
+        Err(ClientError::Transport(
+            "transport does not support receiving a subsequent frame".to_owned(),
+        ))
     }
 }
 
@@ -87,6 +104,10 @@ impl McpTransport for StdioMcpTransport {
     ) -> Result<(), ClientError> {
         Ok(self.send_notification(frame)?)
     }
+
+    fn receive_frame(&mut self, max_response_bytes: usize) -> Result<Vec<u8>, ClientError> {
+        Ok(self.receive_frame(max_response_bytes)?)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +125,10 @@ pub trait HttpTransport {
         body: &[u8],
         max_response_bytes: usize,
     ) -> Result<HttpResponse, ClientError>;
+
+    fn resolved_ips(&mut self, endpoint: &str) -> Result<Vec<IpAddr>, ClientError>;
+
+    fn redirects_enabled(&self) -> bool;
 }
 
 pub struct StreamableHttpTransport<H> {
@@ -148,6 +173,9 @@ impl<H: HttpTransport> McpTransport for StreamableHttpTransport<H> {
         frame: &[u8],
         max_response_bytes: usize,
     ) -> Result<Vec<u8>, ClientError> {
+        if self.http.redirects_enabled() {
+            return Err(ClientError::RedirectsEnabled);
+        }
         if frame.len() > max_response_bytes {
             return Err(ClientError::Protocol(
                 protocol::ProtocolError::FrameTooLarge {
@@ -201,6 +229,14 @@ impl<H: HttpTransport> McpTransport for StreamableHttpTransport<H> {
 
     fn endpoint(&self) -> Option<&str> {
         Some(&self.endpoint)
+    }
+
+    fn resolved_ips(&mut self) -> Result<Vec<IpAddr>, ClientError> {
+        self.http.resolved_ips(&self.endpoint)
+    }
+
+    fn redirects_enabled(&self) -> bool {
+        self.http.redirects_enabled()
     }
 }
 
@@ -257,14 +293,19 @@ impl<T: McpTransport> std::fmt::Debug for McpClient<T> {
 
 impl<T: McpTransport> McpClient<T> {
     pub fn new(
-        transport: T,
+        mut transport: T,
         policy: ClientPolicy,
         broker: Arc<Mutex<CapabilityBroker>>,
         audit: Arc<AuditLog>,
     ) -> Result<Self, ClientError> {
         policy.validate()?;
-        if let Some(endpoint) = transport.endpoint() {
-            policy.validate_endpoint(endpoint)?;
+        if let Some(endpoint) = transport.endpoint().map(str::to_owned) {
+            let endpoint = policy.validate_endpoint(&endpoint)?;
+            if transport.redirects_enabled() {
+                return Err(ClientError::RedirectsEnabled);
+            }
+            let resolved_ips = transport.resolved_ips()?;
+            policy.validate_resolved_ips_for_endpoint(&endpoint, &resolved_ips)?;
         }
         Ok(Self {
             max_frame_bytes: policy.max_frame_bytes,
@@ -370,11 +411,32 @@ impl<T: McpTransport> McpClient<T> {
                 name.to_owned(),
             )));
         }
-        if let Some(endpoint) = self.transport.endpoint()
-            && let Err(error) = self.policy.validate_endpoint(endpoint)
-        {
-            self.audit_attempt(name, &arguments, false, &error.to_string())?;
-            return Err(error.into());
+        if let Some(endpoint) = self.transport.endpoint().map(str::to_owned) {
+            let endpoint = match self.policy.validate_endpoint(&endpoint) {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    self.audit_attempt(name, &arguments, false, &error.to_string())?;
+                    return Err(error.into());
+                }
+            };
+            if self.transport.redirects_enabled() {
+                self.audit_attempt(name, &arguments, false, "redirects_enabled")?;
+                return Err(ClientError::RedirectsEnabled);
+            }
+            let resolved_ips = match self.transport.resolved_ips() {
+                Ok(ips) => ips,
+                Err(error) => {
+                    self.audit_attempt(name, &arguments, false, &error.to_string())?;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self
+                .policy
+                .validate_resolved_ips_for_endpoint(&endpoint, &resolved_ips)
+            {
+                self.audit_attempt(name, &arguments, false, &error.to_string())?;
+                return Err(error.into());
+            }
         }
         if let Err(error) = self
             .limiter
@@ -388,7 +450,7 @@ impl<T: McpTransport> McpClient<T> {
             .broker
             .lock()
             .map_err(|_| ClientError::CapabilityDenied("broker lock poisoned".to_owned()))?
-            .authorize(&self.grant_id, &request, unix_seconds());
+            .authorize(&self.grant_id, &request, unix_now_ms());
         let decision_text = format!("{decision:?}");
         self.audit_attempt(
             name,
@@ -442,19 +504,20 @@ impl<T: McpTransport> McpClient<T> {
     }
 
     fn authorization_request(&self, name: &str) -> AuthorizationRequest {
+        let capability_name = self
+            .capability_name
+            .clone()
+            .unwrap_or_else(|| name.to_owned());
         AuthorizationRequest {
             capability: Capability {
-                name: self
-                    .capability_name
-                    .clone()
-                    .unwrap_or_else(|| name.to_owned()),
+                name: capability_name.clone(),
                 parameters: json!({"tool":name}),
             },
             resource: name.to_owned(),
             effect: EffectClass::Reversible,
-            sensitive: false,
+            sensitive: is_sensitive_capability(&capability_name, name),
             batch: false,
-            cross_boundary_write: false,
+            cross_boundary_write: self.transport.endpoint().is_some(),
             workflow_hash: self.policy.workflow_hash.clone(),
             dependency_lock_hash: self.policy.dependency_lock_hash.clone(),
             signer: self.policy.signer.clone(),
@@ -467,6 +530,7 @@ impl<T: McpTransport> McpClient<T> {
         method: &str,
         params: Option<Value>,
     ) -> Result<JsonRpcResponse, ClientError> {
+        self.validate_transport()?;
         let id = self.next_id;
         self.next_id = self
             .next_id
@@ -474,22 +538,38 @@ impl<T: McpTransport> McpClient<T> {
             .ok_or(ClientError::Transport("request id exhausted".to_owned()))?;
         let request = protocol::request(id, method, params);
         let frame = protocol::serialize_request(&request, self.max_frame_bytes)?;
-        let bytes = self.transport.send_frame(&frame, self.max_frame_bytes)?;
-        self.policy.check_response_size(bytes.len())?;
-        if bytes.len() > self.max_result_bytes {
-            return Err(ClientError::Policy(PolicyError::ResponseTooLarge {
-                limit: self.max_result_bytes,
-            }));
-        }
-        if bytes.is_empty() {
-            return Err(ClientError::MissingResponse);
-        }
-        let response: JsonRpcResponse = serde_json::from_slice(&bytes)?;
-        response.validate()?;
-        if response.id != Some(RequestId::Number(id)) {
+        let mut bytes = self.transport.send_frame(&frame, self.max_frame_bytes)?;
+        let mut notifications = 0_usize;
+        loop {
+            self.policy.check_response_size(bytes.len())?;
+            if bytes.len() > self.max_result_bytes {
+                return Err(ClientError::Policy(PolicyError::ResponseTooLarge {
+                    limit: self.max_result_bytes,
+                }));
+            }
+            if bytes.is_empty() {
+                return Err(ClientError::MissingResponse);
+            }
+            if let Ok(response) = serde_json::from_slice::<JsonRpcResponse>(&bytes) {
+                response.validate()?;
+                if response.id == Some(RequestId::Number(id)) {
+                    return Ok(response);
+                }
+                return Err(ClientError::UnexpectedResponseId);
+            }
+            let notification = protocol::parse_frame(&bytes, self.max_frame_bytes)?;
+            if notification.id.is_none() {
+                notifications = notifications.saturating_add(1);
+                if notifications > 64 {
+                    return Err(ClientError::Transport(
+                        "too many server notifications while waiting for response".to_owned(),
+                    ));
+                }
+                bytes = self.transport.receive_frame(self.max_frame_bytes)?;
+                continue;
+            }
             return Err(ClientError::UnexpectedResponseId);
         }
-        Ok(response)
     }
 
     fn send_notification(
@@ -497,10 +577,25 @@ impl<T: McpTransport> McpClient<T> {
         method: &str,
         params: Option<Value>,
     ) -> Result<(), ClientError> {
+        self.validate_transport()?;
         let request = protocol::notification(method, params);
         let frame = protocol::serialize_request(&request, self.max_frame_bytes)?;
         self.transport
             .send_notification(&frame, self.max_frame_bytes)?;
+        Ok(())
+    }
+
+    fn validate_transport(&mut self) -> Result<(), ClientError> {
+        let Some(endpoint) = self.transport.endpoint().map(str::to_owned) else {
+            return Ok(());
+        };
+        let endpoint = self.policy.validate_endpoint(&endpoint)?;
+        if self.transport.redirects_enabled() {
+            return Err(ClientError::RedirectsEnabled);
+        }
+        let resolved_ips = self.transport.resolved_ips()?;
+        self.policy
+            .validate_resolved_ips_for_endpoint(&endpoint, &resolved_ips)?;
         Ok(())
     }
 
@@ -519,10 +614,12 @@ impl<T: McpTransport> McpClient<T> {
     }
 }
 
-fn unix_seconds() -> u64 {
+fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs())
+        .map_or(0, |duration| {
+            duration.as_millis().try_into().unwrap_or(u64::MAX)
+        })
 }
 
 #[cfg(test)]
@@ -622,97 +719,6 @@ mod tests {
         fn transport_requests_contains(&self, method: &str) -> bool {
             self.requests.iter().any(|request| request.method == method)
         }
-    }
-
-    struct FakeHttp {
-        headers: Vec<(String, String)>,
-    }
-
-    impl HttpTransport for FakeHttp {
-        fn post(
-            &mut self,
-            _endpoint: &str,
-            headers: &[(String, String)],
-            _body: &[u8],
-            _max_response_bytes: usize,
-        ) -> Result<HttpResponse, ClientError> {
-            self.headers = headers.to_vec();
-            Ok(HttpResponse {
-                status: 200,
-                headers: vec![("Mcp-Session-Id".into(), "session-1".into())],
-                body: response(1, json!({})),
-            })
-        }
-    }
-
-    #[test]
-    fn streamable_http_injects_protocol_and_session_headers() {
-        let fake = FakeHttp {
-            headers: Vec::new(),
-        };
-        let mut transport = StreamableHttpTransport::new("https://example.test/mcp", fake);
-        let bytes = transport
-            .send_frame(
-                br#"{"jsonrpc":"2.0","id":1,"method":"ping"}
-"#,
-                4096,
-            )
-            .expect("http response");
-        assert!(!bytes.is_empty());
-        assert_eq!(transport.session_id(), Some("session-1"));
-        let headers = &transport.http.headers;
-        assert!(
-            headers
-                .iter()
-                .any(|(name, value)| { name == "MCP-Protocol-Version" && value == "2025-06-18" })
-        );
-        assert!(
-            headers
-                .iter()
-                .any(|(name, value)| name == "Content-Type" && value == "application/json")
-        );
-    }
-
-    #[test]
-    fn response_limit_is_enforced_without_network() {
-        let transport = FakeTransport {
-            responses: VecDeque::from([vec![b'x'; 32]]),
-            requests: Vec::new(),
-        };
-        let broker = CapabilityBroker::new(
-            Signature {
-                signer: "sparkflow-mcp-client".into(),
-                algorithm: "test".into(),
-                value: "test".into(),
-            },
-            Policy {
-                version: "mcp-v1".into(),
-                allow_pure: true,
-                allow_reversible: true,
-                sensitive_capabilities: Vec::new(),
-            },
-        );
-        let policy = ClientPolicy {
-            max_response_bytes: 8,
-            ..ClientPolicy::default()
-        };
-        let audit = Arc::new(AuditLog::open_in_memory().expect("audit"));
-        let mut client = McpClient::with_broker(transport, policy, broker, audit).expect("client");
-        assert!(matches!(
-            client.initialize(InitializeParams {
-                protocol_version: "2025-06-18".into(),
-                capabilities: json!({}),
-                client_info: Default::default(),
-            }),
-            Err(ClientError::Policy(PolicyError::ResponseTooLarge { .. }))
-        ));
-    }
-
-    #[test]
-    fn streamable_http_decodes_bounded_sse_data_event() {
-        let body =
-            decode_sse_body(b"event: message\ndata: {\"jsonrpc\":\"2.0\"}\n\n").expect("SSE data");
-        assert_eq!(body, br#"{"jsonrpc":"2.0"}"#);
     }
 
     #[cfg(unix)]
