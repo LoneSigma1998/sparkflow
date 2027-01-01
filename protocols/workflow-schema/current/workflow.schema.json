@@ -6,7 +6,7 @@
   "additionalProperties": false,
   "required": ["schema_version", "id", "name", "nodes", "edges"],
   "properties": {
-    "schema_version": {"const": "1"},
+    "schema_version": {"const": 1},
     "id": {"type": "string", "pattern": "^[a-z][a-z0-9._-]{2,127}$"},
     "name": {"type": "string", "minLength": 1, "maxLength": 160},
     "description": {"type": "string", "maxLength": 4000},
