@@ -10,4 +10,11 @@ description = "macOS AppKit Plain Surface thin UI shell and platform integration
 serde.workspace = true
 serde_json.workspace = true
 sparkflow-ui-protocol = { version = "0.1.0", path = "../ui-protocol" }
-thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-quartz-core = "0.3.2"
+mach2 = "0.6.0"

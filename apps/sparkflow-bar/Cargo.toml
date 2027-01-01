@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "Sparkflow hot-path desktop launcher binary linking core-kernel and native thin shells"
 
 [dependencies]
+arc-swap = "1.7"
 sparkflow-core-kernel = { version = "0.1.0", path = "../../crates/core-kernel" }
 sparkflow-ui-protocol = { version = "0.1.0", path = "../../crates/ui-protocol" }
 thiserror.workspace = true
