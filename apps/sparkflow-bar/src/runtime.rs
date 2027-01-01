@@ -75,6 +75,7 @@ pub struct KernelRuntime {
 
 impl Drop for KernelRuntime {
     fn drop(&mut self) {
+        self.shared.rerun_generation.fetch_add(1, Ordering::AcqRel);
         self.shared.shutting_down.store(true, Ordering::Release);
         if let Some(tx) = self.work_tx.take() {
             let _ = tx.try_send(WorkerCommand::Shutdown);
@@ -447,14 +448,43 @@ pub(crate) fn is_open_smart_clipboard_key(kl: &str) -> bool {
     matches!(kl, "⌘⇧v" | "⇧⌘v") || has_primary_shift_plus(kl, "+v")
 }
 
-pub(crate) fn parse_plugin_exec_modifier(kl: &str) -> Option<&'static str> {
+pub(crate) fn parse_plugin_exec_modifier(kl: &str) -> Option<String> {
     match kl {
-        "cmd+enter" | "command+enter" | "super+enter" | "meta+enter" | "cmd+return" | "⌘↩" => {
-            Some("cmd")
-        }
-        "alt+enter" | "option+enter" | "opt+enter" | "alt+return" | "⌥↩" => Some("alt"),
-        "ctrl+enter" | "control+enter" | "ctrl+return" | "⌃↩" => Some("ctrl"),
-        _ => None,
+        "⌘↩" => return Some("cmd".into()),
+        "⌥↩" => return Some("alt".into()),
+        "⌃↩" => return Some("ctrl".into()),
+        "🌐↩" => return Some("fn".into()),
+        _ => {}
+    }
+    if matches!(kl, "shift+enter" | "shift+return" | "shiftenter") {
+        return None;
+    }
+    let has_enter = kl.ends_with("+enter") || kl.ends_with("+return") || kl.ends_with("+↩");
+    if !has_enter {
+        return None;
+    }
+    crate::plugin_merge::normalize_modifier_key(kl)
+}
+
+pub(crate) fn parse_plugin_copy_key(kl: &str) -> Option<Option<String>> {
+    if matches!(kl, "⇧⌘c" | "⌘⇧c") || has_primary_shift_plus(kl, "+c") {
+        return Some(None);
+    }
+    let prefix = kl.strip_suffix("+c")?;
+    let norm = crate::plugin_merge::normalize_modifier_key(prefix)?;
+    norm.split('+').any(|t| t == "fn").then_some(Some(norm))
+}
+
+pub(crate) fn parse_largetype_key(kl: &str) -> Option<Option<String>> {
+    if matches!(kl, "largetype" | "large_type" | "⌘l") {
+        return Some(None);
+    }
+    let prefix = kl.strip_suffix("+l")?;
+    let norm = crate::plugin_merge::normalize_modifier_key(prefix)?;
+    if matches!(norm.as_str(), "cmd" | "ctrl") {
+        Some(None)
+    } else {
+        Some(Some(norm))
     }
 }
 
@@ -852,6 +882,34 @@ mod tests {
             drop_start.elapsed() < Duration::from_secs(1),
             "worker thread shutdown should complete promptly"
         );
+    }
+
+    #[test]
+    fn parses_alfred_v2_fn_chords_copy_and_largetype_shortcuts() {
+        assert_eq!(
+            parse_plugin_exec_modifier("fn+enter").as_deref(),
+            Some("fn")
+        );
+        assert_eq!(
+            parse_plugin_exec_modifier("fn+return").as_deref(),
+            Some("fn")
+        );
+        assert_eq!(
+            parse_plugin_exec_modifier("fn+shift+enter").as_deref(),
+            Some("fn+shift")
+        );
+        assert_eq!(
+            parse_plugin_exec_modifier("shift+cmd+enter").as_deref(),
+            Some("cmd+shift")
+        );
+        assert_eq!(parse_plugin_exec_modifier("shift+enter"), None);
+        assert_eq!(parse_plugin_copy_key("shift+cmd+c"), Some(None));
+        assert_eq!(parse_plugin_copy_key("fn+c"), Some(Some("fn".into())));
+        assert_eq!(parse_largetype_key("cmd+l"), Some(None));
+        assert_eq!(parse_largetype_key("ctrl+l"), Some(None));
+        assert_eq!(parse_largetype_key("largetype"), Some(None));
+        assert_eq!(parse_largetype_key("fn+l"), Some(Some("fn".into())));
+        assert_eq!(parse_largetype_key("l"), None);
     }
 
     fn find_metric(node: &SemanticNode) -> Option<&str> {

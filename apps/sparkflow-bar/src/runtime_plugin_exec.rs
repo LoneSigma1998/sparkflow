@@ -1,0 +1,741 @@
+//! Real external-trust plugin execution, strict QuickLook containment, Large Type
+//! presentation overlay, and cancellable rerun helpers for `KernelWorker`
+//! (`#![forbid(unsafe_code)]`).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use sparkflow_core_kernel::{
+    ActionExecutor, ActionKind, ActionRequest, ExecutionEffect, ExecutionOutcome,
+    ExternalAuthorization, SparkflowKernel, WorkflowTrustMetadata,
+};
+use sparkflow_ui_protocol::{
+    ActionCard, CodeBlock, Component, Notice, NoticeTone, PrimitiveCommon, RiskLevel, SemanticNode,
+    UiLimits, UiStateSnapshot, validate_snapshot,
+};
+
+use crate::plugin_merge::{
+    PluginExecutionPlan, PluginMetaAction, QuickLookResolved, normalize_modifier_key,
+    resolve_plugin_execution, resolve_plugin_meta_execution, resolve_quicklook_under_plugin_root,
+};
+use crate::plugins::{
+    InstalledPlugin, MAX_RERUN_SECS, MIN_RERUN_SECS, PluginInvokeRequest, PluginItemMeta,
+    PluginKind, PluginRegistry, WarmPluginBridge,
+};
+use crate::runtime::RuntimeCompletion;
+use sparkflow_core_search::SearchItem;
+
+pub(super) const PLUGIN_INVOKE_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_SCRIPT_FILTER_INVOKE_ARG_BYTES: usize = 8 * 1024;
+const MAX_LARGETYPE_BYTES: usize = 4_096;
+pub(super) const MAX_REJECTED_QUICKLOOKS: usize = 64;
+
+#[derive(Clone, Debug)]
+pub(super) struct PendingPluginInvocation {
+    pub(super) plugin: InstalledPlugin,
+    pub(super) request: PluginInvokeRequest,
+    pub(super) workflow_id: String,
+    pub(super) trust: WorkflowTrustMetadata,
+    pub(super) has_explicit_item_meta: bool,
+}
+
+pub(super) struct ScheduledRerun {
+    pub(super) due_at: Instant,
+    pub(super) generation: u64,
+    pub(super) sequence: u64,
+    pub(super) query: String,
+    pub(super) completion: RuntimeCompletion,
+}
+
+/// Resolves the owning [`InstalledPlugin`] for a `plugin:*` row, preferring explicit
+/// `meta.plugin_id` and otherwise matching the longest registered plugin ID prefix.
+pub(super) fn find_owning_plugin(
+    registry: &PluginRegistry,
+    workflow_id: &str,
+    meta: Option<&PluginItemMeta>,
+) -> Option<InstalledPlugin> {
+    if let Some(m) = meta
+        && let Some(found) = registry.plugins().iter().find(|p| p.id == m.plugin_id)
+    {
+        return Some(found.clone());
+    }
+    let rest = workflow_id.strip_prefix("plugin:")?;
+    registry
+        .plugins()
+        .iter()
+        .filter(|p| {
+            rest == p.id
+                || rest
+                    .strip_prefix(p.id.as_str())
+                    .is_some_and(|tail| tail.starts_with(':'))
+        })
+        .max_by_key(|p| p.id.len())
+        .cloned()
+}
+
+/// Extracts the argument portion of `query` after stripping the plugin's leading keyword.
+pub(super) fn strip_keyword_prefix(query: &str, keyword: &str) -> String {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || keyword.is_empty() {
+        return trimmed.to_owned();
+    }
+    let (head, tail) = trimmed
+        .find(char::is_whitespace)
+        .map_or((trimmed, ""), |i| (&trimmed[..i], trimmed[i..].trim()));
+    if head.eq_ignore_ascii_case(keyword) {
+        tail.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Builds canonical external authorization parameters binding exact invocation arguments
+/// and variable keys (without leaking raw values into capability binding descriptors).
+pub(super) fn build_auth_parameters(
+    plugin: &InstalledPlugin,
+    req: &PluginInvokeRequest,
+) -> (ExecutionEffect, String, Value) {
+    let (effect, resource, mut params) = plugin.primary_effect_and_resource();
+    let var_keys: Vec<&str> = req.variables.keys().map(String::as_str).collect();
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert("query".into(), json!(req.query));
+        obj.insert("arg".into(), json!(req.arg));
+        obj.insert("args".into(), json!(req.args));
+        obj.insert("modifier".into(), json!(req.modifier));
+        obj.insert("variable_keys".into(), json!(var_keys));
+    }
+    (effect, resource, params)
+}
+
+fn should_invoke_script_filter(inv: &PendingPluginInvocation) -> bool {
+    let total_arg_bytes: usize = inv
+        .request
+        .args
+        .iter()
+        .map(String::len)
+        .sum::<usize>()
+        .saturating_add(inv.request.arg.len());
+    if total_arg_bytes > MAX_SCRIPT_FILTER_INVOKE_ARG_BYTES {
+        return false;
+    }
+    !inv.has_explicit_item_meta
+        || inv.request.args.len() > 1
+        || !inv.request.variables.is_empty()
+        || inv.request.arg.trim().is_empty()
+        || inv.request.modifier.is_some()
+}
+
+fn kind_label(kind: &PluginKind) -> &'static str {
+    match kind {
+        PluginKind::Wasm { .. } => "wasm",
+        PluginKind::Workflow { .. } => "workflow",
+        PluginKind::ScriptFilter { .. } => "script_filter",
+    }
+}
+
+fn non_empty_owned(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_copy_payload(
+    inv: &PendingPluginInvocation,
+    invoke_copy: Option<&str>,
+    invoke_output: &str,
+) -> Option<String> {
+    let req = &inv.request;
+    match &inv.plugin.kind {
+        PluginKind::Wasm { .. } => {
+            if req.modifier.is_some() && !req.arg.trim().is_empty() {
+                return Some(req.arg.clone());
+            }
+            non_empty_owned(invoke_copy)
+                .or_else(|| non_empty_owned(req.copy_text.as_deref()))
+                .or_else(|| non_empty_owned(Some(&req.arg)))
+                .or_else(|| non_empty_owned(Some(invoke_output)))
+        }
+        PluginKind::Workflow { .. } => {
+            if req.modifier.is_some() && !req.arg.trim().is_empty() {
+                return Some(req.arg.clone());
+            }
+            if inv.has_explicit_item_meta && !req.arg.trim().is_empty() {
+                return Some(req.arg.clone());
+            }
+            non_empty_owned(invoke_copy)
+                .or_else(|| non_empty_owned(req.copy_text.as_deref()))
+                .or_else(|| non_empty_owned(Some(invoke_output)))
+                .or_else(|| non_empty_owned(Some(&req.arg)))
+        }
+        PluginKind::ScriptFilter { .. } => {
+            if inv.has_explicit_item_meta && !req.arg.trim().is_empty() {
+                return Some(req.arg.clone());
+            }
+            non_empty_owned(invoke_copy)
+                .or_else(|| non_empty_owned(Some(&req.arg)))
+                .or_else(|| non_empty_owned(req.copy_text.as_deref()))
+                .or_else(|| non_empty_owned(Some(invoke_output)))
+        }
+    }
+}
+
+/// Executes an authorized external plugin invocation via [`WarmPluginBridge::invoke_plugin`],
+/// applies the observable [`ActionKind::CopyText`] side effect via `executor`, and records
+/// a tamper-evident `external_workflow.executed` audit event on `kernel`.
+pub(super) fn execute_authorized_plugin(
+    kernel: &SparkflowKernel,
+    executor: &dyn ActionExecutor,
+    bridge: &WarmPluginBridge,
+    inv: &PendingPluginInvocation,
+    grant_id: &str,
+) -> ExecutionOutcome {
+    let run_bridge = match &inv.plugin.kind {
+        PluginKind::Wasm { .. } | PluginKind::Workflow { .. } => true,
+        PluginKind::ScriptFilter { .. } => should_invoke_script_filter(inv),
+    };
+
+    let (executed, used_wasm_host, output_text, invoke_copy, events, base_message) = if run_bridge {
+        match bridge.invoke_plugin(
+            &inv.plugin,
+            &inv.request,
+            Some(grant_id),
+            PLUGIN_INVOKE_TIMEOUT,
+        ) {
+            Ok(res) => (
+                res.executed,
+                res.used_wasm_host,
+                res.output_text,
+                res.copy_text,
+                res.events,
+                res.message,
+            ),
+            Err(err) => {
+                let outcome = ExecutionOutcome::keep_open(false, format!("插件执行失败: {err}"));
+                let _ = kernel.record_external_execution(
+                    &inv.workflow_id,
+                    &inv.trust,
+                    outcome.clone(),
+                    json!({
+                        "plugin_id": inv.plugin.id,
+                        "kind": kind_label(&inv.plugin.kind),
+                        "grant_id": grant_id,
+                        "used_wasm_host": matches!(inv.plugin.kind, PluginKind::Wasm { .. }),
+                        "error": err.to_string(),
+                        "arg": inv.request.arg,
+                        "args": inv.request.args,
+                        "modifier": inv.request.modifier,
+                        "variables": inv.request.variables,
+                    }),
+                );
+                return outcome;
+            }
+        }
+    } else {
+        let fallback_text = non_empty_owned(Some(&inv.request.arg))
+            .or_else(|| non_empty_owned(inv.request.copy_text.as_deref()))
+            .unwrap_or_default();
+        let msg = if fallback_text.is_empty() {
+            format!("已执行 {}", inv.plugin.name)
+        } else {
+            fallback_text.clone()
+        };
+        (
+            true,
+            false,
+            fallback_text.clone(),
+            (!fallback_text.is_empty()).then_some(fallback_text),
+            Vec::new(),
+            msg,
+        )
+    };
+
+    let copy_text = resolve_copy_payload(inv, invoke_copy.as_deref(), &output_text);
+    let mut copy_error: Option<String> = None;
+    if executed && let Some(ref text) = copy_text {
+        let req = ActionRequest {
+            workflow_id: inv.workflow_id.clone(),
+            kind: ActionKind::CopyText {
+                text: text.clone(),
+                label: inv.plugin.name.clone(),
+            },
+            effect: inv.plugin.trust.effect,
+        };
+        if let Err(err) = executor.execute(&req) {
+            copy_error = Some(err.to_string());
+        }
+    }
+
+    let final_ok = executed && copy_error.is_none();
+    let outcome = if final_ok {
+        ExecutionOutcome::hidden(base_message)
+    } else {
+        let msg = copy_error
+            .as_ref()
+            .map(|e| format!("复制插件输出失败: {e}"))
+            .unwrap_or(base_message);
+        ExecutionOutcome::keep_open(false, msg)
+    };
+
+    let details = json!({
+        "plugin_id": inv.plugin.id,
+        "kind": kind_label(&inv.plugin.kind),
+        "grant_id": grant_id,
+        "used_wasm_host": used_wasm_host,
+        "output_text": output_text,
+        "copy_text": copy_text,
+        "events": events,
+        "arg": inv.request.arg,
+        "args": inv.request.args,
+        "modifier": inv.request.modifier,
+        "variables": inv.request.variables,
+        "copy_error": copy_error,
+    });
+    let _ =
+        kernel.record_external_execution(&inv.workflow_id, &inv.trust, outcome.clone(), details);
+    outcome
+}
+
+/// Strictly validates QuickLook against the owning plugin's canonical root directory.
+/// Rejects absolute paths, traversal, symlinks escaping `plugin.root_dir`, and non-HTTPS schemes.
+pub(super) fn execute_plugin_quicklook(
+    kernel: &SparkflowKernel,
+    executor: &dyn ActionExecutor,
+    bridge: &WarmPluginBridge,
+    workflow_id: &str,
+    meta: &PluginItemMeta,
+    rejected_reason: Option<&str>,
+) -> Option<ExecutionOutcome> {
+    let raw = match meta.quicklook_url.as_deref() {
+        Some(raw) => raw,
+        None => {
+            let reason = rejected_reason?;
+            let _ = kernel.audit_log().append_value(
+                "plugin.quicklook.denied",
+                json!({
+                    "workflow_id": workflow_id,
+                    "plugin_id": meta.plugin_id,
+                    "reason": reason,
+                }),
+            );
+            return Some(ExecutionOutcome::keep_open(
+                false,
+                "已拒绝越权 QuickLook 预览路径",
+            ));
+        }
+    };
+
+    let Some(plugin) = find_owning_plugin(bridge.registry(), workflow_id, Some(meta)) else {
+        let _ = kernel.audit_log().append_value(
+            "plugin.quicklook.denied",
+            json!({
+                "workflow_id": workflow_id,
+                "plugin_id": meta.plugin_id,
+                "raw_target": raw,
+                "reason": "missing_plugin_root",
+            }),
+        );
+        return Some(ExecutionOutcome::keep_open(
+            false,
+            "已拒绝 QuickLook：无法验证插件根目录",
+        ));
+    };
+
+    let Some(resolved) = resolve_quicklook_under_plugin_root(raw, &plugin.root_dir) else {
+        let _ = kernel.audit_log().append_value(
+            "plugin.quicklook.denied",
+            json!({
+                "workflow_id": workflow_id,
+                "plugin_id": plugin.id,
+                "raw_target": raw,
+                "reason": "outside_plugin_root_or_symlink",
+            }),
+        );
+        return Some(ExecutionOutcome::keep_open(
+            false,
+            "已拒绝越权 QuickLook 预览路径",
+        ));
+    };
+
+    let (kind, audited_target) = match resolved {
+        QuickLookResolved::HttpsUrl(url) => (ActionKind::OpenUrl { url: url.clone() }, url),
+        QuickLookResolved::LocalFile(canonical) => {
+            let path = canonical.to_string_lossy().into_owned();
+            (ActionKind::QuickLook { path: path.clone() }, path)
+        }
+    };
+    let request = ActionRequest {
+        workflow_id: format!("plugin:quicklook:{workflow_id}"),
+        kind,
+        effect: ExecutionEffect::Pure,
+    };
+    let outcome = match executor.execute(&request) {
+        Ok(_) => {
+            let _ = kernel.audit_log().append_value(
+                "plugin.quicklook",
+                json!({
+                    "workflow_id": request.workflow_id,
+                    "plugin_id": plugin.id,
+                    "target": audited_target,
+                }),
+            );
+            ExecutionOutcome::keep_open(true, "已打开 QuickLook 预览")
+        }
+        Err(err) => ExecutionOutcome::keep_open(false, format!("QuickLook 预览失败: {err}")),
+    };
+    Some(outcome)
+}
+
+/// Extracts `(item_id, reason)` pairs for any QuickLook URLs rejected during Alfred JSON parsing.
+pub(super) fn extract_rejected_quicklooks(warnings: &[String]) -> Vec<(String, String)> {
+    warnings
+        .iter()
+        .filter_map(|w| {
+            let (item_id, reason) = w.split_once(": rejected quicklookurl:")?;
+            Some((item_id.trim().to_owned(), reason.trim().to_owned()))
+        })
+        .collect()
+}
+
+/// Clamps an Alfred v2 `rerun` interval into `[MIN_RERUN_SECS, MAX_RERUN_SECS]`.
+pub(super) fn clamp_rerun_duration(secs: f64) -> Duration {
+    let clamped = if secs.is_finite() {
+        secs.clamp(MIN_RERUN_SECS, MAX_RERUN_SECS)
+    } else {
+        MAX_RERUN_SECS
+    };
+    Duration::from_secs_f64(clamped)
+}
+
+/// Builds a protocol-valid Large Type (`Cmd+L` / `Ctrl+L`) overlay snapshot using only
+/// canonical semantic primitives (`Notice`, `ActionCard`, `CodeBlock`).
+pub(super) fn build_largetype_snapshot(
+    current: &UiStateSnapshot,
+    seq: u64,
+    text: &str,
+) -> Option<Arc<UiStateSnapshot>> {
+    let bounded = truncate_utf8(text.trim(), MAX_LARGETYPE_BYTES);
+    if bounded.is_empty() {
+        return None;
+    }
+    let mut next = current.clone();
+    next.sequence = seq.max(current.sequence);
+    next.root.children.retain(|n| {
+        !matches!(
+            n.id.as_str(),
+            "largetype-overlay"
+                | "detail-card"
+                | "detail-risk"
+                | "detail-resources"
+                | "detail-code"
+        )
+    });
+    next.root.children.push(SemanticNode::new(
+        "largetype-overlay",
+        "大字预览 (Large Type)",
+        Component::Notice(Notice {
+            common: PrimitiveCommon::new("largetype-overlay", "大字预览 (Large Type)"),
+            tone: NoticeTone::Info,
+            title: "Large Type · 按 Esc 退出".into(),
+            body: bounded.clone(),
+        }),
+    ));
+    next.root.children.push(SemanticNode::new(
+        "detail-card",
+        "大字预览卡片",
+        Component::ActionCard(ActionCard {
+            common: PrimitiveCommon::new("detail-card", "大字预览卡片"),
+            title: "Large Type".into(),
+            summary: "大字模式展示中 · 按 Esc 返回结果列表".into(),
+            risk: RiskLevel::None,
+        }),
+    ));
+    next.root.children.push(SemanticNode::new(
+        "detail-code",
+        "大字预览内容",
+        Component::CodeBlock(CodeBlock {
+            common: PrimitiveCommon::new("detail-code", "大字预览内容"),
+            language: "largetype".into(),
+            code: bounded,
+            line_numbers: false,
+        }),
+    ));
+    validate_snapshot(&next, &UiLimits::default()).ok()?;
+    Some(Arc::new(next))
+}
+
+/// Resolves fallback Large Type text for a non-plugin list row from the snapshot tree.
+pub(super) fn selected_row_largetype_text(snapshot: &UiStateSnapshot) -> Option<(String, String)> {
+    let results = snapshot.root.children.iter().find(|n| n.id == "results")?;
+    let mut items = Vec::new();
+    collect_list_items(results, &mut items);
+    let (id, title, subtitle) = items.get(snapshot.keyboard.selected_index)?;
+    let text = if !title.trim().is_empty() {
+        title.clone()
+    } else {
+        subtitle.clone().unwrap_or_default()
+    };
+    (!text.trim().is_empty()).then_some((id.clone(), text))
+}
+
+fn collect_list_items(node: &SemanticNode, out: &mut Vec<(String, String, Option<String>)>) {
+    if let Component::ListItem(item) = &node.component {
+        out.push((node.id.clone(), item.title.clone(), item.subtitle.clone()));
+    }
+    for child in &node.children {
+        collect_list_items(child, out);
+    }
+}
+
+/// Resolves copy text for `Shift+Cmd+C` / `Fn+C` keep-open copy actions, honoring
+/// modifier overrides (such as `mods.fn.arg`) when present.
+pub(super) fn resolve_copy_for_modifier(
+    meta: &PluginItemMeta,
+    modifier: Option<&str>,
+) -> Option<String> {
+    if let Some(m) = modifier
+        && let Some(mod_entry) = meta.mods.get(m)
+        && let Some(arg) = mod_entry.arg.as_ref()
+    {
+        let joined = arg.joined();
+        if !joined.trim().is_empty() {
+            return Some(joined);
+        }
+    }
+    crate::plugin_merge::resolve_plugin_copy(meta)
+}
+
+pub(super) enum PreparedPluginAction {
+    Autocomplete(String),
+    Disabled(String),
+    Invoke(Box<PendingPluginInvocation>),
+    Denied(String),
+}
+
+/// Resolves the owning plugin, Alfred v2 / fallback execution payload, and cryptographic
+/// package trust metadata for a `plugin:*` execution. Never routes to `ActionKind::Workflow`.
+pub(super) fn prepare_plugin_invocation(
+    kernel: &SparkflowKernel,
+    bridge: &WarmPluginBridge,
+    workflow_id: &str,
+    meta: Option<&PluginItemMeta>,
+    item: Option<&SearchItem>,
+    current_query: &str,
+    modifier: Option<&str>,
+) -> PreparedPluginAction {
+    let Some(plugin) = find_owning_plugin(bridge.registry(), workflow_id, meta) else {
+        let _ = kernel.audit_log().append_value(
+            "external_workflow.denied",
+            json!({ "workflow_id": workflow_id, "reason": "PluginNotFound" }),
+        );
+        return PreparedPluginAction::Denied(format!("未找到插件: {workflow_id}"));
+    };
+
+    let query_arg = strip_keyword_prefix(current_query, &plugin.keyword);
+    let (request, has_explicit_item_meta) = if let Some(meta) = meta {
+        match resolve_plugin_meta_execution(meta, modifier) {
+            PluginMetaAction::Autocomplete { query, .. } => {
+                return PreparedPluginAction::Autocomplete(query);
+            }
+            PluginMetaAction::Disabled { subtitle, .. } => {
+                return PreparedPluginAction::Disabled(
+                    subtitle.unwrap_or_else(|| "该插件项不可执行".into()),
+                );
+            }
+            PluginMetaAction::Execute {
+                arg,
+                args,
+                modifier: norm_mod,
+                variables,
+                copy_text,
+                ..
+            } => (
+                PluginInvokeRequest {
+                    query: query_arg,
+                    arg,
+                    args,
+                    variables,
+                    modifier: norm_mod,
+                    copy_text,
+                },
+                true,
+            ),
+        }
+    } else {
+        match resolve_plugin_execution(workflow_id, item, bridge.registry()) {
+            PluginExecutionPlan::Autocomplete(query) => {
+                return PreparedPluginAction::Autocomplete(query);
+            }
+            PluginExecutionPlan::CopyText(text) => {
+                let args = if text.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![text.clone()]
+                };
+                (
+                    PluginInvokeRequest {
+                        query: query_arg,
+                        arg: text,
+                        args,
+                        variables: BTreeMap::new(),
+                        modifier: modifier.and_then(normalize_modifier_key),
+                        copy_text: None,
+                    },
+                    false,
+                )
+            }
+            PluginExecutionPlan::Workflow(wf_target) => {
+                let fallback_arg = if !query_arg.is_empty() {
+                    query_arg.clone()
+                } else {
+                    wf_target
+                        .strip_prefix("plugin:")
+                        .map(|_| "")
+                        .unwrap_or("")
+                        .to_owned()
+                };
+                let args = if fallback_arg.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![fallback_arg.clone()]
+                };
+                (
+                    PluginInvokeRequest {
+                        query: query_arg,
+                        arg: fallback_arg,
+                        args,
+                        variables: BTreeMap::new(),
+                        modifier: modifier.and_then(normalize_modifier_key),
+                        copy_text: None,
+                    },
+                    false,
+                )
+            }
+        }
+    };
+
+    match plugin.trust_metadata() {
+        Ok(trust) => PreparedPluginAction::Invoke(Box::new(PendingPluginInvocation {
+            plugin,
+            request,
+            workflow_id: workflow_id.to_owned(),
+            trust,
+            has_explicit_item_meta,
+        })),
+        Err(err) => {
+            let _ = kernel.audit_log().append_value(
+                "external_workflow.denied",
+                json!({
+                    "workflow_id": workflow_id,
+                    "plugin_id": plugin.id,
+                    "reason": format!("InvalidTrustMetadata: {err}"),
+                }),
+            );
+            PreparedPluginAction::Denied(format!("插件信任元数据校验失败: {err}"))
+        }
+    }
+}
+
+pub(super) enum ExternalDispatchResult {
+    ConfirmationRequired {
+        pending: Box<PendingPluginInvocation>,
+        snapshot: Box<UiStateSnapshot>,
+    },
+    Executed {
+        outcome: ExecutionOutcome,
+        auth_seq: u64,
+    },
+    Denied(ExecutionOutcome),
+}
+
+/// Runs external authorization via `SparkflowKernel::authorize_external_workflow` and,
+/// when immediately authorized, executes the plugin via `execute_authorized_plugin`.
+pub(super) fn authorize_and_execute_plugin(
+    kernel: &SparkflowKernel,
+    executor: &dyn ActionExecutor,
+    bridge: &WarmPluginBridge,
+    seq: u64,
+    inv: Box<PendingPluginInvocation>,
+) -> ExternalDispatchResult {
+    let (effect, resource, params) = build_auth_parameters(&inv.plugin, &inv.request);
+    let auth_seq = seq.max(kernel.snapshot().sequence.saturating_add(1));
+    match kernel.authorize_external_workflow(
+        auth_seq,
+        &inv.workflow_id,
+        &inv.trust,
+        effect,
+        &resource,
+        params,
+    ) {
+        Ok(ExternalAuthorization::ConfirmationRequired { snapshot }) => {
+            ExternalDispatchResult::ConfirmationRequired {
+                pending: inv,
+                snapshot: Box::new(snapshot),
+            }
+        }
+        Ok(ExternalAuthorization::Authorized { grant_id, .. }) => {
+            let outcome = execute_authorized_plugin(kernel, executor, bridge, &inv, &grant_id);
+            ExternalDispatchResult::Executed { outcome, auth_seq }
+        }
+        Err(err) => ExternalDispatchResult::Denied(ExecutionOutcome::keep_open(
+            false,
+            format!("插件授权被拒绝: {err}"),
+        )),
+    }
+}
+
+/// Builds a Large Type overlay snapshot and appends the `plugin.largetype.shown` audit entry.
+pub(super) fn prepare_largetype_overlay(
+    kernel: &SparkflowKernel,
+    snap: &UiStateSnapshot,
+    seq: u64,
+    selected_plugin: Option<(String, PluginItemMeta)>,
+    modifier: Option<String>,
+) -> Option<Arc<UiStateSnapshot>> {
+    let (workflow_id, text, is_plugin) = if let Some((wf, meta)) = selected_plugin {
+        let text = crate::plugin_merge::resolve_plugin_largetype(&meta, modifier.as_deref())?;
+        (wf, text, true)
+    } else {
+        let (id, text) = selected_row_largetype_text(snap)?;
+        (id, text, false)
+    };
+    let overlay = build_largetype_snapshot(snap, seq, &text)?;
+    let _ = kernel.audit_log().append_value(
+        "plugin.largetype.shown",
+        json!({
+            "workflow_id": workflow_id,
+            "is_plugin": is_plugin,
+            "modifier": modifier,
+            "text_bytes": text.len(),
+        }),
+    );
+    Some(overlay)
+}
+
+/// Inserts a rejected QuickLook entry into a bounded map so memory stays O(1)-capped.
+pub(super) fn record_rejected_quicklooks(
+    target: &mut BTreeMap<String, String>,
+    warnings: &[String],
+) {
+    for (id, reason) in extract_rejected_quicklooks(warnings) {
+        if target.len() >= MAX_REJECTED_QUICKLOOKS
+            && !target.contains_key(&id)
+            && let Some(first) = target.keys().next().cloned()
+        {
+            target.remove(&first);
+        }
+        target.insert(id, reason);
+    }
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
