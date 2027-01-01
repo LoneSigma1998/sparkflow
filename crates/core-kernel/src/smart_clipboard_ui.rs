@@ -2,12 +2,14 @@
 //! Pure in-memory rendering with zero SQLite or filesystem I/O for sub-millisecond `↑`/`↓` switching.
 
 use crate::smart_clipboard::{
-    ClipboardItemKind, SmartClipboardEntry, SmartClipboardSession, truncate_utf8,
+    ClipboardDateFilter, ClipboardItemKind, SmartClipboardEntry, SmartClipboardSession,
+    days_in_month, truncate_utf8,
 };
 use sparkflow_ui_protocol::{
-    ActionCard, Chip, ChipTone, CodeBlock, Component, KeyboardHintPrimitive, KeyboardState, List,
-    ListItem, MediaPreview, Metric, Notice, NoticeTone, PrimitiveCommon, Resource, ResourceList,
-    RiskLevel, SearchField, SemanticNode, ThemeTokens, UiCapabilities, UiStateSnapshot,
+    ActionCard, Button, ButtonKind, Chip, ChipTone, CodeBlock, Component, KeyboardHintPrimitive,
+    KeyboardState, List, ListItem, MediaPreview, Metric, Notice, NoticeTone, PrimitiveCommon,
+    Resource, ResourceList, RiskLevel, SearchField, SemanticNode, ThemeTokens, UiCapabilities,
+    UiStateSnapshot,
 };
 
 pub(crate) const SMART_CLIPBOARD_PLACEHOLDER: &str = "搜索剪贴板历史…";
@@ -64,6 +66,9 @@ pub(crate) fn build_smart_clipboard_snapshot(
 
     let mut children = vec![search];
 
+    // Default State: 3 low-distraction semantic control buttons right after SearchField.
+    children.extend(build_control_buttons(session));
+
     // Progressive Disclosure: only render the 5 category Chips when `⌘F` / `Ctrl+F` opened the filter bar.
     if session.filter_bar_visible {
         for kind in ClipboardItemKind::ALL_KINDS {
@@ -86,7 +91,7 @@ pub(crate) fn build_smart_clipboard_snapshot(
         }
     }
 
-    // Active Date Filter Chip (`⌘D` / `⌥←` / `⌥→`).
+    // Active Date Filter Chip (`⌘D` / `⌥←` / `⌥→` / calendar day).
     if let Some(date_label) = session
         .date_filter
         .chip_label(session.refreshed_at_secs, session.tz_offset_secs)
@@ -116,6 +121,11 @@ pub(crate) fn build_smart_clipboard_snapshot(
                 removable: true,
             }),
         ));
+    }
+
+    // Progressive Disclosure: On-Demand Month Calendar + quick date presets (0 nodes when collapsed!).
+    if session.calendar_visible {
+        children.push(build_month_calendar_node(session));
     }
 
     if let Some(notice) = session.notice.as_ref() {
@@ -161,6 +171,217 @@ pub(crate) fn build_smart_clipboard_snapshot(
         .with_children(children),
         execution: None,
     }
+}
+
+fn build_control_buttons(session: &SmartClipboardSession) -> Vec<SemanticNode> {
+    let filter_active = session.filter_bar_visible || session.category != ClipboardItemKind::All;
+    let date_active = session.calendar_visible || session.date_filter != ClipboardDateFilter::Off;
+    let semantic_active = session.is_semantic_active();
+
+    let make_btn = |id: &str, label: &str, tooltip: &str, action: &str, active: bool| {
+        SemanticNode::new(
+            id,
+            tooltip,
+            Component::Button(Button {
+                common: PrimitiveCommon::new(id, tooltip).with_description(tooltip),
+                label: label.into(),
+                action: action.into(),
+                kind: if active {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                },
+                disabled: false,
+            }),
+        )
+    };
+
+    vec![
+        make_btn(
+            "sc-btn-filter",
+            "筛选",
+            "按分类筛选 (⌘F)",
+            "sc:toggle:filter",
+            filter_active,
+        ),
+        make_btn(
+            "sc-btn-date",
+            "日期",
+            "日期与月历筛选 (⌘D)",
+            "sc:toggle:date",
+            date_active,
+        ),
+        make_btn(
+            "sc-btn-semantic",
+            "语义",
+            "本地脱敏语义搜索 (⌘K / ?)",
+            "sc:toggle:semantic",
+            semantic_active,
+        ),
+    ]
+}
+
+fn build_month_calendar_node(session: &SmartClipboardSession) -> SemanticNode {
+    let (today_year, today_month, today_day) = session.local_today_ymd();
+    let (year, month) = if session.calendar_year > 0 && (1..=12).contains(&session.calendar_month) {
+        (session.calendar_year, session.calendar_month)
+    } else {
+        (today_year, today_month)
+    };
+    let month_label = format!("{year:04}年{month:02}月");
+    let selected_day = session.selected_calendar_day();
+    let days_with_entries = session.days_with_entries_in_month(year, month);
+    let total_days = days_in_month(year, month);
+
+    let mut cal_children = Vec::with_capacity(8 + total_days as usize);
+
+    // Quick date presets.
+    let presets = [
+        (
+            "sc-date-preset-today",
+            "今天",
+            "sc:date:preset:today",
+            matches!(
+                session.date_filter,
+                ClipboardDateFilter::Today | ClipboardDateFilter::DayOffset(0)
+            ),
+        ),
+        (
+            "sc-date-preset-last3d",
+            "最近3天",
+            "sc:date:preset:last3d",
+            matches!(session.date_filter, ClipboardDateFilter::Last3Days),
+        ),
+        (
+            "sc-date-preset-last7d",
+            "最近7天",
+            "sc:date:preset:last7d",
+            matches!(session.date_filter, ClipboardDateFilter::Last7Days),
+        ),
+        (
+            "sc-date-preset-month",
+            "本月",
+            "sc:date:preset:month",
+            matches!(session.date_filter, ClipboardDateFilter::ThisMonth),
+        ),
+        (
+            "sc-date-preset-all",
+            "全部日期",
+            "sc:date:preset:all",
+            matches!(session.date_filter, ClipboardDateFilter::Off),
+        ),
+    ];
+    for (id, label, action, active) in presets {
+        let desc = format!("快捷日期筛选：{label}");
+        cal_children.push(SemanticNode::new(
+            id,
+            desc.clone(),
+            Component::Button(Button {
+                common: PrimitiveCommon::new(id, desc.clone()).with_description(desc),
+                label: label.into(),
+                action: action.into(),
+                kind: if active {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                },
+                disabled: false,
+            }),
+        ));
+    }
+
+    // Month header: prev-month button, month label chip, next-month button.
+    cal_children.push(SemanticNode::new(
+        "sc-cal-prev",
+        "上个月",
+        Component::Button(Button {
+            common: PrimitiveCommon::new("sc-cal-prev", "上个月").with_description("切换至上个月"),
+            label: "◀".into(),
+            action: "sc:cal:prev-month".into(),
+            kind: ButtonKind::Secondary,
+            disabled: false,
+        }),
+    ));
+    cal_children.push(SemanticNode::new(
+        "sc-cal-month",
+        format!("当前月份 {month_label}"),
+        Component::Chip(Chip {
+            common: PrimitiveCommon::new("sc-cal-month", format!("当前月份 {month_label}")),
+            text: month_label.clone(),
+            tone: ChipTone::Neutral,
+            removable: false,
+        }),
+    ));
+    cal_children.push(SemanticNode::new(
+        "sc-cal-next",
+        "下个月",
+        Component::Button(Button {
+            common: PrimitiveCommon::new("sc-cal-next", "下个月").with_description("切换至下个月"),
+            label: "▶".into(),
+            action: "sc:cal:next-month".into(),
+            kind: ButtonKind::Secondary,
+            disabled: false,
+        }),
+    ));
+
+    // Valid day buttons 1..=days_in_month(year, month).
+    for day in 1..=total_days {
+        let iso = format!("{year:04}-{month:02}-{day:02}");
+        let id = format!("sc-cal-day-{iso}");
+        let action = format!("sc:cal:day:{iso}");
+        let is_today = year == today_year && month == today_month && day == today_day;
+        let is_selected = selected_day == Some((year, month, day));
+        let has_entries = days_with_entries.contains(&day);
+
+        let mut tags = Vec::new();
+        if is_today {
+            tags.push("今天");
+        }
+        if is_selected {
+            tags.push("已选中");
+        }
+        if has_entries {
+            tags.push("有记录");
+        }
+        let a11y = if tags.is_empty() {
+            iso.clone()
+        } else {
+            format!("{iso} ({})", tags.join(" · "))
+        };
+        let label = if has_entries {
+            format!("{day}•")
+        } else {
+            format!("{day}")
+        };
+        cal_children.push(SemanticNode::new(
+            id.clone(),
+            a11y.clone(),
+            Component::Button(Button {
+                common: PrimitiveCommon::new(id, a11y.clone()).with_description(a11y),
+                label,
+                action,
+                kind: if is_selected {
+                    ButtonKind::Primary
+                } else {
+                    ButtonKind::Secondary
+                },
+                disabled: false,
+            }),
+        ));
+    }
+
+    SemanticNode::new(
+        "sc-calendar",
+        format!("月历筛选 {month_label}"),
+        Component::ActionCard(ActionCard {
+            common: PrimitiveCommon::new("sc-calendar", format!("月历筛选 {month_label}"))
+                .with_description("按 Esc 收起月历，或点击具体日期筛选"),
+            title: month_label,
+            summary: "快捷日期预设与月历筛选（⌥←/⌥→ 步进，Esc 收起）".into(),
+            risk: RiskLevel::None,
+        }),
+    )
+    .with_children(cal_children)
 }
 
 fn detail_nodes_for_entry(entry: Option<&SmartClipboardEntry>, now_secs: u64) -> Vec<SemanticNode> {
