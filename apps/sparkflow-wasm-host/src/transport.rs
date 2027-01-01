@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FRAME_PREFIX_BYTES: usize = 4;
 const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\";
@@ -135,6 +135,31 @@ impl HostListener {
     }
 }
 
+pub(crate) fn deadline_exceeded_error() -> HostError {
+    HostError::Io(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "wasm host request exceeded deadline",
+    ))
+}
+
+pub(crate) fn remaining_until(deadline: Instant) -> Result<Duration, HostError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(deadline_exceeded_error)
+}
+
+pub(crate) fn is_timeout_io_error(error: &HostError) -> bool {
+    matches!(
+        error,
+        HostError::Io(io_error)
+            if matches!(
+                io_error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+    )
+}
+
 pub(crate) fn write_json_frame<W: Write>(
     stream: &mut W,
     value: &impl Serialize,
@@ -188,6 +213,128 @@ fn read_exact<R: Read>(stream: &mut R, destination: &mut [u8]) -> Result<(), Hos
             return Err(HostError::TruncatedFrame);
         }
         offset += count;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_json_frame_with_deadline(
+    stream: &mut HostStream,
+    value: &impl Serialize,
+    max: usize,
+    deadline: Instant,
+) -> Result<(), HostError> {
+    let payload = serde_json::to_vec(value)?;
+    write_frame_with_deadline(stream, &payload, max, deadline)
+}
+
+pub(crate) fn read_json_frame_with_deadline<T: for<'de> Deserialize<'de>>(
+    stream: &mut HostStream,
+    max: usize,
+    deadline: Instant,
+) -> Result<T, HostError> {
+    let payload = read_frame_with_deadline(stream, max, deadline)?;
+    Ok(serde_json::from_slice(&payload)?)
+}
+
+pub(crate) fn write_frame_with_deadline(
+    stream: &mut HostStream,
+    payload: &[u8],
+    max: usize,
+    deadline: Instant,
+) -> Result<(), HostError> {
+    if payload.len() > max {
+        return Err(HostError::FrameTooLarge { limit: max });
+    }
+    let length = u32::try_from(payload.len()).map_err(|_| HostError::InvalidFrameLength)?;
+    write_all_with_deadline(stream, &length.to_be_bytes(), deadline)?;
+    write_all_with_deadline(stream, payload, deadline)?;
+    let rem = remaining_until(deadline)?;
+    stream.set_timeouts(Some(rem), Some(rem))?;
+    match stream.flush() {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Err(deadline_exceeded_error())
+        }
+        Err(error) => Err(HostError::Io(error)),
+    }
+}
+
+pub(crate) fn read_frame_with_deadline(
+    stream: &mut HostStream,
+    max: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, HostError> {
+    let mut prefix = [0_u8; FRAME_PREFIX_BYTES];
+    read_exact_with_deadline(stream, &mut prefix, deadline)?;
+    let length =
+        usize::try_from(u32::from_be_bytes(prefix)).map_err(|_| HostError::InvalidFrameLength)?;
+    if length > max {
+        return Err(HostError::FrameTooLarge { limit: max });
+    }
+    let mut payload = vec![0_u8; length];
+    read_exact_with_deadline(stream, &mut payload, deadline)?;
+    Ok(payload)
+}
+
+fn write_all_with_deadline(
+    stream: &mut HostStream,
+    mut data: &[u8],
+    deadline: Instant,
+) -> Result<(), HostError> {
+    while !data.is_empty() {
+        let rem = remaining_until(deadline)?;
+        stream.set_timeouts(Some(rem), Some(rem))?;
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(HostError::Io(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write frame to wasm host",
+                )));
+            }
+            Ok(count) => data = &data[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(deadline_exceeded_error());
+            }
+            Err(error) => return Err(HostError::Io(error)),
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_with_deadline(
+    stream: &mut HostStream,
+    destination: &mut [u8],
+    deadline: Instant,
+) -> Result<(), HostError> {
+    let mut offset = 0;
+    while offset < destination.len() {
+        let rem = remaining_until(deadline)?;
+        stream.set_timeouts(Some(rem), Some(rem))?;
+        match stream.read(&mut destination[offset..]) {
+            Ok(0) => return Err(HostError::TruncatedFrame),
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(deadline_exceeded_error());
+            }
+            Err(error) => return Err(HostError::Io(error)),
+        }
     }
     Ok(())
 }
@@ -314,20 +461,37 @@ pub(crate) fn bind_listener(_path: &Path) -> Result<HostListener, HostError> {
     Err(HostError::UnsupportedPlatform)
 }
 
-#[cfg(unix)]
+#[cfg(test)]
 pub(crate) fn connect_stream(path: &Path) -> Result<HostStream, HostError> {
+    connect_stream_with_deadline(path, Instant::now() + crate::HANDSHAKE_TIMEOUT)
+}
+
+#[cfg(unix)]
+pub(crate) fn connect_stream_with_deadline(
+    path: &Path,
+    deadline: Instant,
+) -> Result<HostStream, HostError> {
+    remaining_until(deadline)?;
     Ok(HostStream::Unix(std::os::unix::net::UnixStream::connect(
         path,
     )?))
 }
 
 #[cfg(windows)]
-pub(crate) fn connect_stream(path: &Path) -> Result<HostStream, HostError> {
-    Ok(HostStream::NamedPipe(connect_windows_pipe(path)?))
+pub(crate) fn connect_stream_with_deadline(
+    path: &Path,
+    deadline: Instant,
+) -> Result<HostStream, HostError> {
+    remaining_until(deadline)?;
+    Ok(HostStream::NamedPipe(connect_windows_pipe(path, deadline)?))
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn connect_stream(_path: &Path) -> Result<HostStream, HostError> {
+pub(crate) fn connect_stream_with_deadline(
+    _path: &Path,
+    deadline: Instant,
+) -> Result<HostStream, HostError> {
+    let _ = deadline;
     Err(HostError::UnsupportedPlatform)
 }
 
@@ -580,11 +744,14 @@ mod windows_pipe {
         }
     }
 
-    pub(crate) fn connect_windows_pipe(path: &Path) -> Result<WindowsNamedPipeStream, HostError> {
+    pub(crate) fn connect_windows_pipe(
+        path: &Path,
+        deadline: Instant,
+    ) -> Result<WindowsNamedPipeStream, HostError> {
         let name = validate_windows_pipe_name(path)?;
         let wide = to_wide_null(&name);
-        let deadline = Instant::now() + crate::HANDSHAKE_TIMEOUT;
         loop {
+            super::remaining_until(deadline)?;
             let handle = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
@@ -601,13 +768,7 @@ mod windows_pipe {
             }
             let err = unsafe { GetLastError() };
             if err == ERROR_PIPE_BUSY {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(HostError::Io(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out waiting for busy named pipe",
-                    )));
-                }
+                let remaining = super::remaining_until(deadline)?;
                 let wait_ms = u32::try_from(remaining.as_millis())
                     .unwrap_or(250)
                     .clamp(1, 250);
