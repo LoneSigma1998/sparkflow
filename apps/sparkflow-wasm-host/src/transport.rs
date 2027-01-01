@@ -20,10 +20,13 @@ impl Read for UnixStreamCompat {
             #[cfg(unix)]
             Self::Unix(stream) => stream.read(bytes),
             #[cfg(not(unix))]
-            Self::NamedPipeUnsupported => Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "named pipes are unavailable in this build",
-            )),
+            Self::NamedPipeUnsupported => {
+                let _ = bytes;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "named pipes are unavailable in this build",
+                ))
+            }
         }
     }
 }
@@ -34,10 +37,13 @@ impl Write for UnixStreamCompat {
             #[cfg(unix)]
             Self::Unix(stream) => stream.write(bytes),
             #[cfg(not(unix))]
-            Self::NamedPipeUnsupported => Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "named pipes are unavailable in this build",
-            )),
+            Self::NamedPipeUnsupported => {
+                let _ = bytes;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "named pipes are unavailable in this build",
+                ))
+            }
         }
     }
 
