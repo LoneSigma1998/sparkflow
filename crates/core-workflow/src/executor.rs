@@ -586,7 +586,11 @@ where
         } else {
             node.capabilities.clone()
         };
-        if requirements.is_empty() && is_pure_control_node(node.kind) {
+        if requirements.is_empty()
+            && is_pure_control_node(node.kind)
+            && effect == EffectLevel::Pure
+            && node.effect_scope.is_none()
+        {
             return Ok(GateDecision::Allowed);
         }
         let requirements = if requirements.is_empty() {

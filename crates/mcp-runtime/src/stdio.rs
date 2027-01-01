@@ -11,7 +11,17 @@ use std::{
 use thiserror::Error;
 
 #[cfg(windows)]
-type JobHandle = windows_sys::Win32::Foundation::HANDLE;
+#[derive(Clone, Copy)]
+struct JobHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+// SAFETY: Owned Win32 Job Object handle is process-wide and thread-safe.
+unsafe impl Send for JobHandle {}
+
+#[cfg(windows)]
+// SAFETY: Owned Win32 Job Object handle is process-wide and thread-safe.
+unsafe impl Sync for JobHandle {}
+
 #[cfg(not(windows))]
 type JobHandle = ();
 
@@ -345,13 +355,13 @@ fn create_job_for_child(child: &Child) -> Result<JobHandle, StdioError> {
         unsafe { CloseHandle(job) };
         return Err(StdioError::Spawn(std::io::Error::last_os_error()));
     }
-    Ok(job)
+    Ok(JobHandle(job))
 }
 
 #[cfg(windows)]
 fn close_job(job: Option<JobHandle>) {
     if let Some(job) = job {
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(job) };
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(job.0) };
     }
 }
 
@@ -369,7 +379,7 @@ fn terminate_process_tree(child: &mut Child, job_handle: Option<JobHandle>) {
     {
         if let Some(job_handle) = job_handle {
             terminated = unsafe {
-                windows_sys::Win32::System::JobObjects::TerminateJobObject(job_handle, 1) != 0
+                windows_sys::Win32::System::JobObjects::TerminateJobObject(job_handle.0, 1) != 0
             };
         }
     }
