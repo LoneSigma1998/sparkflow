@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   assertHomeUnchanged,
   buildWindowsWasmHostPipePath,
+  computeCanonicalWasmWorkflowHash,
   connectFramedIpcWithRetry,
   copyStarterPlugins,
   formatMarkdownSummary,
@@ -105,8 +107,14 @@ function writeExecutableScript(binDir, name, nodeBody) {
   return fullPath;
 }
 
-function mockWasmHostBody({ acceptTamperedLock = false, badInvokeOutput = false } = {}) {
+function mockWasmHostBody({
+  acceptTamperedLock = false,
+  acceptTamperedRegisterHash = false,
+  acceptTamperedInvokeHash = false,
+  badInvokeOutput = false,
+} = {}) {
   return `
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
 const socketPath = process.env.SPARKFLOW_WASM_HOST_SOCKET;
@@ -115,6 +123,38 @@ if (!socketPath || expectedToken.length !== 32) process.exit(2);
 try { fs.unlinkSync(socketPath); } catch {}
 const plugins = new Map();
 const latestSeq = new Map();
+const cmpUtf8 = (a, b) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+const normalizeWfHash = (raw) => {
+  if (typeof raw !== 'string' || !raw || raw !== raw.trim()) return null;
+  const hex = raw.startsWith('sha256:') ? raw.slice(7) : raw;
+  return /^[0-9a-f]{64}$/i.test(hex) ? 'sha256:' + hex.toLowerCase() : null;
+};
+const computeWfHash = (manifest, wasmBuf) => {
+  const caps = (Array.isArray(manifest.capabilities) ? manifest.capabilities : []).map((c) => {
+    const raw = Array.isArray(c.parameters) ? c.parameters.map(([k, v]) => [String(k), String(v)])
+      : (c.parameters && typeof c.parameters === 'object') ? Object.entries(c.parameters).map(([k, v]) => [String(k), String(v)]) : [];
+    const sorted = [...new Map(raw).entries()].sort(([a], [b]) => cmpUtf8(a, b));
+    return { name: String(c.name), parameters: Object.fromEntries(sorted), sensitive: Boolean(c.sensitive) };
+  }).sort((a, b) => cmpUtf8(a.name, b.name));
+  const q = manifest.quota || {};
+  const meta = {
+    id: String(manifest.id), version: String(manifest.version), signer: String(manifest.signer), capabilities: caps,
+    quota: {
+      max_memory_bytes: q['max-memory-bytes'] ?? q.max_memory_bytes,
+      max_fuel: q['max-fuel'] ?? q.max_fuel,
+      max_output_bytes: q['max-output-bytes'] ?? q.max_output_bytes,
+      max_duration_ms: Math.min(q['max-duration-ms'] ?? q.max_duration_ms, 120),
+      max_concurrent_requests: q['max-concurrent-requests'] ?? q.max_concurrent_requests,
+    },
+  };
+  const mBytes = Buffer.from(JSON.stringify(meta), 'utf8');
+  const modDigest = crypto.createHash('sha256').update(wasmBuf).digest();
+  const mLen = Buffer.alloc(8); mLen.writeBigUInt64LE(BigInt(mBytes.length));
+  const wLen = Buffer.alloc(8); wLen.writeBigUInt64LE(BigInt(wasmBuf.length));
+  return 'sha256:' + crypto.createHash('sha256')
+    .update(Buffer.from('sparkflow:wasm-workflow:v1\\0', 'utf8'))
+    .update(mLen).update(mBytes).update(wLen).update(modDigest).digest('hex');
+};
 const writeFrame = (sock, obj) => {
   const body = Buffer.from(JSON.stringify(obj), 'utf8');
   const hdr = Buffer.alloc(4);
@@ -143,15 +183,35 @@ const server = net.createServer((sock) => {
       if (msg === 'Ping') {
         writeFrame(sock, 'Pong');
       } else if (msg?.Register) {
-        const { plugin_id, wasm, manifest, dependency_lock_hash, policy_version } = msg.Register;
+        const { plugin_id, wasm, manifest, expected_workflow_hash, dependency_lock_hash, policy_version } = msg.Register;
+        if (!manifest || manifest.id !== plugin_id) {
+          writeFrame(sock, { Error: { message: 'manifest id does not match plugin_id' } });
+          continue;
+        }
+        const wasmBuf = Buffer.from(wasm);
+        const actualWorkflowHash = computeWfHash(manifest, wasmBuf);
+        if (!expected_workflow_hash) {
+          writeFrame(sock, { Error: { message: 'expected_workflow_hash is required by mock' } });
+          continue;
+        }
+        const normalizedExpected = normalizeWfHash(expected_workflow_hash);
+        if (!normalizedExpected) {
+          writeFrame(sock, { Error: { message: 'expected_workflow_hash must use sha256:<64-hex> or <64-hex>' } });
+          continue;
+        }
+        if (${!acceptTamperedRegisterHash} && normalizedExpected !== actualWorkflowHash) {
+          writeFrame(sock, { Error: { message: 'workflow_hash mismatch' } });
+          continue;
+        }
         if (dependency_lock_hash && !/^sha256:[0-9a-f]{64}$/i.test(dependency_lock_hash)) {
           writeFrame(sock, { Error: { message: 'dependency_lock_hash must use sha256:<64-hex>' } });
           continue;
         }
-        const { instance } = await WebAssembly.instantiate(Buffer.from(wasm));
+        const { instance } = await WebAssembly.instantiate(wasmBuf);
         plugins.set(plugin_id, {
           instance,
           manifest,
+          workflow_hash: actualWorkflowHash,
           dependency_lock_hash: dependency_lock_hash || null,
           policy_version: policy_version || 'sparkflow.wasm-host.policy.v1',
         });
@@ -176,9 +236,22 @@ const server = net.createServer((sock) => {
         const items = JSON.parse(Buffer.from(memory.buffer, outPtr, outLen).toString('utf8'));
         writeFrame(sock, { Query: { sequence: request.sequence, items, stale: false } });
       } else if (msg?.Invoke) {
-        const { plugin_id, request, effect, sensitive, batch, cross_boundary_write, dependency_lock_hash, policy_version } = msg.Invoke;
+        const { plugin_id, request, effect, sensitive, batch, cross_boundary_write, expected_workflow_hash, dependency_lock_hash, policy_version } = msg.Invoke;
         const entry = plugins.get(plugin_id);
         if (!entry) { writeFrame(sock, { Error: { message: 'unknown plugin' } }); continue; }
+        if (!expected_workflow_hash) {
+          writeFrame(sock, { Error: { message: 'expected_workflow_hash is required by mock' } });
+          continue;
+        }
+        const normalizedExpected = normalizeWfHash(expected_workflow_hash);
+        if (!normalizedExpected) {
+          writeFrame(sock, { Error: { message: 'expected_workflow_hash must use sha256:<64-hex> or <64-hex>' } });
+          continue;
+        }
+        if (${!acceptTamperedInvokeHash} && normalizedExpected !== entry.workflow_hash) {
+          writeFrame(sock, { Error: { message: 'workflow_hash mismatch' } });
+          continue;
+        }
         if (effect !== 'pure' || request?.capability !== 'pure.compute' || sensitive || batch || cross_boundary_write) {
           writeFrame(sock, { Error: { message: 'pure effect is only accepted for zero-capability pure.compute invocations' } });
           continue;
@@ -400,6 +473,8 @@ test('formatMarkdownSummary includes benchmark, CLI, plugins, pluginE2E, signing
         queriesChecked: 4,
         staleDropVerified: true,
         invokeVerified: true,
+        workflowHashVerified: true,
+        tamperedWorkflowHashRejected: true,
         tamperedLockRejected: true,
         childCleanupVerified: true,
         wasmBytes: 5161,
@@ -419,7 +494,7 @@ test('formatMarkdownSummary includes benchmark, CLI, plugins, pluginE2E, signing
   assert.match(markdown, /5k hot index cold query p95.*0\.920 ms/);
   assert.match(markdown, /Plugins executed end-to-end.*5\/5/);
   assert.match(markdown, /starter\.wasm-unit-converter.*wasm-host-uds/);
-  assert.match(markdown, /staleDrop=true, invoke=true, tamperedLockRejected=true, childCleanup=true/);
+  assert.match(markdown, /staleDrop=true, invoke=true, workflowHash=true, tamperedWorkflowHashRejected=true, tamperedLockRejected=true, childCleanup=true/);
   assert.match(markdown, /HOME\/USERPROFILE isolation.*clean/);
   assert.match(markdown, /escalated=true/);
   assert.match(markdown, /2 signed packages/);
@@ -578,6 +653,8 @@ test('all 5 starter plugin E2E verifiers execute end-to-end against real starter
     assert.equal(wasm.mode, 'wasm-host-uds');
     assert.equal(wasm.staleDropVerified, true);
     assert.equal(wasm.invokeVerified, true);
+    assert.equal(wasm.workflowHashVerified, true);
+    assert.equal(wasm.tamperedWorkflowHashRejected, true);
     assert.equal(wasm.tamperedLockRejected, true);
     assert.equal(wasm.childCleanupVerified, true);
 
@@ -586,6 +663,8 @@ test('all 5 starter plugin E2E verifiers execute end-to-end against real starter
     assert.equal(stepResult.wasmConverter.mode, 'wasm-host-uds');
     assert.equal(stepResult.wasmConverter.staleDropVerified, true);
     assert.equal(stepResult.wasmConverter.invokeVerified, true);
+    assert.equal(stepResult.wasmConverter.workflowHashVerified, true);
+    assert.equal(stepResult.wasmConverter.tamperedWorkflowHashRejected, true);
     assert.equal(stepResult.wasmConverter.tamperedLockRejected, true);
     assert.equal(stepResult.wasmConverter.childCleanupVerified, true);
   }
@@ -593,7 +672,70 @@ test('all 5 starter plugin E2E verifiers execute end-to-end against real starter
   assertHomeUnchanged(before, isolatedEnv);
 });
 
-test('verifyWasmUnitConverterPlugin fails closed on tampered-lock acceptance or bad Invoke output', async (t) => {
+test('computeCanonicalWasmWorkflowHash is deterministic, sorts capabilities/params, normalizes quota keys, and clamps duration at 120ms', () => {
+  const wasmA = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x02]);
+  const wasmB = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x03]);
+  const kebabManifest = {
+    id: 'demo.plugin',
+    version: '1.2.3',
+    signer: 'signer.demo',
+    capabilities: [
+      { name: 'z.cap', parameters: [['b', '2'], ['a', '1'], ['b', 'override']], sensitive: true },
+      { name: 'B.cap', parameters: { z: 'last', a: 'first' }, sensitive: false },
+    ],
+    quota: {
+      'max-memory-bytes': 1048576, 'max-fuel': 2000000, 'max-output-bytes': 65536,
+      'max-duration-ms': 500, 'max-concurrent-requests': 4,
+    },
+  };
+  const snakeManifestSorted = {
+    id: 'demo.plugin',
+    version: '1.2.3',
+    signer: 'signer.demo',
+    capabilities: [
+      { name: 'B.cap', parameters: [['a', 'first'], ['z', 'last']], sensitive: false },
+      { name: 'z.cap', parameters: { a: '1', b: 'override' }, sensitive: true },
+    ],
+    quota: {
+      max_memory_bytes: 1048576, max_fuel: 2000000, max_output_bytes: 65536,
+      max_duration_ms: 120, max_concurrent_requests: 4,
+    },
+  };
+  const hashA = computeCanonicalWasmWorkflowHash(kebabManifest, wasmA);
+  const hashB = computeCanonicalWasmWorkflowHash(snakeManifestSorted, wasmA);
+  assert.match(hashA, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(hashA, hashB, 'kebab/snake quota, tuple/object params, capability order, and duration clamp >120ms must canonicalize identically');
+
+  // Duration below 120ms must NOT clamp to 120ms
+  const fasterManifest = { ...snakeManifestSorted, quota: { ...snakeManifestSorted.quota, max_duration_ms: 80 } };
+  assert.notEqual(computeCanonicalWasmWorkflowHash(fasterManifest, wasmA), hashA);
+
+  // Mutating WASM bytes or manifest fields must change the digest
+  assert.notEqual(computeCanonicalWasmWorkflowHash(kebabManifest, wasmB), hashA);
+  assert.notEqual(computeCanonicalWasmWorkflowHash({ ...kebabManifest, id: 'demo.plugin.other' }, wasmA), hashA);
+  assert.notEqual(computeCanonicalWasmWorkflowHash({ ...kebabManifest, signer: 'signer.other' }, wasmA), hashA);
+
+  // Verify exact Rust canonical_workflow_hash wire encoding (including UTF-8 BTreeMap ordering for numeric parameter keys)
+  const numericParamManifest = {
+    id: 'demo.num', version: '1.0.0', signer: 'signer.num',
+    capabilities: [{ name: 'cap.a', parameters: [['2', 'two'], ['10', 'ten']], sensitive: false }],
+    quota: { 'max-memory-bytes': 1024, 'max-fuel': 2048, 'max-output-bytes': 512, 'max-duration-ms': 250, 'max-concurrent-requests': 2 },
+  };
+  const expectedJson = Buffer.from(
+    '{"id":"demo.num","version":"1.0.0","signer":"signer.num","capabilities":[{"name":"cap.a","parameters":{"10":"ten","2":"two"},"sensitive":false}],"quota":{"max_memory_bytes":1024,"max_fuel":2048,"max_output_bytes":512,"max_duration_ms":120,"max_concurrent_requests":2}}',
+    'utf8',
+  );
+  const mLen = Buffer.alloc(8); mLen.writeBigUInt64LE(BigInt(expectedJson.length));
+  const wLen = Buffer.alloc(8); wLen.writeBigUInt64LE(BigInt(wasmA.length));
+  const expectedDigest = `sha256:${crypto.createHash('sha256')
+    .update(Buffer.from('sparkflow:wasm-workflow:v1\0', 'utf8'))
+    .update(mLen).update(expectedJson).update(wLen)
+    .update(crypto.createHash('sha256').update(wasmA).digest())
+    .digest('hex')}`;
+  assert.equal(computeCanonicalWasmWorkflowHash(numericParamManifest, wasmA), expectedDigest);
+});
+
+test('verifyWasmUnitConverterPlugin fails closed on tampered workflow_hash, tampered lock, or bad Invoke output', async (t) => {
   if (process.platform === 'win32') return;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-dogfood-wasm-neg-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -604,6 +746,18 @@ test('verifyWasmUnitConverterPlugin fails closed on tampered-lock acceptance or 
   fs.mkdirSync(binDir, { recursive: true });
   copyStarterPlugins(path.join(REPO_ROOT, 'examples', 'plugins'), pluginsDir);
   const pluginDir = path.join(pluginsDir, 'wasm-unit-converter');
+
+  writeExecutableScript(binDir, 'sparkflow-wasm-host', mockWasmHostBody({ acceptTamperedRegisterHash: true }));
+  await assert.rejects(
+    () => verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir, env: process.env }),
+    /failed to reject tampered Register expected_workflow_hash/,
+  );
+
+  writeExecutableScript(binDir, 'sparkflow-wasm-host', mockWasmHostBody({ acceptTamperedInvokeHash: true }));
+  await assert.rejects(
+    () => verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir, env: process.env }),
+    /failed to reject tampered Invoke expected_workflow_hash/,
+  );
 
   writeExecutableScript(binDir, 'sparkflow-wasm-host', mockWasmHostBody({ acceptTamperedLock: true }));
   await assert.rejects(
@@ -748,7 +902,7 @@ test('CLI executes full isolated dogfood pipeline with all 5 starter plugins wit
   assert.match(res.stdout, /Sparkflow Release Dogfood E2E Summary/);
   assert.match(res.stdout, /Plugins executed end-to-end.*5\/5/);
   assert.match(res.stdout, /starter\.wasm-unit-converter.*wasm-host-uds/);
-  assert.match(res.stdout, /staleDrop=true, invoke=true, tamperedLockRejected=true, childCleanup=true/);
+  assert.match(res.stdout, /staleDrop=true, invoke=true, workflowHash=true, tamperedWorkflowHashRejected=true, tamperedLockRejected=true, childCleanup=true/);
   assert.match(res.stdout, /HOME\/USERPROFILE isolation.*clean/);
   assert.match(res.stdout, /escalated=true/);
   assert.equal(fs.readdirSync(fakeHome).length, 0, 'HOME directory must remain untouched');
@@ -759,11 +913,13 @@ test('CLI executes full isolated dogfood pipeline with all 5 starter plugins wit
   assert.equal(jsonReport.pluginE2E.wasmConverter.mode, 'wasm-host-uds');
   assert.equal(jsonReport.pluginE2E.wasmConverter.staleDropVerified, true);
   assert.equal(jsonReport.pluginE2E.wasmConverter.invokeVerified, true);
+  assert.equal(jsonReport.pluginE2E.wasmConverter.workflowHashVerified, true);
+  assert.equal(jsonReport.pluginE2E.wasmConverter.tamperedWorkflowHashRejected, true);
   assert.equal(jsonReport.pluginE2E.wasmConverter.tamperedLockRejected, true);
   assert.equal(jsonReport.pluginE2E.uuidGenerator.lockHashVerified, true);
   const ghSummary = fs.readFileSync(summaryFile, 'utf8');
   assert.match(ghSummary, /5k hot index cold query p95/);
-  assert.match(ghSummary, /invoke=true, tamperedLockRejected=true/);
+  assert.match(ghSummary, /invoke=true, workflowHash=true, tamperedWorkflowHashRejected=true, tamperedLockRejected=true/);
   assert.match(ghSummary, /Static index built.*2 signed packages/);
 });
 

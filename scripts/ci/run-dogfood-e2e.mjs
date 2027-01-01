@@ -12,11 +12,7 @@ const DEFAULT_REPO_ROOT = path.resolve(SCRIPT_DIR, '../..');
 const WASM_HEADER_V1 = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]); // \0asm\x01\0\0\0
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const REQUIRED_WASM_QUOTA_KEYS = [
-  'max-concurrent-requests',
-  'max-duration-ms',
-  'max-fuel',
-  'max-memory-bytes',
-  'max-output-bytes',
+  'max-concurrent-requests', 'max-duration-ms', 'max-fuel', 'max-memory-bytes', 'max-output-bytes',
 ];
 const ALFRED_TOP_KEYS = new Set(['items', 'rerun', 'variables', 'skipknowledge', 'cache']);
 const ALFRED_ITEM_KEYS = new Set([
@@ -27,20 +23,13 @@ const ALFRED_TEXT_KEYS = new Set(['copy', 'largetype']);
 const ALFRED_MOD_KEYS = new Set(['cmd', 'alt', 'ctrl', 'shift', 'fn']);
 const ALFRED_MOD_FIELDS = new Set(['subtitle', 'arg', 'valid', 'variables']);
 const SPARKFLOW_HOME_REL_PATHS = [
-  '.sparkflow',
-  path.join('.local', 'share', 'sparkflow'),
-  path.join('.config', 'sparkflow'),
-  path.join('Library', 'Application Support', 'Sparkflow'),
-  path.join('Library', 'Application Support', 'sparkflow'),
-  path.join('Library', 'Caches', 'Sparkflow'),
-  path.join('AppData', 'Roaming', 'Sparkflow'),
-  path.join('AppData', 'Local', 'Sparkflow'),
+  '.sparkflow', path.join('.local', 'share', 'sparkflow'), path.join('.config', 'sparkflow'),
+  path.join('Library', 'Application Support', 'Sparkflow'), path.join('Library', 'Application Support', 'sparkflow'),
+  path.join('Library', 'Caches', 'Sparkflow'), path.join('AppData', 'Roaming', 'Sparkflow'), path.join('AppData', 'Local', 'Sparkflow'),
 ];
 const REQUIRED_BENCHMARK_METRICS = [
-  '5k_hot_index_cold_query',
-  '50k_mixed_cjk_emoji_cold_query',
-  'selection_move_and_ui_snapshot_rebuild',
-  'plugin_fanout_100_summary',
+  '5k_hot_index_cold_query', '50k_mixed_cjk_emoji_cold_query',
+  'selection_move_and_ui_snapshot_rebuild', 'plugin_fanout_100_summary',
 ];
 const DEPENDENCY_LOCK_FILES = ['dependency.lock', 'dependency-lock.json', 'Cargo.lock', 'package-lock.json'];
 const REQUIRED_MANIFEST_KEYS = [
@@ -158,33 +147,17 @@ export function parseAndVerifyBenchmarkReport(rawStdout) {
   for (const metric of report.metrics) {
     assertCond(isPlainObject(metric) && typeof metric.name === 'string', 'benchmark report contains malformed metric entry');
     const p = metric.percentile;
-    assertCond(
-      p && Number.isFinite(p.p50_ms) && Number.isFinite(p.p95_ms) && Number.isFinite(p.p99_ms),
-      `benchmark metric '${metric.name}' has invalid percentiles`,
-    );
-    assertCond(
-      metric.passed === true,
-      `benchmark metric '${metric.name}' failed (p95=${p.p95_ms}ms, budget=${metric.budget_ms ?? 'n/a'})`,
-    );
+    assertCond(p && Number.isFinite(p.p50_ms) && Number.isFinite(p.p95_ms) && Number.isFinite(p.p99_ms), `benchmark metric '${metric.name}' has invalid percentiles`);
+    assertCond(metric.passed === true, `benchmark metric '${metric.name}' failed (p95=${p.p95_ms}ms, budget=${metric.budget_ms ?? 'n/a'})`);
     byName.set(metric.name, metric);
   }
-  for (const required of REQUIRED_BENCHMARK_METRICS) {
-    assertCond(byName.has(required), `benchmark report missing required metric '${required}'`);
-  }
+  for (const required of REQUIRED_BENCHMARK_METRICS) assertCond(byName.has(required), `benchmark report missing required metric '${required}'`);
   const fanout = report.plugin_fanout;
   const intFields = ['plugins', 'batches', 'timeout_ms', 'accepted', 'timed_out', 'failed', 'stale_dropped'];
-  assertCond(
-    isPlainObject(fanout) && intFields.every((k) => Number.isInteger(fanout[k])),
-    'benchmark report missing valid plugin_fanout summary',
-  );
-  assertCond(
-    fanout.plugins >= 100 && fanout.accepted > 0 && fanout.stale_dropped >= fanout.batches,
-    `plugin_fanout summary out of bounds: ${JSON.stringify(fanout)}`,
-  );
+  assertCond(isPlainObject(fanout) && intFields.every((k) => Number.isInteger(fanout[k])), 'benchmark report missing valid plugin_fanout summary');
+  assertCond(fanout.plugins >= 100 && fanout.accepted > 0 && fanout.stale_dropped >= fanout.batches, `plugin_fanout summary out of bounds: ${JSON.stringify(fanout)}`);
   return {
-    passed: true,
-    releaseProfile: Boolean(report.release_profile),
-    metrics: report.metrics,
+    passed: true, releaseProfile: Boolean(report.release_profile), metrics: report.metrics,
     highlights: {
       hot5kP95Ms: byName.get('5k_hot_index_cold_query').percentile.p95_ms,
       full50kP95Ms: byName.get('50k_mixed_cjk_emoji_cold_query').percentile.p95_ms,
@@ -192,16 +165,13 @@ export function parseAndVerifyBenchmarkReport(rawStdout) {
       keyboardP95Ms: byName.get('keyboard_three_state_and_permission_transition')?.percentile.p95_ms ?? null,
       fanoutP95Ms: byName.get('plugin_fanout_100_summary').percentile.p95_ms,
     },
-    fanout,
-    memory: report.memory ?? { rss_bytes: null, source: 'unavailable' },
-    fuzzy: report.fuzzy_queries_exercised ?? null,
+    fanout, memory: report.memory ?? { rss_bytes: null, source: 'unavailable' }, fuzzy: report.fuzzy_queries_exercised ?? null,
   };
 }
 
 export function runBenchmarkStep({ binDir, env, platform = process.platform }) {
   const runnerBin = resolveBinary(binDir, 'sparkflow-benchmark-runner', platform);
-  const res = runCommand(runnerBin, ['--suite', 'all', '--json', '--enforce'], { env, label: 'sparkflow-benchmark-runner' });
-  return parseAndVerifyBenchmarkReport(res.stdout);
+  return parseAndVerifyBenchmarkReport(runCommand(runnerBin, ['--suite', 'all', '--json', '--enforce'], { env, label: 'sparkflow-benchmark-runner' }).stdout);
 }
 
 export function runCliSanityStep({ binDir, env, platform = process.platform }) {
@@ -212,15 +182,9 @@ export function runCliSanityStep({ binDir, env, platform = process.platform }) {
   return checks.map((entry) => {
     const binPath = resolveBinary(binDir, entry.name, platform);
     const helpText = runCommand(binPath, ['--help'], { env, label: `${entry.name} --help` }).stdout.trim();
-    assertCond(
-      helpText && entry.helpPattern.test(helpText) && helpText.includes('--help') && helpText.includes('--version'),
-      `${entry.name} --help returned unexpected output: ${helpText}`,
-    );
+    assertCond(helpText && entry.helpPattern.test(helpText) && helpText.includes('--help') && helpText.includes('--version'), `${entry.name} --help returned unexpected output: ${helpText}`);
     const versionText = runCommand(binPath, ['--version'], { env, label: `${entry.name} --version` }).stdout.trim();
-    assertCond(
-      versionText.includes(entry.name) && /\b\d+\.\d+\.\d+\b/.test(versionText),
-      `${entry.name} --version returned unexpected output: ${versionText}`,
-    );
+    assertCond(versionText.includes(entry.name) && /\b\d+\.\d+\.\d+\b/.test(versionText), `${entry.name} --version returned unexpected output: ${versionText}`);
     return { binary: entry.name, version: versionText, helpLines: helpText.split(/\r?\n/).length };
   });
 }
@@ -599,21 +563,51 @@ export function verifyWorkflowDependencyLock(pluginDir, expectedKeyword, label) 
   assertCond(fs.existsSync(lockPath), `${label} missing dependency.lock: ${lockPath}`);
   const rawLockBytes = fs.readFileSync(lockPath);
   const lockShaRaw = crypto.createHash('sha256').update(rawLockBytes).digest('hex');
-  const lockShaLf = crypto
-    .createHash('sha256')
-    .update(rawLockBytes.toString('utf8').replace(/\r\n/g, '\n'))
-    .digest('hex');
+  const lockShaLf = crypto.createHash('sha256').update(rawLockBytes.toString('utf8').replace(/\r\n/g, '\n')).digest('hex');
   const workflowText = fs.readFileSync(workflowPath, 'utf8');
   const matchedSha = workflowText.includes(`dependencies_lock_hash = "${lockShaLf}"`)
-    ? lockShaLf
-    : workflowText.includes(`dependencies_lock_hash = "${lockShaRaw}"`)
-      ? lockShaRaw
-      : null;
-  assertCond(
-    matchedSha !== null && workflowText.includes(`value = "${expectedKeyword}"`),
-    `${label} workflow.toml hash or keyword trigger mismatch`,
-  );
+    ? lockShaLf : workflowText.includes(`dependencies_lock_hash = "${lockShaRaw}"`) ? lockShaRaw : null;
+  assertCond(matchedSha !== null && workflowText.includes(`value = "${expectedKeyword}"`), `${label} workflow.toml hash or keyword trigger mismatch`);
   return matchedSha;
+}
+
+export function computeCanonicalWasmWorkflowHash(manifest, wasmBytes) {
+  assertCond(isPlainObject(manifest), 'canonical workflow hash requires manifest object');
+  const wasm = Buffer.isBuffer(wasmBytes) ? wasmBytes : Buffer.from(wasmBytes);
+  const cmpUtf8 = (a, b) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  const capabilities = (Array.isArray(manifest.capabilities) ? manifest.capabilities : [])
+    .map((claim) => {
+      const rawParams = Array.isArray(claim?.parameters)
+        ? claim.parameters.map(([k, v]) => [String(k), String(v)])
+        : isPlainObject(claim?.parameters) ? Object.entries(claim.parameters).map(([k, v]) => [String(k), String(v)]) : [];
+      const sortedParams = [...new Map(rawParams).entries()].sort(([a], [b]) => cmpUtf8(a, b));
+      return { name: String(claim.name), parameters: sortedParams, sensitive: Boolean(claim.sensitive) };
+    })
+    .sort((a, b) => cmpUtf8(a.name, b.name));
+  const q = manifest.quota ?? {};
+  const qInt = (kebab, snake) => {
+    const val = q[kebab] ?? q[snake];
+    assertCond(Number.isSafeInteger(val) && val >= 0, `invalid quota field '${kebab}'/'${snake}': ${val}`);
+    return val;
+  };
+  const quota = {
+    max_memory_bytes: qInt('max-memory-bytes', 'max_memory_bytes'), max_fuel: qInt('max-fuel', 'max_fuel'),
+    max_output_bytes: qInt('max-output-bytes', 'max_output_bytes'),
+    max_duration_ms: Math.min(qInt('max-duration-ms', 'max_duration_ms'), 120),
+    max_concurrent_requests: qInt('max-concurrent-requests', 'max_concurrent_requests'),
+  };
+  const capJson = capabilities
+    .map((c) => `{"name":${JSON.stringify(c.name)},"parameters":{${c.parameters.map(([k, v]) => `${JSON.stringify(k)}:${JSON.stringify(v)}`).join(',')}},"sensitive":${c.sensitive}}`)
+    .join(',');
+  const manifestJson = `{"id":${JSON.stringify(String(manifest.id))},"version":${JSON.stringify(String(manifest.version))},"signer":${JSON.stringify(String(manifest.signer))},"capabilities":[${capJson}],"quota":${JSON.stringify(quota)}}`;
+  const manifestBytes = Buffer.from(manifestJson, 'utf8');
+  const moduleDigest = crypto.createHash('sha256').update(wasm).digest();
+  const manifestLen = Buffer.alloc(8); manifestLen.writeBigUInt64LE(BigInt(manifestBytes.length));
+  const wasmLen = Buffer.alloc(8); wasmLen.writeBigUInt64LE(BigInt(wasm.length));
+  const outer = crypto.createHash('sha256')
+    .update(Buffer.from('sparkflow:wasm-workflow:v1\0', 'utf8'))
+    .update(manifestLen).update(manifestBytes).update(wasmLen).update(moduleDigest).digest('hex');
+  return `sha256:${outer}`;
 }
 
 export function verifyUuidGeneratorPlugin({
@@ -767,6 +761,7 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
   assertCond(wasmBytes.length > 128, `plugin.wasm unexpectedly small: ${wasmBytes.length}B`);
   for (const sym of ['memory', 'alloc', 'query', 'execute']) assertCond(wasmBytes.includes(Buffer.from(sym)), `plugin.wasm missing export '${sym}'`);
   const lockHash = `sha256:${verifyWorkflowDependencyLock(pluginDir, 'unit', 'wasm-unit-converter')}`;
+  const workflowHash = computeCanonicalWasmWorkflowHash(manifest, wasmBytes);
   const policyVersion = 'sparkflow.wasm-host.policy.v1';
 
   const isWin = platform === 'win32';
@@ -813,9 +808,24 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
     const hello = await client.request({ Hello: { token: Array.from(tokenBytes), session_id: [] } });
     assertCond(isPlainObject(hello?.Accepted) && Array.isArray(hello.Accepted.session_id), `wasm-host rejected handshake: ${JSON.stringify(hello)}`);
     assertCond((await client.request('Ping')) === 'Pong', 'wasm-host Ping failed');
+    const wasmArray = Array.from(wasmBytes);
+    const tamperedProbeId = `${manifest.id}.tampered`;
+    const tamperedRegRes = await client.request({
+      Register: {
+        plugin_id: tamperedProbeId, wasm: wasmArray, manifest: { ...manifest, id: tamperedProbeId },
+        dependency_lock_hash: lockHash, policy_version: policyVersion, expected_workflow_hash: `sha256:${'f'.repeat(64)}`,
+      },
+    });
+    assertCond(
+      isPlainObject(tamperedRegRes?.Error) && typeof tamperedRegRes.Error.message === 'string' && /workflow_hash mismatch/i.test(tamperedRegRes.Error.message),
+      `wasm-host failed to reject tampered Register expected_workflow_hash: ${JSON.stringify(tamperedRegRes)}`,
+    );
     assertCond(
       (await client.request({
-        Register: { plugin_id: manifest.id, wasm: Array.from(wasmBytes), manifest, dependency_lock_hash: lockHash, policy_version: policyVersion },
+        Register: {
+          plugin_id: manifest.id, wasm: wasmArray, manifest,
+          dependency_lock_hash: lockHash, policy_version: policyVersion, expected_workflow_hash: workflowHash,
+        },
       })) === 'Registered',
       'wasm-host Register failed',
     );
@@ -832,25 +842,31 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
     const staleRes = await runHostQuery(2, '100 km');
     assertCond(staleRes.stale === true && Array.isArray(staleRes.items) && staleRes.items.length === 0, `wasm-host failed to drop stale query: ${JSON.stringify(staleRes)}`);
 
-    const buildInvokeFrame = (requestId, dependencyLockHash) => ({
+    const buildInvokeFrame = (requestId, dependencyLockHash, expectedWorkflowHash = workflowHash) => ({
       Invoke: {
         plugin_id: manifest.id,
         request: { request_id: requestId, capability: 'pure.compute', parameters: [['query', '100 km']], cancel_token: null },
         grant_id: null, effect: 'pure', sensitive: false, batch: false, cross_boundary_write: false,
-        resource: `plugin://${manifest.id}/pure.compute`, dependency_lock_hash: dependencyLockHash, policy_version: policyVersion,
+        resource: `plugin://${manifest.id}/pure.compute`, dependency_lock_hash: dependencyLockHash,
+        policy_version: policyVersion, expected_workflow_hash: expectedWorkflowHash,
       },
     });
-    const invokeRes = await client.request(buildInvokeFrame('dogfood-invoke-1', lockHash));
+    const invokeRes = await client.request(buildInvokeFrame('dogfood-invoke-1', lockHash, workflowHash));
     assertCond(
       isPlainObject(invokeRes?.Invoke) && Array.isArray(invokeRes.Invoke.events) &&
         invokeRes.Invoke.events.some((ev) => ev?.output === 'Pure WASM unit converter executed inside sandbox') &&
         invokeRes.Invoke.events.some((ev) => ev?.completed === true),
       `wasm-host Invoke failed: ${JSON.stringify(invokeRes)}`,
     );
-    const tamperedRes = await client.request(buildInvokeFrame('dogfood-invoke-tampered-1', `sha256:${'0'.repeat(64)}`));
+    const tamperedRes = await client.request(buildInvokeFrame('dogfood-invoke-tampered-1', `sha256:${'0'.repeat(64)}`, workflowHash));
     assertCond(
       isPlainObject(tamperedRes?.Error) && typeof tamperedRes.Error.message === 'string' && /mismatch/i.test(tamperedRes.Error.message),
       `wasm-host failed to reject tampered dependency_lock_hash: ${JSON.stringify(tamperedRes)}`,
+    );
+    const tamperedWfRes = await client.request(buildInvokeFrame('dogfood-invoke-tampered-wf-1', lockHash, `sha256:${'e'.repeat(64)}`));
+    assertCond(
+      isPlainObject(tamperedWfRes?.Error) && typeof tamperedWfRes.Error.message === 'string' && /workflow_hash mismatch/i.test(tamperedWfRes.Error.message),
+      `wasm-host failed to reject tampered Invoke expected_workflow_hash: ${JSON.stringify(tamperedWfRes)}`,
     );
   } finally {
     if (client) client.close();
@@ -872,8 +888,8 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
   }
   return {
     id: 'starter.wasm-unit-converter', mode: isWin ? 'wasm-host-named-pipe' : 'wasm-host-uds',
-    queriesChecked: 4, staleDropVerified: true, invokeVerified: true, tamperedLockRejected: true,
-    childCleanupVerified: true, wasmBytes: wasmBytes.length,
+    queriesChecked: 4, staleDropVerified: true, invokeVerified: true, workflowHashVerified: true,
+    tamperedWorkflowHashRejected: true, tamperedLockRejected: true, childCleanupVerified: true, wasmBytes: wasmBytes.length,
   };
 }
 
@@ -887,7 +903,9 @@ export async function runStarterPluginsE2EStep({ pluginsDir, binDir, workDir, en
   const expectedMode = platform === 'win32' ? 'wasm-host-named-pipe' : 'wasm-host-uds';
   assertCond(
     wasmConverter.mode === expectedMode && wasmConverter.staleDropVerified === true &&
-      wasmConverter.invokeVerified === true && wasmConverter.tamperedLockRejected === true && wasmConverter.childCleanupVerified === true,
+      wasmConverter.invokeVerified === true && wasmConverter.workflowHashVerified === true &&
+      wasmConverter.tamperedWorkflowHashRejected === true && wasmConverter.tamperedLockRejected === true &&
+      wasmConverter.childCleanupVerified === true,
     `wasm-unit-converter must verify live host on ${platform}: ${JSON.stringify(wasmConverter)}`,
   );
   return { executedCount: 5, gitStatus, timestamp, devTools, uuidGenerator, wasmConverter };
@@ -1091,7 +1109,7 @@ export function formatMarkdownSummary(result) {
       `- \`starter.timestamp\`: ${pluginE2E.timestamp.queriesChecked} queries verified (1700000000 -> \`${pluginE2E.timestamp.isoUtc}\`)`,
       `- \`starter.dev-tools\`: ${pluginE2E.devTools.queriesChecked} queries verified (menu, b64, url, color + mods/autocomplete/text.copy/quicklookurl/variables)`,
       `- \`starter.uuid-generator\`: ${pluginE2E.uuidGenerator.invocations} runs verified (RFC-4122 UUIDv4, distinct=${pluginE2E.uuidGenerator.distinctUuids})`,
-      `- \`starter.wasm-unit-converter\`: mode=\`${pluginE2E.wasmConverter.mode}\` (${pluginE2E.wasmConverter.queriesChecked} queries, staleDrop=${pluginE2E.wasmConverter.staleDropVerified}, invoke=${pluginE2E.wasmConverter.invokeVerified}, tamperedLockRejected=${pluginE2E.wasmConverter.tamperedLockRejected}, childCleanup=${pluginE2E.wasmConverter.childCleanupVerified}, ${pluginE2E.wasmConverter.wasmBytes}B)`,
+      `- \`starter.wasm-unit-converter\`: mode=\`${pluginE2E.wasmConverter.mode}\` (${pluginE2E.wasmConverter.queriesChecked} queries, staleDrop=${pluginE2E.wasmConverter.staleDropVerified}, invoke=${pluginE2E.wasmConverter.invokeVerified}, workflowHash=${pluginE2E.wasmConverter.workflowHashVerified}, tamperedWorkflowHashRejected=${pluginE2E.wasmConverter.tamperedWorkflowHashRejected}, tamperedLockRejected=${pluginE2E.wasmConverter.tamperedLockRejected}, childCleanup=${pluginE2E.wasmConverter.childCleanupVerified}, ${pluginE2E.wasmConverter.wasmBytes}B)`,
     );
   }
   lines.push(
