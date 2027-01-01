@@ -5,6 +5,7 @@ targets = [
   { triple = "aarch64-apple-darwin" },
   { triple = "x86_64-pc-windows-msvc" },
   { triple = "aarch64-pc-windows-msvc" },
+  { triple = "x86_64-unknown-linux-gnu" },
 ]
 
 [advisories]
@@ -29,6 +30,7 @@ ignore = [
 version = 2
 allow = [
   "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
   "MIT",
   "BSD-2-Clause",
   "BSD-3-Clause",
@@ -51,7 +53,11 @@ skip = [
   { name = "getrandom", version = "0.2.17" },
   { name = "hashbrown", version = "0.14.5" },
   { name = "hashbrown", version = "0.15.5" },
+  { name = "hashbrown", version = "0.16.1" },
   { name = "syn", version = "2.0.119" },
+  { name = "windows-link", version = "0.2.1" },
+  { name = "windows-sys", version = "0.59.0" },
+  { name = "windows-sys", version = "0.61.2" },
 ]
 
 [sources]
