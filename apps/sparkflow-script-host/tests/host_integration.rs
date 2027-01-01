@@ -86,3 +86,53 @@ fn unauthorized_token_is_rejected() {
     let result = join.join().expect("join");
     assert!(result.is_err());
 }
+
+#[test]
+fn cancel_interrupts_an_in_flight_process_tree() {
+    let (server, token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+    let path = server.socket_path().to_owned();
+    let join = thread::spawn(move || server.serve_once());
+    let client = ScriptHostClient::connect(path, &token).expect("connect");
+    let mut cancel_client = client.try_clone().expect("clone session");
+    let mut run_client = client;
+    let run = thread::spawn(move || {
+        run_client.run_oneshot("cancel-me", spec("/bin/sh", &["-c", "sleep 30 & wait"]))
+    });
+    thread::sleep(Duration::from_millis(20));
+    cancel_client.cancel("cancel-me").expect("cancel request");
+    let error = run
+        .join()
+        .expect("run thread")
+        .expect_err("cancelled script");
+    assert!(error.to_string().contains("cancelled"));
+    drop(cancel_client);
+    join.join().expect("server thread").expect("serve");
+}
+
+#[test]
+fn disabled_or_quarantined_client_claims_are_rejected() {
+    let (server, token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+    let path = server.socket_path().to_owned();
+    let join = thread::spawn(move || server.serve_once());
+    let mut client = ScriptHostClient::connect(path, &token).expect("connect");
+    let mut disabled = spec("/bin/sh", &["-c", "printf nope"]);
+    disabled.enabled = false;
+    let error = client
+        .run_oneshot("disabled", disabled)
+        .expect_err("disabled");
+    assert!(error.to_string().contains("policy"));
+    let mut quarantined = spec("/bin/sh", &["-c", "printf nope"]);
+    quarantined.quarantined = true;
+    let error = client
+        .run_oneshot("quarantined", quarantined)
+        .expect_err("quarantined");
+    assert!(error.to_string().contains("policy"));
+    let mut forged = spec("/bin/sh", &["-c", "printf nope"]);
+    forged.explicitly_allowed = true;
+    let error = client
+        .run_oneshot("forged-trust", forged)
+        .expect_err("forged trust claim");
+    assert!(error.to_string().contains("policy"));
+    drop(client);
+    join.join().expect("server thread").expect("serve");
+}

@@ -1,4 +1,5 @@
 //! Bounded process-group execution for untrusted scripts.
+use crate::env::{default_path, sanitized_environment};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Read},
@@ -155,16 +156,21 @@ impl ScriptProcessRunner {
             command.current_dir(directory);
         }
         command.env_clear();
-        command.env("PATH", &self.config.controlled_path);
-        for (key, value) in &spec.env {
-            if key != "PATH"
-                && (!is_sensitive_env(key) || self.config.allowed_sensitive_env.contains(key))
-            {
-                command.env(key, value);
-            }
+        for (key, value) in sanitized_environment(
+            &self.config.controlled_path,
+            &spec.env,
+            &self.config.allowed_sensitive_env,
+        ) {
+            command.env(key, value);
         }
         configure_process_group(&mut command);
         let mut child = command.spawn().map_err(ProcessError::Spawn)?;
+        #[cfg(windows)]
+        let job = crate::windows_job::WindowsJobObject::attach(&child).map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            ProcessError::Spawn(error)
+        })?;
         let stdout = child
             .stdout
             .take()
@@ -186,6 +192,8 @@ impl ScriptProcessRunner {
                 Some(status) => break status,
                 None => {
                     if overflow.load(Ordering::Acquire) {
+                        #[cfg(windows)]
+                        job.terminate(1);
                         terminate_process_group(&mut child, self.config.grace_period);
                         let _ = child.wait();
                         join_output(stdout_thread)?;
@@ -194,11 +202,15 @@ impl ScriptProcessRunner {
                     }
                     if cancellation.is_some_and(CancellationToken::is_cancelled) {
                         cancelled = true;
+                        #[cfg(windows)]
+                        job.terminate(1);
                         terminate_process_group(&mut child, self.config.grace_period);
                         break child.wait().map_err(ProcessError::Wait)?;
                     }
                     if started.elapsed() >= self.config.timeout {
                         timed_out = true;
+                        #[cfg(windows)]
+                        job.terminate(1);
                         terminate_process_group(&mut child, self.config.grace_period);
                         break child.wait().map_err(ProcessError::Wait)?;
                     }
@@ -206,9 +218,13 @@ impl ScriptProcessRunner {
                 }
             }
         };
-        // A shell can exit while a background descendant retains the pipes. A
-        // final group sweep closes that inheritance before joining readers.
-        terminate_descendants(child.id(), self.config.grace_period);
+        if !timed_out && !cancelled {
+            // A shell can exit while a background descendant retains the pipes.
+            // A final group sweep closes that inheritance before joining readers.
+            terminate_descendants(child.id(), self.config.grace_period);
+        }
+        #[cfg(windows)]
+        job.terminate(0);
         let stdout = join_output(stdout_thread)?;
         let stderr = join_output(stderr_thread)?;
         if overflow.load(Ordering::Acquire) {
@@ -307,7 +323,8 @@ fn terminate_process_group(child: &mut Child, grace: Duration) {
             _ => break,
         }
     }
-    if child.try_wait().ok().flatten().is_none() {
+    let group_alive = unsafe { libc::kill(-pid, 0) == 0 };
+    if child.try_wait().ok().flatten().is_none() || group_alive {
         // SAFETY: same private process group as above.
         unsafe {
             let _ = libc::kill(-pid, libc::SIGKILL);
@@ -324,11 +341,20 @@ fn terminate_descendants(pid: u32, grace: Duration) {
     // A group can outlive its leader. TERM then KILL closes inherited pipes and
     // prevents successful-but-detached shell descendants from becoming orphans.
     // SAFETY: process group was created by this runner and has a positive id.
-    unsafe {
-        let _ = libc::kill(-pid, libc::SIGTERM);
+    let terminated = unsafe { libc::kill(-pid, libc::SIGTERM) };
+    if terminated == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return;
     }
-    thread::sleep(grace);
-    // SAFETY: same group id, ESRCH is harmless when the group already vanished.
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        // SAFETY: signal 0 only probes the private process group.
+        let alive = unsafe { libc::kill(-pid, 0) } == 0;
+        if !alive && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    // SAFETY: same private group, ESRCH is harmless if it exited in the race.
     unsafe {
         let _ = libc::kill(-pid, libc::SIGKILL);
     }
@@ -346,32 +372,6 @@ fn terminate_process_group(child: &mut Child, grace: Duration) {
 
 #[cfg(not(unix))]
 fn terminate_descendants(_pid: u32, _grace: Duration) {}
-
-fn is_sensitive_env(key: &str) -> bool {
-    let key = key.to_ascii_uppercase();
-    [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_ACCESS_KEY_ID",
-        "GITHUB_TOKEN",
-        "GH_TOKEN",
-        "NPM_TOKEN",
-        "SLACK_TOKEN",
-        "AZURE_CLIENT_SECRET",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-    ]
-    .iter()
-    .any(|item| key == *item || key.contains(item))
-}
-
-fn default_path() -> String {
-    if cfg!(windows) {
-        r"C:\Windows\System32;C:\Windows".to_owned()
-    } else {
-        "/usr/bin:/bin:/usr/sbin:/sbin".to_owned()
-    }
-}
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -434,6 +434,21 @@ mod tests {
     }
 
     #[test]
+    fn broad_secret_environment_patterns_are_removed() {
+        let runner = ScriptProcessRunner::new(RunnerConfig::default());
+        let mut spec = ProcessSpec::new("/bin/sh");
+        spec.args = vec![
+            "-c".into(),
+            "printf '%s|%s|%s' \"${SPARKFLOW_SECRET-unset}\" \"${SERVICE_TOKEN-unset}\" \"${SAFE_VALUE-unset}\"".into(),
+        ];
+        spec.env.insert("SPARKFLOW_SECRET".into(), "a".into());
+        spec.env.insert("SERVICE_TOKEN".into(), "b".into());
+        spec.env.insert("SAFE_VALUE".into(), "c".into());
+        let output = runner.run(&spec, None).expect("script");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|unset|c");
+    }
+
+    #[test]
     fn bounded_output_is_rejected() {
         let runner = ScriptProcessRunner::new(RunnerConfig {
             max_stdout_bytes: 8,
@@ -455,5 +470,15 @@ mod tests {
         let output = runner.run(&spec, None).expect("script");
         assert_eq!(output.stdout, b"ok");
         assert!(output.status.is_some_and(|status| status.success()));
+    }
+
+    #[test]
+    fn fast_exit_does_not_pay_the_termination_grace_period() {
+        let runner = ScriptProcessRunner::new(RunnerConfig::default());
+        let mut spec = ProcessSpec::new("/bin/sh");
+        spec.args = vec!["-c".into(), "printf ok".into()];
+        let started = Instant::now();
+        runner.run(&spec, None).expect("script");
+        assert!(started.elapsed() < Duration::from_millis(25));
     }
 }

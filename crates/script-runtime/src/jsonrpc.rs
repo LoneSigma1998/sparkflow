@@ -1,8 +1,11 @@
 //! Length-bounded JSON-RPC framing and reusable script workers.
-use crate::process::CancellationToken;
+use crate::{
+    env::{default_path, sanitized_environment},
+    process::CancellationToken,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, BufReader, Read, Write},
     process::{Child, Command, Stdio},
     sync::{
@@ -16,6 +19,8 @@ use std::{
 use thiserror::Error;
 
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 256 * 1024;
+const MAX_HEADER_BYTES: usize = 4 * 1024;
+const MAX_HEADER_LINES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameMode {
@@ -100,47 +105,98 @@ pub fn decode_frame<R: BufRead>(
     max: usize,
 ) -> Result<Vec<u8>, JsonRpcError> {
     match mode {
-        FrameMode::Ndjson => {
-            let mut line = Vec::new();
-            let read = reader.read_until(b'\n', &mut line)?;
-            if read == 0 {
+        FrameMode::Ndjson => decode_ndjson_bounded(reader, max),
+        FrameMode::ContentLength => decode_content_length_bounded(reader, max),
+    }
+}
+
+fn decode_ndjson_bounded<R: BufRead>(reader: &mut R, max: usize) -> Result<Vec<u8>, JsonRpcError> {
+    let mut line = Vec::with_capacity(max.min(8192));
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            if line.is_empty() {
                 return Err(JsonRpcError::WorkerExited);
             }
-            if line.len() > max.saturating_add(1) {
-                return Err(JsonRpcError::FrameTooLarge { limit: max });
-            }
-            while line
-                .last()
-                .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
-            {
-                line.pop();
-            }
-            Ok(line)
+            break;
         }
-        FrameMode::ContentLength => {
-            let mut length = None;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line)? == 0 {
-                    return Err(JsonRpcError::WorkerExited);
-                }
-                let line = line.trim_end_matches(['\r', '\n']);
-                if line.is_empty() {
-                    break;
-                }
-                if let Some(value) = line.strip_prefix("Content-Length:") {
-                    length = value.trim().parse::<usize>().ok();
-                }
-            }
-            let length = length.ok_or(JsonRpcError::InvalidHeader)?;
-            if length > max {
-                return Err(JsonRpcError::FrameTooLarge { limit: max });
-            }
-            let mut bytes = vec![0_u8; length];
-            reader.read_exact(&mut bytes)?;
-            Ok(bytes)
+        let newline = buffer.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(buffer.len(), |index| index + 1);
+        if line.len().saturating_add(take) > max.saturating_add(1) {
+            return Err(JsonRpcError::FrameTooLarge { limit: max });
+        }
+        line.extend_from_slice(&buffer[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            break;
         }
     }
+    while line
+        .last()
+        .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+    {
+        line.pop();
+    }
+    if line.len() > max {
+        return Err(JsonRpcError::FrameTooLarge { limit: max });
+    }
+    Ok(line)
+}
+
+fn decode_content_length_bounded<R: BufRead>(
+    reader: &mut R,
+    max: usize,
+) -> Result<Vec<u8>, JsonRpcError> {
+    let mut header_line = Vec::new();
+    let mut header_bytes = 0_usize;
+    let mut header_lines = 0_usize;
+    let mut length = None;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Err(JsonRpcError::WorkerExited);
+        }
+        let newline = buffer.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(buffer.len(), |index| index + 1);
+        if header_bytes.saturating_add(take) > MAX_HEADER_BYTES {
+            return Err(JsonRpcError::FrameTooLarge {
+                limit: MAX_HEADER_BYTES,
+            });
+        }
+        header_line.extend_from_slice(&buffer[..take]);
+        header_bytes += take;
+        reader.consume(take);
+        if newline.is_none() {
+            continue;
+        }
+        header_lines += 1;
+        if header_lines > MAX_HEADER_LINES {
+            return Err(JsonRpcError::FrameTooLarge {
+                limit: MAX_HEADER_LINES,
+            });
+        }
+        while header_line
+            .last()
+            .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
+        {
+            header_line.pop();
+        }
+        if header_line.is_empty() {
+            break;
+        }
+        let line = std::str::from_utf8(&header_line).map_err(|_| JsonRpcError::InvalidHeader)?;
+        if let Some(value) = line.strip_prefix("Content-Length:") {
+            length = value.trim().parse::<usize>().ok();
+        }
+        header_line.clear();
+    }
+    let length = length.ok_or(JsonRpcError::InvalidHeader)?;
+    if length > max {
+        return Err(JsonRpcError::FrameTooLarge { limit: max });
+    }
+    let mut bytes = vec![0_u8; length];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 pub struct PersistentWorkerConfig {
@@ -168,6 +224,8 @@ struct WorkerResponse {
 
 pub struct PersistentJsonRpcWorker {
     child: Mutex<Child>,
+    #[cfg(windows)]
+    job: crate::windows_job::WindowsJobObject,
     stdin: Mutex<std::process::ChildStdin>,
     responses: Mutex<Receiver<Result<WorkerResponse, JsonRpcError>>>,
     query_lock: Mutex<()>,
@@ -232,11 +290,8 @@ impl PersistentJsonRpcWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         command.env_clear();
-        command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-        for (key, value) in env {
-            if key != "PATH" && !is_sensitive_env(key) {
-                command.env(key, value);
-            }
+        for (key, value) in sanitized_environment(&default_path(), env, &BTreeSet::new()) {
+            command.env(key, value);
         }
         #[cfg(unix)]
         {
@@ -254,6 +309,15 @@ impl PersistentJsonRpcWorker {
             }
         }
         let mut child = command.spawn()?;
+        #[cfg(windows)]
+        let job = match crate::windows_job::WindowsJobObject::attach(&child) {
+            Ok(job) => job,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        };
         let stdin = child
             .stdin
             .take()
@@ -266,6 +330,8 @@ impl PersistentJsonRpcWorker {
         spawn_response_reader(stdout, config.mode, config.max_frame_bytes, sender);
         Ok(Self {
             child: Mutex::new(child),
+            #[cfg(windows)]
+            job,
             stdin: Mutex::new(stdin),
             responses: Mutex::new(receiver),
             query_lock: Mutex::new(()),
@@ -347,6 +413,8 @@ impl PersistentJsonRpcWorker {
     }
 
     pub fn terminate(&self) {
+        #[cfg(windows)]
+        self.job.terminate(1);
         if let Ok(mut child) = self.child.lock() {
             #[cfg(unix)]
             {
@@ -372,18 +440,6 @@ impl Drop for PersistentJsonRpcWorker {
     fn drop(&mut self) {
         self.terminate();
     }
-}
-
-fn is_sensitive_env(key: &str) -> bool {
-    let key = key.to_ascii_uppercase();
-    [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "AWS_SECRET_ACCESS_KEY",
-        "GITHUB_TOKEN",
-    ]
-    .iter()
-    .any(|item| key == *item || key.contains(item))
 }
 
 fn spawn_response_reader<R: Read + Send + 'static>(
@@ -474,5 +530,33 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&decoded).expect("json"),
             value
         );
+    }
+
+    #[test]
+    fn oversized_unterminated_ndjson_is_rejected_before_buffering() {
+        let bytes = vec![b'x'; DEFAULT_MAX_FRAME_BYTES * 4];
+        let mut reader = std::io::BufReader::new(bytes.as_slice());
+        assert!(matches!(
+            decode_frame(&mut reader, FrameMode::Ndjson, DEFAULT_MAX_FRAME_BYTES),
+            Err(JsonRpcError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn excessive_content_length_headers_are_bounded() {
+        let mut bytes = Vec::new();
+        for _ in 0..32 {
+            bytes.extend_from_slice(b"X-Noise: value\r\n");
+        }
+        bytes.extend_from_slice(b"\r\n{}");
+        let mut reader = std::io::BufReader::new(bytes.as_slice());
+        assert!(matches!(
+            decode_frame(
+                &mut reader,
+                FrameMode::ContentLength,
+                DEFAULT_MAX_FRAME_BYTES
+            ),
+            Err(JsonRpcError::FrameTooLarge { .. })
+        ));
     }
 }
