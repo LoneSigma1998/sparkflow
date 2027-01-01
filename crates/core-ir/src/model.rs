@@ -85,12 +85,38 @@ impl EffectScope {
 }
 
 /// Declared capability needed by a workflow.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityRequirement {
     pub name: String,
     #[serde(default)]
     pub parameters: BTreeMap<String, String>,
+}
+
+impl<'de> Deserialize<'de> for CapabilityRequirement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum CapabilityInput {
+            Name(String),
+            Detailed {
+                name: String,
+                #[serde(default)]
+                parameters: BTreeMap<String, String>,
+            },
+        }
+
+        match CapabilityInput::deserialize(deserializer)? {
+            CapabilityInput::Name(name) => Ok(Self {
+                name,
+                parameters: BTreeMap::new(),
+            }),
+            CapabilityInput::Detailed { name, parameters } => Ok(Self { name, parameters }),
+        }
+    }
 }
 
 /// A workflow trigger. Trigger semantics are interpreted by the host.
