@@ -15,7 +15,7 @@ use thiserror::Error;
 
 const DEFAULT_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const FRAME_PREFIX_BYTES: usize = 4;
-const ALLOWED_METHODS: [&str; 24] = [
+const ALLOWED_METHODS: [&str; 36] = [
     "workflow.list",
     "workflow.get",
     "workflow.save",
@@ -40,6 +40,18 @@ const ALLOWED_METHODS: [&str; 24] = [
     "hotkey.list_leases",
     "hotkey.check_conflicts",
     "studio.close",
+    "store.list_sources",
+    "store.search",
+    "store.preview_upgrade",
+    "store.install",
+    "store.rollback",
+    "sync.status",
+    "sync.list_conflicts",
+    "sync.resolve_conflict",
+    "sync.trigger_sync",
+    "updater.check",
+    "updater.stage_and_apply",
+    "updater.rollback",
 ];
 
 #[derive(Debug, Error)]
@@ -258,6 +270,9 @@ impl StudioControlClient {
                     "theme.*".into(),
                     "hotkey.*".into(),
                     "studio.close".into(),
+                    "store.*".into(),
+                    "sync.*".into(),
+                    "updater.*".into(),
                 ],
                 max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES as u32,
                 max_stream_events: 64,
@@ -404,6 +419,12 @@ fn is_idempotent_method(method: &str) -> bool {
             | "theme.get_tokens"
             | "hotkey.list_leases"
             | "hotkey.check_conflicts"
+            | "store.list_sources"
+            | "store.search"
+            | "store.preview_upgrade"
+            | "sync.status"
+            | "sync.list_conflicts"
+            | "updater.check"
     )
 }
 

@@ -1848,6 +1848,7 @@ dependencies = [
 name = "sparkflow-core-control-plane"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "getrandom 0.3.4",
  "hex",
  "libc",
@@ -1860,6 +1861,9 @@ dependencies = [
  "sparkflow-core-capability",
  "sparkflow-core-ir",
  "sparkflow-core-protocol",
+ "sparkflow-core-store",
+ "sparkflow-core-sync",
+ "sparkflow-core-updater",
  "sparkflow-core-workflow",
  "sparkflow-ui-protocol",
  "subtle",

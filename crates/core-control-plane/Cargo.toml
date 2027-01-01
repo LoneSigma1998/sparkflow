@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 getrandom.workspace = true
+ed25519-dalek.workspace = true
 hex.workspace = true
 prost.workspace = true
 serde.workspace = true
@@ -18,6 +19,9 @@ sparkflow-core-ai-authoring = { version = "0.1.0", path = "../core-ai-authoring"
 sparkflow-core-audit = { version = "0.1.0", path = "../core-audit" }
 sparkflow-core-capability = { version = "0.1.0", path = "../core-capability" }
 sparkflow-core-ir = { version = "0.1.0", path = "../core-ir" }
+sparkflow-core-store = { version = "0.1.0", path = "../core-store" }
+sparkflow-core-sync = { version = "0.1.0", path = "../core-sync" }
+sparkflow-core-updater = { version = "0.1.0", path = "../core-updater" }
 sparkflow-core-protocol = { version = "0.1.0", path = "../core-protocol" }
 sparkflow-core-workflow = { version = "0.1.0", path = "../core-workflow" }
 sparkflow-ui-protocol = { version = "0.1.0", path = "../ui-protocol" }

@@ -21,6 +21,10 @@ use std::sync::{
 use std::thread;
 use thiserror::Error;
 
+#[path = "m4_rpc.rs"]
+mod m4_rpc;
+use m4_rpc::M4State;
+
 #[derive(Debug, Error)]
 pub enum ServiceError {
     #[error("invalid UTF-8 payload")]
@@ -39,6 +43,8 @@ pub enum ServiceError {
     Audit(String),
     #[error("runtime operation failed: {0}")]
     Runtime(String),
+    #[error("privilege escalation requires reapproval: {0:?}")]
+    PrivilegeEscalationRequiresReapproval(Box<sparkflow_core_store::PermissionEscalationDiff>),
     #[error("too many concurrent executions")]
     RateLimited,
 }
@@ -142,6 +148,7 @@ pub struct ControlPlaneService {
     active_executions: AtomicUsize,
     next_id: AtomicU64,
     closed: AtomicBool,
+    m4: M4State,
 }
 
 impl std::fmt::Debug for ControlPlaneService {
@@ -176,6 +183,7 @@ impl ControlPlaneService {
                 sensitive_capabilities: Vec::new(),
             },
         );
+        let m4 = M4State::new(Arc::clone(&audit))?;
         Ok(Self {
             workflows: Mutex::new(BTreeMap::new()),
             drafts: Mutex::new(BTreeMap::new()),
@@ -189,6 +197,7 @@ impl ControlPlaneService {
             active_executions: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
+            m4,
         })
     }
 
@@ -256,6 +265,18 @@ impl ControlPlaneService {
             "theme.set_tokens" => self.theme_set(input),
             "hotkey.list_leases" => self.hotkey_list(),
             "hotkey.check_conflicts" => self.hotkey_conflicts(input),
+            "store.list_sources" => self.m4_store_list_sources(),
+            "store.search" => self.m4_store_search(input),
+            "store.preview_upgrade" => self.m4_store_preview_upgrade(input),
+            "store.install" => self.m4_store_install(input),
+            "store.rollback" => self.m4_store_rollback(input),
+            "sync.status" => self.m4_sync_status(),
+            "sync.list_conflicts" => self.m4_sync_list_conflicts(),
+            "sync.resolve_conflict" => self.m4_sync_resolve_conflict(input),
+            "sync.trigger_sync" => self.m4_sync_trigger(),
+            "updater.check" => self.m4_updater_check(input),
+            "updater.stage_and_apply" => self.m4_updater_stage_and_apply(input),
+            "updater.rollback" => self.m4_updater_rollback(),
             "studio.close" => self.studio_close(),
             other => Err(ServiceError::NotFound(other.into())),
         }
@@ -928,6 +949,18 @@ fn validate_payload_keys(method: &str, input: &Value) -> Result<(), ServiceError
         "audit.export_jsonl" => &["limit"],
         "theme.set_tokens" => &["mode", "tokens"],
         "hotkey.check_conflicts" => &["scope", "hotkey"],
+        "store.list_sources"
+        | "sync.status"
+        | "sync.list_conflicts"
+        | "sync.trigger_sync"
+        | "updater.rollback" => &[],
+        "store.rollback" => &["package_id"],
+        "store.search" => &["query", "source_id"],
+        "store.preview_upgrade" => &["package_id", "target_version"],
+        "store.install" => &["package_id", "version", "reapproved_by_user"],
+        "sync.resolve_conflict" => &["conflict_id", "choice", "merged_json"],
+        "updater.check" => &["channel"],
+        "updater.stage_and_apply" => &["version"],
         _ => &[],
     };
     if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
@@ -1024,6 +1057,7 @@ fn contains_markup(value: &str) -> bool {
 fn status_for(error: &ServiceError) -> u32 {
     match error {
         ServiceError::NotFound(_) => 404,
+        ServiceError::PrivilegeEscalationRequiresReapproval(_) => 403,
         ServiceError::Conflict(_) => 409,
         ServiceError::RateLimited => 429,
         ServiceError::InvalidPayload(_)
@@ -1037,6 +1071,9 @@ fn status_for(error: &ServiceError) -> u32 {
 fn error_code(error: &ServiceError) -> String {
     match error {
         ServiceError::NotFound(_) => "not_found",
+        ServiceError::PrivilegeEscalationRequiresReapproval(_) => {
+            "privilege_escalation_requires_reapproval"
+        }
         ServiceError::InvalidPayload(_) | ServiceError::InvalidUtf8 | ServiceError::Json(_) => {
             "invalid_payload"
         }

@@ -187,6 +187,19 @@ mod unix_lifecycle {
         token_tx
             .send(hello.one_time_session_token.clone())
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "token receiver dropped"))?;
+        let requested_capabilities = hello
+            .capabilities
+            .as_ref()
+            .map(|capabilities| capabilities.capabilities.as_slice())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing capabilities"))?;
+        for capability in ["store.*", "sync.*", "updater.*"] {
+            if !requested_capabilities.iter().any(|item| item == capability) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("missing requested capability {capability}"),
+                ));
+            }
+        }
         if hello.one_time_session_token != hex::decode(TEST_TOKEN).expect("fixture token hex") {
             let rejection = HelloAck {
                 negotiated_version: hello.version,
@@ -453,6 +466,18 @@ fn frontend_bridge_has_exact_control_plane_allowlist() {
         "hotkey.list_leases",
         "hotkey.check_conflicts",
         "studio.close",
+        "store.list_sources",
+        "store.search",
+        "store.preview_upgrade",
+        "store.install",
+        "store.rollback",
+        "sync.status",
+        "sync.list_conflicts",
+        "sync.resolve_conflict",
+        "sync.trigger_sync",
+        "updater.check",
+        "updater.stage_and_apply",
+        "updater.rollback",
     ];
     for method in allowed {
         assert!(
