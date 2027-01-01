@@ -10,9 +10,10 @@ use std::sync::atomic::AtomicU64;
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
-    NSFont, NSImage, NSImageScaling, NSImageView, NSTextAlignment, NSTextField, NSView,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSApplication,
+    NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSFont, NSImage, NSImageScaling,
+    NSImageView, NSTextAlignment, NSTextField, NSView, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
@@ -244,6 +245,9 @@ fn make_session(
     panel.setHasShadow(true);
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    if let Some(aqua) = unsafe { NSAppearance::appearanceNamed(NSAppearanceNameAqua) } {
+        panel.setAppearance(Some(&aqua));
+    }
     panel.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary

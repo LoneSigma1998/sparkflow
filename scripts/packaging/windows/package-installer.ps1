@@ -53,15 +53,15 @@ $appxManifest = @"
     <DisplayName>Sparkflow</DisplayName>
     <PublisherDisplayName>Sparkflow</PublisherDisplayName>
     <Description>Sparkflow local-first workflow runtime</Description>
-    <Logo>Assets\\StoreLogo.png</Logo>
+    <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
   <Resources><Resource Language="en-us" /></Resources>
   <Dependencies>
     <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.22631.0" />
   </Dependencies>
   <Applications>
-    <Application Id="Sparkflow" Executable="bin\\sparkflow-bar.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" AppListEntry="none" DisplayName="Sparkflow" Description="Sparkflow" Square150x150Logo="Assets\\StoreLogo.png" Square44x44Logo="Assets\\StoreLogo.png" />
+    <Application Id="Sparkflow" Executable="bin\sparkflow-bar.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" AppListEntry="none" DisplayName="Sparkflow" Description="Sparkflow" Square150x150Logo="Assets\StoreLogo.png" Square44x44Logo="Assets\StoreLogo.png" />
     </Application>
   </Applications>
 </Package>
@@ -79,7 +79,7 @@ AppId={{A5D1C96D-DB6A-4C5E-8D1E-6E5A0A8A0001}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={autopf}\\Sparkflow
+DefaultDirName={autopf}\Sparkflow
 DisableProgramGroupPage=yes
 OutputBaseFilename=Sparkflow-{#MyAppVersion}-windows-x64
 ArchitecturesInstallIn64BitMode=x64
@@ -87,11 +87,11 @@ Compression=lzma
 SolidCompression=yes
 
 [Files]
-Source: "bin\\*"; DestDir: "{app}\\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "AppxManifest.xml"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\\Sparkflow"; Filename: "{app}\\bin\\{#MyAppExeName}"
+Name: "{autoprograms}\Sparkflow"; Filename: "{app}\bin\{#MyAppExeName}"
 "@
 Set-Content -LiteralPath (Join-Path $packageRoot 'sparkflow.iss') -Value $inno -Encoding utf8
 

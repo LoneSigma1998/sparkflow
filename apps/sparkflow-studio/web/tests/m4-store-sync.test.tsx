@@ -73,7 +73,10 @@ describe('M4 store, E2EE sync, and signed updates', () => {
     render(<SyncAndUpdatesView bridge={bridge} />);
     await waitFor(() => expect(screen.getByText('workflow/clipboard-to-notes')).toBeInTheDocument());
     fireEvent.click(screen.getByRole('button', {name: 'Keep Local'}));
-    await waitFor(() => expect(screen.getByText('1 remaining')).toBeInTheDocument());
+    await waitFor(() => {
+      expect(screen.getByText('1 remaining')).toBeInTheDocument();
+      expect(screen.getByRole('button', {name: 'Save Manual Merge'})).toBeEnabled();
+    });
     fireEvent.change(screen.getByLabelText('Manual merge JSON'), {target: {value: '{invalid'}});
     fireEvent.click(screen.getByRole('button', {name: 'Save Manual Merge'}));
     expect(screen.getByText('Manual merge JSON must be valid JSON.')).toBeInTheDocument();

@@ -285,7 +285,9 @@ fn deterministic_golden_snapshots_are_stable_and_structurally_complete() {
         if std::env::var_os("UPDATE_GOLDEN").is_some() {
             fs::write(&path, &actual).expect("write golden snapshot");
         }
-        let expected = fs::read_to_string(&path).unwrap_or_else(|error| panic!("missing golden {} ({error}); run UPDATE_GOLDEN=1 cargo test -p sparkflow-golden-ui-suite", path.display()));
+        let expected = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("missing golden {} ({error}); run UPDATE_GOLDEN=1 cargo test -p sparkflow-golden-ui-suite", path.display()))
+            .replace("\r\n", "\n");
         assert_eq!(expected, actual, "golden drift in {}", scene.name());
         let reparsed: Value = serde_json::from_str(&expected).expect("golden is valid JSON");
         assert_eq!(
