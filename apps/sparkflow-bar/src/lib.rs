@@ -10,6 +10,7 @@ mod demo;
 mod plugin_merge;
 pub mod plugins;
 mod runtime;
+mod runtime_worker;
 pub mod studio;
 
 // Keep the trusted hot-path kernel linked in this binary. The platform shell receives
