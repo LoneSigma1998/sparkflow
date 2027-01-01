@@ -9,6 +9,7 @@ mod apps_and_system;
 mod calculator;
 mod clipboard;
 mod executor;
+mod external_workflow;
 mod files;
 mod kernel;
 mod kernel_helpers;
@@ -43,8 +44,9 @@ pub use executor::{
     ActionError, ActionExecutor, ActionKind, ActionRequest, CommandSpec, DEFAULT_SYNC_TIMEOUT,
     ExecutionEffect, ExecutionOutcome, LaunchMode, NoopExecutor, OsActionExecutor, RecordedAction,
     RecordingExecutor, TargetPlatform, build_command_spec, build_command_spec_for_platform,
-    execute_command_spec, validate_https_url, validate_path,
+    execute_command_spec, trusted_windows_system_exe, validate_https_url, validate_path,
 };
+pub use external_workflow::{ApprovedExternalExecution, ExternalAuthorization};
 pub use files::{
     DirectoryBrowseResult, DirectoryEntry, FileBuffer, FileEntry, FileError, FileManager,
     MAX_DIR_BROWSE_ITEMS, browse_directory_query, directory_search_items, file_search_items,

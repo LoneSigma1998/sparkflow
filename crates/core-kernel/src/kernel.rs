@@ -34,9 +34,8 @@ use sparkflow_core_capability::{
 use sparkflow_core_index::{BlobStore, DatabaseSet};
 use sparkflow_core_search::{SearchEngine, SearchItem};
 use sparkflow_ui_protocol::{
-    ChipTone, Component, IntentSequencer, KeyboardAction, KeyboardMode, KeyboardReducer,
-    KeyboardState, Notice, NoticeTone, PrimitiveCommon, SemanticNode, ThemeTokens, UiIntent,
-    UiIntentKind, UiLimits, UiStateSnapshot, validate_snapshot,
+    IntentSequencer, KeyboardAction, KeyboardMode, KeyboardReducer, KeyboardState, ThemeTokens,
+    UiIntent, UiIntentKind, UiLimits, UiStateSnapshot, validate_snapshot,
 };
 use std::{
     collections::HashMap,
@@ -154,6 +153,7 @@ pub(crate) struct PendingExecution {
     pub(crate) request: AuthorizationRequest,
     pub(crate) return_selected_index: usize,
     pub(crate) display_title: Option<String>,
+    pub(crate) external: Option<crate::external_workflow::PendingExternalWorkflow>,
 }
 
 pub(crate) struct PopoverSession {
@@ -170,6 +170,8 @@ pub(crate) struct MutableState {
     pub(crate) smart_clipboard: crate::smart_clipboard::SmartClipboardSession,
     pub(crate) current_items: Vec<SearchItem>,
     pub(crate) active_grants: HashMap<String, String>,
+    pub(crate) active_external_grants: crate::external_workflow::BoundedExternalGrants,
+    pub(crate) approved_external: Option<crate::external_workflow::ApprovedExternalExecution>,
     pub(crate) frecency: FrecencyTable,
     pub(crate) last_outcome: Option<ExecutionOutcome>,
 }
@@ -183,6 +185,7 @@ pub struct SparkflowKernel {
     pub(crate) audit: Arc<AuditLog>,
     pub(crate) blobs: Arc<BlobStore>,
     pub(crate) capabilities: Mutex<CapabilityBroker>,
+    pub(crate) external_brokers: Mutex<crate::external_workflow::ExternalBrokerPool>,
     pub(crate) search: Arc<SearchEngine>,
     pub(crate) files: Arc<FileManager>,
     pub(crate) clipboard: ClipboardVault,
@@ -278,6 +281,8 @@ impl SparkflowKernel {
                 smart_clipboard: crate::smart_clipboard::SmartClipboardSession::default(),
                 current_items: initial_items,
                 active_grants: HashMap::new(),
+                active_external_grants: crate::external_workflow::BoundedExternalGrants::default(),
+                approved_external: None,
                 frecency,
                 last_outcome: None,
             })),
@@ -286,6 +291,7 @@ impl SparkflowKernel {
             audit,
             blobs,
             capabilities: Mutex::new(capabilities),
+            external_brokers: Mutex::new(crate::external_workflow::ExternalBrokerPool::default()),
             search: Arc::clone(&search),
             files: Arc::clone(&files),
             clipboard,
@@ -446,23 +452,7 @@ impl SparkflowKernel {
             .sequencer
             .accept(&UiIntent::new(sequence, UiIntentKind::Dismiss));
         let mut snapshot = (*self.snapshot()).clone();
-        for path in buffer.paths.iter() {
-            let label = path.to_string_lossy().into_owned();
-            let id = format!("buffer-{}", label);
-            if snapshot.root.children.iter().any(|child| child.id == id) {
-                continue;
-            }
-            snapshot.root.children.push(SemanticNode::new(
-                id.clone(),
-                "只读文件缓冲区",
-                Component::Chip(sparkflow_ui_protocol::Chip {
-                    common: PrimitiveCommon::new(id, "只读文件缓冲区"),
-                    text: label,
-                    tone: ChipTone::Accent,
-                    removable: false,
-                }),
-            ));
-        }
+        crate::ui::attach_file_buffer_chips(&mut snapshot, &buffer.paths);
         snapshot.sequence = sequence;
         validate_snapshot(&snapshot, &UiLimits::default())
             .map_err(|error| KernelError::Snapshot(error.to_string()))?;
@@ -488,18 +478,7 @@ impl SparkflowKernel {
             &query,
             &mutable.current_items,
         );
-        if let Some(body) = crate::universal_actions::focus_notice(status) {
-            next.root.children.push(SemanticNode::new(
-                "focus-notice",
-                "焦点恢复降级",
-                Component::Notice(Notice {
-                    common: PrimitiveCommon::new("focus-notice", "焦点恢复降级"),
-                    title: status.as_str().into(),
-                    body,
-                    tone: NoticeTone::Warning,
-                }),
-            ));
-        }
+        crate::ui::attach_focus_notice(&mut next, status);
         self.publish(next, sequence, "focus_status".into())
     }
 
@@ -547,6 +526,7 @@ impl SparkflowKernel {
             UiIntentKind::Dismiss => {
                 mutable.pending = None;
                 mutable.popover = None;
+                mutable.approved_external = None;
                 mutable.smart_clipboard.exit();
                 mutable.reducer = KeyboardReducer::new(KeyboardState::new(
                     KeyboardMode::List,
@@ -595,6 +575,7 @@ impl SparkflowKernel {
             .clone();
         mutable.popover = None;
         mutable.pending = None;
+        mutable.approved_external = None;
         let trimmed = query.trim();
         if let Some(keyword) = crate::smart_clipboard::extract_smart_clipboard_query(trimmed) {
             mutable
@@ -913,6 +894,7 @@ impl SparkflowKernel {
                     request,
                     return_selected_index,
                     display_title,
+                    external: None,
                 });
                 mutable.reducer = KeyboardReducer::new(
                     KeyboardState::permission_confirm(4).with_search_query(query),
@@ -1001,98 +983,113 @@ impl SparkflowKernel {
                 "no pending permission request".into(),
             ));
         };
-        let request = pending.request;
-        let workflow_id = pending.workflow_id;
-        let return_selected_index = pending.return_selected_index;
-        let display_title = pending.display_title;
-        let action = request.resource.clone();
-        if matches!(choice, PermissionChoice::Reject) {
-            let _broker_decision = self.authorize_with_broker(
-                &format!("rejected:{sequence}:{}", request.resource),
-                &request,
-            )?;
-            self.audit.append_value(
-                "capability.rejected",
-                serde_json::json!({ "action": action }),
-            )?;
-            if workflow_id.starts_with("clipboard:destroy:") && mutable.smart_clipboard.is_active()
-            {
-                mutable.smart_clipboard.notice =
-                    Some(crate::smart_clipboard::SmartClipboardNotice {
-                        title: "已取消删除".into(),
-                        body: "剪贴板条目与加密数据保持不变".into(),
-                        is_warning: false,
-                    });
-            }
-            mutable.last_outcome = Some(ExecutionOutcome::keep_open(
-                false,
-                format!("已拒绝动作 {workflow_id}"),
-            ));
-        } else {
-            let trust = build_trust_binding(&request)?;
-            let binding = trust
-                .grant_binding()
-                .map_err(|error| KernelError::Snapshot(format!("{error:?}")))?;
-            let grant_id = format!("confirm-{sequence}-{}", request.resource);
-            {
-                let mut broker = self
-                    .capabilities
-                    .lock()
-                    .map_err(|_| KernelError::Poisoned)?;
-                if request.signer == BUILTIN_SIGNER
-                    && is_allowed_builtin_capability(&request.capability.name)
-                {
-                    broker.register_capability(request.capability.clone());
-                }
-                match choice {
-                    PermissionChoice::AllowOnce => {
-                        broker.grant_allow_once_bound(grant_id.clone(), binding)
-                    }
-                    PermissionChoice::SessionTtl => broker.grant_session_ttl_bound(
-                        grant_id.clone(),
-                        unix_seconds().saturating_add(900),
-                        unix_seconds(),
-                        binding,
-                    ),
-                    PermissionChoice::ScopedTrust => {
-                        broker.grant_scoped_trust(grant_id.clone(), trust)
-                    }
-                    PermissionChoice::Reject => Ok(()),
-                }
-                .map_err(|error| KernelError::Snapshot(error.to_string()))?;
-                if !matches!(
-                    broker.authorize(&grant_id, &request, unix_seconds()),
-                    AuthorizationDecision::Allowed
-                ) {
-                    return Err(KernelError::Snapshot(
-                        "capability authorization failed".into(),
-                    ));
-                }
-            }
-            if !matches!(choice, PermissionChoice::AllowOnce) {
-                mutable
-                    .active_grants
-                    .insert(request.resource.clone(), grant_id);
-            }
-            self.run_authorized_action_locked(
+        let PendingExecution {
+            workflow_id,
+            request,
+            return_selected_index,
+            display_title,
+            external,
+        } = pending;
+        if let Some(ext) = external {
+            self.complete_external_permission_locked(
                 mutable,
-                &workflow_id,
-                return_selected_index,
-                display_title.as_deref(),
+                sequence,
+                choice,
+                workflow_id,
+                request,
+                ext,
             )?;
-            self.audit.append_value(
-                "capability.allowed",
-                serde_json::json!({
-                    "action": action,
-                    "choice": format!("{choice:?}"),
-                    "workflow_hash": request.workflow_hash,
-                    "dependency_lock_hash": request.dependency_lock_hash,
-                }),
-            )?;
-            self.audit.append_value(
-                "kernel.execute",
-                serde_json::json!({ "workflow_id": request.resource }),
-            )?;
+        } else {
+            let action = request.resource.clone();
+            if matches!(choice, PermissionChoice::Reject) {
+                let _broker_decision = self.authorize_with_broker(
+                    &format!("rejected:{sequence}:{}", request.resource),
+                    &request,
+                )?;
+                self.audit.append_value(
+                    "capability.rejected",
+                    serde_json::json!({ "action": action }),
+                )?;
+                if workflow_id.starts_with("clipboard:destroy:")
+                    && mutable.smart_clipboard.is_active()
+                {
+                    mutable.smart_clipboard.notice =
+                        Some(crate::smart_clipboard::SmartClipboardNotice {
+                            title: "已取消删除".into(),
+                            body: "剪贴板条目与加密数据保持不变".into(),
+                            is_warning: false,
+                        });
+                }
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                    false,
+                    format!("已拒绝动作 {workflow_id}"),
+                ));
+            } else {
+                let trust = build_trust_binding(&request)?;
+                let binding = trust
+                    .grant_binding()
+                    .map_err(|error| KernelError::Snapshot(format!("{error:?}")))?;
+                let grant_id = format!("confirm-{sequence}-{}", request.resource);
+                {
+                    let mut broker = self
+                        .capabilities
+                        .lock()
+                        .map_err(|_| KernelError::Poisoned)?;
+                    if request.signer == BUILTIN_SIGNER
+                        && is_allowed_builtin_capability(&request.capability.name)
+                    {
+                        broker.register_capability(request.capability.clone());
+                    }
+                    match choice {
+                        PermissionChoice::AllowOnce => {
+                            broker.grant_allow_once_bound(grant_id.clone(), binding)
+                        }
+                        PermissionChoice::SessionTtl => broker.grant_session_ttl_bound(
+                            grant_id.clone(),
+                            unix_seconds().saturating_add(900),
+                            unix_seconds(),
+                            binding,
+                        ),
+                        PermissionChoice::ScopedTrust => {
+                            broker.grant_scoped_trust(grant_id.clone(), trust)
+                        }
+                        PermissionChoice::Reject => Ok(()),
+                    }
+                    .map_err(|error| KernelError::Snapshot(error.to_string()))?;
+                    if !matches!(
+                        broker.authorize(&grant_id, &request, unix_seconds()),
+                        AuthorizationDecision::Allowed
+                    ) {
+                        return Err(KernelError::Snapshot(
+                            "capability authorization failed".into(),
+                        ));
+                    }
+                }
+                if !matches!(choice, PermissionChoice::AllowOnce) {
+                    mutable
+                        .active_grants
+                        .insert(request.resource.clone(), grant_id);
+                }
+                self.run_authorized_action_locked(
+                    mutable,
+                    &workflow_id,
+                    return_selected_index,
+                    display_title.as_deref(),
+                )?;
+                self.audit.append_value(
+                    "capability.allowed",
+                    serde_json::json!({
+                        "action": action,
+                        "choice": format!("{choice:?}"),
+                        "workflow_hash": request.workflow_hash,
+                        "dependency_lock_hash": request.dependency_lock_hash,
+                    }),
+                )?;
+                self.audit.append_value(
+                    "kernel.execute",
+                    serde_json::json!({ "workflow_id": request.resource }),
+                )?;
+            }
         }
         let query = mutable.reducer.state().search_query.clone();
         let next_index = if mutable.current_items.is_empty() {

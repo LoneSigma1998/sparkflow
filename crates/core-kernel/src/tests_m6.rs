@@ -95,7 +95,7 @@ fn parameterized_command_specs_cover_all_platforms_without_shell_injection() {
     let win_app = build_command_spec_for_platform(&app_req, TargetPlatform::Windows)
         .expect("win app")
         .expect("spec");
-    assert_eq!(win_app.program, "explorer.exe");
+    assert_eq!(win_app.program, trusted_windows_system_exe("explorer.exe"));
     assert_eq!(win_app.args, vec!["/Applications/Safari.app"]);
     assert_eq!(win_app.launch_mode, LaunchMode::Detached);
 
@@ -134,7 +134,10 @@ fn parameterized_command_specs_cover_all_platforms_without_shell_injection() {
     let win_reveal = build_command_spec_for_platform(&reveal_req, TargetPlatform::Windows)
         .expect("win reveal")
         .expect("spec");
-    assert_eq!(win_reveal.program, "explorer.exe");
+    assert_eq!(
+        win_reveal.program,
+        trusted_windows_system_exe("explorer.exe")
+    );
     assert_eq!(win_reveal.args, vec!["/select,/tmp/report.pdf"]);
     assert_eq!(win_reveal.launch_mode, LaunchMode::Detached);
 
@@ -166,7 +169,10 @@ fn parameterized_command_specs_cover_all_platforms_without_shell_injection() {
     let win_copy = build_command_spec_for_platform(&copy_req, TargetPlatform::Windows)
         .expect("win copy")
         .expect("spec");
-    assert_eq!(win_copy.program, "clip");
+    assert_eq!(
+        win_copy.program,
+        trusted_windows_system_exe("System32\\clip.exe")
+    );
     assert_eq!(win_copy.stdin.as_deref(), Some("$(rm -rf /); `whoami`"));
 
     let studio_req = ActionRequest {

@@ -2,11 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Component as PathComponent, Path, PathBuf},
-    process::{Command, Stdio},
-    sync::Mutex,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -15,9 +19,21 @@ use thiserror::Error;
 const MAX_PATH_BYTES: usize = 4_096;
 const MAX_URL_BYTES: usize = 4_096;
 const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
-const MAX_STDERR_BYTES: u64 = 4_096;
+const MAX_STDERR_BYTES: usize = 4_096;
+const STDERR_CHUNK_SIZE: usize = 512;
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(50);
 const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+
+const DEFAULT_WINDOWS_SYSTEM_ROOT: &str = "C:\\Windows";
+const WINDOWS_POWERSHELL_SUBPATH: &str = "System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+const WINDOWS_EXPLORER_SUBPATH: &str = "explorer.exe";
+const WINDOWS_RUNDLL32_SUBPATH: &str = "System32\\rundll32.exe";
+#[allow(dead_code)]
+const WINDOWS_SHUTDOWN_SUBPATH: &str = "System32\\shutdown.exe";
+const WINDOWS_CLIP_SUBPATH: &str = "System32\\clip.exe";
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_TASKKILL_SUBPATH: &str = "System32\\taskkill.exe";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -310,9 +326,17 @@ pub fn build_command_spec_for_platform(
                 TargetPlatform::Windows => {
                     let lower = clean.to_ascii_lowercase();
                     if lower.ends_with(".exe") || lower.ends_with(".com") {
+                        if !is_windows_absolute_path(&clean) {
+                            return Err(ActionError::InvalidPath(
+                                "Windows executable path must be absolute".into(),
+                            ));
+                        }
                         CommandSpec::detached(clean, Vec::new())
                     } else {
-                        CommandSpec::detached("explorer.exe", vec![clean])
+                        CommandSpec::detached(
+                            trusted_windows_system_exe(WINDOWS_EXPLORER_SUBPATH),
+                            vec![clean],
+                        )
                     }
                 }
                 TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
@@ -323,7 +347,10 @@ pub fn build_command_spec_for_platform(
             let clean = validate_path(path, platform == TargetPlatform::Windows)?;
             let spec = match platform {
                 TargetPlatform::MacOs => CommandSpec::detached("open", vec![clean]),
-                TargetPlatform::Windows => CommandSpec::detached("explorer.exe", vec![clean]),
+                TargetPlatform::Windows => CommandSpec::detached(
+                    trusted_windows_system_exe(WINDOWS_EXPLORER_SUBPATH),
+                    vec![clean],
+                ),
                 TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
             };
             Ok(Some(spec))
@@ -334,7 +361,10 @@ pub fn build_command_spec_for_platform(
                 TargetPlatform::MacOs => {
                     CommandSpec::detached("qlmanage", vec!["-p".into(), clean])
                 }
-                TargetPlatform::Windows => CommandSpec::detached("explorer.exe", vec![clean]),
+                TargetPlatform::Windows => CommandSpec::detached(
+                    trusted_windows_system_exe(WINDOWS_EXPLORER_SUBPATH),
+                    vec![clean],
+                ),
                 TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
             };
             Ok(Some(spec))
@@ -343,9 +373,10 @@ pub fn build_command_spec_for_platform(
             let clean = validate_path(path, platform == TargetPlatform::Windows)?;
             let spec = match platform {
                 TargetPlatform::MacOs => CommandSpec::detached("open", vec!["-R".into(), clean]),
-                TargetPlatform::Windows => {
-                    CommandSpec::detached("explorer.exe", vec![format!("/select,{clean}")])
-                }
+                TargetPlatform::Windows => CommandSpec::detached(
+                    trusted_windows_system_exe(WINDOWS_EXPLORER_SUBPATH),
+                    vec![format!("/select,{clean}")],
+                ),
                 TargetPlatform::Linux => {
                     let parent = Path::new(&clean)
                         .parent()
@@ -365,7 +396,7 @@ pub fn build_command_spec_for_platform(
                     CommandSpec::detached("open", vec!["-a".into(), "Terminal".into(), target_dir])
                 }
                 TargetPlatform::Windows => CommandSpec {
-                    program: "powershell.exe".into(),
+                    program: trusted_windows_system_exe(WINDOWS_POWERSHELL_SUBPATH),
                     args: vec!["-NoLogo".into(), "-NoExit".into(), "-NoProfile".into()],
                     stdin: None,
                     env: Vec::new(),
@@ -388,7 +419,7 @@ pub fn build_command_spec_for_platform(
                     CommandSpec::sync("mv", vec!["-n".into(), "--".into(), clean, dest])
                 }
                 TargetPlatform::Windows => CommandSpec {
-                    program: "powershell".into(),
+                    program: trusted_windows_system_exe(WINDOWS_POWERSHELL_SUBPATH),
                     args: vec![
                         "-NoProfile".into(),
                         "-NonInteractive".into(),
@@ -414,7 +445,10 @@ pub fn build_command_spec_for_platform(
                 },
                 TargetPlatform::Windows => CommandSpec {
                     stdin: Some(text.clone()),
-                    ..CommandSpec::sync("clip", Vec::new())
+                    ..CommandSpec::sync(
+                        trusted_windows_system_exe(WINDOWS_CLIP_SUBPATH),
+                        Vec::new(),
+                    )
                 },
                 TargetPlatform::Linux => CommandSpec {
                     stdin: Some(text.clone()),
@@ -427,7 +461,10 @@ pub fn build_command_spec_for_platform(
             let clean = validate_https_url(url)?;
             let spec = match platform {
                 TargetPlatform::MacOs => CommandSpec::detached("open", vec![clean]),
-                TargetPlatform::Windows => CommandSpec::detached("explorer.exe", vec![clean]),
+                TargetPlatform::Windows => CommandSpec::detached(
+                    trusted_windows_system_exe(WINDOWS_EXPLORER_SUBPATH),
+                    vec![clean],
+                ),
                 TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
             };
             Ok(Some(spec))
@@ -435,9 +472,15 @@ pub fn build_command_spec_for_platform(
         ActionKind::SystemCommand { command } => {
             build_system_command_spec(command, platform).map(Some)
         }
-        ActionKind::DeleteClipboardRecord { .. }
-        | ActionKind::OpenStudio
-        | ActionKind::Workflow { .. } => Ok(None),
+        ActionKind::DeleteClipboardRecord { .. } | ActionKind::OpenStudio => Ok(None),
+        ActionKind::Workflow { workflow_id } => {
+            if workflow_id.trim().starts_with("plugin:") {
+                return Err(ActionError::UnsupportedCommand(format!(
+                    "external plugin workflow '{workflow_id}' must execute via isolated plugin host after external authorization"
+                )));
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -453,15 +496,16 @@ fn build_system_command_spec(
         ("lock_screen", TargetPlatform::MacOs) => {
             CommandSpec::sync("pmset", vec!["displaysleepnow".into()])
         }
-        ("lock_screen", TargetPlatform::Windows) => {
-            CommandSpec::sync("rundll32.exe", vec!["user32.dll,LockWorkStation".into()])
-        }
+        ("lock_screen", TargetPlatform::Windows) => CommandSpec::sync(
+            trusted_windows_system_exe(WINDOWS_RUNDLL32_SUBPATH),
+            vec!["user32.dll,LockWorkStation".into()],
+        ),
         ("lock_screen", TargetPlatform::Linux) => {
             CommandSpec::sync("loginctl", vec!["lock-session".into()])
         }
         ("sleep", TargetPlatform::MacOs) => CommandSpec::sync("pmset", vec!["sleepnow".into()]),
         ("sleep", TargetPlatform::Windows) => CommandSpec::sync(
-            "rundll32.exe",
+            trusted_windows_system_exe(WINDOWS_RUNDLL32_SUBPATH),
             vec!["powrprof.dll,SetSuspendState".into(), "0,1,0".into()],
         ),
         ("sleep", TargetPlatform::Linux) => CommandSpec::sync("systemctl", vec!["suspend".into()]),
@@ -473,7 +517,7 @@ fn build_system_command_spec(
             ],
         ),
         ("toggle_mute", TargetPlatform::Windows) => CommandSpec::sync(
-            "powershell",
+            trusted_windows_system_exe(WINDOWS_POWERSHELL_SUBPATH),
             vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
@@ -497,7 +541,7 @@ fn build_system_command_spec(
             ],
         ),
         ("empty_trash", TargetPlatform::Windows) => CommandSpec::sync(
-            "powershell",
+            trusted_windows_system_exe(WINDOWS_POWERSHELL_SUBPATH),
             vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
@@ -518,7 +562,7 @@ fn build_system_command_spec(
             ],
         ),
         ("quit_application", TargetPlatform::Windows) => CommandSpec::sync(
-            "powershell",
+            trusted_windows_system_exe(WINDOWS_POWERSHELL_SUBPATH),
             vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
@@ -538,7 +582,151 @@ pub fn execute_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
     run_command_spec(spec)
 }
 
+/// Resolves an absolute, `%SystemRoot%`-anchored Windows system executable path
+/// (falling back to `C:\Windows` if `%SystemRoot%` is unset, non-absolute, or contains `..`).
+pub fn trusted_windows_system_exe(rel_subpath: &str) -> String {
+    let env_val = std::env::var("SystemRoot")
+        .ok()
+        .or_else(|| std::env::var("SYSTEMROOT").ok());
+    let root = resolve_windows_system_root_from(env_val.as_deref());
+    let clean_subpath = rel_subpath
+        .trim_start_matches(['\\', '/'])
+        .replace('/', "\\");
+    format!("{root}\\{clean_subpath}")
+}
+
+pub(crate) fn resolve_windows_system_root_from(env_value: Option<&str>) -> String {
+    match env_value {
+        Some(raw) if is_valid_windows_system_root(raw) => {
+            raw.trim().trim_end_matches('\\').to_owned()
+        }
+        _ => DEFAULT_WINDOWS_SYSTEM_ROOT.to_owned(),
+    }
+}
+
+fn is_valid_windows_system_root(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let without_trailing = trimmed.trim_end_matches('\\');
+    let bytes = without_trailing.as_bytes();
+    if bytes.len() <= 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\'
+    {
+        return false;
+    }
+    if without_trailing.bytes().any(|b| {
+        b == 0
+            || b == b'\r'
+            || b == b'\n'
+            || b == b'/'
+            || matches!(
+                b,
+                b'&' | b'|' | b';' | b'<' | b'>' | b'^' | b'%' | b'"' | b'`'
+            )
+    }) {
+        return false;
+    }
+    !without_trailing
+        .split('\\')
+        .skip(1)
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+}
+
+fn is_windows_absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let is_drive =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+    let is_unc = path.starts_with("\\\\") && path.len() > 2;
+    is_drive || is_unc
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn is_under_windows_system_root(program: &str, system_root: &str) -> bool {
+    let norm_root = format!(
+        "{}\\",
+        system_root
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    );
+    let norm_prog = program.replace('/', "\\").to_ascii_lowercase();
+    norm_prog.starts_with(&norm_root)
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn validate_system_executable_path(path: &Path) -> Result<(), ActionError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|err| {
+        ActionError::ExecutionFailed(format!(
+            "cannot inspect system executable {}: {err}",
+            path.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(ActionError::ExecutionFailed(format!(
+            "refusing to execute symlinked system executable: {}",
+            path.display()
+        )));
+    }
+    if !metadata.file_type().is_file() {
+        return Err(ActionError::ExecutionFailed(format!(
+            "system executable is not a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn kill_command_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 {
+            let pgid_arg = format!("-{pid}");
+            let primary = Command::new("/bin/kill")
+                .args(["-s", "KILL", "--", &pgid_arg])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if primary.is_err() {
+                let _ = Command::new("kill")
+                    .args(["-s", "KILL", "--", &pgid_arg])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        if pid > 0 {
+            let taskkill = trusted_windows_system_exe(WINDOWS_TASKKILL_SUBPATH);
+            if validate_system_executable_path(Path::new(&taskkill)).is_ok() {
+                let _ = Command::new(&taskkill)
+                    .args(["/T", "/F", "/PID", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
+    #[cfg(windows)]
+    {
+        let env_val = std::env::var("SystemRoot")
+            .ok()
+            .or_else(|| std::env::var("SYSTEMROOT").ok());
+        let root = resolve_windows_system_root_from(env_val.as_deref());
+        if is_under_windows_system_root(&spec.program, &root) {
+            validate_system_executable_path(Path::new(&spec.program))?;
+        }
+    }
+
     let mut command = Command::new(&spec.program);
     command.args(&spec.args).stdout(Stdio::null());
     if let Some(dir) = &spec.current_dir {
@@ -549,6 +737,11 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
     }
     match spec.launch_mode {
         LaunchMode::WaitWithTimeout(timeout) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
             command.stderr(Stdio::piped());
             let mut child = if let Some(stdin_payload) = &spec.stdin {
                 command.stdin(Stdio::piped());
@@ -561,22 +754,42 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                 command.stdin(Stdio::null());
                 command.spawn()?
             };
-            // Drain stderr concurrently so a verbose child cannot deadlock on a
-            // full OS pipe buffer (4 KiB on Windows) while we poll `try_wait`.
-            let stderr_handle = child.stderr.take().map(|mut stderr| {
-                thread::spawn(move || {
-                    let mut buf = Vec::new();
-                    let _ = stderr.by_ref().take(MAX_STDERR_BYTES).read_to_end(&mut buf);
-                    let _ = std::io::copy(&mut stderr, &mut std::io::sink());
-                    String::from_utf8_lossy(&buf).trim().to_owned()
-                })
+            // Drain stderr concurrently with bounded chunks and cancellation so neither
+            // a verbose child nor an escaped grandchild holding stderr can deadlock/hang.
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stderr_rx = child.stderr.take().map(|mut stderr| {
+                let (tx, rx) = mpsc::sync_channel::<String>(1);
+                let cancel_flag = Arc::clone(&cancel);
+                let _ = thread::Builder::new()
+                    .name("sparkflow-cmd-stderr".into())
+                    .spawn(move || {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0_u8; STDERR_CHUNK_SIZE];
+                        while !cancel_flag.load(Ordering::Acquire) {
+                            match stderr.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if buf.len() < MAX_STDERR_BYTES {
+                                        let remaining = MAX_STDERR_BYTES - buf.len();
+                                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                                    }
+                                }
+                                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = tx.try_send(String::from_utf8_lossy(&buf).trim().to_owned());
+                    });
+                rx
             });
             let deadline = Instant::now() + timeout;
             loop {
                 if let Some(status) = child.try_wait()? {
-                    let stderr_text = stderr_handle
-                        .and_then(|handle| handle.join().ok())
+                    let stderr_text = stderr_rx
+                        .as_ref()
+                        .and_then(|rx| rx.recv_timeout(STDERR_DRAIN_GRACE).ok())
                         .unwrap_or_default();
+                    cancel.store(true, Ordering::Release);
                     if status.success() {
                         return Ok(());
                     }
@@ -591,10 +804,10 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                     return Err(ActionError::ExecutionFailed(detail));
                 }
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(handle) = stderr_handle {
-                        let _ = handle.join();
+                    cancel.store(true, Ordering::Release);
+                    kill_command_process_tree(&mut child);
+                    if let Some(rx) = stderr_rx.as_ref() {
+                        let _ = rx.recv_timeout(STDERR_DRAIN_GRACE);
                     }
                     return Err(ActionError::ExecutionFailed(format!(
                         "{} timed out after {}ms",

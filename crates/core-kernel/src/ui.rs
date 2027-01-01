@@ -8,11 +8,11 @@ use crate::{
 use sparkflow_core_capability::AuthorizationRequest;
 use sparkflow_core_search::SearchItem;
 use sparkflow_ui_protocol::{
-    ActionCard, Button, ButtonKind, CodeBlock, Component, KeyboardState, List, ListItem, Metric,
-    PrimitiveCommon, Resource, ResourceList, RiskBadge, RiskLevel, SearchField, SemanticNode,
-    ThemeTokens, UiCapabilities, UiStateSnapshot,
+    ActionCard, Button, ButtonKind, Chip, ChipTone, CodeBlock, Component, KeyboardState, List,
+    ListItem, Metric, Notice, NoticeTone, PrimitiveCommon, Resource, ResourceList, RiskBadge,
+    RiskLevel, SearchField, SemanticNode, ThemeTokens, UiCapabilities, UiStateSnapshot,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) const SEARCH_PLACEHOLDER: &str = "搜索应用、文件、命令或工作流";
 const MAX_CODE_PREVIEW_BYTES: usize = 4_096;
@@ -575,7 +575,7 @@ pub(crate) fn confirmation_snapshot(
                 name: title,
                 kind: resource_kind.into(),
                 scope: resource,
-                sensitive: false,
+                sensitive: request.map(|value| value.sensitive).unwrap_or(false),
             }],
         }),
     );
@@ -620,6 +620,44 @@ pub(crate) fn confirmation_snapshot(
             .with_children(buttons),
         ]),
         execution: None,
+    }
+}
+
+pub(crate) fn attach_file_buffer_chips(snapshot: &mut UiStateSnapshot, paths: &[PathBuf]) {
+    for path in paths {
+        let label = path.to_string_lossy().into_owned();
+        let id = format!("buffer-{label}");
+        if snapshot.root.children.iter().any(|child| child.id == id) {
+            continue;
+        }
+        snapshot.root.children.push(SemanticNode::new(
+            id.clone(),
+            "只读文件缓冲区",
+            Component::Chip(Chip {
+                common: PrimitiveCommon::new(id, "只读文件缓冲区"),
+                text: label,
+                tone: ChipTone::Accent,
+                removable: false,
+            }),
+        ));
+    }
+}
+
+pub(crate) fn attach_focus_notice(
+    snapshot: &mut UiStateSnapshot,
+    status: crate::universal_actions::FocusStatus,
+) {
+    if let Some(body) = crate::universal_actions::focus_notice(status) {
+        snapshot.root.children.push(SemanticNode::new(
+            "focus-notice",
+            "焦点恢复降级",
+            Component::Notice(Notice {
+                common: PrimitiveCommon::new("focus-notice", "焦点恢复降级"),
+                title: status.as_str().into(),
+                body,
+                tone: NoticeTone::Warning,
+            }),
+        ));
     }
 }
 

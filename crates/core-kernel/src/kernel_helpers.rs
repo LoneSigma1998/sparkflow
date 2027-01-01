@@ -5,6 +5,7 @@ use crate::{
     kernel::{KernelError, PermissionChoice},
     snippets::SnippetStore,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sparkflow_core_capability::{
     AuthorizationRequest, Capability, EffectClass, ResourceScope, TrustBinding,
@@ -15,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const BUILTIN_SIGNER: &str = "sparkflow.builtin";
 pub(crate) const BUILTIN_POLICY_VERSION: &str = "v1";
+pub(crate) const EXTERNAL_WORKFLOW_CAPABILITY: &str = "external.workflow";
 
 const ALLOWED_BUILTIN_CAPABILITIES: &[&str] = &[
     "system.command",
@@ -23,11 +25,18 @@ const ALLOWED_BUILTIN_CAPABILITIES: &[&str] = &[
     "workflow.execute",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowTrustMetadata {
     pub signer: String,
     pub policy_version: String,
+    pub workflow_spec_bytes: Vec<u8>,
     pub dependency_lock_metadata: serde_json::Value,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default)]
+    pub batch: bool,
+    #[serde(default)]
+    pub cross_boundary_write: bool,
 }
 
 impl WorkflowTrustMetadata {
@@ -35,6 +44,13 @@ impl WorkflowTrustMetadata {
         Self {
             signer: BUILTIN_SIGNER.into(),
             policy_version: BUILTIN_POLICY_VERSION.into(),
+            workflow_spec_bytes: format!(
+                "{}:{}@{}",
+                env!("CARGO_PKG_NAME"),
+                BUILTIN_POLICY_VERSION,
+                env!("CARGO_PKG_VERSION")
+            )
+            .into_bytes(),
             dependency_lock_metadata: serde_json::json!({
                 "crate": env!("CARGO_PKG_NAME"),
                 "version": env!("CARGO_PKG_VERSION"),
@@ -42,7 +58,61 @@ impl WorkflowTrustMetadata {
                 "signer": BUILTIN_SIGNER,
                 "policy_version": BUILTIN_POLICY_VERSION,
             }),
+            sensitive: false,
+            batch: false,
+            cross_boundary_write: false,
         }
+    }
+
+    pub fn external(
+        signer: impl Into<String>,
+        policy_version: impl Into<String>,
+        workflow_spec_bytes: impl Into<Vec<u8>>,
+        dependency_lock_metadata: serde_json::Value,
+    ) -> Self {
+        Self {
+            signer: signer.into(),
+            policy_version: policy_version.into(),
+            workflow_spec_bytes: workflow_spec_bytes.into(),
+            dependency_lock_metadata,
+            sensitive: false,
+            batch: false,
+            cross_boundary_write: false,
+        }
+    }
+
+    pub fn with_sensitive(mut self, sensitive: bool) -> Self {
+        self.sensitive = sensitive;
+        self
+    }
+
+    pub fn with_batch(mut self, batch: bool) -> Self {
+        self.batch = batch;
+        self
+    }
+
+    pub fn with_cross_boundary_write(mut self, cross_boundary_write: bool) -> Self {
+        self.cross_boundary_write = cross_boundary_write;
+        self
+    }
+
+    pub fn workflow_spec_sha256(&self) -> Result<String, KernelError> {
+        if self.workflow_spec_bytes.is_empty() {
+            return Err(KernelError::Snapshot(
+                "missing workflow_spec_bytes in trust metadata".into(),
+            ));
+        }
+        Ok(sha256_bytes(&self.workflow_spec_bytes))
+    }
+
+    pub fn dependency_lock_sha256(&self) -> Result<String, KernelError> {
+        if !matches!(&self.dependency_lock_metadata, serde_json::Value::Object(map) if !map.is_empty())
+        {
+            return Err(KernelError::Snapshot(
+                "dependency_lock_metadata must be a non-empty JSON object".into(),
+            ));
+        }
+        canonical_sha256(self.dependency_lock_metadata.clone())
     }
 }
 
@@ -75,10 +145,7 @@ fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-pub(crate) fn canonical_sha256(value: serde_json::Value) -> Result<String, KernelError> {
-    let canonical = canonicalize_json(value);
-    let bytes = serde_json::to_vec(&canonical)
-        .map_err(|error| KernelError::Snapshot(format!("canonical json failed: {error}")))?;
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(7 + 64);
     hex.push_str("sha256:");
@@ -86,7 +153,103 @@ pub(crate) fn canonical_sha256(value: serde_json::Value) -> Result<String, Kerne
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{byte:02x}");
     }
-    Ok(hex)
+    hex
+}
+
+pub(crate) fn canonical_sha256(value: serde_json::Value) -> Result<String, KernelError> {
+    let canonical = canonicalize_json(value);
+    let bytes = serde_json::to_vec(&canonical)
+        .map_err(|error| KernelError::Snapshot(format!("canonical json failed: {error}")))?;
+    Ok(sha256_bytes(&bytes))
+}
+
+pub(crate) fn validate_external_trust_metadata(
+    workflow_id: &str,
+    trust: &WorkflowTrustMetadata,
+) -> Result<(String, String), KernelError> {
+    let trimmed_id = workflow_id.trim();
+    if trimmed_id.is_empty() {
+        return Err(KernelError::Snapshot(
+            "workflow_id must not be empty".into(),
+        ));
+    }
+    let signer = trust.signer.trim();
+    if signer.is_empty() {
+        return Err(KernelError::Snapshot(
+            "missing signer in external trust metadata".into(),
+        ));
+    }
+    if signer == BUILTIN_SIGNER {
+        return Err(KernelError::Snapshot(
+            "external workflow must not use builtin signer".into(),
+        ));
+    }
+    if trust.policy_version.trim().is_empty() {
+        return Err(KernelError::Snapshot(
+            "missing policy_version in external trust metadata".into(),
+        ));
+    }
+    let spec_sha256 = trust.workflow_spec_sha256()?;
+    let lock_sha256 = trust.dependency_lock_sha256()?;
+    Ok((spec_sha256, lock_sha256))
+}
+
+pub(crate) fn external_authorization_request(
+    workflow_id: &str,
+    trust: &WorkflowTrustMetadata,
+    effect: ExecutionEffect,
+    resource: &str,
+    raw_parameters: serde_json::Value,
+) -> Result<AuthorizationRequest, KernelError> {
+    let (workflow_spec_sha256, dependency_lock_hash) =
+        validate_external_trust_metadata(workflow_id, trust)?;
+    let trimmed_id = workflow_id.trim();
+    let trimmed_resource = resource.trim();
+    if trimmed_resource.is_empty() {
+        return Err(KernelError::Snapshot(
+            "missing resource in external workflow authorization".into(),
+        ));
+    }
+    ResourceScope::exact([trimmed_resource])
+        .map_err(|error| KernelError::Snapshot(format!("invalid resource_scope: {error:?}")))?;
+
+    let effect_class = match effect {
+        ExecutionEffect::Pure => EffectClass::Pure,
+        ExecutionEffect::Reversible => EffectClass::Reversible,
+        ExecutionEffect::Compensable => EffectClass::Compensable,
+        ExecutionEffect::Irreversible => EffectClass::Irreversible,
+    };
+
+    let normalized_params = canonicalize_json(serde_json::json!({
+        "origin": "external",
+        "params": raw_parameters,
+        "workflow_id": trimmed_id,
+    }));
+    let workflow_hash = canonical_sha256(serde_json::json!({
+        "capability": EXTERNAL_WORKFLOW_CAPABILITY,
+        "parameters": &normalized_params,
+        "resource_scope": trimmed_resource,
+        "workflow_id": trimmed_id,
+        "workflow_spec_sha256": &workflow_spec_sha256,
+    }))?;
+
+    let request = AuthorizationRequest {
+        capability: Capability {
+            name: EXTERNAL_WORKFLOW_CAPABILITY.into(),
+            parameters: normalized_params,
+        },
+        resource: trimmed_resource.to_owned(),
+        effect: effect_class,
+        sensitive: trust.sensitive,
+        batch: trust.batch,
+        cross_boundary_write: trust.cross_boundary_write,
+        workflow_hash,
+        dependency_lock_hash,
+        signer: trust.signer.trim().to_owned(),
+        policy_version: trust.policy_version.trim().to_owned(),
+    };
+    validate_authorization_request(&request)?;
+    Ok(request)
 }
 
 pub(crate) fn validate_authorization_request(
@@ -236,12 +399,13 @@ pub(crate) fn authorization_request_with_metadata(
             "missing policy_version in trust metadata".into(),
         ));
     }
-    if !matches!(&metadata.dependency_lock_metadata, serde_json::Value::Object(map) if !map.is_empty())
-    {
+    if trimmed_id.starts_with("plugin:") && metadata.signer.trim() == BUILTIN_SIGNER {
         return Err(KernelError::Snapshot(
-            "dependency_lock_metadata must be a non-empty JSON object".into(),
+            "external plugin:* workflow must not use builtin signer".into(),
         ));
     }
+    let workflow_spec_sha256 = metadata.workflow_spec_sha256()?;
+    let dependency_lock_hash = metadata.dependency_lock_sha256()?;
 
     let origin = if metadata.signer == BUILTIN_SIGNER {
         "builtin"
@@ -336,8 +500,8 @@ pub(crate) fn authorization_request_with_metadata(
         "parameters": &normalized_params,
         "resource_scope": &resource,
         "workflow_id": &canonical_workflow_id,
+        "workflow_spec_sha256": &workflow_spec_sha256,
     }))?;
-    let dependency_lock_hash = canonical_sha256(metadata.dependency_lock_metadata.clone())?;
 
     let request = AuthorizationRequest {
         capability: Capability {
@@ -346,9 +510,9 @@ pub(crate) fn authorization_request_with_metadata(
         },
         resource,
         effect,
-        sensitive: false,
-        batch: false,
-        cross_boundary_write: false,
+        sensitive: metadata.sensitive,
+        batch: metadata.batch,
+        cross_boundary_write: metadata.cross_boundary_write,
         workflow_hash,
         dependency_lock_hash,
         signer: metadata.signer.clone(),

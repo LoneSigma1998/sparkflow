@@ -688,7 +688,7 @@ fn smart_clipboard_shortcuts_paste_copy_keep_open_quicklook_delete_and_reset() {
     let win_ql = build_command_spec_for_platform(&ql_req, TargetPlatform::Windows)
         .expect("win ql")
         .expect("spec");
-    assert_eq!(win_ql.program, "explorer.exe");
+    assert_eq!(win_ql.program, trusted_windows_system_exe("explorer.exe"));
     assert_eq!(win_ql.args, vec![img_file.to_string_lossy().into_owned()]);
     assert_eq!(win_ql.launch_mode, LaunchMode::Detached);
     let linux_ql = build_command_spec_for_platform(&ql_req, TargetPlatform::Linux)
