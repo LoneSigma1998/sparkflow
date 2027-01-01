@@ -1,14 +1,16 @@
-//! Warm-path script execution: `sparkflow-script-host` UDS transport and direct
-//! OS-process fallback with process-group/tree termination and scrubbed environment
-//! (`#![forbid(unsafe_code)]`, `bar-hot-path-pure`).
+//! Warm-path script execution: per-plugin `sparkflow-script-host` UDS transport,
+//! direct OS-process fallback, and real script/workflow invocation with process-group/tree
+//! termination and scrubbed environment (`#![forbid(unsafe_code)]`, `bar-hot-path-pure`).
 
 use std::collections::BTreeMap;
 use std::io::Read;
 #[cfg(unix)]
 use std::io::{self, BufRead};
+#[cfg(unix)]
+use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, mpsc};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,22 +19,36 @@ use serde_json::Value;
 #[cfg(unix)]
 use sparkflow_core_protocol::decode_bounded_json;
 
-#[cfg(unix)]
-use super::host_rpc_bounded;
 use super::{BridgeCore, ExecTask, StdoutJob};
+#[cfg(unix)]
+use super::{ChildPidGuard, host_rpc_bounded, try_lock_until};
+use crate::plugins::plugin_invoke::{
+    MAX_INVOKE_TIMEOUT_MS, sanitize_invoke_variables, var_env_name,
+};
 use crate::plugins::{
-    ALLOWED_INTERPRETERS, MAX_SCRIPT_TIMEOUT_MS, MAX_STDOUT_BYTES, PluginError, PluginKind,
-    PluginQueryBatch, parse_alfred_batch,
+    ALLOWED_INTERPRETERS, InstalledPlugin, MAX_SCRIPT_TIMEOUT_MS, MAX_STDOUT_BYTES, PluginError,
+    PluginInvokeRequest, PluginKind, PluginQueryBatch, non_empty, parse_alfred_batch,
 };
 
 #[cfg(unix)]
-pub(super) struct ScriptHostSession(Child, std::os::unix::net::UnixStream, u64);
+const MAX_HOST_LINE_BYTES: u64 = 8 * 1024;
+
+#[cfg(unix)]
+pub(super) struct ScriptHostSession {
+    child: Child,
+    stream: std::os::unix::net::UnixStream,
+    seq: u64,
+    _pid_guard: ChildPidGuard,
+}
+
 #[cfg(unix)]
 impl Drop for ScriptHostSession {
     fn drop(&mut self) {
-        kill_process_tree(&mut self.0);
+        let _ = self.stream.shutdown(Shutdown::Both);
+        kill_process_tree(&mut self.child);
     }
 }
+
 #[cfg(not(unix))]
 pub(super) struct ScriptHostSession;
 
@@ -98,12 +114,13 @@ pub(super) fn run_script_direct(
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
+    let _pid_guard = core.track_child(child.id());
     let stdout = child
         .stdout
         .take()
         .ok_or_else(|| PluginError::Execution("no stdout".into()))?;
     let (out_tx, out_rx) = mpsc::sync_channel(1);
-    if drainer.try_send(StdoutJob(stdout, out_tx)).is_err() {
+    if drainer.try_send(StdoutJob::All(stdout, out_tx)).is_err() {
         kill_process_tree(&mut child);
         return Err(PluginError::Execution("drainer queue full".into()));
     }
@@ -111,7 +128,7 @@ pub(super) fn run_script_direct(
         timeout_ms: budget_ms,
     };
     let exited_ok = loop {
-        if core.is_stale(task.2) {
+        if core.is_stale(task.2) || core.is_shutting_down() {
             kill_process_tree(&mut child);
             return Ok(PluginQueryBatch::default());
         }
@@ -129,30 +146,161 @@ pub(super) fn run_script_direct(
         .max(Duration::from_millis(10))
         .min(Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS));
     let bytes = out_rx.recv_timeout(drain_wait).map_err(|_| timed_out())??;
-    if !exited_ok || core.is_stale(task.2) {
+    if !exited_ok || core.is_stale(task.2) || core.is_shutting_down() {
         return Ok(PluginQueryBatch::default());
     }
     parse_alfred_batch(&task.0.id, &bytes)
 }
 
+pub(crate) fn invoke_script_plugin(
+    core: &BridgeCore,
+    plugin: &InstalledPlugin,
+    req: &PluginInvokeRequest,
+    grant_id: Option<&str>,
+    deadline: Instant,
+    drainer: &mpsc::SyncSender<StdoutJob>,
+) -> Result<Vec<u8>, PluginError> {
+    let Some(spec) = script_spec_for(&plugin.kind) else {
+        return Err(PluginError::Execution(format!(
+            "plugin `{}` has no script entrypoint",
+            plugin.id
+        )));
+    };
+    if !ALLOWED_INTERPRETERS.contains(&spec.interpreter) {
+        return Err(PluginError::DisallowedInterpreter(
+            spec.interpreter.to_owned(),
+        ));
+    }
+    let vars = sanitize_invoke_variables(&req.variables)?;
+    let query_env = if !req.query.is_empty() {
+        req.query.as_str()
+    } else {
+        req.arg.as_str()
+    };
+    let mut env = sanitized_env(&plugin.id, query_env);
+    for (k, v) in &vars {
+        if let Some(env_key) = var_env_name(k) {
+            env.insert(env_key, v.clone());
+        }
+    }
+    let vars_json =
+        serde_json::to_string(&vars).map_err(|e| PluginError::Execution(e.to_string()))?;
+    env.insert("SPARKFLOW_VARIABLES_JSON".into(), vars_json);
+    if let Some(modifier) = non_empty(req.modifier.as_deref()) {
+        env.insert("SPARKFLOW_MODIFIER".into(), modifier.to_owned());
+    }
+    if let Some(gid) = non_empty(grant_id) {
+        env.insert("SPARKFLOW_GRANT_ID".into(), gid.to_owned());
+    }
+
+    let rem_now = || deadline.saturating_duration_since(Instant::now());
+    let budget_ms = rem_now()
+        .as_millis()
+        .clamp(1, MAX_INVOKE_TIMEOUT_MS as u128) as u64;
+    let mut cmd = Command::new(resolve_interpreter_program(spec.interpreter));
+    cmd.args(interp_args(spec.interpreter, spec.script_path, spec.args));
+    if !req.args.is_empty() {
+        cmd.args(&req.args);
+    } else if !req.arg.is_empty() {
+        cmd.arg(&req.arg);
+    } else if !req.query.is_empty() {
+        cmd.arg(&req.query);
+    }
+    cmd.current_dir(&plugin.root_dir)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    let _pid_guard = core.track_child(child.id());
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| PluginError::Execution("no stdout".into()))?;
+    let (out_tx, out_rx) = mpsc::sync_channel(1);
+    if drainer.try_send(StdoutJob::All(stdout, out_tx)).is_err() {
+        kill_process_tree(&mut child);
+        return Err(PluginError::Execution("drainer queue full".into()));
+    }
+    let timed_out = || PluginError::TimedOut {
+        timeout_ms: budget_ms,
+    };
+    let status = loop {
+        if core.is_shutting_down() {
+            kill_process_tree(&mut child);
+            return Err(PluginError::Execution("plugin bridge shutting down".into()));
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let rem = rem_now();
+        if rem.is_zero() {
+            kill_process_tree(&mut child);
+            return Err(timed_out());
+        }
+        thread::sleep(rem.min(Duration::from_millis(2)));
+    };
+    let drain_wait = rem_now()
+        .max(Duration::from_millis(10))
+        .min(Duration::from_millis(MAX_INVOKE_TIMEOUT_MS));
+    let bytes = out_rx.recv_timeout(drain_wait).map_err(|_| timed_out())??;
+    if !status.success() {
+        return Err(PluginError::Execution(format!(
+            "script plugin `{}` exited with {status}",
+            plugin.id
+        )));
+    }
+    Ok(bytes)
+}
+
 #[cfg(unix)]
 pub(super) fn try_script_host(
-    script_host_binary: Option<&Path>,
-    script_host_session: &Mutex<Option<ScriptHostSession>>,
+    core: &BridgeCore,
     task: &ExecTask,
     timeout: Duration,
+    drainer: &mpsc::SyncSender<StdoutJob>,
 ) -> Option<PluginQueryBatch> {
-    let (bin, spec) = (script_host_binary?, script_spec_for(&task.0.kind)?);
-    let mut guard = script_host_session.lock().ok()?;
+    let bin = core.script_host_binary.as_deref()?;
+    let spec = script_spec_for(&task.0.kind)?;
+    let deadline = task
+        .3
+        .min(Instant::now() + timeout.min(Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS)));
+    if Instant::now() >= deadline || core.is_stale(task.2) || core.is_shutting_down() {
+        return Some(PluginQueryBatch::default());
+    }
+    // Outer map lock is held strictly for O(1) lookup and released before session lock/I/O.
+    let slot = core.script_session_slot(&task.0.id)?;
+    let Some(mut guard) = try_lock_until(&slot, deadline, || {
+        core.is_stale(task.2) || core.is_shutting_down()
+    }) else {
+        return Some(PluginQueryBatch::default());
+    };
     if guard.is_none() {
-        *guard = connect_script_host(bin);
+        match connect_script_host(bin, deadline, core, drainer) {
+            Some(session) => *guard = Some(session),
+            None => {
+                if Instant::now() >= deadline || core.is_shutting_down() {
+                    return Some(PluginQueryBatch::default());
+                }
+                return None;
+            }
+        }
+    }
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
+        return Some(PluginQueryBatch::default());
     }
     let s = guard.as_mut()?;
-    s.2 = s.2.saturating_add(1);
-    let bounded = timeout.min(Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS));
-    let ms = bounded.as_millis().clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
+    s.seq = s.seq.saturating_add(1);
+    let ms = rem.as_millis().clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
     let req = serde_json::json!({ "QueryAlfredFilter": {
-        "request_id": format!("bar-{}", s.2),
+        "request_id": format!("bar-{}", s.seq),
         "spec": {
             "program": spec.interpreter,
             "args": interp_args(spec.interpreter, spec.script_path, spec.args),
@@ -161,12 +309,13 @@ pub(super) fn try_script_host(
             "quarantined": false, "enabled": true, "explicitly_allowed": false
         }
     }});
-    if s.1.set_read_timeout(Some(bounded)).is_err() || s.1.set_write_timeout(Some(bounded)).is_err()
+    if s.stream.set_read_timeout(Some(rem)).is_err()
+        || s.stream.set_write_timeout(Some(rem)).is_err()
     {
         *guard = None;
         return None;
     }
-    let Ok(resp) = host_rpc_bounded(&mut s.1, &req, 1024 * 1024) else {
+    let Ok(resp) = host_rpc_bounded(&mut s.stream, &req, 1024 * 1024) else {
         *guard = None;
         return Some(PluginQueryBatch::default());
     };
@@ -180,38 +329,89 @@ pub(super) fn try_script_host(
 
 #[cfg(not(unix))]
 pub(super) fn try_script_host(
-    script_host_binary: Option<&Path>,
-    script_host_session: &Mutex<Option<ScriptHostSession>>,
+    core: &BridgeCore,
     _task: &ExecTask,
     _timeout: Duration,
+    _drainer: &mpsc::SyncSender<StdoutJob>,
 ) -> Option<PluginQueryBatch> {
-    let _ = (script_host_binary, script_host_session);
+    let _ = core.script_host_binary.as_deref()?;
     None
 }
 
 #[cfg(unix)]
-fn connect_script_host(bin: &Path) -> Option<ScriptHostSession> {
+fn connect_script_host(
+    bin: &Path,
+    deadline: Instant,
+    core: &BridgeCore,
+    drainer: &mpsc::SyncSender<StdoutJob>,
+) -> Option<ScriptHostSession> {
     use std::os::unix::process::CommandExt;
+    if Instant::now() >= deadline || core.is_shutting_down() {
+        return None;
+    }
     let mut cmd = Command::new(bin);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
     let mut child = cmd.spawn().ok()?;
-    let mut line = String::new();
-    let stream = child.stdout.take().and_then(|out| {
-        io::BufReader::new(out).read_line(&mut line).ok()?;
+    let pid_guard = core.track_child(child.id());
+    let out = child.stdout.take()?;
+    let (line_tx, line_rx) = mpsc::sync_channel(1);
+    if drainer.try_send(StdoutJob::Line(out, line_tx)).is_err() {
+        kill_process_tree(&mut child);
+        return None;
+    }
+    let line = loop {
+        if core.is_shutting_down() {
+            kill_process_tree(&mut child);
+            return None;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            kill_process_tree(&mut child);
+            return None;
+        }
+        match line_rx.recv_timeout(rem.min(Duration::from_millis(5))) {
+            Ok(Ok(l)) if !l.trim().is_empty() => break l,
+            Ok(_) => {
+                kill_process_tree(&mut child);
+                return None;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    kill_process_tree(&mut child);
+                    return None;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                kill_process_tree(&mut child);
+                return None;
+            }
+        }
+    };
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() || core.is_shutting_down() {
+        kill_process_tree(&mut child);
+        return None;
+    }
+    let stream = (|| -> Option<std::os::unix::net::UnixStream> {
         let ep: Value = decode_bounded_json(line.as_bytes(), 8 * 1024).ok()?;
         let mut s = std::os::unix::net::UnixStream::connect(ep.get("socket")?.as_str()?).ok()?;
-        let hs = Some(Duration::from_secs(2));
+        let hs = Some(rem.max(Duration::from_millis(1)));
         s.set_read_timeout(hs).ok()?;
         s.set_write_timeout(hs).ok()?;
         let req = serde_json::json!({ "Handshake": { "token": ep.get("token")?.as_str()? } });
         let ack = host_rpc_bounded(&mut s, &req, 1024 * 1024).ok()?;
         (ack.pointer("/Handshake/accepted") == Some(&Value::Bool(true))).then_some(s)
-    });
+    })();
     if let Some(stream) = stream {
-        return Some(ScriptHostSession(child, stream, 0));
+        return Some(ScriptHostSession {
+            child,
+            stream,
+            seq: 0,
+            _pid_guard: pid_guard,
+        });
     }
     kill_process_tree(&mut child);
     None
@@ -265,10 +465,9 @@ fn resolve_interpreter_program(interpreter: &str) -> PathBuf {
     PathBuf::from(interpreter)
 }
 
-/// Terminates the child's entire process group (Unix) or process tree (Windows)
-/// using safe OS primitives so grandchildren can never survive as orphans.
-pub(super) fn kill_process_tree(child: &mut Child) {
-    let pid = child.id();
+/// Terminates an OS process group (Unix) or process tree (Windows) by PID without
+/// blocking on mutexes, allowing `WarmPluginBridge::drop` to unblock wedged I/O.
+pub(super) fn kill_pid_tree(pid: u32) {
     #[cfg(unix)]
     if pid > 1 {
         let kill_bin = if Path::new("/bin/kill").exists() {
@@ -278,6 +477,12 @@ pub(super) fn kill_process_tree(child: &mut Child) {
         };
         let _ = Command::new(kill_bin)
             .args(["-s", "KILL", "--", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new(kill_bin)
+            .args(["-s", "KILL", "--", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -292,6 +497,12 @@ pub(super) fn kill_process_tree(child: &mut Child) {
             .stderr(Stdio::null())
             .status();
     }
+}
+
+/// Terminates the child's entire process group (Unix) or process tree (Windows)
+/// using safe OS primitives so grandchildren can never survive as orphans.
+pub(super) fn kill_process_tree(child: &mut Child) {
+    kill_pid_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -340,6 +551,14 @@ pub(super) fn read_bounded_stdout(
         .ok_or(PluginError::OutputTooLarge {
             limit: MAX_STDOUT_BYTES,
         })
+}
+
+#[cfg(unix)]
+pub(super) fn read_bounded_line(stdout: std::process::ChildStdout) -> io::Result<String> {
+    let mut reader = io::BufReader::new(stdout.take(MAX_HOST_LINE_BYTES));
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    Ok(line)
 }
 
 #[cfg(test)]
@@ -392,6 +611,43 @@ mod tests {
                 "grandchild pid {pid_str} survived process-group kill!"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_script_host_does_not_block_drop_or_parallel_plugins() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let fake_host = tmp.path().join("fake-script-host");
+        fs::write(&fake_host, "#!/bin/sh\n/bin/sleep 30\n").expect("fake host");
+        fs::set_permissions(&fake_host, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let d1 = tmp.path().join("p1");
+        fs::create_dir_all(&d1).expect("mkdir");
+        fs::write(
+            d1.join("run.sh"),
+            "#!/bin/sh\nprintf '{\"items\":[{\"uid\":\"a\",\"title\":\"A\"}]}'\n",
+        )
+        .expect("s1");
+        fs::write(d1.join("plugin.json"), r#"{"id":"p1.slow","name":"P1","keyword":"shg","script":"run.sh","interpreter":"/bin/sh","timeout_ms":120}"#).expect("m1");
+
+        let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+        let bridge = WarmPluginBridge::with_options(reg, 2, Some(fake_host));
+        let t0 = Instant::now();
+        let res = bridge.query_sync_bounded("shg hi", 1, Duration::from_millis(120));
+        assert!(res.is_empty());
+        assert!(t0.elapsed() < Duration::from_millis(450));
+
+        // Fire an async query against the hung script host, then drop immediately.
+        bridge.query_async("shg drop", 2, std::sync::Arc::new(|_, _| {}));
+        thread::sleep(Duration::from_millis(20));
+        let drop_start = Instant::now();
+        drop(bridge);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(500),
+            "WarmPluginBridge::drop hung for {:?} on wedged script host!",
+            drop_start.elapsed()
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! Warm-path plugin execution coordinator, bounded worker pool, framed RPC helper,
-//! and strict fail-closed `workflow.toml` schema (`#![forbid(unsafe_code)]`).
+//! Warm-path plugin execution coordinator, bounded worker pool, per-plugin host session
+//! pools, active-child tracking for non-blocking shutdown, framed RPC helper, and
+//! strict fail-closed `workflow.toml` schema (`#![forbid(unsafe_code)]`).
 
 #[path = "plugin_script_exec.rs"]
 mod plugin_script_exec;
@@ -7,23 +8,27 @@ mod plugin_script_exec;
 mod plugin_wasm_exec;
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+#[cfg(unix)]
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sparkflow_core_protocol::decode_bounded_json;
 use sparkflow_core_search::SearchItem;
 
+pub(crate) use plugin_script_exec::invoke_script_plugin;
+#[cfg(unix)]
+use plugin_script_exec::read_bounded_line;
 use plugin_script_exec::{
-    ScriptHostSession, read_bounded_stdout, run_script_direct, try_script_host,
+    ScriptHostSession, kill_pid_tree, read_bounded_stdout, run_script_direct, try_script_host,
 };
+pub(crate) use plugin_wasm_exec::invoke_wasm_plugin;
 use plugin_wasm_exec::{WasmHostSession, run_wasm_plugin};
-pub(super) use plugin_wasm_exec::{WasmManifestRaw, parse_wasm_manifest};
 
 use super::{
     DEFAULT_SCRIPT_TIMEOUT_MS, InstalledPlugin, MAX_MANIFEST_BYTES, MAX_SCRIPT_TIMEOUT_MS,
@@ -33,10 +38,15 @@ use super::{
 };
 
 const MAX_CACHED_META: usize = 256;
+const MAX_SESSION_SLOTS: usize = 64;
+const MAX_TRACKED_CHILDREN: usize = 128;
+
+type ScriptSessionSlot = Arc<Mutex<Option<ScriptHostSession>>>;
+type WasmSessionSlot = Arc<Mutex<Option<WasmHostSession>>>;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WorkflowToml {
+pub(crate) struct WorkflowToml {
     pub schema_version: Option<u32>,
     pub id: String,
     pub name: String,
@@ -55,41 +65,42 @@ pub(super) struct WorkflowToml {
     pub metadata: Option<WfMeta>,
     pub triggers: Vec<WfTrigger>,
     pub capabilities: Vec<WfCap>,
+    pub resources: Vec<WfRes>,
     pub nodes: Vec<WfNode>,
     pub edges: Vec<WfEdge>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WfMeta {
+pub(crate) struct WfMeta {
     pub author: Option<String>,
     pub tags: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WfTrigger {
+pub(crate) struct WfTrigger {
     pub kind: String,
     pub value: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-pub(super) enum WfCap {
+pub(crate) enum WfCap {
     Name(String),
     Obj(WfCapObj),
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WfCapObj {
+pub(crate) struct WfCapObj {
     pub name: String,
     pub parameters: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WfRes {
+pub(crate) struct WfRes {
     pub kind: String,
     pub resource: String,
     pub operation: Option<String>,
@@ -97,7 +108,7 @@ pub(super) struct WfRes {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WfNodeCfg {
+pub(crate) struct WfNodeCfg {
     pub interpreter: Option<String>,
     pub script: Option<String>,
     pub args: Vec<String>,
@@ -112,7 +123,7 @@ pub(super) struct WfNodeCfg {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WfNode {
+pub(crate) struct WfNode {
     pub id: String,
     #[serde(rename = "type")]
     pub node_type: String,
@@ -126,14 +137,16 @@ pub(super) struct WfNode {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub(super) struct WfEdge {
+pub(crate) struct WfEdge {
     pub from: String,
     pub to: String,
     pub label: Option<String>,
     pub condition: Option<String>,
 }
 
-pub(super) fn parse_workflow_toml(dir: &Path) -> Result<WorkflowToml, PluginError> {
+pub(super) fn parse_workflow_toml_with_bytes(
+    dir: &Path,
+) -> Result<(WorkflowToml, Vec<u8>), PluginError> {
     let inv = |s: &str| PluginError::InvalidManifest(s.into());
     let bytes = read_bounded(dir, "workflow.toml", MAX_MANIFEST_BYTES)?;
     let text = std::str::from_utf8(&bytes).map_err(|e| inv(&e.to_string()))?;
@@ -151,7 +164,7 @@ pub(super) fn parse_workflow_toml(dir: &Path) -> Result<WorkflowToml, PluginErro
     if !wf.capabilities.iter().all(ok) || !nodes_ok {
         return Err(inv("invalid workflow capability"));
     }
-    Ok(wf)
+    Ok((wf, bytes))
 }
 
 pub(super) fn workflow_keyword(wf: &WorkflowToml) -> String {
@@ -166,8 +179,67 @@ pub(super) fn workflow_keyword(wf: &WorkflowToml) -> String {
         .to_owned()
 }
 
+#[derive(Clone, Default)]
+pub(super) struct ActiveChildRegistry {
+    next_token: Arc<AtomicU64>,
+    pids: Arc<Mutex<BTreeMap<u64, u32>>>,
+}
+
+impl ActiveChildRegistry {
+    pub(super) fn register(&self, pid: u32) -> ChildPidGuard {
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        if pid > 0
+            && let Ok(mut map) = self.pids.lock()
+        {
+            if map.len() >= MAX_TRACKED_CHILDREN {
+                let oldest = map.keys().next().copied();
+                if let Some(k) = oldest {
+                    map.remove(&k);
+                }
+            }
+            map.insert(token, pid);
+        }
+        ChildPidGuard {
+            token,
+            registry: self.clone(),
+        }
+    }
+
+    pub(super) fn kill_all(&self) {
+        let pids: Vec<u32> = self
+            .pids
+            .lock()
+            .map(|m| m.values().copied().collect())
+            .unwrap_or_default();
+        for pid in pids {
+            kill_pid_tree(pid);
+        }
+    }
+}
+
+pub(super) struct ChildPidGuard {
+    token: u64,
+    registry: ActiveChildRegistry,
+}
+
+impl Drop for ChildPidGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.registry.pids.lock() {
+            map.remove(&self.token);
+        }
+    }
+}
+
 pub(super) type OutTx = mpsc::SyncSender<Result<Vec<u8>, PluginError>>;
-pub(super) struct StdoutJob(pub(super) std::process::ChildStdout, pub(super) OutTx);
+pub(super) enum StdoutJob {
+    All(std::process::ChildStdout, OutTx),
+    #[cfg(unix)]
+    Line(
+        std::process::ChildStdout,
+        mpsc::SyncSender<io::Result<String>>,
+    ),
+}
+
 pub(super) struct ExecTask(
     pub(super) InstalledPlugin,
     pub(super) String,
@@ -175,10 +247,12 @@ pub(super) struct ExecTask(
     pub(super) Instant,
     pub(super) mpsc::Sender<PluginQueryBatch>,
 );
+
 pub(super) enum AsyncSink {
     Items(PluginResultCallback),
     Batch(PluginBatchCallback),
 }
+
 pub(super) struct AsyncRequest(
     pub(super) String,
     pub(super) u64,
@@ -190,9 +264,11 @@ pub(super) struct AsyncRequest(
 pub(super) struct BridgeCore {
     pub(super) registry: Arc<PluginRegistry>,
     pub(super) latest_sequence: Arc<AtomicU64>,
+    pub(super) shutting_down: Arc<AtomicBool>,
     pub(super) script_host_binary: Option<PathBuf>,
-    script_host_session: Arc<Mutex<Option<ScriptHostSession>>>,
-    wasm_host_sessions: Arc<Mutex<BTreeMap<PathBuf, WasmHostSession>>>,
+    script_host_sessions: Arc<Mutex<BTreeMap<String, ScriptSessionSlot>>>,
+    wasm_host_sessions: Arc<Mutex<BTreeMap<(PathBuf, String), WasmSessionSlot>>>,
+    pub(super) active_children: ActiveChildRegistry,
     meta_cache: Arc<Mutex<BTreeMap<String, PluginItemMeta>>>,
 }
 
@@ -216,23 +292,31 @@ pub(super) fn build_bridge_channels(
     let core = BridgeCore {
         registry: Arc::new(registry),
         latest_sequence: Arc::new(AtomicU64::new(0)),
+        shutting_down: Arc::new(AtomicBool::new(false)),
         script_host_binary,
-        script_host_session: Arc::new(Mutex::new(None)),
+        script_host_sessions: Arc::new(Mutex::new(BTreeMap::new())),
         wasm_host_sessions: Arc::new(Mutex::new(BTreeMap::new())),
+        active_children: ActiveChildRegistry::default(),
         meta_cache: Arc::new(Mutex::new(BTreeMap::new())),
     };
-    let drainers = spawn_pool("sf-out", n, stdout_rx, |StdoutJob(out, tx)| {
-        let _ = tx.try_send(read_bounded_stdout(out));
+    let drainers = spawn_pool("sf-out", n, stdout_rx, |job| match job {
+        StdoutJob::All(out, tx) => {
+            let _ = tx.try_send(read_bounded_stdout(out));
+        }
+        #[cfg(unix)]
+        StdoutJob::Line(out, tx) => {
+            let _ = tx.try_send(read_bounded_line(out));
+        }
     });
     let (wc, wo) = (core.clone(), stdout_tx.clone());
     let workers = spawn_pool("sf-wrk", n, exec_rx, move |t: ExecTask| {
-        let stale = wc.is_stale(t.2) || Instant::now() >= t.3;
+        let stale = wc.is_shutting_down() || wc.is_stale(t.2) || Instant::now() >= t.3;
         let b = if stale {
             Default::default()
         } else {
             wc.execute_task(&t, &wo)
         };
-        let _ = t.4.send(if wc.is_stale(t.2) {
+        let _ = t.4.send(if wc.is_stale(t.2) || wc.is_shutting_down() {
             Default::default()
         } else {
             b
@@ -240,11 +324,11 @@ pub(super) fn build_bridge_channels(
     });
     let (cc, ce) = (core.clone(), exec_tx.clone());
     let coord = spawn_pool("sf-crd", 1, async_rx, move |r: AsyncRequest| {
-        if cc.is_stale(r.1) {
+        if cc.is_stale(r.1) || cc.is_shutting_down() {
             return;
         }
         let b = cc.run_bounded_batch(&r.0, r.1, r.2, &ce);
-        if !cc.is_stale(r.1) {
+        if !cc.is_stale(r.1) && !cc.is_shutting_down() {
             match r.3 {
                 AsyncSink::Items(cb) => cb(r.1, b.into_search_items()),
                 AsyncSink::Batch(cb) => cb(r.1, b),
@@ -283,25 +367,152 @@ fn spawn_pool<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
         .collect()
 }
 
+pub(super) fn try_lock_until<'a, T>(
+    mutex: &'a Mutex<T>,
+    deadline: Instant,
+    is_cancelled: impl Fn() -> bool,
+) -> Option<MutexGuard<'a, T>> {
+    loop {
+        if is_cancelled() {
+            return None;
+        }
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(_)) => return None,
+            Err(TryLockError::WouldBlock) => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return None;
+                }
+                thread::sleep(rem.min(Duration::from_millis(2)));
+            }
+        }
+    }
+}
+
+fn get_or_insert_slot<K, S>(
+    map_lock: &Mutex<BTreeMap<K, Arc<Mutex<Option<S>>>>>,
+    key: K,
+) -> Option<Arc<Mutex<Option<S>>>>
+where
+    K: Ord + Clone,
+{
+    let mut map = map_lock.lock().ok()?;
+    if let Some(slot) = map.get(&key) {
+        return Some(Arc::clone(slot));
+    }
+    if map.len() >= MAX_SESSION_SLOTS {
+        // Evict one uncontested slot without ever blocking while holding the outer map lock.
+        let evict_key = map
+            .iter()
+            .find_map(|(k, v)| v.try_lock().ok().map(|_| k.clone()))
+            .or_else(|| map.keys().next().cloned());
+        if let Some(k) = evict_key {
+            map.remove(&k);
+        }
+    }
+    let slot = Arc::new(Mutex::new(None));
+    map.insert(key, Arc::clone(&slot));
+    Some(slot)
+}
+
 impl BridgeCore {
     pub(super) fn advance_sequence(&self, seq: u64) -> bool {
-        seq >= self.latest_sequence.fetch_max(seq, Ordering::AcqRel)
+        !self.is_shutting_down() && seq >= self.latest_sequence.fetch_max(seq, Ordering::AcqRel)
     }
+
     pub(super) fn is_stale(&self, seq: u64) -> bool {
         self.latest_sequence.load(Ordering::Acquire) > seq
     }
-    pub(super) fn shutdown_hosts(&self) {
-        self.latest_sequence.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut g) = self.script_host_session.lock() {
-            *g = None;
+
+    pub(super) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub(super) fn track_child(&self, pid: u32) -> ChildPidGuard {
+        let guard = self.active_children.register(pid);
+        if self.is_shutting_down() {
+            kill_pid_tree(pid);
         }
-        if let Ok(mut g) = self.wasm_host_sessions.lock() {
-            g.clear();
+        guard
+    }
+
+    pub(super) fn kill_active_children(&self) {
+        self.active_children.kill_all();
+    }
+
+    #[cfg(unix)]
+    fn script_session_slot(&self, plugin_id: &str) -> Option<ScriptSessionSlot> {
+        get_or_insert_slot(&self.script_host_sessions, plugin_id.to_owned())
+    }
+
+    fn wasm_session_slot(&self, bin: &Path, plugin_id: &str) -> Option<WasmSessionSlot> {
+        get_or_insert_slot(
+            &self.wasm_host_sessions,
+            (bin.to_path_buf(), plugin_id.to_owned()),
+        )
+    }
+
+    /// Non-blocking shutdown trigger: marks shutdown, kills every tracked child process
+    /// tree so in-flight blocking I/O immediately returns EOF/exit, and evicts idle
+    /// sessions without waiting on any locked slot.
+    pub(super) fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.latest_sequence.fetch_add(1, Ordering::AcqRel);
+        self.kill_active_children();
+        if let Ok(mut map) = self.script_host_sessions.lock() {
+            let slots: Vec<ScriptSessionSlot> = map.values().cloned().collect();
+            map.clear();
+            drop(map);
+            for slot in slots {
+                if let Ok(mut g) = slot.try_lock() {
+                    *g = None;
+                }
+            }
+        }
+        if let Ok(mut map) = self.wasm_host_sessions.lock() {
+            let slots: Vec<WasmSessionSlot> = map.values().cloned().collect();
+            map.clear();
+            drop(map);
+            for slot in slots {
+                if let Ok(mut g) = slot.try_lock() {
+                    *g = None;
+                }
+            }
         }
     }
+
+    /// Final host cleanup called after worker threads have exited.
+    pub(super) fn shutdown_hosts(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.latest_sequence.fetch_add(1, Ordering::AcqRel);
+        self.kill_active_children();
+        if let Ok(mut map) = self.script_host_sessions.lock() {
+            let slots: Vec<ScriptSessionSlot> = map.values().cloned().collect();
+            map.clear();
+            drop(map);
+            for slot in slots {
+                if let Ok(mut g) = slot.lock() {
+                    *g = None;
+                }
+            }
+        }
+        if let Ok(mut map) = self.wasm_host_sessions.lock() {
+            let slots: Vec<WasmSessionSlot> = map.values().cloned().collect();
+            map.clear();
+            drop(map);
+            for slot in slots {
+                if let Ok(mut g) = slot.lock() {
+                    *g = None;
+                }
+            }
+        }
+    }
+
     pub(super) fn item_meta(&self, id: &str) -> Option<PluginItemMeta> {
         self.meta_cache.lock().ok().and_then(|c| c.get(id).cloned())
     }
+
     fn cache_batch_metas(&self, batch: &PluginQueryBatch) {
         if let Ok(mut cache) = self.meta_cache.lock() {
             cache.clear();
@@ -319,7 +530,7 @@ impl BridgeCore {
         exec_tx: &mpsc::SyncSender<ExecTask>,
     ) -> PluginQueryBatch {
         let matched = self.registry.match_query(query);
-        if matched.is_empty() || self.is_stale(seq) {
+        if matched.is_empty() || self.is_stale(seq) || self.is_shutting_down() {
             return PluginQueryBatch::default();
         }
         let cap = Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS);
@@ -327,7 +538,7 @@ impl BridgeCore {
         let (tx, rx) = mpsc::channel();
         let (mut agg, mut pending) = (PluginQueryBatch::default(), 0usize);
         for (p, arg) in matched {
-            if self.is_stale(seq) {
+            if self.is_stale(seq) || self.is_shutting_down() {
                 return PluginQueryBatch::default();
             }
             if matches!(p.kind, PluginKind::Workflow { script: None, .. }) {
@@ -350,7 +561,7 @@ impl BridgeCore {
         }
         drop(tx);
         let mut got = 0usize;
-        while got < pending && !self.is_stale(seq) {
+        while got < pending && !self.is_stale(seq) && !self.is_shutting_down() {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 break;
@@ -364,7 +575,7 @@ impl BridgeCore {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        if self.is_stale(seq) {
+        if self.is_stale(seq) || self.is_shutting_down() {
             return PluginQueryBatch::default();
         }
         self.cache_batch_metas(&agg);
@@ -377,19 +588,16 @@ impl BridgeCore {
         drainer: &mpsc::SyncSender<StdoutJob>,
     ) -> PluginQueryBatch {
         let rem = task.3.saturating_duration_since(Instant::now());
-        if rem.is_zero() || self.is_stale(task.2) {
+        if rem.is_zero() || self.is_stale(task.2) || self.is_shutting_down() {
             return PluginQueryBatch::default();
         }
         let mut b = match &task.0.kind {
             PluginKind::ScriptFilter { .. }
             | PluginKind::Workflow {
                 script: Some(_), ..
-            } => {
-                let host = self.script_host_binary.as_deref();
-                try_script_host(host, &self.script_host_session, task, rem)
-                    .unwrap_or_else(|| run_script_direct(self, task, drainer).unwrap_or_default())
-            }
-            PluginKind::Wasm { .. } => run_wasm_plugin(self, &self.wasm_host_sessions, task),
+            } => try_script_host(self, task, rem, drainer)
+                .unwrap_or_else(|| run_script_direct(self, task, drainer).unwrap_or_default()),
+            PluginKind::Wasm { .. } => run_wasm_plugin(self, task),
             PluginKind::Workflow { script: None, .. } => PluginQueryBatch::default(),
         };
         for item in &mut b.items {
@@ -446,6 +654,7 @@ pub(super) fn workflow_rich_item(p: &InstalledPlugin) -> PluginRichItem {
     simple_rich_item(p, id, p.name.clone(), sub, arg, true, BTreeMap::new())
 }
 
+#[cfg(unix)]
 pub(super) fn host_rpc_bounded<S: Read + Write>(
     stream: &mut S,
     req: &Value,
@@ -470,6 +679,245 @@ pub(super) fn host_rpc_bounded<S: Read + Write>(
     decode_bounded_json(&resp, max).map_err(|e| PluginError::Execution(e.to_string()))
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct WasmCapabilityRaw {
+    pub name: String,
+    pub parameters: Vec<(String, String)>,
+    pub sensitive: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct WasmQuotaRaw {
+    #[serde(alias = "max-memory-bytes")]
+    pub max_memory_bytes: Option<u64>,
+    #[serde(alias = "max-fuel")]
+    pub max_fuel: Option<u64>,
+    #[serde(alias = "max-output-bytes")]
+    pub max_output_bytes: Option<u64>,
+    #[serde(alias = "max-duration-ms")]
+    pub max_duration_ms: Option<u32>,
+    #[serde(alias = "max-concurrent-requests")]
+    pub max_concurrent_requests: Option<u32>,
+}
+
+impl WasmQuotaRaw {
+    pub(crate) fn to_wire(self) -> Result<Value, PluginError> {
+        let q = |raw: Option<u64>, max: u64| match raw {
+            Some(0) => Err(PluginError::InvalidManifest("quota must be > 0".into())),
+            Some(v) => Ok(v.min(max)),
+            None => Ok(max),
+        };
+        let dur = q(self.max_duration_ms.map(u64::from), MAX_SCRIPT_TIMEOUT_MS)? as u32;
+        let conc = q(self.max_concurrent_requests.map(u64::from), 32)? as u32;
+        let (mem, fuel, out) = (
+            q(self.max_memory_bytes, 64 * 1024 * 1024)?,
+            q(self.max_fuel, 50_000_000)?,
+            q(self.max_output_bytes, 256 * 1024)?,
+        );
+        Ok(json!({
+            "max_memory_bytes": mem,
+            "max_fuel": fuel,
+            "max_output_bytes": out,
+            "max_duration_ms": dur,
+            "max_concurrent_requests": conc,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct WasmManifestRaw {
+    pub id: String,
+    pub name: Option<String>,
+    pub keyword: Option<String>,
+    pub description: String,
+    pub version: Option<String>,
+    pub signer: Option<String>,
+    pub wasm: Option<String>,
+    pub entry: Option<String>,
+    pub capabilities: Vec<WasmCapabilityRaw>,
+    pub quota: Option<WasmQuotaRaw>,
+}
+
+/// Strictly parses a WASM `manifest.json` (fail-closed on unknown fields or zero quotas).
+pub(crate) fn parse_wasm_manifest(bytes: &[u8]) -> Result<WasmManifestRaw, PluginError> {
+    let m: WasmManifestRaw = decode_bounded_json(bytes, MAX_MANIFEST_BYTES)
+        .map_err(|e| PluginError::InvalidManifest(e.to_string()))?;
+    if m.id.trim().is_empty() {
+        return Err(PluginError::InvalidManifest("missing manifest id".into()));
+    }
+    if let Some(q) = m.quota {
+        q.to_wire()?;
+    }
+    Ok(m)
+}
+
+pub(super) fn load_wasm_manifest_raw(
+    p: &InstalledPlugin,
+    mp: &Path,
+) -> Result<WasmManifestRaw, PluginError> {
+    let name = mp
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("manifest.json");
+    parse_wasm_manifest(&read_bounded(&p.root_dir, name, MAX_MANIFEST_BYTES)?)
+}
+
+pub(crate) fn build_wasm_register_manifest(
+    p: &InstalledPlugin,
+    mp: &Path,
+) -> Result<Value, PluginError> {
+    let m = load_wasm_manifest_raw(p, mp)?;
+    let quota = m.quota.unwrap_or_default().to_wire()?;
+    let caps: Vec<WasmCapabilityRaw> = m.capabilities.into_iter().take(128).collect();
+    let ver = non_empty(m.version.as_deref()).unwrap_or("0.1.0");
+    let sig = non_empty(Some(&p.trust.signer)).unwrap_or("sparkflow.local.wasm");
+    Ok(json!({ "id": p.id, "version": ver, "signer": sig, "capabilities": caps, "quota": quota }))
+}
+
 pub(super) fn default_async_timeout() -> Duration {
     Duration::from_millis(DEFAULT_SCRIPT_TIMEOUT_MS.min(MAX_SCRIPT_TIMEOUT_MS))
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest (`#![forbid(unsafe_code)]`, zero extra deps).
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    use std::fmt::Write as _;
+    const INIT: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0_u32; 64];
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    let mut state = INIT;
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut state, block);
+    }
+    let mut tail = [0_u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total = if rem.len() < 56 { 64 } else { 128 };
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    tail[total - 8..total].copy_from_slice(&bit_len.to_be_bytes());
+    let (tail_blocks, _) = tail.as_chunks::<64>();
+    compress(&mut state, &tail_blocks[0]);
+    if total == 128 {
+        compress(&mut state, &tail_blocks[1]);
+    }
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        let _ = write!(&mut hex, "{word:08x}");
+    }
+    hex
 }
