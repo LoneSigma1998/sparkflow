@@ -2,11 +2,15 @@
 //! and sends intents.  SQLite, filesystem discovery, and clipboard persistence
 //! stay behind bounded worker or database APIs.
 
-use crate::executor::{ActionExecutor, ExecutionOutcome, NoopExecutor, OsActionExecutor};
+use crate::executor::{
+    ActionExecutor, ActionKind, ExecutionOutcome, NoopExecutor, OsActionExecutor,
+};
 use crate::files::is_path_navigation_query;
 use crate::kernel_helpers::{
-    authorization_request, build_action_request, find_system_command, parse_key,
+    BUILTIN_POLICY_VERSION, BUILTIN_SIGNER, authorization_request, build_action_request,
+    build_trust_binding, find_system_command, is_allowed_builtin_capability, parse_key,
     parse_quick_select_index, permission_choice, snapshot_for, unix_seconds,
+    validate_authorization_request,
 };
 use crate::search_modes::{FrecencyTable, evaluate_search, studio_search_item};
 use crate::universal_actions::{ContextualAction, contextual_actions_for_item};
@@ -25,8 +29,7 @@ use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use sparkflow_core_audit::AuditLog;
 use sparkflow_core_capability::{
-    AuthorizationDecision, AuthorizationRequest, Capability, CapabilityBroker, Policy,
-    ResourceScope, Signature, TrustBinding,
+    AuthorizationDecision, AuthorizationRequest, CapabilityBroker, Policy, Signature,
 };
 use sparkflow_core_index::{BlobStore, DatabaseSet};
 use sparkflow_core_search::{SearchEngine, SearchItem};
@@ -149,6 +152,8 @@ pub enum PermissionChoice {
 pub(crate) struct PendingExecution {
     pub(crate) workflow_id: String,
     pub(crate) request: AuthorizationRequest,
+    pub(crate) return_selected_index: usize,
+    pub(crate) display_title: Option<String>,
 }
 
 pub(crate) struct PopoverSession {
@@ -240,27 +245,19 @@ impl SparkflowKernel {
             config.clipboard_ttl,
             config.max_clipboard_entries,
         )?;
-        let mut capabilities = CapabilityBroker::new(
+        let capabilities = CapabilityBroker::new(
             Signature {
-                signer: "sparkflow-core".into(),
+                signer: BUILTIN_SIGNER.into(),
                 algorithm: "builtin".into(),
                 value: "builtin".into(),
             },
             Policy {
-                version: "1".into(),
+                version: BUILTIN_POLICY_VERSION.into(),
                 allow_pure: true,
                 allow_reversible: true,
                 sensitive_capabilities: Vec::new(),
             },
         );
-        capabilities.register_capability(Capability {
-            name: "system.command".into(),
-            parameters: serde_json::json!({}),
-        });
-        capabilities.register_capability(Capability {
-            name: "workflow.execute".into(),
-            parameters: serde_json::json!({}),
-        });
         let theme = if config.dark_mode {
             crate::ui::dark_theme()
         } else {
@@ -840,8 +837,26 @@ impl SparkflowKernel {
     pub(crate) fn execute_locked(
         &self,
         mutable: &mut MutableState,
+        sequence: u64,
+        workflow_id: &str,
+    ) -> Result<String, KernelError> {
+        let return_selected_index = mutable.reducer.state().selected_index;
+        self.execute_locked_with_context(
+            mutable,
+            sequence,
+            workflow_id,
+            return_selected_index,
+            None,
+        )
+    }
+
+    pub(crate) fn execute_locked_with_context(
+        &self,
+        mutable: &mut MutableState,
         _sequence: u64,
         workflow_id: &str,
+        return_selected_index: usize,
+        display_title: Option<String>,
     ) -> Result<String, KernelError> {
         if let Some(cmd) = find_system_command(workflow_id) {
             match cmd {
@@ -869,21 +884,22 @@ impl SparkflowKernel {
             }
         }
 
-        let request = authorization_request(workflow_id);
+        let request = authorization_request(workflow_id)?;
         let grant_id = mutable
             .active_grants
             .get(&request.resource)
             .or_else(|| mutable.active_grants.get(workflow_id))
             .cloned()
             .unwrap_or_else(|| format!("active:{}", request.resource));
-        let decision = self
-            .capabilities
-            .lock()
-            .map_err(|_| KernelError::Poisoned)?
-            .authorize(&grant_id, &request, unix_seconds());
+        let decision = self.authorize_with_broker(&grant_id, &request)?;
         match decision {
             AuthorizationDecision::Allowed => {
-                self.run_authorized_action_locked(mutable, workflow_id)?;
+                self.run_authorized_action_locked(
+                    mutable,
+                    workflow_id,
+                    return_selected_index,
+                    display_title.as_deref(),
+                )?;
                 self.audit.append_value(
                     "kernel.execute",
                     serde_json::json!({ "workflow_id": workflow_id }),
@@ -895,6 +911,8 @@ impl SparkflowKernel {
                 mutable.pending = Some(PendingExecution {
                     workflow_id: workflow_id.to_owned(),
                     request,
+                    return_selected_index,
+                    display_title,
                 });
                 mutable.reducer = KeyboardReducer::new(
                     KeyboardState::permission_confirm(4).with_search_query(query),
@@ -911,10 +929,30 @@ impl SparkflowKernel {
         }
     }
 
+    fn authorize_with_broker(
+        &self,
+        grant_id: &str,
+        request: &AuthorizationRequest,
+    ) -> Result<AuthorizationDecision, KernelError> {
+        validate_authorization_request(request)?;
+        let mut broker = self
+            .capabilities
+            .lock()
+            .map_err(|_| KernelError::Poisoned)?;
+        if request.signer == BUILTIN_SIGNER
+            && is_allowed_builtin_capability(&request.capability.name)
+        {
+            broker.register_capability(request.capability.clone());
+        }
+        Ok(broker.authorize(grant_id, request, unix_seconds()))
+    }
+
     fn run_authorized_action_locked(
         &self,
         mutable: &mut MutableState,
         workflow_id: &str,
+        return_selected_index: usize,
+        display_title: Option<&str>,
     ) -> Result<(), KernelError> {
         let snippets = self
             .snippets
@@ -927,6 +965,15 @@ impl SparkflowKernel {
             &self.clipboard,
             &snippets,
         )?;
+        if let ActionKind::DeleteClipboardRecord { record_id } = &action_request.kind {
+            return self.complete_smart_clipboard_delete_locked(
+                mutable,
+                record_id,
+                return_selected_index,
+                display_title,
+                &snippets,
+            );
+        }
         let outcome = self.executor.execute(&action_request)?;
         mutable.last_outcome = Some(outcome);
         self.record_frecency_locked(mutable, workflow_id);
@@ -956,35 +1003,45 @@ impl SparkflowKernel {
         };
         let request = pending.request;
         let workflow_id = pending.workflow_id;
+        let return_selected_index = pending.return_selected_index;
+        let display_title = pending.display_title;
         let action = request.resource.clone();
         if matches!(choice, PermissionChoice::Reject) {
-            let _broker_decision = self
-                .capabilities
-                .lock()
-                .map_err(|_| KernelError::Poisoned)?
-                .authorize(
-                    &format!("rejected:{sequence}:{}", request.resource),
-                    &request,
-                    unix_seconds(),
-                );
+            let _broker_decision = self.authorize_with_broker(
+                &format!("rejected:{sequence}:{}", request.resource),
+                &request,
+            )?;
             self.audit.append_value(
                 "capability.rejected",
                 serde_json::json!({ "action": action }),
             )?;
+            if workflow_id.starts_with("clipboard:destroy:") && mutable.smart_clipboard.is_active()
+            {
+                mutable.smart_clipboard.notice =
+                    Some(crate::smart_clipboard::SmartClipboardNotice {
+                        title: "已取消删除".into(),
+                        body: "剪贴板条目与加密数据保持不变".into(),
+                        is_warning: false,
+                    });
+            }
             mutable.last_outcome = Some(ExecutionOutcome::keep_open(
                 false,
                 format!("已拒绝动作 {workflow_id}"),
             ));
         } else {
-            let binding = request
-                .grant_binding()
-                .map_err(|error| KernelError::Snapshot(format!("invalid grant: {error:?}")))?;
+            let trust = build_trust_binding(&request)?;
+            let binding = trust.grant_binding();
             let grant_id = format!("confirm-{sequence}-{}", request.resource);
             {
                 let mut broker = self
                     .capabilities
                     .lock()
                     .map_err(|_| KernelError::Poisoned)?;
+                if request.signer == BUILTIN_SIGNER
+                    && is_allowed_builtin_capability(&request.capability.name)
+                {
+                    broker.register_capability(request.capability.clone());
+                }
                 match choice {
                     PermissionChoice::AllowOnce => {
                         broker.grant_allow_once_bound(grant_id.clone(), binding)
@@ -996,16 +1053,6 @@ impl SparkflowKernel {
                         binding,
                     ),
                     PermissionChoice::ScopedTrust => {
-                        let trust = TrustBinding {
-                            workflow_hash: request.workflow_hash.clone(),
-                            dependency_lock_hash: request.dependency_lock_hash.clone(),
-                            signer: request.signer.clone(),
-                            capability: request.capability.clone(),
-                            scope: ResourceScope::exact([request.resource.clone()]).map_err(
-                                |error| KernelError::Snapshot(format!("invalid scope: {error:?}")),
-                            )?,
-                            policy_version: request.policy_version.clone(),
-                        };
                         broker.grant_scoped_trust(grant_id.clone(), trust)
                     }
                     PermissionChoice::Reject => Ok(()),
@@ -1025,10 +1072,20 @@ impl SparkflowKernel {
                     .active_grants
                     .insert(request.resource.clone(), grant_id);
             }
-            self.run_authorized_action_locked(mutable, &workflow_id)?;
+            self.run_authorized_action_locked(
+                mutable,
+                &workflow_id,
+                return_selected_index,
+                display_title.as_deref(),
+            )?;
             self.audit.append_value(
                 "capability.allowed",
-                serde_json::json!({ "action": action, "choice": format!("{choice:?}") }),
+                serde_json::json!({
+                    "action": action,
+                    "choice": format!("{choice:?}"),
+                    "workflow_hash": request.workflow_hash,
+                    "dependency_lock_hash": request.dependency_lock_hash,
+                }),
             )?;
             self.audit.append_value(
                 "kernel.execute",
@@ -1036,9 +1093,18 @@ impl SparkflowKernel {
             )?;
         }
         let query = mutable.reducer.state().search_query.clone();
+        let next_index = if mutable.current_items.is_empty() {
+            0
+        } else {
+            return_selected_index.min(mutable.current_items.len() - 1)
+        };
         mutable.reducer = KeyboardReducer::new(
-            KeyboardState::new(KeyboardMode::List, mutable.current_items.len().max(1), 0)
-                .with_search_query(query),
+            KeyboardState::new(
+                KeyboardMode::List,
+                mutable.current_items.len().max(1),
+                next_index,
+            )
+            .with_search_query(query),
         );
         Ok(format!("permission:{choice:?}"))
     }

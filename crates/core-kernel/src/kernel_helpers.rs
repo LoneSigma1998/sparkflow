@@ -5,10 +5,149 @@ use crate::{
     kernel::{KernelError, PermissionChoice},
     snippets::SnippetStore,
 };
-use sparkflow_core_capability::{AuthorizationRequest, Capability, EffectClass};
+use sha2::{Digest, Sha256};
+use sparkflow_core_capability::{
+    AuthorizationRequest, Capability, EffectClass, ResourceScope, TrustBinding,
+};
 use sparkflow_core_search::SearchItem;
 use sparkflow_ui_protocol::{Key, KeyboardState, ThemeTokens, UiStateSnapshot};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) const BUILTIN_SIGNER: &str = "sparkflow.builtin";
+pub(crate) const BUILTIN_POLICY_VERSION: &str = "v1";
+
+const ALLOWED_BUILTIN_CAPABILITIES: &[&str] = &[
+    "system.command",
+    "clipboard.destroy",
+    "file.trash",
+    "workflow.execute",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowTrustMetadata {
+    pub signer: String,
+    pub policy_version: String,
+    pub dependency_lock_metadata: serde_json::Value,
+}
+
+impl WorkflowTrustMetadata {
+    pub fn builtin() -> Self {
+        Self {
+            signer: BUILTIN_SIGNER.into(),
+            policy_version: BUILTIN_POLICY_VERSION.into(),
+            dependency_lock_metadata: serde_json::json!({
+                "crate": env!("CARGO_PKG_NAME"),
+                "version": env!("CARGO_PKG_VERSION"),
+                "lock_kind": "builtin_kernel",
+                "signer": BUILTIN_SIGNER,
+                "policy_version": BUILTIN_POLICY_VERSION,
+            }),
+        }
+    }
+}
+
+pub(crate) fn is_allowed_builtin_capability(name: &str) -> bool {
+    ALLOWED_BUILTIN_CAPABILITIES.contains(&name)
+}
+
+pub(crate) fn is_valid_sha256_digest(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut entries = object.into_iter().collect::<Vec<_>>();
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            let mut sorted = serde_json::Map::new();
+            for (key, value) in entries {
+                sorted.insert(key, canonicalize_json(value));
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.into_iter().map(canonicalize_json).collect())
+        }
+        primitive => primitive,
+    }
+}
+
+pub(crate) fn canonical_sha256(value: serde_json::Value) -> Result<String, KernelError> {
+    let canonical = canonicalize_json(value);
+    let bytes = serde_json::to_vec(&canonical)
+        .map_err(|error| KernelError::Snapshot(format!("canonical json failed: {error}")))?;
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(7 + 64);
+    hex.push_str("sha256:");
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+pub(crate) fn validate_authorization_request(
+    request: &AuthorizationRequest,
+) -> Result<(), KernelError> {
+    if !is_valid_sha256_digest(&request.workflow_hash) {
+        return Err(KernelError::Snapshot(
+            "invalid or empty workflow_hash in trust binding".into(),
+        ));
+    }
+    if !is_valid_sha256_digest(&request.dependency_lock_hash) {
+        return Err(KernelError::Snapshot(
+            "invalid or empty dependency_lock_hash in trust binding".into(),
+        ));
+    }
+    if request.signer.trim().is_empty() {
+        return Err(KernelError::Snapshot(
+            "missing signer in trust binding".into(),
+        ));
+    }
+    if request.policy_version.trim().is_empty() {
+        return Err(KernelError::Snapshot(
+            "missing policy_version in trust binding".into(),
+        ));
+    }
+    if request.capability.name.trim().is_empty() {
+        return Err(KernelError::Snapshot(
+            "missing capability name in trust binding".into(),
+        ));
+    }
+    if !matches!(&request.capability.parameters, serde_json::Value::Object(map) if !map.is_empty())
+    {
+        return Err(KernelError::Snapshot(
+            "capability parameters must be a non-empty JSON object".into(),
+        ));
+    }
+    if request.resource.trim().is_empty() {
+        return Err(KernelError::Snapshot(
+            "missing resource_scope in trust binding".into(),
+        ));
+    }
+    ResourceScope::exact([request.resource.clone()])
+        .map_err(|error| KernelError::Snapshot(format!("invalid resource_scope: {error:?}")))?;
+    Ok(())
+}
+
+pub(crate) fn build_trust_binding(
+    request: &AuthorizationRequest,
+) -> Result<TrustBinding, KernelError> {
+    validate_authorization_request(request)?;
+    let scope = ResourceScope::exact([request.resource.clone()])
+        .map_err(|error| KernelError::Snapshot(format!("invalid scope: {error:?}")))?;
+    Ok(TrustBinding {
+        workflow_hash: request.workflow_hash.clone(),
+        dependency_lock_hash: request.dependency_lock_hash.clone(),
+        signer: request.signer.clone(),
+        capability: request.capability.clone(),
+        scope,
+        policy_version: request.policy_version.clone(),
+    })
+}
 
 pub(super) fn parse_key(value: &str) -> Key {
     match value.to_ascii_lowercase().as_str() {
@@ -71,49 +210,190 @@ pub(super) fn find_system_command(workflow_id: &str) -> Option<SystemCommand> {
     })
 }
 
-pub(super) fn authorization_request(workflow_id: &str) -> AuthorizationRequest {
-    let command = find_system_command(workflow_id);
-    let capability_name = if command.is_some() {
-        "system.command"
-    } else {
-        "workflow.execute"
-    };
-    let effect = if let Some(cmd) = command {
-        match cmd.effect() {
-            EffectLevel::Pure => EffectClass::Pure,
-            EffectLevel::Reversible => EffectClass::Reversible,
-            EffectLevel::Compensable => EffectClass::Compensable,
-            EffectLevel::Irreversible => EffectClass::Irreversible,
-        }
-    } else if workflow_id.starts_with("file:trash:") {
-        EffectClass::Irreversible
-    } else if workflow_id.starts_with("app:")
-        || workflow_id.starts_with("file:")
-        || workflow_id.starts_with("web:")
+pub(super) fn authorization_request(
+    workflow_id: &str,
+) -> Result<AuthorizationRequest, KernelError> {
+    authorization_request_with_metadata(workflow_id, &WorkflowTrustMetadata::builtin())
+}
+
+pub(crate) fn authorization_request_with_metadata(
+    workflow_id: &str,
+    metadata: &WorkflowTrustMetadata,
+) -> Result<AuthorizationRequest, KernelError> {
+    let trimmed_id = workflow_id.trim();
+    if trimmed_id.is_empty() {
+        return Err(KernelError::Snapshot(
+            "workflow_id must not be empty".into(),
+        ));
+    }
+    if metadata.signer.trim().is_empty() {
+        return Err(KernelError::Snapshot(
+            "missing signer in trust metadata".into(),
+        ));
+    }
+    if metadata.policy_version.trim().is_empty() {
+        return Err(KernelError::Snapshot(
+            "missing policy_version in trust metadata".into(),
+        ));
+    }
+    if !matches!(&metadata.dependency_lock_metadata, serde_json::Value::Object(map) if !map.is_empty())
     {
-        EffectClass::Reversible
+        return Err(KernelError::Snapshot(
+            "dependency_lock_metadata must be a non-empty JSON object".into(),
+        ));
+    }
+
+    let origin = if metadata.signer == BUILTIN_SIGNER {
+        "builtin"
     } else {
-        EffectClass::Pure
+        "package"
     };
-    let resource = if let Some(cmd) = command {
-        cmd.id().to_owned()
-    } else {
-        normalize_scope_resource(workflow_id)
-    };
-    AuthorizationRequest {
+
+    let (canonical_workflow_id, capability_name, effect, resource, raw_parameters) =
+        if let Some(record_id) = trimmed_id.strip_prefix("clipboard:destroy:") {
+            if record_id.trim().is_empty()
+                || record_id.contains('/')
+                || record_id.contains('\\')
+                || record_id.contains('\0')
+                || record_id.contains("..")
+            {
+                return Err(KernelError::Snapshot(
+                    "invalid clipboard record_id for destroy".into(),
+                ));
+            }
+            let scope = format!("clipboard://record/{record_id}");
+            (
+                trimmed_id.to_owned(),
+                "clipboard.destroy",
+                EffectClass::Irreversible,
+                scope,
+                serde_json::json!({
+                    "action": "destroy",
+                    "origin": origin,
+                    "record_id": record_id,
+                }),
+            )
+        } else if let Some(cmd) = find_system_command(trimmed_id) {
+            let effect = match cmd.effect() {
+                EffectLevel::Pure => EffectClass::Pure,
+                EffectLevel::Reversible => EffectClass::Reversible,
+                EffectLevel::Compensable => EffectClass::Compensable,
+                EffectLevel::Irreversible => EffectClass::Irreversible,
+            };
+            (
+                cmd.id().to_owned(),
+                "system.command",
+                effect,
+                cmd.id().to_owned(),
+                serde_json::json!({
+                    "action": cmd.id(),
+                    "effect": effect_label(effect),
+                    "origin": origin,
+                }),
+            )
+        } else if let Some(path) = trimmed_id.strip_prefix("file:trash:") {
+            let resource = normalize_scope_resource(trimmed_id);
+            (
+                trimmed_id.to_owned(),
+                "file.trash",
+                EffectClass::Irreversible,
+                resource.clone(),
+                serde_json::json!({
+                    "action": "trash",
+                    "origin": origin,
+                    "path": path,
+                    "target": resource,
+                }),
+            )
+        } else {
+            let effect = if trimmed_id.starts_with("app:")
+                || trimmed_id.starts_with("file:")
+                || trimmed_id.starts_with("web:")
+                || trimmed_id.starts_with("system:")
+            {
+                EffectClass::Reversible
+            } else {
+                EffectClass::Pure
+            };
+            let resource = normalize_scope_resource(trimmed_id);
+            (
+                trimmed_id.to_owned(),
+                "workflow.execute",
+                effect,
+                resource.clone(),
+                serde_json::json!({
+                    "action": workflow_action_tag(trimmed_id),
+                    "origin": origin,
+                    "target": resource,
+                    "workflow_id": trimmed_id,
+                }),
+            )
+        };
+
+    let normalized_params = canonicalize_json(raw_parameters);
+    let workflow_hash = canonical_sha256(serde_json::json!({
+        "capability": capability_name,
+        "parameters": &normalized_params,
+        "resource_scope": &resource,
+        "workflow_id": &canonical_workflow_id,
+    }))?;
+    let dependency_lock_hash = canonical_sha256(metadata.dependency_lock_metadata.clone())?;
+
+    let request = AuthorizationRequest {
         capability: Capability {
             name: capability_name.into(),
-            parameters: serde_json::json!({}),
+            parameters: normalized_params,
         },
         resource,
         effect,
         sensitive: false,
         batch: false,
         cross_boundary_write: false,
-        workflow_hash: "builtin:m1".into(),
-        dependency_lock_hash: "builtin:m1".into(),
-        signer: "sparkflow-core".into(),
-        policy_version: "1".into(),
+        workflow_hash,
+        dependency_lock_hash,
+        signer: metadata.signer.clone(),
+        policy_version: metadata.policy_version.clone(),
+    };
+    validate_authorization_request(&request)?;
+    Ok(request)
+}
+
+fn effect_label(effect: EffectClass) -> &'static str {
+    match effect {
+        EffectClass::Pure => "pure",
+        EffectClass::Reversible => "reversible",
+        EffectClass::Compensable => "compensable",
+        EffectClass::Irreversible => "irreversible",
+    }
+}
+
+fn workflow_action_tag(workflow_id: &str) -> &'static str {
+    if workflow_id == "studio:open" {
+        "open_studio"
+    } else if workflow_id.starts_with("app:") {
+        "open_app"
+    } else if workflow_id.starts_with("file:reveal:") {
+        "reveal_file"
+    } else if workflow_id.starts_with("file:copy_path:") {
+        "copy_path"
+    } else if workflow_id.starts_with("file:open_terminal:") {
+        "open_terminal"
+    } else if workflow_id.starts_with("file:") {
+        "open_file"
+    } else if workflow_id.starts_with("calc:") {
+        "copy_calc"
+    } else if workflow_id.starts_with("text:copy:") {
+        "copy_text"
+    } else if workflow_id.starts_with("web:") {
+        "open_url"
+    } else if workflow_id.starts_with("clipboard:") {
+        "paste_clipboard"
+    } else if workflow_id.starts_with("snippet:") {
+        "expand_snippet"
+    } else if workflow_id.starts_with("system:") {
+        "system_command"
+    } else {
+        "workflow"
     }
 }
 
@@ -274,6 +554,15 @@ pub(super) fn build_action_request(
             workflow_id: workflow_id.to_owned(),
             kind: ActionKind::OpenUrl { url },
             effect: ExecutionEffect::Reversible,
+        });
+    }
+    if let Some(record_id) = workflow_id.strip_prefix("clipboard:destroy:") {
+        return Ok(ActionRequest {
+            workflow_id: workflow_id.to_owned(),
+            kind: ActionKind::DeleteClipboardRecord {
+                record_id: record_id.to_owned(),
+            },
+            effect: ExecutionEffect::Irreversible,
         });
     }
     if let Some(clip_id) = workflow_id.strip_prefix("clipboard:") {
