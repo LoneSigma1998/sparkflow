@@ -1,8 +1,9 @@
 //! Versioned helper control-plane routing over an authenticated local stream.
 
 use crate::focus_and_selection::{FocusBackend, FocusController};
-use crate::hotkey::{Hotkey, HotkeyLease, HotkeyLeaseRegistry, HotkeyScope};
+use crate::hotkey::{Hotkey, HotkeyLease, HotkeyLeaseRegistry, HotkeyScope, OsHotkeyBackend};
 use crate::ipc::{AuthenticatedConnection, IpcError};
+use crate::macos::CarbonHotkeyBackend;
 use crate::snippet_expander::{SecureInputDetector, SecureInputGuard, SnippetExpander};
 use prost::Message;
 use serde::Deserialize;
@@ -42,6 +43,7 @@ struct JsonRpcRequest {
 pub struct HelperControlPlane<B> {
     hotkeys: HotkeyLeaseRegistry,
     leases: HashMap<u64, HotkeyLease>,
+    hotkey_backend: Box<dyn OsHotkeyBackend>,
     snippets: SnippetExpander,
     focus: FocusController<B>,
     secure_input_detector: Option<Box<dyn SecureInputDetector>>,
@@ -52,9 +54,14 @@ where
     B: FocusBackend,
 {
     pub fn new(focus_backend: B) -> Self {
+        Self::with_hotkey_backend(focus_backend, Box::new(CarbonHotkeyBackend::default()))
+    }
+
+    pub fn with_hotkey_backend(focus_backend: B, hotkey_backend: Box<dyn OsHotkeyBackend>) -> Self {
         Self {
             hotkeys: HotkeyLeaseRegistry::new(),
             leases: HashMap::new(),
+            hotkey_backend,
             snippets: SnippetExpander::with_guard(SecureInputGuard::native()),
             focus: FocusController::new(focus_backend),
             secure_input_detector: None,
@@ -121,6 +128,16 @@ where
                     .register(scope, hotkey, owner)
                     .map_err(|error| ControlError::Request(error.to_string()))?;
                 let id = lease.id();
+                if self
+                    .hotkeys
+                    .count_for(lease.hotkey())
+                    .map_err(|error| ControlError::Request(error.to_string()))?
+                    == 1
+                    && let Err(error) = self.hotkey_backend.register(lease.hotkey())
+                {
+                    let _ = lease.release();
+                    return Err(ControlError::Request(error.to_string()));
+                }
                 self.leases.insert(id, lease);
                 encode_json(&json!({"lease_id": id}))
             }
@@ -133,6 +150,16 @@ where
                     .leases
                     .remove(&id)
                     .ok_or_else(|| ControlError::Request("unknown lease".into()))?;
+                let hotkey = lease.hotkey().clone();
+                let last_lease = self
+                    .hotkeys
+                    .count_for(&hotkey)
+                    .map_err(|error| ControlError::Request(error.to_string()))?
+                    == 1;
+                if last_lease && let Err(error) = self.hotkey_backend.unregister(&hotkey) {
+                    self.leases.insert(id, lease);
+                    return Err(ControlError::Request(error.to_string()));
+                }
                 lease
                     .release()
                     .map_err(|error| ControlError::Request(error.to_string()))?;
@@ -295,10 +322,26 @@ fn parse_scope(params: &Value) -> Result<HotkeyScope, ControlError> {
         .unwrap_or("global")
     {
         "global" => Ok(HotkeyScope::Global),
-        value if value.starts_with("workspace:") => Ok(HotkeyScope::workspace(
-            value.trim_start_matches("workspace:"),
-        )),
+        value if value.starts_with("workspace:") => {
+            let workspace = value.trim_start_matches("workspace:").trim();
+            if workspace.is_empty() {
+                Err(ControlError::Request("workspace id is required".into()))
+            } else {
+                Ok(HotkeyScope::workspace(workspace))
+            }
+        }
         _ => Err(ControlError::Request("invalid scope".into())),
+    }
+}
+
+impl<B> Drop for HelperControlPlane<B> {
+    fn drop(&mut self) {
+        let mut registered = std::collections::HashSet::new();
+        for lease in self.leases.values() {
+            if registered.insert(lease.hotkey().clone()) {
+                let _ = self.hotkey_backend.unregister(lease.hotkey());
+            }
+        }
     }
 }
 
@@ -310,10 +353,51 @@ fn encode_json(value: &Value) -> Result<Vec<u8>, ControlError> {
 mod tests {
     use super::*;
     use crate::focus_and_selection::{BackendRestoreResult, FocusSnapshot, MockFocusBackend};
+    use crate::hotkey::{MockOsHotkeyBackend, OsHotkeyBackend};
     use crate::ipc::{IpcConfig, IpcListener, accept_authenticated, connect};
     use sparkflow_core_protocol::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolVersion, SessionToken};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread;
+
+    #[derive(Debug)]
+    struct CountingBackend {
+        registers: Arc<Mutex<Vec<Hotkey>>>,
+        unregisters: Arc<Mutex<Vec<Hotkey>>>,
+        fail_register: bool,
+    }
+
+    impl OsHotkeyBackend for CountingBackend {
+        fn preflight(&self) -> Result<(), crate::hotkey::HotkeyError> {
+            Ok(())
+        }
+
+        fn register(&mut self, hotkey: &Hotkey) -> Result<(), crate::hotkey::HotkeyError> {
+            if self.fail_register {
+                return Err(crate::hotkey::HotkeyError::Backend(
+                    "register failed".into(),
+                ));
+            }
+            self.registers
+                .lock()
+                .map_err(|_| crate::hotkey::HotkeyError::RegistryPoisoned)?
+                .push(hotkey.clone());
+            Ok(())
+        }
+
+        fn unregister(&mut self, hotkey: &Hotkey) -> Result<(), crate::hotkey::HotkeyError> {
+            self.unregisters
+                .lock()
+                .map_err(|_| crate::hotkey::HotkeyError::RegistryPoisoned)?
+                .push(hotkey.clone());
+            Ok(())
+        }
+
+        fn next_event(
+            &mut self,
+        ) -> Result<Option<crate::hotkey::HotkeyEvent>, crate::hotkey::HotkeyError> {
+            Ok(None)
+        }
+    }
 
     fn request(id: &str, method: &str, params: Value) -> ControlPlaneRpcEnvelope {
         ControlPlaneRpcEnvelope {
@@ -436,9 +520,93 @@ mod tests {
         });
         let snapshot = FocusSnapshot::default();
         let backend = MockFocusBackend::successful(snapshot, BackendRestoreResult::Restored);
-        let mut service = HelperControlPlane::new(backend);
+        let mut service =
+            HelperControlPlane::with_hotkey_backend(backend, Box::new(MockOsHotkeyBackend::new()));
         let mut connection = accept_authenticated(&listener, &validator).expect("accept");
         serve_connection(&mut connection, &mut service).expect("serve");
         worker.join().expect("worker");
+    }
+
+    #[test]
+    fn hotkey_backend_tracks_first_and_last_lease() {
+        let registers = Arc::new(Mutex::new(Vec::new()));
+        let unregisters = Arc::new(Mutex::new(Vec::new()));
+        let backend = CountingBackend {
+            registers: Arc::clone(&registers),
+            unregisters: Arc::clone(&unregisters),
+            fail_register: false,
+        };
+        let mut service = HelperControlPlane::with_hotkey_backend(
+            MockFocusBackend::successful(FocusSnapshot::default(), BackendRestoreResult::Restored),
+            Box::new(backend),
+        );
+        let first = service
+            .dispatch(
+                "hotkey.register",
+                br#"{"scope":"global","hotkey":"cmd+p","owner":"global"}"#,
+            )
+            .expect("first lease");
+        let first_id = serde_json::from_slice::<Value>(&first).expect("first payload")["lease_id"]
+            .as_u64()
+            .expect("first id");
+        let second = service
+            .dispatch(
+                "hotkey.register",
+                br#"{"scope":"workspace:alpha","hotkey":"cmd+p","owner":"workspace"}"#,
+            )
+            .expect("workspace lease");
+        let second_id =
+            serde_json::from_slice::<Value>(&second).expect("second payload")["lease_id"]
+                .as_u64()
+                .expect("second id");
+        assert_eq!(registers.lock().expect("register mutex").len(), 1);
+        service
+            .dispatch(
+                "hotkey.release",
+                serde_json::to_string(&json!({"lease_id": first_id}))
+                    .expect("release request")
+                    .as_bytes(),
+            )
+            .expect("first release");
+        assert!(unregisters.lock().expect("unregister mutex").is_empty());
+        service
+            .dispatch(
+                "hotkey.release",
+                serde_json::to_string(&json!({"lease_id": second_id}))
+                    .expect("release request")
+                    .as_bytes(),
+            )
+            .expect("last release");
+        assert_eq!(unregisters.lock().expect("unregister mutex").len(), 1);
+    }
+
+    #[test]
+    fn hotkey_backend_failure_rolls_back_lease_and_empty_workspace_is_rejected() {
+        let backend = CountingBackend {
+            registers: Arc::new(Mutex::new(Vec::new())),
+            unregisters: Arc::new(Mutex::new(Vec::new())),
+            fail_register: true,
+        };
+        let mut service = HelperControlPlane::with_hotkey_backend(
+            MockFocusBackend::successful(FocusSnapshot::default(), BackendRestoreResult::Restored),
+            Box::new(backend),
+        );
+        assert!(
+            service
+                .dispatch(
+                    "hotkey.register",
+                    br#"{"scope":"global","hotkey":"cmd+p","owner":"test"}"#,
+                )
+                .is_err()
+        );
+        assert!(service.hotkeys().is_empty());
+        assert!(
+            service
+                .dispatch(
+                    "hotkey.register",
+                    br#"{"scope":"workspace:   ","hotkey":"cmd+p","owner":"test"}"#,
+                )
+                .is_err()
+        );
     }
 }

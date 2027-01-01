@@ -260,6 +260,18 @@ impl HotkeyLeaseRegistry {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    pub fn count_for(&self, hotkey: &Hotkey) -> Result<usize, HotkeyError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| HotkeyError::RegistryPoisoned)?;
+        Ok(state
+            .leases
+            .keys()
+            .filter(|(_, candidate)| candidate == hotkey)
+            .count())
+    }
 }
 
 /// RAII lease. Dropping it releases the key, preventing stale ownership after
@@ -430,6 +442,8 @@ pub struct MockOsBackend {
     registered: HashSet<Hotkey>,
     events: VecDeque<HotkeyEvent>,
 }
+
+pub type MockOsHotkeyBackend = MockOsBackend;
 
 impl Default for MockOsBackend {
     fn default() -> Self {

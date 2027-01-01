@@ -129,25 +129,82 @@ impl CarbonHotkeyBackend {
     }
 
     fn key_code(key: &str) -> Option<u32> {
-        if key.len() == 1 && key.as_bytes()[0].is_ascii_uppercase() {
-            return Some(u32::from(key.as_bytes()[0] - b'A'));
+        match key {
+            "A" => Some(0x00),
+            "S" => Some(0x01),
+            "D" => Some(0x02),
+            "F" => Some(0x03),
+            "H" => Some(0x04),
+            "G" => Some(0x05),
+            "Z" => Some(0x06),
+            "X" => Some(0x07),
+            "C" => Some(0x08),
+            "V" => Some(0x09),
+            "B" => Some(0x0B),
+            "Q" => Some(0x0C),
+            "W" => Some(0x0D),
+            "E" => Some(0x0E),
+            "R" => Some(0x0F),
+            "Y" => Some(0x10),
+            "T" => Some(0x11),
+            "O" => Some(0x1F),
+            "U" => Some(0x20),
+            "I" => Some(0x22),
+            "P" => Some(0x23),
+            "L" => Some(0x25),
+            "J" => Some(0x26),
+            "K" => Some(0x28),
+            "N" => Some(0x2D),
+            "M" => Some(0x2E),
+            "0" => Some(0x1D),
+            "1" => Some(0x12),
+            "2" => Some(0x13),
+            "3" => Some(0x14),
+            "4" => Some(0x15),
+            "5" => Some(0x17),
+            "6" => Some(0x16),
+            "7" => Some(0x1A),
+            "8" => Some(0x1C),
+            "9" => Some(0x19),
+            "SPACE" => Some(0x31),
+            "RETURN" => Some(0x24),
+            "TAB" => Some(0x30),
+            "ESCAPE" => Some(0x35),
+            "F1" => Some(0x7A),
+            "F2" => Some(0x78),
+            "F3" => Some(0x63),
+            "F4" => Some(0x76),
+            "F5" => Some(0x60),
+            "F6" => Some(0x61),
+            "F7" => Some(0x62),
+            "F8" => Some(0x64),
+            "F9" => Some(0x65),
+            "F10" => Some(0x6D),
+            "F11" => Some(0x67),
+            "F12" => Some(0x6F),
+            "F13" => Some(0x69),
+            "F14" => Some(0x6B),
+            "F15" => Some(0x71),
+            "F16" => Some(0x6A),
+            "F17" => Some(0x40),
+            "F18" => Some(0x4F),
+            "F19" => Some(0x50),
+            "F20" => Some(0x5A),
+            "F21" => Some(0x48),
+            "F22" => Some(0x49),
+            "F23" => Some(0x4A),
+            "F24" => Some(0x4B),
+            _ => None,
         }
-        if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() {
-            return key.parse::<u32>().ok().map(|number| number + 29);
-        }
-        key.strip_prefix('F')
-            .and_then(|value| value.parse::<u32>().ok())
-            .filter(|number| (1..=24).contains(number))
-            .map(|number| 0x7a + number)
     }
 
     fn modifiers(hotkey: &Hotkey) -> Option<u32> {
         hotkey.modifiers.iter().try_fold(0_u32, |bits, modifier| {
             let bit = match modifier.as_str() {
-                "cmd" | "command" | "meta" => 1 << 20,
-                "ctrl" | "control" => 1 << 18,
-                "alt" | "option" | "opt" => 1 << 19,
-                "shift" => 1 << 17,
+                "cmd" => 1 << 8,
+                "shift" => 1 << 9,
+                "opt" => 1 << 11,
+                "ctrl" => 1 << 12,
                 _ => return None,
             };
             Some(bits | bit)
@@ -211,13 +268,10 @@ impl OsHotkeyBackend for CarbonHotkeyBackend {
     }
 
     fn unregister(&mut self, hotkey: &Hotkey) -> Result<(), HotkeyError> {
-        let Some(reference) = self
-            .registered
-            .remove(hotkey)
-            .map(|value| value as *mut std::ffi::c_void)
-        else {
+        let Some(reference) = self.registered.get(hotkey).copied() else {
             return Ok(());
         };
+        let reference = reference as *mut std::ffi::c_void;
         #[cfg(target_os = "macos")]
         unsafe {
             let status = UnregisterEventHotKey(reference);
@@ -227,6 +281,7 @@ impl OsHotkeyBackend for CarbonHotkeyBackend {
                 )));
             }
         }
+        self.registered.remove(hotkey);
         Ok(())
     }
 
@@ -242,6 +297,23 @@ impl OsHotkeyBackend for CarbonHotkeyBackend {
 pub struct MacOsSystemFocusBridge;
 
 impl MacOsSystemFocusBridge {
+    fn validate_bundle_id(bundle_id: &str) -> Result<(), FocusError> {
+        if bundle_id.is_empty() || bundle_id.len() > 255 {
+            return Err(FocusError::Unsupported(
+                "invalid bundle identifier length".into(),
+            ));
+        }
+        if !bundle_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        {
+            return Err(FocusError::Unsupported(
+                "bundle identifier contains unsupported characters".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn script(script: &str) -> Result<String, FocusError> {
         let output = Command::new("/usr/bin/osascript")
             .args(["-e", script])
@@ -329,18 +401,77 @@ end tell"#,
         &mut self,
         snapshot: &FocusSnapshot,
     ) -> Result<BackendRestoreResult, FocusError> {
-        if self.accessibility_permission() != AccessibilityPermission::Granted {
-            return Ok(BackendRestoreResult::PermissionDenied);
-        }
         let Some(bundle_id) = snapshot.window.bundle_id.as_deref() else {
             return Err(FocusError::Unsupported(
                 "front window has no bundle identifier".into(),
             ));
         };
-        let escaped = bundle_id.replace('"', "\\\"");
-        match Self::script(&format!("tell application id \"{escaped}\" to activate")) {
-            Ok(_) => Ok(BackendRestoreResult::Restored),
-            Err(error) => Err(FocusError::RestoreFailed(error.to_string())),
+        Self::validate_bundle_id(bundle_id)?;
+        if self.accessibility_permission() != AccessibilityPermission::Granted {
+            return Ok(BackendRestoreResult::PermissionDenied);
         }
+        let output = Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "on run argv\n tell application id (item 1 of argv) to activate\nend run",
+                "--",
+                bundle_id,
+            ])
+            .output()
+            .map_err(|error| FocusError::RestoreFailed(error.to_string()))?;
+        if output.status.success() {
+            Ok(BackendRestoreResult::Restored)
+        } else {
+            Err(FocusError::RestoreFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carbon_key_codes_use_hid_physical_constants() {
+        for (key, expected) in [
+            ("K", 0x28),
+            ("P", 0x23),
+            ("0", 0x1D),
+            ("9", 0x19),
+            ("F1", 0x7A),
+            ("SPACE", 0x31),
+        ] {
+            assert_eq!(CarbonHotkeyBackend::key_code(key), Some(expected));
+        }
+    }
+
+    #[test]
+    fn carbon_modifier_masks_use_hitoolbox_constants() {
+        for (name, expected) in [
+            ("cmd", 0x0100),
+            ("shift", 0x0200),
+            ("opt", 0x0800),
+            ("ctrl", 0x1000),
+        ] {
+            let hotkey = Hotkey::new([name], "P");
+            assert_eq!(CarbonHotkeyBackend::modifiers(&hotkey), Some(expected));
+        }
+    }
+
+    #[test]
+    fn bundle_id_validation_rejects_osascript_injection() {
+        for value in [
+            "com.evil\"; do shell script \"id\"",
+            r#"com.evil\"#,
+            r#"com.evil\""#,
+            "com.example app",
+            "com.example\napp",
+            "",
+        ] {
+            assert!(MacOsSystemFocusBridge::validate_bundle_id(value).is_err());
+        }
+        assert!(MacOsSystemFocusBridge::validate_bundle_id("com.example.App_1-2").is_ok());
     }
 }
