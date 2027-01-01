@@ -3,6 +3,8 @@
 
 #[path = "plugin_exec.rs"]
 mod plugin_exec;
+#[path = "plugin_invoke.rs"]
+mod plugin_invoke;
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};
@@ -25,11 +27,18 @@ pub use crate::plugin_merge::{
     resolve_plugin_meta_execution as resolve_plugin_execution, resolve_plugin_quicklook,
     validate_plugin_icon, validate_quicklook_url, validate_variables,
 };
+pub use plugin_invoke::{
+    PackageTrustInfo, PluginInvokeRequest, PluginInvokeResult, WorkflowCapabilityIr,
+    WorkflowEdgeIr, WorkflowIrMeta, WorkflowNodeIr, WorkflowResourceIr,
+};
 
 use plugin_exec::{
     AsyncRequest, AsyncSink, BridgeChannels, BridgeCore, ExecTask, StdoutJob, WasmManifestRaw,
     WorkflowToml, build_bridge_channels, default_async_timeout, parse_wasm_manifest,
-    parse_workflow_toml, workflow_keyword,
+    parse_workflow_toml_with_bytes, workflow_keyword,
+};
+use plugin_invoke::{
+    build_script_trust, build_wasm_trust, build_workflow_ir, build_workflow_trust,
 };
 
 pub const MAX_PLUGINS: usize = 256;
@@ -105,6 +114,8 @@ pub struct InstalledPlugin {
     pub description: String,
     pub root_dir: PathBuf,
     pub kind: PluginKind,
+    pub trust: PackageTrustInfo,
+    pub workflow_ir: Option<WorkflowIrMeta>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -461,10 +472,12 @@ fn load_wasm_dir(
     wasm_host: Option<&Path>,
 ) -> Result<InstalledPlugin, PluginError> {
     let p: WasmManifestRaw = parse_wasm_manifest(bytes)?;
-    let wf = if has_wf {
-        Some(parse_workflow_toml(dir)?)
+    let (wf, wf_ir) = if has_wf {
+        let (parsed, raw_bytes) = parse_workflow_toml_with_bytes(dir)?;
+        let ir = build_workflow_ir(&parsed, raw_bytes)?;
+        (Some(parsed), Some(ir))
     } else {
-        None
+        (None, None)
     };
     let name = non_empty(p.name.as_deref())
         .or_else(|| wf.as_ref().and_then(|w| non_empty(Some(&w.name))))
@@ -498,6 +511,20 @@ fn load_wasm_dir(
     if wasm_path.extension().and_then(|e| e.to_str()) != Some("wasm") {
         return Err(PluginError::InvalidManifest("must end with .wasm".into()));
     }
+    let manifest_caps: Vec<(String, bool)> = p
+        .capabilities
+        .iter()
+        .map(|c| (c.name.clone(), c.sensitive))
+        .collect();
+    let trust = build_wasm_trust(
+        dir,
+        &p.id,
+        p.signer.as_deref(),
+        &manifest_caps,
+        bytes,
+        &wasm_path,
+        wf_ir.as_ref(),
+    )?;
     make_plugin(
         p.id,
         &name,
@@ -509,6 +536,8 @@ fn load_wasm_dir(
             manifest_path: dir.join("manifest.json"),
             host_binary: wasm_host.map(Path::to_path_buf),
         },
+        trust,
+        wf_ir,
     )
 }
 
@@ -519,13 +548,32 @@ fn load_dir(dir: &Path, wasm_host: Option<&Path>) -> Result<Option<InstalledPlug
             let p: ScriptFilterManifest = decode_bounded_json(&bytes, MAX_MANIFEST_BYTES)
                 .map_err(|e| PluginError::InvalidManifest(e.to_string()))?;
             let spec = validate_script_spec(dir, &p.interpreter, &p.script, p.args, p.timeout_ms)?;
+            let trust = build_script_trust(
+                dir,
+                &p.id,
+                p.signer.as_deref(),
+                p.dependency_lock_hash.as_deref(),
+                &p.capabilities,
+                &bytes,
+                &spec.script_path,
+            )?;
             let kind = PluginKind::ScriptFilter {
                 script_path: spec.script_path,
                 interpreter: spec.interpreter,
                 timeout: spec.timeout,
                 args: spec.args,
             };
-            return make_plugin(p.id, &p.name, &p.keyword, &p.description, dir, kind).map(Some);
+            return make_plugin(
+                p.id,
+                &p.name,
+                &p.keyword,
+                &p.description,
+                dir,
+                kind,
+                trust,
+                None,
+            )
+            .map(Some);
         }
     }
     let (has_manifest, has_wf) = (
@@ -539,7 +587,7 @@ fn load_dir(dir: &Path, wasm_host: Option<&Path>) -> Result<Option<InstalledPlug
         }
     }
     if has_wf {
-        let p = parse_workflow_toml(dir)?;
+        let (p, raw_bytes) = parse_workflow_toml_with_bytes(dir)?;
         let kw = workflow_keyword(&p);
         let command = non_empty(p.command.as_deref()).map(str::to_owned);
         let script = extract_workflow_script(dir, &p)?;
@@ -548,6 +596,8 @@ fn load_dir(dir: &Path, wasm_host: Option<&Path>) -> Result<Option<InstalledPlug
                 "missing command/script/nodes".into(),
             ));
         }
+        let ir = build_workflow_ir(&p, raw_bytes)?;
+        let trust = build_workflow_trust(dir, &p.id, &ir, command.is_some() || script.is_some())?;
         return make_plugin(
             p.id,
             &p.name,
@@ -559,12 +609,15 @@ fn load_dir(dir: &Path, wasm_host: Option<&Path>) -> Result<Option<InstalledPlug
                 node_count: p.nodes.len(),
                 script,
             },
+            trust,
+            Some(ir),
         )
         .map(Some);
     }
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_plugin(
     id: String,
     name: &str,
@@ -572,6 +625,8 @@ fn make_plugin(
     desc: &str,
     dir: &Path,
     kind: PluginKind,
+    trust: PackageTrustInfo,
+    workflow_ir: Option<WorkflowIrMeta>,
 ) -> Result<InstalledPlugin, PluginError> {
     let ok_id = !id.is_empty()
         && id.len() <= 128
@@ -591,6 +646,8 @@ fn make_plugin(
         description: desc.trim().to_owned(),
         root_dir: dir.to_path_buf(),
         kind,
+        trust,
+        workflow_ir,
     })
 }
 
@@ -778,14 +835,16 @@ impl WarmPluginBridge {
 
 impl Drop for WarmPluginBridge {
     fn drop(&mut self) {
-        self.core.shutdown_hosts();
+        self.core.begin_shutdown();
         let join = |v: &mut Vec<JoinHandle<()>>| v.drain(..).for_each(|h| _ = h.join());
         drop(self.async_tx.take());
         join(&mut self.stages[0]);
         drop(self.exec_tx.take());
+        self.core.kill_active_children();
         join(&mut self.stages[1]);
         drop(self.stdout_tx.take());
         join(&mut self.stages[2]);
+        self.core.shutdown_hosts();
     }
 }
 

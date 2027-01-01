@@ -1,28 +1,39 @@
-//! Isolated `sparkflow-wasm-host` client (Unix UDS & Windows Named Pipe) and
-//! strictly typed fail-closed WASM manifest/quota loader (`#![forbid(unsafe_code)]`).
+//! Isolated `sparkflow-wasm-host` client (Unix UDS & Windows overlapped Named Pipe),
+//! per-plugin session slots, Invoke RPC engine, and strictly typed fail-closed WASM
+//! manifest/quota loader (`#![forbid(unsafe_code)]`).
 
 use std::collections::{BTreeMap, HashSet};
-use std::io;
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use sparkflow_core_kernel::ExecutionEffect;
 use sparkflow_core_protocol::{SessionToken, decode_bounded_json};
 
+#[cfg(test)]
+use super::parse_wasm_manifest;
 use super::plugin_script_exec::kill_process_tree;
-use super::{BridgeCore, ExecTask, host_rpc_bounded, simple_rich_item};
+use super::{
+    BridgeCore, ChildPidGuard, ExecTask, build_wasm_register_manifest, load_wasm_manifest_raw,
+    simple_rich_item, try_lock_until,
+};
+use crate::plugins::plugin_invoke::effect_to_wire_str;
 use crate::plugins::{
-    InstalledPlugin, MAX_MANIFEST_BYTES, MAX_SCRIPT_TIMEOUT_MS, PluginArg, PluginError, PluginKind,
-    PluginQueryBatch, non_empty, read_bounded,
+    InstalledPlugin, MAX_SCRIPT_TIMEOUT_MS, PluginArg, PluginError, PluginInvokeRequest,
+    PluginInvokeResult, PluginKind, PluginQueryBatch, non_empty, read_bounded,
 };
 
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 const MAX_WASM: usize = 2 * 1024 * 1024;
+const MAX_INVOKE_PARAMS: usize = 64;
 const SOCK_ENV: &str = "SPARKFLOW_WASM_HOST_SOCKET";
 const TOK_ENV: &str = "SPARKFLOW_WASM_HOST_SESSION_TOKEN";
 static NONCE: AtomicU64 = AtomicU64::new(1);
@@ -30,7 +41,7 @@ static NONCE: AtomicU64 = AtomicU64::new(1);
 #[cfg(unix)]
 type WasmStream = std::os::unix::net::UnixStream;
 #[cfg(windows)]
-type WasmStream = std::fs::File;
+type WasmStream = sparkflow_core_control_plane::windows_pipe::NamedPipeStream;
 
 pub(super) struct WasmHostSession {
     child: Child,
@@ -39,102 +50,40 @@ pub(super) struct WasmHostSession {
     socket_dir: PathBuf,
     registered: HashSet<String>,
     query_seq: u64,
+    invoke_seq: u64,
+    _pid_guard: ChildPidGuard,
 }
+
 impl Drop for WasmHostSession {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        close_stream(&mut self.stream);
         kill_process_tree(&mut self.child);
         #[cfg(unix)]
         let _ = std::fs::remove_dir_all(&self.socket_dir);
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct WasmCapabilityRaw {
-    pub name: String,
-    pub parameters: Vec<(String, String)>,
-    pub sensitive: bool,
+fn close_stream(stream: &mut WasmStream) {
+    #[cfg(unix)]
+    let _ = stream.shutdown(Shutdown::Both);
+    #[cfg(windows)]
+    stream.cancel_and_close();
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct WasmQuotaRaw {
-    #[serde(alias = "max-memory-bytes")]
-    pub max_memory_bytes: Option<u64>,
-    #[serde(alias = "max-fuel")]
-    pub max_fuel: Option<u64>,
-    #[serde(alias = "max-output-bytes")]
-    pub max_output_bytes: Option<u64>,
-    #[serde(alias = "max-duration-ms")]
-    pub max_duration_ms: Option<u32>,
-    #[serde(alias = "max-concurrent-requests")]
-    pub max_concurrent_requests: Option<u32>,
-}
-
-impl WasmQuotaRaw {
-    pub(crate) fn to_wire(self) -> Result<Value, PluginError> {
-        let q = |raw: Option<u64>, max: u64| match raw {
-            Some(0) => Err(PluginError::InvalidManifest("quota must be > 0".into())),
-            Some(v) => Ok(v.min(max)),
-            None => Ok(max),
-        };
-        let dur = q(self.max_duration_ms.map(u64::from), MAX_SCRIPT_TIMEOUT_MS)? as u32;
-        let conc = q(self.max_concurrent_requests.map(u64::from), 32)? as u32;
-        let (mem, fuel, out) = (
-            q(self.max_memory_bytes, 64 * 1024 * 1024)?,
-            q(self.max_fuel, 50_000_000)?,
-            q(self.max_output_bytes, 256 * 1024)?,
-        );
-        Ok(
-            json!({ "max_memory_bytes": mem, "max_fuel": fuel, "max_output_bytes": out, "max_duration_ms": dur, "max_concurrent_requests": conc }),
-        )
+fn apply_stream_timeouts(stream: &mut WasmStream, rem: Duration) -> Result<(), WasmErr> {
+    let clamped = rem.max(Duration::from_millis(1));
+    #[cfg(unix)]
+    {
+        let e_tr = |e: io::Error| WasmErr::Transport(e.to_string());
+        stream.set_read_timeout(Some(clamped)).map_err(e_tr)?;
+        stream.set_write_timeout(Some(clamped)).map_err(e_tr)?;
     }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct WasmManifestRaw {
-    pub id: String,
-    pub name: Option<String>,
-    pub keyword: Option<String>,
-    pub description: String,
-    pub version: Option<String>,
-    pub signer: Option<String>,
-    pub wasm: Option<String>,
-    pub entry: Option<String>,
-    pub capabilities: Vec<WasmCapabilityRaw>,
-    pub quota: Option<WasmQuotaRaw>,
-}
-
-/// Strictly parses a WASM `manifest.json` (fail-closed on unknown fields or zero quotas).
-pub(crate) fn parse_wasm_manifest(bytes: &[u8]) -> Result<WasmManifestRaw, PluginError> {
-    let m: WasmManifestRaw = decode_bounded_json(bytes, MAX_MANIFEST_BYTES)
-        .map_err(|e| PluginError::InvalidManifest(e.to_string()))?;
-    if m.id.trim().is_empty() {
-        return Err(PluginError::InvalidManifest("missing manifest id".into()));
+    #[cfg(windows)]
+    {
+        stream.set_read_timeout(Some(clamped));
+        stream.set_write_timeout(Some(clamped));
     }
-    if let Some(q) = m.quota {
-        q.to_wire()?;
-    }
-    Ok(m)
-}
-
-pub(crate) fn build_wasm_register_manifest(
-    p: &InstalledPlugin,
-    mp: &Path,
-) -> Result<Value, PluginError> {
-    let name = mp
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("manifest.json");
-    let m = parse_wasm_manifest(&read_bounded(&p.root_dir, name, MAX_MANIFEST_BYTES)?)?;
-    let quota = m.quota.unwrap_or_default().to_wire()?;
-    let caps: Vec<WasmCapabilityRaw> = m.capabilities.into_iter().take(128).collect();
-    let ver = non_empty(m.version.as_deref()).unwrap_or("0.1.0");
-    let sig = non_empty(m.signer.as_deref()).unwrap_or("local-plugin");
-    Ok(json!({ "id": p.id, "version": ver, "signer": sig, "capabilities": caps, "quota": quota }))
+    Ok(())
 }
 
 pub(super) fn wasm_error_batch(p: &InstalledPlugin, code: &str, detail: &str) -> PluginQueryBatch {
@@ -160,11 +109,7 @@ enum WasmErr {
     Rejected(String),
 }
 
-pub(super) fn run_wasm_plugin(
-    core: &BridgeCore,
-    lock: &Mutex<BTreeMap<PathBuf, WasmHostSession>>,
-    task: &ExecTask,
-) -> PluginQueryBatch {
+pub(super) fn run_wasm_plugin(core: &BridgeCore, task: &ExecTask) -> PluginQueryBatch {
     let PluginKind::Wasm {
         wasm_path,
         manifest_path,
@@ -185,91 +130,232 @@ pub(super) fn run_wasm_plugin(
             "sparkflow-wasm-host 路径无效",
         );
     }
-    let Ok(mut sessions) = lock.lock() else {
+    if Instant::now() >= task.3 || core.is_stale(task.2) || core.is_shutting_down() {
+        return PluginQueryBatch::default();
+    }
+    // Outer map lock is held strictly for O(1) lookup and released before slot lock or I/O.
+    let Some(slot) = core.wasm_session_slot(bin, &task.0.id) else {
         return wasm_error_batch(&task.0, "session_lock", "WASM 宿主会话锁不可用");
     };
-    let key = bin.to_path_buf();
-    match exec_session(&mut sessions, &key, core, task, wasm_path, manifest_path) {
+    let Some(mut guard) = try_lock_until(&slot, task.3, || {
+        core.is_stale(task.2) || core.is_shutting_down()
+    }) else {
+        return PluginQueryBatch {
+            warnings: vec!["wasm session_lock timed out (120ms)".into()],
+            ..Default::default()
+        };
+    };
+    match exec_query_slot(&mut guard, bin, core, task, wasm_path, manifest_path) {
         Ok(b) => b,
         Err((ph, WasmErr::TimedOut)) => {
-            sessions.remove(&key);
+            *guard = None;
             PluginQueryBatch {
                 warnings: vec![format!("wasm {ph} timed out (120ms)")],
                 ..Default::default()
             }
         }
         Err((ph, WasmErr::Transport(r))) => {
-            sessions.remove(&key);
+            *guard = None;
             wasm_error_batch(&task.0, &format!("{ph}_transport_failed"), &r)
         }
         Err((ph, WasmErr::Rejected(r))) => wasm_error_batch(&task.0, &format!("{ph}_rejected"), &r),
     }
 }
 
-fn exec_session(
-    sessions: &mut BTreeMap<PathBuf, WasmHostSession>,
-    key: &Path,
+pub(crate) fn invoke_wasm_plugin(
+    core: &BridgeCore,
+    plugin: &InstalledPlugin,
+    req: &PluginInvokeRequest,
+    grant_id: Option<&str>,
+    deadline: Instant,
+) -> Result<PluginInvokeResult, PluginError> {
+    let PluginKind::Wasm {
+        wasm_path,
+        manifest_path,
+        host_binary,
+    } = &plugin.kind
+    else {
+        return Err(PluginError::Execution("not a WASM plugin".into()));
+    };
+    let bin = host_binary
+        .as_deref()
+        .ok_or_else(|| PluginError::Execution("sparkflow-wasm-host binary not available".into()))?;
+    if !std::fs::symlink_metadata(bin).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+        return Err(PluginError::Execution(
+            "invalid sparkflow-wasm-host binary path".into(),
+        ));
+    }
+    let rem_ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .max(1) as u64;
+    if Instant::now() >= deadline || core.is_shutting_down() {
+        return Err(PluginError::TimedOut { timeout_ms: rem_ms });
+    }
+    let slot = core
+        .wasm_session_slot(bin, &plugin.id)
+        .ok_or_else(|| PluginError::Execution("WASM session slot unavailable".into()))?;
+    let mut guard = try_lock_until(&slot, deadline, || core.is_shutting_down())
+        .ok_or(PluginError::TimedOut { timeout_ms: rem_ms })?;
+    let outcome = exec_invoke_slot(
+        &mut guard,
+        bin,
+        core,
+        plugin,
+        wasm_path,
+        manifest_path,
+        req,
+        grant_id,
+        deadline,
+    );
+    match outcome {
+        Ok(res) => Ok(res),
+        Err((_, WasmErr::TimedOut)) => {
+            *guard = None;
+            Err(PluginError::TimedOut { timeout_ms: rem_ms })
+        }
+        Err((ph, WasmErr::Transport(msg))) => {
+            *guard = None;
+            Err(PluginError::Execution(format!(
+                "wasm {ph} transport error: {msg}"
+            )))
+        }
+        Err((ph, WasmErr::Rejected(msg))) => {
+            Err(PluginError::Execution(format!("wasm {ph} rejected: {msg}")))
+        }
+    }
+}
+
+fn ensure_registered_slot<'a>(
+    slot: &'a mut Option<WasmHostSession>,
+    bin: &Path,
+    core: &BridgeCore,
+    plugin: &InstalledPlugin,
+    wp: &Path,
+    mp: &Path,
+    deadline: Instant,
+) -> Result<&'a mut WasmHostSession, (&'static str, WasmErr)> {
+    if slot.is_none() {
+        let session = WasmHostSession::connect(core, bin, deadline).map_err(|e| ("connect", e))?;
+        *slot = Some(session);
+    }
+    let s = slot.as_mut().expect("session inserted");
+    if !s.registered.contains(&plugin.id) {
+        s.register(plugin, wp, mp, deadline)
+            .map_err(|e| ("register", e))?;
+        s.registered.insert(plugin.id.clone());
+    }
+    Ok(s)
+}
+
+fn exec_query_slot(
+    slot: &mut Option<WasmHostSession>,
+    bin: &Path,
     core: &BridgeCore,
     task: &ExecTask,
     wp: &Path,
     mp: &Path,
 ) -> Result<PluginQueryBatch, (&'static str, WasmErr)> {
-    if !sessions.contains_key(key) {
-        if sessions.len() >= 4 {
-            sessions.clear();
-        }
-        sessions.insert(
-            key.to_path_buf(),
-            WasmHostSession::connect(key, task.3).map_err(|e| ("connect", e))?,
-        );
-    }
-    let s = sessions.get_mut(key).expect("session");
-    if core.is_stale(task.2) {
-        return Ok(PluginQueryBatch::default());
-    }
-    if !s.registered.contains(&task.0.id) {
-        s.register(&task.0, wp, mp, task.3)
-            .map_err(|e| ("register", e))?;
-        s.registered.insert(task.0.id.clone());
-    }
-    if core.is_stale(task.2) {
+    let s = ensure_registered_slot(slot, bin, core, &task.0, wp, mp, task.3)?;
+    if core.is_stale(task.2) || core.is_shutting_down() {
         return Ok(PluginQueryBatch::default());
     }
     s.query(&task.0, &task.1, task.3).map_err(|e| ("query", e))
 }
 
-fn rpc(stream: &mut WasmStream, req: &Value, deadline: Instant) -> Result<Value, WasmErr> {
+#[allow(clippy::too_many_arguments)]
+fn exec_invoke_slot(
+    slot: &mut Option<WasmHostSession>,
+    bin: &Path,
+    core: &BridgeCore,
+    plugin: &InstalledPlugin,
+    wp: &Path,
+    mp: &Path,
+    req: &PluginInvokeRequest,
+    grant_id: Option<&str>,
+    deadline: Instant,
+) -> Result<PluginInvokeResult, (&'static str, WasmErr)> {
+    let s = ensure_registered_slot(slot, bin, core, plugin, wp, mp, deadline)?;
+    if core.is_shutting_down() {
+        return Err(("invoke", WasmErr::TimedOut));
+    }
+    s.invoke(plugin, mp, req, grant_id, deadline)
+        .map_err(|e| ("invoke", e))
+}
+
+fn map_io_err(stream: &mut WasmStream, err: io::Error) -> WasmErr {
+    close_stream(stream);
+    if matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        WasmErr::TimedOut
+    } else {
+        WasmErr::Transport(err.to_string())
+    }
+}
+
+fn set_deadline_or_close(stream: &mut WasmStream, deadline: Instant) -> Result<(), WasmErr> {
     let rem = deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() {
+        close_stream(stream);
         return Err(WasmErr::TimedOut);
     }
-    #[cfg(unix)]
+    if let Err(err) = apply_stream_timeouts(stream, rem) {
+        close_stream(stream);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Performs one length-prefixed JSON RPC strictly bounded by `deadline`.
+/// Sets read/write timeouts BEFORE every framed write and read on both Unix and Windows,
+/// and immediately cancels/closes the stream on ANY timeout or error.
+fn rpc(stream: &mut WasmStream, req: &Value, deadline: Instant) -> Result<Value, WasmErr> {
+    let data = serde_json::to_vec(req).map_err(|e| WasmErr::Transport(e.to_string()))?;
+    if data.len() > MAX_FRAME || data.len() > u32::MAX as usize {
+        close_stream(stream);
+        return Err(WasmErr::Transport(format!(
+            "request exceeds {MAX_FRAME} bytes"
+        )));
+    }
+    set_deadline_or_close(stream, deadline)?;
+    if let Err(err) = stream
+        .write_all(&(data.len() as u32).to_be_bytes())
+        .and_then(|()| stream.write_all(&data))
+        .and_then(|()| stream.flush())
     {
-        let e_tr = |e: io::Error| WasmErr::Transport(e.to_string());
-        stream.set_read_timeout(Some(rem)).map_err(e_tr)?;
-        stream.set_write_timeout(Some(rem)).map_err(e_tr)?;
+        return Err(map_io_err(stream, err));
     }
-    let reply = host_rpc_bounded(stream, req, MAX_FRAME).map_err(|e| match &e {
-        PluginError::Io(ie)
-            if matches!(
-                ie.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            WasmErr::TimedOut
-        }
-        _ => WasmErr::Transport(e.to_string()),
-    })?;
-    #[cfg(windows)]
-    if Instant::now() > deadline {
-        return Err(WasmErr::TimedOut);
+    set_deadline_or_close(stream, deadline)?;
+    let mut len = [0_u8; 4];
+    if let Err(err) = stream.read_exact(&mut len) {
+        return Err(map_io_err(stream, err));
     }
-    Ok(reply)
+    let size = u32::from_be_bytes(len) as usize;
+    if size > MAX_FRAME {
+        close_stream(stream);
+        return Err(WasmErr::Transport(format!(
+            "reply exceeds {MAX_FRAME} bytes"
+        )));
+    }
+    set_deadline_or_close(stream, deadline)?;
+    let mut resp = vec![0_u8; size];
+    if let Err(err) = stream.read_exact(&mut resp) {
+        return Err(map_io_err(stream, err));
+    }
+    decode_bounded_json(&resp, MAX_FRAME).map_err(|e| {
+        close_stream(stream);
+        WasmErr::Transport(e.to_string())
+    })
 }
 
 impl WasmHostSession {
-    fn connect(bin: &Path, deadline: Instant) -> Result<Self, WasmErr> {
+    fn connect(core: &BridgeCore, bin: &Path, deadline: Instant) -> Result<Self, WasmErr> {
         let tr = |e: String| WasmErr::Transport(e);
+        if Instant::now() >= deadline || core.is_shutting_down() {
+            return Err(WasmErr::TimedOut);
+        }
         let (tok_hex, _) = SessionToken::generate().map_err(|e| tr(e.to_string()))?;
         let tok = decode_hex_32(&tok_hex).ok_or_else(|| tr("bad token".into()))?;
         #[cfg(unix)]
@@ -301,29 +387,58 @@ impl WasmHostSession {
             let _ = std::fs::remove_dir_all(&socket_dir);
             tr(e.to_string())
         })?;
+        let pid_guard = core.track_child(child.id());
         let clean = |c: &mut Child| {
             kill_process_tree(c);
             #[cfg(unix)]
             let _ = std::fs::remove_dir_all(&socket_dir);
         };
         let mut stream = loop {
-            #[cfg(unix)]
-            let conn = std::os::unix::net::UnixStream::connect(&ep);
-            #[cfg(windows)]
-            let conn = std::fs::OpenOptions::new().read(true).write(true).open(&ep);
-            if let Ok(s) = conn {
-                break s;
-            }
-            if let Ok(Some(st)) = child.try_wait() {
+            if core.is_shutting_down() {
                 clean(&mut child);
-                return Err(tr(format!("exited ({st})")));
+                return Err(WasmErr::TimedOut);
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 clean(&mut child);
                 return Err(WasmErr::TimedOut);
             }
-            thread::sleep(rem.min(Duration::from_millis(3)));
+            #[cfg(unix)]
+            {
+                if let Ok(s) = std::os::unix::net::UnixStream::connect(&ep) {
+                    break s;
+                }
+                if let Ok(Some(st)) = child.try_wait() {
+                    clean(&mut child);
+                    return Err(tr(format!("exited ({st})")));
+                }
+                let rem2 = deadline.saturating_duration_since(Instant::now());
+                if rem2.is_zero() {
+                    clean(&mut child);
+                    return Err(WasmErr::TimedOut);
+                }
+                thread::sleep(rem2.min(Duration::from_millis(3)));
+            }
+            #[cfg(windows)]
+            {
+                let connect_budget = rem.min(Duration::from_millis(20));
+                match sparkflow_core_control_plane::windows_pipe::NamedPipeStream::connect_or_wait(
+                    &ep,
+                    connect_budget,
+                ) {
+                    Ok(s) => break s,
+                    Err(_) => {
+                        if let Ok(Some(st)) = child.try_wait() {
+                            clean(&mut child);
+                            return Err(tr(format!("exited ({st})")));
+                        }
+                        if Instant::now() >= deadline {
+                            clean(&mut child);
+                            return Err(WasmErr::TimedOut);
+                        }
+                    }
+                }
+            }
         };
         let hello = json!({ "Hello": { "token": tok, "session_id": Vec::<u8>::new() } });
         match rpc(&mut stream, &hello, deadline) {
@@ -334,8 +449,11 @@ impl WasmHostSession {
                 socket_dir,
                 registered: HashSet::new(),
                 query_seq: 0,
+                invoke_seq: 0,
+                _pid_guard: pid_guard,
             }),
             Ok(r) => {
+                close_stream(&mut stream);
                 clean(&mut child);
                 Err(WasmErr::Rejected(
                     r.pointer("/Rejected/reason")
@@ -345,6 +463,7 @@ impl WasmHostSession {
                 ))
             }
             Err(e) => {
+                close_stream(&mut stream);
                 clean(&mut child);
                 Err(e)
             }
@@ -363,7 +482,15 @@ impl WasmHostSession {
             .map_err(|e| WasmErr::Rejected(e.to_string()))?;
         let manifest =
             build_wasm_register_manifest(p, mp).map_err(|e| WasmErr::Rejected(e.to_string()))?;
-        let req = json!({ "Register": { "plugin_id": p.id, "wasm": wasm, "manifest": manifest } });
+        let req = json!({
+            "Register": {
+                "plugin_id": p.id,
+                "wasm": wasm,
+                "manifest": manifest,
+                "dependency_lock_hash": p.trust.dependency_lock_sha256,
+                "policy_version": p.trust.policy_version,
+            }
+        });
         let reply = rpc(&mut self.stream, &req, dl)?;
         if reply.as_str() == Some("Registered") {
             return Ok(());
@@ -393,9 +520,13 @@ impl WasmHostSession {
         }
         self.query_seq = self.query_seq.saturating_add(1);
         let qreq = json!({ "sequence": self.query_seq, "text": text, "limit": 16 });
+        let rem_ms = dl
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u32;
         let reply = rpc(
             &mut self.stream,
-            &json!({ "Query": { "plugin_id": p.id, "request": qreq } }),
+            &json!({ "Query": { "plugin_id": p.id, "request": qreq, "timeout_ms": rem_ms } }),
             dl,
         )?;
         if let Some(m) = reply.pointer("/Error/message").and_then(Value::as_str) {
@@ -443,6 +574,167 @@ impl WasmHostSession {
             ..Default::default()
         })
     }
+
+    fn invoke(
+        &mut self,
+        p: &InstalledPlugin,
+        mp: &Path,
+        req: &PluginInvokeRequest,
+        grant_id: Option<&str>,
+        dl: Instant,
+    ) -> Result<PluginInvokeResult, WasmErr> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum WireExecutionEvent {
+            Started(String),
+            Progress(u32, u32, String),
+            Output(String),
+            Completed(bool),
+            Failed(String),
+            Cancelled,
+        }
+
+        let manifest =
+            load_wasm_manifest_raw(p, mp).map_err(|e| WasmErr::Rejected(e.to_string()))?;
+        self.invoke_seq = self.invoke_seq.saturating_add(1);
+        let request_id = format!("bar-invoke-{}-{}", p.id, self.invoke_seq);
+        let (primary_effect, resource_scope, _) = p.primary_effect_and_resource();
+
+        let (cap_name, params_pairs, effect_str, sensitive, batch, cross_boundary) = if manifest
+            .capabilities
+            .is_empty()
+        {
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            if !req.query.is_empty() {
+                pairs.push(("query".into(), req.query.clone()));
+            }
+            if !req.arg.is_empty() {
+                pairs.push(("arg".into(), req.arg.clone()));
+            }
+            for (k, v) in &req.variables {
+                if pairs.len() >= MAX_INVOKE_PARAMS {
+                    break;
+                }
+                if k != "query" && k != "arg" {
+                    pairs.push((k.clone(), v.clone()));
+                }
+            }
+            (
+                "pure.compute".to_owned(),
+                pairs,
+                "pure",
+                false,
+                false,
+                false,
+            )
+        } else {
+            let claim = &manifest.capabilities[0];
+            let pairs = claim
+                .parameters
+                .iter()
+                .take(MAX_INVOKE_PARAMS)
+                .map(|(k, default_val)| {
+                    let val = req
+                        .variables
+                        .get(k)
+                        .cloned()
+                        .or_else(|| (k == "arg" && !req.arg.is_empty()).then(|| req.arg.clone()))
+                        .or_else(|| {
+                            (k == "query" && !req.query.is_empty()).then(|| req.query.clone())
+                        })
+                        .unwrap_or_else(|| default_val.clone());
+                    (k.clone(), val)
+                })
+                .collect();
+            let eff = match primary_effect {
+                ExecutionEffect::Pure => ExecutionEffect::Reversible,
+                other => other,
+            };
+            (
+                claim.name.clone(),
+                pairs,
+                effect_to_wire_str(eff),
+                p.trust.sensitive || claim.sensitive,
+                p.trust.batch,
+                p.trust.cross_boundary_write,
+            )
+        };
+
+        let wire_req = json!({
+            "Invoke": {
+                "plugin_id": p.id,
+                "request": {
+                    "request_id": request_id,
+                    "capability": cap_name,
+                    "parameters": params_pairs,
+                    "cancel_token": Value::Null,
+                },
+                "grant_id": grant_id,
+                "effect": effect_str,
+                "sensitive": sensitive,
+                "batch": batch,
+                "cross_boundary_write": cross_boundary,
+                "resource": resource_scope,
+                "dependency_lock_hash": p.trust.dependency_lock_sha256,
+                "policy_version": p.trust.policy_version,
+            }
+        });
+        let reply = rpc(&mut self.stream, &wire_req, dl)?;
+        if let Some(msg) = reply.pointer("/Error/message").and_then(Value::as_str) {
+            return Err(WasmErr::Rejected(msg.to_owned()));
+        }
+        let Some(raw_events) = reply.pointer("/Invoke/events").cloned() else {
+            return Err(WasmErr::Rejected("unexpected invoke reply".into()));
+        };
+        let parsed: Vec<WireExecutionEvent> = serde_json::from_value(raw_events)
+            .map_err(|e| WasmErr::Rejected(format!("malformed invoke events: {e}")))?;
+
+        let mut events = Vec::with_capacity(parsed.len());
+        let mut outputs = Vec::new();
+        let mut completed_ok = None;
+        for ev in parsed {
+            match ev {
+                WireExecutionEvent::Started(id) => events.push(format!("started:{id}")),
+                WireExecutionEvent::Progress(cur, total, msg) => {
+                    events.push(format!("progress:{cur}/{total}:{msg}"));
+                }
+                WireExecutionEvent::Output(text) => {
+                    events.push(text.clone());
+                    outputs.push(text);
+                }
+                WireExecutionEvent::Completed(ok) => {
+                    completed_ok = Some(ok);
+                    events.push(format!("completed:{ok}"));
+                }
+                WireExecutionEvent::Failed(reason) => {
+                    return Err(WasmErr::Rejected(format!(
+                        "wasm execution failed: {reason}"
+                    )));
+                }
+                WireExecutionEvent::Cancelled => {
+                    return Err(WasmErr::Rejected("wasm execution cancelled".into()));
+                }
+            }
+        }
+        let output_text = outputs.join("\n");
+        let copy_text = non_empty(req.copy_text.as_deref())
+            .map(str::to_owned)
+            .or_else(|| non_empty(Some(&req.arg)).map(str::to_owned))
+            .or_else(|| non_empty(Some(&output_text)).map(str::to_owned));
+        let message = if output_text.is_empty() {
+            format!("已执行 WASM 插件 {}", p.name)
+        } else {
+            output_text.clone()
+        };
+        Ok(PluginInvokeResult {
+            executed: completed_ok.unwrap_or(true),
+            used_wasm_host: true,
+            output_text,
+            copy_text,
+            events,
+            message,
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -479,8 +771,6 @@ mod tests {
     use super::*;
     use crate::plugins::{PluginRegistry, WarmPluginBridge};
     use std::fs;
-    #[cfg(unix)]
-    use std::io::{Read, Write};
 
     const TINY: &[u8] = &[
         0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 18, 2,
@@ -587,16 +877,17 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn wasm_plugin_executes_over_authenticated_uds_host_and_enforces_hard_timeout() {
+    fn demo_manifest(id: &str, name: &str, kw: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","name":"{name}","keyword":"{kw}","wasm":"plugin.wasm","version":"1.0.0","signer":"t","quota":{{"max-memory-bytes":16777216,"max-fuel":2000000,"max-output-bytes":65536,"max-duration-ms":120,"max-concurrent-requests":4}}}}"#
+        )
+    }
+
+    #[cfg(unix)]
+    fn write_probe_host(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
-        mk(
-            &tmp.path().join("wd"),
-            r#"{"id":"wasm.demo","name":"Demo","keyword":"wd","wasm":"plugin.wasm","version":"1.0.0","signer":"t","quota":{"max-memory-bytes":16777216,"max-fuel":2000000,"max-output-bytes":65536,"max-duration-ms":120,"max-concurrent-requests":4}}"#,
-        );
         let (bin, exe) = (
-            tmp.path().join("sparkflow-wasm-host"),
+            dir.join("sparkflow-wasm-host"),
             std::env::current_exe().unwrap(),
         );
         let probe = "plugins::plugin_exec::plugin_wasm_exec::tests::wasm_host_protocol_child_probe";
@@ -610,11 +901,21 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let b = WarmPluginBridge::with_options(
-            PluginRegistry::scan_with_wasm_host(tmp.path(), Some(&bin)),
-            2,
-            None,
+        bin
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wasm_plugin_executes_query_and_invoke_over_authenticated_uds_with_trust_forwarding() {
+        let tmp = tempfile::tempdir().unwrap();
+        mk(
+            &tmp.path().join("wd"),
+            &demo_manifest("wasm.demo", "Demo", "wd"),
         );
+        let bin = write_probe_host(tmp.path());
+        let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), Some(&bin));
+        let demo = reg.plugins()[0].clone();
+        let b = WarmPluginBridge::with_options(reg, 2, None);
         let mut batch = PluginQueryBatch::default();
         for seq in 1..=6_u64 {
             batch = b.query_batch_sync_bounded("wd answer", seq, Duration::from_millis(120));
@@ -627,6 +928,30 @@ mod tests {
             batch.items.len() == 1
                 && batch.items[0].search_item.title == "WASM answer"
                 && batch.items[0].meta.valid
+        );
+        let inv = b
+            .invoke_plugin(
+                &demo,
+                &PluginInvokeRequest {
+                    query: "answer".into(),
+                    arg: "copied-val".into(),
+                    ..Default::default()
+                },
+                Some("grant-ok"),
+                Duration::from_secs(2),
+            )
+            .expect("invoke");
+        assert!(
+            inv.executed && inv.used_wasm_host && inv.events.iter().any(|e| e == "probe invoke ok")
+        );
+        assert_eq!(inv.copy_text.as_deref(), Some("copied-val"));
+        let deny = PluginInvokeRequest {
+            query: "deny".into(),
+            ..Default::default()
+        };
+        assert!(
+            b.invoke_plugin(&demo, &deny, None, Duration::from_secs(2))
+                .is_err()
         );
         let t0 = Instant::now();
         assert_eq!(
@@ -642,6 +967,54 @@ mod tests {
                 .items
                 .is_empty()
                 && t1.elapsed() < Duration::from_millis(300)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_wasm_host_does_not_block_concurrent_fast_plugin_or_bridge_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        mk(
+            &tmp.path().join("01-hang"),
+            &demo_manifest("wasm.hang", "Hang", "par"),
+        );
+        mk(
+            &tmp.path().join("02-fast"),
+            &demo_manifest("wasm.fast", "Fast", "par"),
+        );
+        let bin = write_probe_host(tmp.path());
+        let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), Some(&bin));
+        assert_eq!(reg.len(), 2);
+        let b = WarmPluginBridge::with_options(reg, 4, None);
+        for seq in 1..=6_u64 {
+            if b.query_batch_sync_bounded("par warm", seq, Duration::from_millis(120))
+                .items
+                .len()
+                == 2
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let t0 = Instant::now();
+        let batch =
+            b.query_batch_sync_bounded("par hang-only-first", 20, Duration::from_millis(120));
+        assert!(
+            batch
+                .items
+                .iter()
+                .any(|it| it.meta.plugin_id == "wasm.fast"),
+            "{batch:?}"
+        );
+        assert!(t0.elapsed() < Duration::from_millis(350));
+        b.query_async("par hang", 21, std::sync::Arc::new(|_, _| {}));
+        thread::sleep(Duration::from_millis(20));
+        let drop_start = Instant::now();
+        drop(b);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(500),
+            "drop hung {:?}",
+            drop_start.elapsed()
         );
     }
 
@@ -687,18 +1060,26 @@ mod tests {
             if let Some(reg) = req.get("Register") {
                 let id = reg["plugin_id"].as_str().unwrap();
                 let w: Vec<u8> = serde_json::from_value(reg["wasm"].clone()).unwrap();
+                let (lock, pv) = (
+                    reg["dependency_lock_hash"].as_str().unwrap_or(""),
+                    reg["policy_version"].as_str().unwrap_or(""),
+                );
                 assert!(
                     w.starts_with(b"\0asm")
                         && reg["manifest"]["id"].as_str() == Some(id)
                         && qv(&reg["manifest"]["quota"]) == CUSTOM_Q
+                        && lock.starts_with("sha256:")
+                        && lock.len() == 71
+                        && !pv.is_empty()
                 );
                 regd.insert(id.to_owned());
                 wr(&mut s, Value::String("Registered".into()));
             } else if let Some(q) = req.get("Query") {
-                assert!(regd.contains(q["plugin_id"].as_str().unwrap()));
+                let pid = q["plugin_id"].as_str().unwrap();
+                assert!(regd.contains(pid));
                 let text = q["request"]["text"].as_str().unwrap_or("");
-                if text == "hang" {
-                    thread::sleep(Duration::from_secs(2));
+                if text == "hang" || (text == "hang-only-first" && pid == "wasm.hang") {
+                    thread::sleep(Duration::from_secs(5));
                     break;
                 }
                 let seq = q["request"]["sequence"].as_u64().unwrap_or(1);
@@ -706,6 +1087,32 @@ mod tests {
                     &mut s,
                     json!({ "Query": { "sequence": seq, "stale": false, "items": [{ "id": "demo:query", "title": format!("WASM {text}"), "subtitle": "Isolated WASM host result", "score": 42.0, "effect": "pure" }]}}),
                 );
+            } else if let Some(inv) = req.get("Invoke") {
+                let pid = inv["plugin_id"].as_str().unwrap();
+                let (lock, pv) = (
+                    inv["dependency_lock_hash"].as_str().unwrap_or(""),
+                    inv["policy_version"].as_str().unwrap_or(""),
+                );
+                assert!(
+                    regd.contains(pid)
+                        && lock.starts_with("sha256:")
+                        && lock.len() == 71
+                        && !pv.is_empty()
+                );
+                let is_deny = inv["request"]["parameters"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|p| p[0] == "query" && p[1] == "deny"));
+                if is_deny {
+                    wr(
+                        &mut s,
+                        json!({ "Error": { "message": "capability denied" } }),
+                    );
+                } else {
+                    wr(
+                        &mut s,
+                        json!({ "Invoke": { "events": [{ "started": pid }, { "output": "probe invoke ok" }, { "completed": true }] } }),
+                    );
+                }
             }
         }
     }
