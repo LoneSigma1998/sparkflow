@@ -21,8 +21,8 @@ use std::path::PathBuf;
 /// Screenshot scenes supported by the native shell command line entry point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScreenshotMode {
-    List,
     #[default]
+    List,
     Confirm,
     Calc,
 }
@@ -33,6 +33,7 @@ pub struct CliOptions {
     pub screenshot: Option<PathBuf>,
     pub mode: ScreenshotMode,
     pub measure_rss: bool,
+    pub steady: bool,
     pub demo: bool,
 }
 
@@ -72,6 +73,7 @@ impl CliOptions {
                     };
                 }
                 "--measure-rss" => options.measure_rss = true,
+                "--steady" => options.steady = true,
                 "--demo" => options.demo = true,
                 "--help" | "-h" => {}
                 other => return Err(format!("unknown option {other}")),

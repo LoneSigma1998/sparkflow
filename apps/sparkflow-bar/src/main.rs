@@ -21,7 +21,7 @@ fn main() {
         }
     };
     let runtime: Arc<dyn BarRuntime> = if options.demo || options.screenshot.is_some() {
-        demo_runtime()
+        demo_runtime(options.mode)
     } else {
         let data_dir = default_data_dir();
         Arc::new(
@@ -31,6 +31,15 @@ fn main() {
             }),
         )
     };
+    if options.measure_rss && options.screenshot.is_none() && (!options.demo || options.steady) {
+        let sequence = runtime.snapshot().sequence.saturating_add(1);
+        runtime.dispatch(sparkflow_ui_protocol::UiIntent::new(
+            sequence,
+            sparkflow_ui_protocol::UiIntentKind::SearchChanged {
+                query: "sqrt(9)".into(),
+            },
+        ));
+    }
     let snapshot = runtime.snapshot();
 
     #[cfg(target_os = "macos")]
@@ -68,12 +77,17 @@ fn main() {
             let source_runtime = Arc::clone(&runtime);
             Arc::new(move || source_runtime.snapshot())
         };
+        let decision_runtime = Arc::clone(&runtime);
+        let decisions: sparkflow_platform_macos::DecisionSink = Arc::new(move |index| {
+            decision_runtime.dispatch_decision(index);
+        });
         if let Err(error) = sparkflow_platform_macos::run_panel_with_source(
             &snapshot,
             mode,
             None,
             Some(source),
             Some(sink),
+            Some(decisions),
         ) {
             eprintln!("sparkflow-bar failed to start panel: {error}");
             std::process::exit(1);
