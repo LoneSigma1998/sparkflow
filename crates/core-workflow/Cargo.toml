@@ -9,11 +9,12 @@ description = "DAG workflow executor, EffectScope lifecycle, dry-run simulator, 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
 sparkflow-core-audit = { version = "0.1.0", path = "../core-audit" }
 sparkflow-core-capability = { version = "0.1.0", path = "../core-capability" }
 sparkflow-core-ir = { version = "0.1.0", path = "../core-ir" }
 sparkflow-core-protocol = { version = "0.1.0", path = "../core-protocol" }
-sparkflow-ui-protocol = { version = "0.1.0", path = "../ui-protocol" }
 thiserror.workspace = true
 
 [dev-dependencies]
