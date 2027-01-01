@@ -79,7 +79,7 @@ describe('M4 store, E2EE sync, and signed updates', () => {
     });
     fireEvent.change(screen.getByLabelText('Manual merge JSON'), {target: {value: '{invalid'}});
     fireEvent.click(screen.getByRole('button', {name: 'Save Manual Merge'}));
-    expect(screen.getByText('Manual merge JSON must be valid JSON.')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText('Manual merge JSON must be valid JSON.')).toBeInTheDocument());
     expect((await bridge.call('sync.list_conflicts', {})).conflicts).toHaveLength(1);
     fireEvent.change(screen.getByLabelText('Manual merge JSON'), {target: {value: '{"density":"compact","accent":"#2563EB"}'}});
     fireEvent.click(screen.getByRole('button', {name: 'Save Manual Merge'}));

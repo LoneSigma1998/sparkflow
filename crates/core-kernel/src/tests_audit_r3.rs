@@ -3,14 +3,18 @@
 //! R3-P1-7 (exported `validate_windows_system_executable` helper).
 
 use crate::executor::finish_stderr_drainer;
-use crate::{CommandSpec, LaunchMode, execute_command_spec, validate_windows_system_executable};
+use crate::validate_windows_system_executable;
+#[cfg(unix)]
+use crate::{CommandSpec, LaunchMode, execute_command_spec};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 use tempfile::tempdir;
 
 #[cfg(unix)]

@@ -787,11 +787,16 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
   const tokenBytes = crypto.randomBytes(32);
 
   let stderrBuf = '', exited = false, exitInfo = '';
-  const child = spawn(hostBin, [], {
-    cwd: workDir,
-    env: { ...env, SPARKFLOW_WASM_HOST_SOCKET: endpointPath, SPARKFLOW_WASM_HOST_SESSION_TOKEN: tokenBytes.toString('hex') },
-    detached: !isWin, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
-  });
+  let child;
+  try {
+    child = spawn(hostBin, [], {
+      cwd: workDir,
+      env: { ...env, SPARKFLOW_WASM_HOST_SOCKET: endpointPath, SPARKFLOW_WASM_HOST_SESSION_TOKEN: tokenBytes.toString('hex') },
+      detached: !isWin, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
+    });
+  } catch (error) {
+    throw new Error(`sparkflow-wasm-host spawn failed: ${error.message}`);
+  }
   const exitPromise = new Promise((resolve) => {
     child.once('error', (error) => { exited = true; exitInfo = `spawn-error=${error.message}`; resolve(); });
     child.once('exit', (code, signal) => { exited = true; exitInfo = `code=${code}, signal=${signal}`; resolve(); });
