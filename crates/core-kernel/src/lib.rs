@@ -26,6 +26,8 @@ mod web_search;
 #[cfg(test)]
 mod tests_audit_fixes;
 #[cfg(test)]
+mod tests_audit_r3;
+#[cfg(test)]
 mod tests_m6;
 #[cfg(test)]
 mod tests_smart_clipboard;
@@ -45,6 +47,7 @@ pub use executor::{
     ExecutionEffect, ExecutionOutcome, LaunchMode, NoopExecutor, OsActionExecutor, RecordedAction,
     RecordingExecutor, TargetPlatform, build_command_spec, build_command_spec_for_platform,
     execute_command_spec, trusted_windows_system_exe, validate_https_url, validate_path,
+    validate_windows_system_executable,
 };
 pub use external_workflow::{ApprovedExternalExecution, ExternalAuthorization};
 pub use files::{

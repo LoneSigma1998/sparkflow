@@ -22,6 +22,7 @@ const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 const MAX_STDERR_BYTES: usize = 4_096;
 const STDERR_CHUNK_SIZE: usize = 512;
 const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(50);
+const STDERR_POST_KILL_GRACE: Duration = Duration::from_millis(250);
 const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -651,7 +652,12 @@ pub(crate) fn is_under_windows_system_root(program: &str, system_root: &str) -> 
     norm_prog.starts_with(&norm_root)
 }
 
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+/// Validates that a resolved Windows system executable path exists, is not a symlink,
+/// and refers to a regular file before execution.
+pub fn validate_windows_system_executable(path: &Path) -> Result<(), ActionError> {
+    validate_system_executable_path(path)
+}
+
 pub(crate) fn validate_system_executable_path(path: &Path) -> Result<(), ActionError> {
     let metadata = std::fs::symlink_metadata(path).map_err(|err| {
         ActionError::ExecutionFailed(format!(
@@ -674,45 +680,86 @@ pub(crate) fn validate_system_executable_path(path: &Path) -> Result<(), ActionE
     Ok(())
 }
 
-fn kill_command_process_tree(child: &mut Child) {
+fn kill_process_tree_by_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
     #[cfg(unix)]
     {
-        let pid = child.id();
-        if pid > 0 {
-            let pgid_arg = format!("-{pid}");
-            let primary = Command::new("/bin/kill")
+        let pgid_arg = format!("-{pid}");
+        let primary = Command::new("/bin/kill")
+            .args(["-s", "KILL", "--", &pgid_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if primary.is_err() {
+            let _ = Command::new("kill")
                 .args(["-s", "KILL", "--", &pgid_arg])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            if primary.is_err() {
-                let _ = Command::new("kill")
-                    .args(["-s", "KILL", "--", &pgid_arg])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
         }
     }
     #[cfg(windows)]
     {
-        let pid = child.id();
-        if pid > 0 {
-            let taskkill = trusted_windows_system_exe(WINDOWS_TASKKILL_SUBPATH);
-            if validate_system_executable_path(Path::new(&taskkill)).is_ok() {
-                let _ = Command::new(&taskkill)
-                    .args(["/T", "/F", "/PID", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+        let taskkill = trusted_windows_system_exe(WINDOWS_TASKKILL_SUBPATH);
+        if validate_windows_system_executable(Path::new(&taskkill)).is_ok() {
+            let _ = Command::new(&taskkill)
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+fn kill_command_process_tree(child: &mut Child) {
+    kill_process_tree_by_pid(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+pub(crate) fn finish_stderr_drainer(
+    cancel: &AtomicBool,
+    rx: mpsc::Receiver<String>,
+    handle: thread::JoinHandle<()>,
+    child_pid: u32,
+) -> String {
+    match rx.recv_timeout(STDERR_DRAIN_GRACE) {
+        Ok(text) => {
+            cancel.store(true, Ordering::Release);
+            let _ = handle.join();
+            text
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            cancel.store(true, Ordering::Release);
+            let _ = handle.join();
+            String::new()
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancel.store(true, Ordering::Release);
+            kill_process_tree_by_pid(child_pid);
+            match rx.recv_timeout(STDERR_POST_KILL_GRACE) {
+                Ok(text) => {
+                    let _ = handle.join();
+                    text
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = handle.join();
+                    String::new()
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if handle.is_finished() {
+                        let _ = handle.join();
+                    }
+                    String::new()
+                }
             }
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
@@ -754,13 +801,14 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                 command.stdin(Stdio::null());
                 command.spawn()?
             };
+            let child_pid = child.id();
             // Drain stderr concurrently with bounded chunks and cancellation so neither
             // a verbose child nor an escaped grandchild holding stderr can deadlock/hang.
             let cancel = Arc::new(AtomicBool::new(false));
-            let stderr_rx = child.stderr.take().map(|mut stderr| {
+            let stderr_drainer = child.stderr.take().and_then(|mut stderr| {
                 let (tx, rx) = mpsc::sync_channel::<String>(1);
                 let cancel_flag = Arc::clone(&cancel);
-                let _ = thread::Builder::new()
+                let handle = thread::Builder::new()
                     .name("sparkflow-cmd-stderr".into())
                     .spawn(move || {
                         let mut buf = Vec::new();
@@ -779,35 +827,47 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                             }
                         }
                         let _ = tx.try_send(String::from_utf8_lossy(&buf).trim().to_owned());
-                    });
-                rx
+                    })
+                    .ok()?;
+                Some((rx, handle))
             });
             let deadline = Instant::now() + timeout;
             loop {
-                if let Some(status) = child.try_wait()? {
-                    let stderr_text = stderr_rx
-                        .as_ref()
-                        .and_then(|rx| rx.recv_timeout(STDERR_DRAIN_GRACE).ok())
-                        .unwrap_or_default();
-                    cancel.store(true, Ordering::Release);
-                    if status.success() {
-                        return Ok(());
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let stderr_text = stderr_drainer
+                            .map(|(rx, handle)| {
+                                finish_stderr_drainer(&cancel, rx, handle, child_pid)
+                            })
+                            .unwrap_or_default();
+                        if status.success() {
+                            return Ok(());
+                        }
+                        let detail = if stderr_text.is_empty() {
+                            format!("{} exited with status {}", spec.program, status)
+                        } else {
+                            format!(
+                                "{} exited with status {}: {}",
+                                spec.program, status, stderr_text
+                            )
+                        };
+                        return Err(ActionError::ExecutionFailed(detail));
                     }
-                    let detail = if stderr_text.is_empty() {
-                        format!("{} exited with status {}", spec.program, status)
-                    } else {
-                        format!(
-                            "{} exited with status {}: {}",
-                            spec.program, status, stderr_text
-                        )
-                    };
-                    return Err(ActionError::ExecutionFailed(detail));
+                    Ok(None) => {}
+                    Err(err) => {
+                        cancel.store(true, Ordering::Release);
+                        kill_command_process_tree(&mut child);
+                        if let Some((rx, handle)) = stderr_drainer {
+                            let _ = finish_stderr_drainer(&cancel, rx, handle, child_pid);
+                        }
+                        return Err(err.into());
+                    }
                 }
                 if Instant::now() >= deadline {
                     cancel.store(true, Ordering::Release);
                     kill_command_process_tree(&mut child);
-                    if let Some(rx) = stderr_rx.as_ref() {
-                        let _ = rx.recv_timeout(STDERR_DRAIN_GRACE);
+                    if let Some((rx, handle)) = stderr_drainer {
+                        let _ = finish_stderr_drainer(&cancel, rx, handle, child_pid);
                     }
                     return Err(ActionError::ExecutionFailed(format!(
                         "{} timed out after {}ms",
