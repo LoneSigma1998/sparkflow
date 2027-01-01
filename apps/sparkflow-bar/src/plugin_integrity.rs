@@ -2,26 +2,65 @@
 //! SHA-256 helpers, and canonical `sparkflow-wasm-host` workflow hash computation
 //! (`#![forbid(unsafe_code)]`).
 
+#[path = "plugin_interpreter.rs"]
+pub(crate) mod plugin_interpreter;
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::plugins::plugin_exec::{WasmCapabilityRaw, WasmManifestRaw, parse_wasm_manifest};
 use crate::plugins::{
-    InstalledPlugin, MAX_MANIFEST_BYTES, MAX_SCRIPT_TIMEOUT_MS, PluginError, non_empty,
+    InstalledPlugin, MAX_MANIFEST_BYTES, MAX_SCRIPT_TIMEOUT_MS, PluginError, PluginKind, non_empty,
     read_bounded,
 };
 
 const WORKFLOW_HASH_DOMAIN: &[u8] = b"sparkflow:wasm-workflow:v1\0";
 const SHA256_PREFIX: &str = "sha256:";
 pub(crate) const MAX_WASM_MODULE_BYTES: usize = 2 * 1024 * 1024;
-pub(crate) const MAX_SCRIPT_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_SCRIPT_FILE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_DEPENDENCY_LOCK_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
+static WASM_SOCK_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+pub(crate) fn create_private_wasm_socket() -> io::Result<(PathBuf, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+    let tag = format!(
+        "sfwh-{}-{}",
+        std::process::id(),
+        WASM_SOCK_NONCE.fetch_add(1, Ordering::Relaxed)
+    );
+    let base =
+        std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| PathBuf::from("/tmp"));
+    let cand = base.join(&tag);
+    let dir = if cand.join("h.sock").as_os_str().len() < 96 {
+        cand
+    } else {
+        PathBuf::from("/tmp").join(&tag)
+    };
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    Ok((dir.clone(), dir.join("h.sock")))
+}
+
+pub(crate) fn decode_hex_32(hex: &str) -> Option<Vec<u8>> {
+    (hex.len() == 64 && hex.is_ascii()).then(|| {
+        (0..32)
+            .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+            .collect()
+    })?
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrozenFileDigest {
@@ -43,6 +82,8 @@ pub struct PackageIntegrity {
     pub tracked_files: Vec<FrozenFileDigest>,
     pub absent_optional_files: Vec<String>,
     pub wasm_package: Option<FrozenWasmPackage>,
+    pub frozen_script_bytes: Option<Arc<[u8]>>,
+    pub script_filename: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -208,7 +249,62 @@ pub fn verify_plugin_package_integrity(plugin: &InstalledPlugin) -> Result<(), P
             return Err(mismatch());
         }
     }
+    let script_interp = match &plugin.kind {
+        PluginKind::ScriptFilter { interpreter, .. } => Some(interpreter.as_str()),
+        PluginKind::Workflow {
+            script: Some(s), ..
+        } => Some(s.interpreter.as_str()),
+        PluginKind::Workflow { script: None, .. } | PluginKind::Wasm { .. } => None,
+    };
+    if let Some(interp) = script_interp {
+        let Some(frozen_bytes) = integrity.frozen_script_bytes.as_deref() else {
+            return Err(mismatch());
+        };
+        if frozen_bytes.len() > MAX_SCRIPT_FILE_BYTES {
+            return Err(mismatch());
+        }
+        let frozen_digest = sha256_hex(frozen_bytes);
+        if !integrity
+            .tracked_files
+            .iter()
+            .any(|e| !e.normalize_lf && e.sha256_hex == frozen_digest)
+        {
+            return Err(mismatch());
+        }
+        let _ = verify_and_resolve_script_interpreter(plugin, interp)?;
+    }
     Ok(())
+}
+
+/// Resolves `interpreter` from OS-controlled directories and verifies it matches the
+/// canonical path and SHA-256 digest bound into `plugin.trust` at scan time.
+pub(crate) fn verify_and_resolve_script_interpreter(
+    plugin: &InstalledPlugin,
+    interpreter: &str,
+) -> Result<plugin_interpreter::ResolvedInterpreter, PluginError> {
+    let expected_path = plugin
+        .trust
+        .resolved_interpreter_path
+        .as_deref()
+        .ok_or_else(|| {
+            PluginError::DisallowedInterpreter(format!("{interpreter} (unresolved at scan time)"))
+        })?;
+    let expected_sha = plugin
+        .trust
+        .resolved_interpreter_sha256
+        .as_deref()
+        .ok_or_else(|| {
+            PluginError::DisallowedInterpreter(format!(
+                "{interpreter} (missing interpreter digest)"
+            ))
+        })?;
+    let resolved = plugin_interpreter::resolve_controlled_interpreter(interpreter)?;
+    if resolved.canonical_path != expected_path || resolved.sha256 != expected_sha {
+        return Err(PluginError::Execution(
+            "plugin interpreter integrity mismatch (modified after scan)".into(),
+        ));
+    }
+    Ok(resolved)
 }
 
 /// Helper returning relative POSIX/OS path string inside `root_dir`, rejecting paths outside root.
@@ -379,6 +475,102 @@ pub(crate) fn tracked_manifest(rel_path: &str, bytes: &[u8]) -> FrozenFileDigest
         sha256_hex: sha256_hex(bytes),
         max_bytes: MAX_MANIFEST_BYTES,
         normalize_lf: false,
+    }
+}
+
+pub(crate) fn push_lock_integrity(
+    tracked: &mut Vec<FrozenFileDigest>,
+    absent: &mut Vec<String>,
+    lock_on_disk: Option<&str>,
+) {
+    if let Some(digest) = lock_on_disk {
+        tracked.push(FrozenFileDigest {
+            rel_path: "dependency.lock".into(),
+            sha256_hex: digest.to_owned(),
+            max_bytes: MAX_DEPENDENCY_LOCK_BYTES,
+            normalize_lf: true,
+        });
+    } else {
+        absent.push("dependency.lock".into());
+    }
+}
+
+fn normalize_hex_hash(raw: &str) -> Result<String, PluginError> {
+    let trimmed = raw.trim();
+    let hex_part = trimmed.strip_prefix(SHA256_PREFIX).unwrap_or(trimmed);
+    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PluginError::InvalidManifest(
+            "dependencies_lock_hash must be 64 hex chars".into(),
+        ));
+    }
+    Ok(hex_part.to_ascii_lowercase())
+}
+
+fn extract_lock_format(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let value: toml::Value = toml::from_str(text).ok()?;
+    value
+        .get("format")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Resolves and verifies `dependency.lock` against any declared `dependencies_lock_hash`.
+/// Fails closed if `declared_hash` is specified while `dependency.lock` is missing or a symlink.
+pub(crate) fn resolve_dependency_lock(
+    dir: &Path,
+    plugin_id: &str,
+    declared_hash: Option<&str>,
+    fallback_spec: &[u8],
+) -> Result<(String, String, Option<String>), PluginError> {
+    let declared = match non_empty(declared_hash) {
+        Some(raw) => Some(normalize_hex_hash(raw)?),
+        None => None,
+    };
+    let lock_path = dir.join("dependency.lock");
+    let on_disk = match fs::symlink_metadata(&lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(PluginError::UnsafePath("dependency.lock".into()));
+        }
+        Ok(_) => {
+            let raw = read_bounded(dir, "dependency.lock", MAX_DEPENDENCY_LOCK_BYTES)?;
+            let normalized = normalize_lf(&raw);
+            let digest = sha256_hex(&normalized);
+            let format = extract_lock_format(&normalized)
+                .unwrap_or_else(|| "sparkflow-dependency-lock-v1".to_owned());
+            Some((digest, format))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(PluginError::Io(e)),
+    };
+
+    match (declared, on_disk) {
+        (Some(expected), Some((actual, format))) => {
+            if expected != actual {
+                return Err(PluginError::InvalidManifest(format!(
+                    "dependency.lock SHA-256 mismatch for `{plugin_id}`: expected {expected}, got {actual}"
+                )));
+            }
+            Ok((actual.clone(), format, Some(actual)))
+        }
+        (Some(expected), None) => Err(PluginError::InvalidManifest(format!(
+            "workflow declares dependencies_lock_hash ({expected}) but dependency.lock is missing"
+        ))),
+        (None, Some((actual, format))) => Ok((actual.clone(), format, Some(actual))),
+        (None, None) => {
+            let mut payload = Vec::with_capacity(32 + plugin_id.len() + fallback_spec.len());
+            payload.extend_from_slice(b"sparkflow:implicit-lock:v1\0");
+            payload.extend_from_slice(plugin_id.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(fallback_spec);
+            Ok((
+                sha256_hex(&payload),
+                "sparkflow-implicit-lock-v1".to_owned(),
+                None,
+            ))
+        }
     }
 }
 

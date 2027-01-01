@@ -2,9 +2,9 @@
 //! verification), and real warm-path plugin invocation engine (`#![forbid(unsafe_code)]`).
 
 use std::collections::{BTreeMap, HashSet};
+#[cfg(test)]
 use std::fs;
-use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,10 +14,15 @@ use sparkflow_core_kernel::{ExecutionEffect, WorkflowTrustMetadata};
 use crate::plugins::plugin_exec::{
     WfCap, WfRes, WorkflowToml, invoke_script_plugin, invoke_wasm_plugin,
 };
+use crate::plugins::plugin_integrity::plugin_interpreter::{
+    ResolvedInterpreter, extract_script_manifest_interpreter, extract_workflow_interpreter,
+    resolve_controlled_interpreter, sanitize_script_filename,
+};
 use crate::plugins::plugin_integrity::{
     FrozenFileDigest, FrozenWasmPackage, MAX_SCRIPT_FILE_BYTES, MAX_WASM_MODULE_BYTES,
-    PackageIntegrity, build_wasm_wire_manifest_and_hash, normalize_lf, relative_package_path,
-    sha256_hex, tracked_manifest, verify_plugin_package_integrity,
+    PackageIntegrity, build_wasm_wire_manifest_and_hash, push_lock_integrity,
+    relative_package_path, resolve_dependency_lock, sha256_hex, tracked_manifest,
+    verify_plugin_package_integrity,
 };
 use crate::plugins::{
     InstalledPlugin, MAX_ALFRED_ARG_ARRAY_LEN, MAX_ALFRED_VARIABLE_VALUE_BYTES,
@@ -25,7 +30,6 @@ use crate::plugins::{
     WarmPluginBridge, non_empty, parse_alfred_batch, read_bounded,
 };
 
-pub(crate) const MAX_DEPENDENCY_LOCK_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_INVOKE_TIMEOUT_MS: u64 = MAX_SCRIPT_TIMEOUT_MS;
 const BUILTIN_SIGNER: &str = "sparkflow.builtin";
 const DEFAULT_WORKFLOW_SIGNER: &str = "sparkflow.local.workflow";
@@ -88,6 +92,8 @@ pub struct PackageTrustInfo {
     pub dependency_lock_metadata: Value,
     pub dependency_lock_sha256: String,
     pub wasm_workflow_hash: Option<String>,
+    pub resolved_interpreter_path: Option<PathBuf>,
+    pub resolved_interpreter_sha256: Option<String>,
     pub integrity: PackageIntegrity,
     pub capabilities: Vec<String>,
     pub resources: Vec<String>,
@@ -142,6 +148,24 @@ impl InstalledPlugin {
                 "dependency_lock_metadata must be a non-empty JSON object".into(),
             ));
         }
+        let is_script = matches!(
+            self.kind,
+            PluginKind::ScriptFilter { .. }
+                | PluginKind::Workflow {
+                    script: Some(_),
+                    ..
+                }
+        );
+        if is_script
+            && (self.trust.resolved_interpreter_path.is_none()
+                || self.trust.resolved_interpreter_sha256.is_none()
+                || self.trust.integrity.frozen_script_bytes.is_none())
+        {
+            return Err(PluginError::InvalidManifest(
+                "script plugin missing controlled interpreter or frozen script trust binding"
+                    .into(),
+            ));
+        }
         Ok(WorkflowTrustMetadata::external(
             signer.to_owned(),
             policy.to_owned(),
@@ -192,6 +216,17 @@ impl InstalledPlugin {
             && let Some(obj) = params.as_object_mut()
         {
             obj.insert("wasm_workflow_hash".into(), json!(wasm_hash));
+        }
+        if let Some(obj) = params.as_object_mut() {
+            if let Some(ref interp_path) = self.trust.resolved_interpreter_path {
+                obj.insert(
+                    "resolved_interpreter_path".into(),
+                    json!(interp_path.to_string_lossy()),
+                );
+            }
+            if let Some(ref interp_sha) = self.trust.resolved_interpreter_sha256 {
+                obj.insert("resolved_interpreter_sha256".into(), json!(interp_sha));
+            }
         }
         (self.trust.effect, resource, params)
     }
@@ -448,6 +483,7 @@ fn finish_trust(
     lock_hex: String,
     lock_format: String,
     wasm_workflow_hash: Option<String>,
+    resolved_interp: Option<ResolvedInterpreter>,
     integrity: PackageIntegrity,
     plugin_id: &str,
     capabilities: Vec<String>,
@@ -457,6 +493,10 @@ fn finish_trust(
 ) -> PackageTrustInfo {
     let (sensitive, batch, cross_boundary_write) =
         classify_risk_flags(&capabilities, &resources, sensitive_claim);
+    let (resolved_interpreter_path, resolved_interpreter_sha256) = match resolved_interp {
+        Some(r) => (Some(r.canonical_path), Some(r.sha256)),
+        None => (None, None),
+    };
     PackageTrustInfo {
         signer,
         policy_version,
@@ -468,6 +508,8 @@ fn finish_trust(
         }),
         dependency_lock_sha256: format!("sha256:{lock_hex}"),
         wasm_workflow_hash,
+        resolved_interpreter_path,
+        resolved_interpreter_sha256,
         integrity,
         capabilities,
         resources,
@@ -475,23 +517,6 @@ fn finish_trust(
         sensitive,
         batch,
         cross_boundary_write,
-    }
-}
-
-fn push_lock_integrity(
-    tracked: &mut Vec<FrozenFileDigest>,
-    absent: &mut Vec<String>,
-    lock_on_disk: Option<&str>,
-) {
-    if let Some(digest) = lock_on_disk {
-        tracked.push(FrozenFileDigest {
-            rel_path: "dependency.lock".into(),
-            sha256_hex: digest.to_owned(),
-            max_bytes: MAX_DEPENDENCY_LOCK_BYTES,
-            normalize_lf: true,
-        });
-    } else {
-        absent.push("dependency.lock".into());
     }
 }
 
@@ -505,38 +530,63 @@ pub(crate) fn build_workflow_trust(
     let signer = validate_external_signer(ir.signer.as_deref(), DEFAULT_WORKFLOW_SIGNER)?;
     let policy_version =
         validate_policy_version(ir.policy_version.as_deref(), DEFAULT_PLUGIN_POLICY)?;
+    let mut tracked = vec![tracked_manifest("workflow.toml", &ir.raw_workflow_toml)];
+    let mut absent = Vec::new();
+    let mut frozen_script_bytes = None;
+    let mut script_filename = None;
+    let mut resolved_interp = None;
+    let workflow_spec_bytes = if let Some(sp) = script_path {
+        let rel_script = relative_package_path(dir, sp)?;
+        let script_bytes = read_bounded(dir, &rel_script, MAX_SCRIPT_FILE_BYTES)?;
+        let script_sha256 = sha256_hex(&script_bytes);
+        let fname = sanitize_script_filename(sp)?;
+        resolved_interp = extract_workflow_interpreter(&ir.raw_workflow_toml)
+            .and_then(|ip| resolve_controlled_interpreter(&ip).ok());
+        tracked.push(FrozenFileDigest {
+            rel_path: rel_script,
+            sha256_hex: script_sha256.clone(),
+            max_bytes: MAX_SCRIPT_FILE_BYTES,
+            normalize_lf: false,
+        });
+        frozen_script_bytes = Some(Arc::from(script_bytes));
+        script_filename = Some(fname);
+        serde_json::to_vec(&json!({
+            "kind": "workflow",
+            "id": plugin_id,
+            "workflow_toml_sha256": sha256_hex(&ir.raw_workflow_toml),
+            "script_sha256": script_sha256,
+            "resolved_interpreter_path": resolved_interp
+                .as_ref()
+                .map(|r| r.canonical_path.to_string_lossy().into_owned()),
+            "resolved_interpreter_sha256": resolved_interp.as_ref().map(|r| r.sha256.as_str()),
+        }))
+        .map_err(|e| PluginError::InvalidManifest(e.to_string()))?
+    } else {
+        ir.raw_workflow_toml.clone()
+    };
     let (lock_hex, lock_format, lock_on_disk) = resolve_dependency_lock(
         dir,
         plugin_id,
         ir.dependencies_lock_hash.as_deref(),
-        &ir.raw_workflow_toml,
+        &workflow_spec_bytes,
     )?;
-    let mut tracked = vec![tracked_manifest("workflow.toml", &ir.raw_workflow_toml)];
-    let mut absent = Vec::new();
-    if let Some(sp) = script_path {
-        let rel_script = relative_package_path(dir, sp)?;
-        let script_bytes = read_bounded(dir, &rel_script, MAX_SCRIPT_FILE_BYTES)?;
-        tracked.push(FrozenFileDigest {
-            rel_path: rel_script,
-            sha256_hex: sha256_hex(&script_bytes),
-            max_bytes: MAX_SCRIPT_FILE_BYTES,
-            normalize_lf: false,
-        });
-    }
     push_lock_integrity(&mut tracked, &mut absent, lock_on_disk.as_deref());
     let integrity = PackageIntegrity {
         tracked_files: tracked,
         absent_optional_files: absent,
         wasm_package: None,
+        frozen_script_bytes,
+        script_filename,
     };
     let effect = workflow_max_effect(ir, has_exec)?;
     Ok(finish_trust(
         signer,
         policy_version,
-        ir.raw_workflow_toml.clone(),
+        workflow_spec_bytes,
         lock_hex,
         lock_format,
         None,
+        resolved_interp,
         integrity,
         plugin_id,
         collect_workflow_capabilities(ir),
@@ -606,6 +656,8 @@ pub(crate) fn build_wasm_trust(
             manifest_bytes: Arc::from(manifest_bytes.to_vec()),
             workflow_hash: wasm_workflow_hash.clone(),
         }),
+        frozen_script_bytes: None,
+        script_filename: None,
     };
     let (mut capabilities, mut seen, mut any_sensitive) = (Vec::new(), HashSet::new(), false);
     for (name, sens) in manifest_caps {
@@ -637,6 +689,7 @@ pub(crate) fn build_wasm_trust(
         lock_hex,
         lock_format,
         Some(wasm_workflow_hash),
+        None,
         integrity,
         plugin_id,
         capabilities,
@@ -661,11 +714,18 @@ pub(crate) fn build_script_trust(
     let rel_script = relative_package_path(dir, script_path)?;
     let script_bytes = read_bounded(dir, &rel_script, MAX_SCRIPT_FILE_BYTES)?;
     let script_sha256 = sha256_hex(&script_bytes);
+    let fname = sanitize_script_filename(script_path)?;
+    let resolved_interp = extract_script_manifest_interpreter(manifest_bytes)
+        .and_then(|ip| resolve_controlled_interpreter(&ip).ok());
     let spec_bytes = serde_json::to_vec(&json!({
         "kind": "script_filter",
         "id": plugin_id,
         "manifest_sha256": sha256_hex(manifest_bytes),
         "script_sha256": &script_sha256,
+        "resolved_interpreter_path": resolved_interp
+            .as_ref()
+            .map(|r| r.canonical_path.to_string_lossy().into_owned()),
+        "resolved_interpreter_sha256": resolved_interp.as_ref().map(|r| r.sha256.as_str()),
     }))
     .map_err(|e| PluginError::InvalidManifest(e.to_string()))?;
     let (lock_hex, lock_format, lock_on_disk) =
@@ -685,6 +745,8 @@ pub(crate) fn build_script_trust(
         tracked_files: tracked,
         absent_optional_files: absent,
         wasm_package: None,
+        frozen_script_bytes: Some(Arc::from(script_bytes)),
+        script_filename: Some(fname),
     };
     let (mut capabilities, mut seen) = (Vec::new(), HashSet::new());
     for cap in manifest_caps {
@@ -700,6 +762,7 @@ pub(crate) fn build_script_trust(
         lock_hex,
         lock_format,
         None,
+        resolved_interp,
         integrity,
         plugin_id,
         capabilities,
@@ -735,81 +798,6 @@ fn validate_policy_version(raw: Option<&str>, default_policy: &str) -> Result<St
         )));
     }
     Ok(policy.to_owned())
-}
-
-fn normalize_hex_hash(raw: &str) -> Result<String, PluginError> {
-    let trimmed = raw.trim();
-    let hex_part = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
-    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(PluginError::InvalidManifest(
-            "dependencies_lock_hash must be 64 hex chars".into(),
-        ));
-    }
-    Ok(hex_part.to_ascii_lowercase())
-}
-
-fn resolve_dependency_lock(
-    dir: &Path,
-    plugin_id: &str,
-    declared_hash: Option<&str>,
-    fallback_spec: &[u8],
-) -> Result<(String, String, Option<String>), PluginError> {
-    let declared = match non_empty(declared_hash) {
-        Some(raw) => Some(normalize_hex_hash(raw)?),
-        None => None,
-    };
-    let lock_path = dir.join("dependency.lock");
-    let on_disk = match fs::symlink_metadata(&lock_path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            return Err(PluginError::UnsafePath("dependency.lock".into()));
-        }
-        Ok(_) => {
-            let raw = read_bounded(dir, "dependency.lock", MAX_DEPENDENCY_LOCK_BYTES)?;
-            let normalized = normalize_lf(&raw);
-            let digest = sha256_hex(&normalized);
-            let format = extract_lock_format(&normalized)
-                .unwrap_or_else(|| "sparkflow-dependency-lock-v1".to_owned());
-            Some((digest, format))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(PluginError::Io(e)),
-    };
-
-    match (declared, on_disk) {
-        (Some(expected), Some((actual, format))) => {
-            if expected != actual {
-                return Err(PluginError::InvalidManifest(format!(
-                    "dependency.lock SHA-256 mismatch for `{plugin_id}`: expected {expected}, got {actual}"
-                )));
-            }
-            Ok((actual.clone(), format, Some(actual)))
-        }
-        (Some(expected), None) => Ok((expected, "sparkflow-declared-lock-v1".to_owned(), None)),
-        (None, Some((actual, format))) => Ok((actual.clone(), format, Some(actual))),
-        (None, None) => {
-            let mut payload = Vec::with_capacity(32 + plugin_id.len() + fallback_spec.len());
-            payload.extend_from_slice(b"sparkflow:implicit-lock:v1\0");
-            payload.extend_from_slice(plugin_id.as_bytes());
-            payload.push(0);
-            payload.extend_from_slice(fallback_spec);
-            Ok((
-                sha256_hex(&payload),
-                "sparkflow-implicit-lock-v1".to_owned(),
-                None,
-            ))
-        }
-    }
-}
-
-fn extract_lock_format(bytes: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let value: toml::Value = toml::from_str(text).ok()?;
-    value
-        .get("format")
-        .and_then(toml::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
 }
 
 fn convert_cap(cap: &WfCap) -> WorkflowCapabilityIr {
@@ -1097,6 +1085,42 @@ mod tests {
             reg.warnings()
                 .iter()
                 .any(|w| w.contains("disallowed external signer"))
+        );
+    }
+
+    #[test]
+    fn declared_dependencies_lock_hash_without_lock_file_fails_closed() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let wf_dir = tmp.path().join("missing-lock-wf");
+        fs::create_dir_all(&wf_dir).expect("mkdir");
+        fs::write(wf_dir.join("run.sh"), "#!/bin/sh\necho ok\n").expect("script");
+        fs::write(
+            wf_dir.join("workflow.toml"),
+            "schema_version = 1\nid = \"missing.lock.wf\"\nname = \"Missing Lock\"\nkeyword = \"mlw\"\nsigner = \"tester\"\ndependencies_lock_hash = \"4f57a00037437780f43248057bd1f588be25e1da05d325e6f34c2eb88e4f0ab2\"\nscript = \"run.sh\"\ninterpreter = \"/bin/sh\"\n",
+        )
+        .expect("wf");
+
+        let sf_dir = tmp.path().join("missing-lock-sf");
+        fs::create_dir_all(&sf_dir).expect("mkdir");
+        fs::write(sf_dir.join("run.sh"), "#!/bin/sh\necho ok\n").expect("script");
+        fs::write(
+            sf_dir.join("plugin.json"),
+            r#"{"id":"missing.lock.sf","name":"Missing SF","keyword":"mlf","script":"run.sh","interpreter":"/bin/sh","dependency_lock_hash":"4f57a00037437780f43248057bd1f588be25e1da05d325e6f34c2eb88e4f0ab2"}"#,
+        )
+        .expect("sf");
+
+        let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+        assert!(
+            reg.is_empty(),
+            "plugins without dependency.lock must fail closed"
+        );
+        assert_eq!(reg.warnings().len(), 2, "warnings: {:?}", reg.warnings());
+        assert!(
+            reg.warnings()
+                .iter()
+                .all(|w| w.contains("dependency.lock is missing")),
+            "expected missing dependency.lock error, got: {:?}",
+            reg.warnings()
         );
     }
 }

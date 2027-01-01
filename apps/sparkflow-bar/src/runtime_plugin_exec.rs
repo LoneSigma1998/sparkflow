@@ -301,6 +301,13 @@ pub(super) fn execute_authorized_plugin(
         "kind": kind_label(&inv.plugin.kind),
         "grant_id": grant_id,
         "wasm_workflow_hash": inv.plugin.trust.wasm_workflow_hash,
+        "resolved_interpreter_path": inv
+            .plugin
+            .trust
+            .resolved_interpreter_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        "resolved_interpreter_sha256": inv.plugin.trust.resolved_interpreter_sha256,
         "used_wasm_host": used_wasm_host,
         "output_text": output_text,
         "copy_text": copy_text,
