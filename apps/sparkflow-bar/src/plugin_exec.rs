@@ -1,10 +1,12 @@
 //! Warm-path execution engine for Script Filter, script-host, and isolated
 //! `sparkflow-wasm-host` plugins (`#![forbid(unsafe_code)]`, `bar-hot-path-pure`).
 
-use std::collections::{BTreeMap, HashSet};
-use std::io::{self, Read};
+use std::collections::BTreeMap;
 #[cfg(unix)]
-use std::io::{BufRead, Write};
+use std::collections::HashSet;
+use std::io::Read;
+#[cfg(unix)]
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,21 +14,22 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use serde::Deserialize;
 #[cfg(unix)]
 use serde_json::Value;
 #[cfg(unix)]
-use sparkflow_core_protocol::SessionToken;
-use sparkflow_core_protocol::decode_bounded_json;
+use sparkflow_core_protocol::{SessionToken, decode_bounded_json};
 use sparkflow_core_search::SearchItem;
 
 use super::{
-    ALLOWED_INTERPRETERS, DEFAULT_SCRIPT_TIMEOUT_MS, InstalledPlugin, MAX_MANIFEST_BYTES,
-    MAX_SCRIPT_TIMEOUT_MS, MAX_STDOUT_BYTES, PluginArg, PluginBatchCallback, PluginError,
-    PluginItemMeta, PluginKind, PluginQueryBatch, PluginRegistry, PluginResultCallback,
-    PluginRichItem, WORKER_QUEUE_CAPACITY, WORKER_THREADS, non_empty, parse_alfred_batch,
-    read_bounded,
+    ALLOWED_INTERPRETERS, DEFAULT_SCRIPT_TIMEOUT_MS, InstalledPlugin, MAX_SCRIPT_TIMEOUT_MS,
+    MAX_STDOUT_BYTES, PluginArg, PluginBatchCallback, PluginError, PluginItemMeta, PluginKind,
+    PluginQueryBatch, PluginRegistry, PluginResultCallback, PluginRichItem, WORKER_QUEUE_CAPACITY,
+    WORKER_THREADS, non_empty, parse_alfred_batch,
 };
+#[cfg(unix)]
+use super::{MAX_MANIFEST_BYTES, read_bounded};
 
 #[cfg(unix)]
 const MAX_HOST_FRAME_BYTES: usize = 4 * 1024 * 1024;
