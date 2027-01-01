@@ -11,7 +11,7 @@ serde.workspace = true
 serde_json.workspace = true
 sparkflow-plugin-sdk = { version = "0.1.0", path = "../plugin-sdk" }
 thiserror.workspace = true
-wasmtime = { version = "27.0.0", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmtime = { version = "52.0.1", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [dev-dependencies]
 tempfile = "3"
