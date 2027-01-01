@@ -1,11 +1,18 @@
 //! Minimal native Win32 adapter for a non-activating launcher shell.
-use crate::layout::PixelRect;
+use crate::keyboard::{KeyModifiers, WindowsKeyCommand, WindowsKeyContext, map_windows_key};
+use crate::layout::{PixelRect, compute_active_monitor_bounds_for_size};
+use crate::os_services::FocusRecoveryState;
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, IsWindow, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
 
 pub const SHELL_EXTENDED_STYLE: u32 = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 pub const SHELL_WINDOW_CLASS: &str = "SparkflowWindowsShell";
@@ -96,6 +103,7 @@ pub struct Win32Shell {
     pub config: Win32ShellConfig,
     pub ime: ImeCompositionState,
     pub suggested_rect: Option<PixelRect>,
+    pub previous_foreground: Option<HWND>,
 }
 impl Win32Shell {
     #[must_use]
@@ -105,6 +113,7 @@ impl Win32Shell {
             config,
             ime: ImeCompositionState::new(),
             suggested_rect: None,
+            previous_foreground: None,
         }
     }
     #[must_use]
@@ -121,6 +130,78 @@ impl Win32Shell {
     pub fn dpi_scale(&self) -> Option<crate::DpiScale> {
         crate::DpiScale::from_dpi(self.config.dpi)
     }
+    /// Captures the currently active foreground window before showing the panel
+    /// so stage-2 Escape can restore focus via `SetForegroundWindow`.
+    pub fn capture_previous_foreground(&mut self) {
+        let foreground = unsafe { GetForegroundWindow() };
+        if !foreground.is_null() && foreground != self.hwnd {
+            self.previous_foreground = Some(foreground);
+        }
+    }
+    /// Hides the launcher window and restores focus to the previously active
+    /// foreground window via `SetForegroundWindow`.
+    pub fn hide_and_restore_focus(&mut self) -> FocusRecoveryState {
+        if !self.hwnd.is_null() {
+            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        }
+        let Some(previous) = self.previous_foreground.take() else {
+            return FocusRecoveryState::Unsupported;
+        };
+        if previous.is_null() || unsafe { IsWindow(previous) } == 0 {
+            return FocusRecoveryState::Unsupported;
+        }
+        if unsafe { SetForegroundWindow(previous) } != 0 {
+            FocusRecoveryState::Restored
+        } else {
+            FocusRecoveryState::BestEffort
+        }
+    }
+    /// Positions the launcher horizontally centered in the upper-middle third of
+    /// `work_area` at the shell's current DPI scale.
+    pub fn position_on_work_area(&mut self, work_area: PixelRect) -> PixelRect {
+        let dpi = self.dpi_scale().unwrap_or_default();
+        let bounds = compute_active_monitor_bounds_for_size(
+            work_area,
+            dpi,
+            self.config.width,
+            self.config.height,
+        );
+        self.suggested_rect = Some(bounds);
+        if !self.hwnd.is_null() && !bounds.is_empty() {
+            let _ = unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    std::ptr::null_mut(),
+                    bounds.x,
+                    bounds.y,
+                    bounds.width,
+                    bounds.height,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                )
+            };
+        }
+        bounds
+    }
+    /// Translates a Win32 key event using the shell's live IME composition state.
+    #[must_use]
+    pub fn dispatch_key(
+        &self,
+        virtual_key: u32,
+        modifiers: KeyModifiers,
+        mut context: WindowsKeyContext,
+    ) -> WindowsKeyCommand {
+        context.ime_composing = context.ime_composing || self.ime.composing;
+        map_windows_key(virtual_key, modifiers, context)
+    }
+    /// Queries the current Ctrl/Alt/Shift modifier key state from Win32.
+    #[must_use]
+    pub fn current_modifiers() -> KeyModifiers {
+        KeyModifiers {
+            ctrl: unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0,
+            alt: unsafe { GetKeyState(i32::from(VK_MENU)) } < 0,
+            shift: unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0,
+        }
+    }
     /// Applies rounded corners. The Edit control is focused after this call by the host.
     ///
     /// # Safety
@@ -134,6 +215,24 @@ impl Win32Shell {
                 DWMWA_WINDOW_CORNER_PREFERENCE as u32,
                 std::ptr::from_ref(&preference).cast(),
                 std::mem::size_of_val(&preference) as u32,
+            )
+        };
+        if result == 0 { Ok(()) } else { Err(result) }
+    }
+    /// Pins light Plain Surface window chrome so Windows dark system themes do
+    /// not override surface contrast.
+    ///
+    /// # Safety
+    ///
+    /// `hwnd` must be a valid Win32 window handle owned by the calling process.
+    pub unsafe fn pin_light_surface_appearance(hwnd: HWND) -> Result<(), i32> {
+        let disable_dark: i32 = 0;
+        let result = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                std::ptr::from_ref(&disable_dark).cast(),
+                std::mem::size_of_val(&disable_dark) as u32,
             )
         };
         if result == 0 { Ok(()) } else { Err(result) }
@@ -176,6 +275,8 @@ impl Win32Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyboard::{SearchInputCursor, vk};
+
     #[test]
     fn ime_blocks_navigation_and_process_key() {
         let mut ime = ImeCompositionState::new();
@@ -195,9 +296,35 @@ mod tests {
         ime.end();
         assert!(ime.should_forward_key(ImeKey::Return));
     }
+
     #[test]
     fn shell_style_is_non_activating_tool_window() {
         assert_ne!(Win32Shell::extended_style() & WS_EX_NOACTIVATE, 0);
         assert_ne!(Win32Shell::extended_style() & WS_EX_TOOLWINDOW, 0);
+    }
+
+    #[test]
+    fn headless_shell_positions_and_dispatches_two_stage_escape() {
+        let mut shell = Win32Shell::from_hwnd(std::ptr::null_mut(), Win32ShellConfig::default());
+        let left_monitor = PixelRect::new(-1920, 0, 1920, 1040);
+        let bounds = shell.position_on_work_area(left_monitor);
+        assert!(left_monitor.contains(bounds));
+        assert_eq!(shell.suggested_rect, Some(bounds));
+
+        let empty_ctx = WindowsKeyContext::list(false, SearchInputCursor::empty());
+        assert_eq!(
+            shell.dispatch_key(vk::ESCAPE, KeyModifiers::none(), empty_ctx),
+            WindowsKeyCommand::HideAndRestoreFocus
+        );
+        assert_eq!(
+            shell.hide_and_restore_focus(),
+            FocusRecoveryState::Unsupported
+        );
+
+        shell.ime.start();
+        assert_eq!(
+            shell.dispatch_key(vk::ESCAPE, KeyModifiers::none(), empty_ctx),
+            WindowsKeyCommand::PassThroughToEdit
+        );
     }
 }
