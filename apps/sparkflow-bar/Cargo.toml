@@ -8,9 +8,17 @@ description = "Sparkflow hot-path desktop launcher binary linking core-kernel an
 
 [dependencies]
 arc-swap = "1.7"
+serde.workspace = true
+serde_json.workspace = true
 sparkflow-core-kernel = { version = "0.1.0", path = "../../crates/core-kernel" }
+sparkflow-core-protocol = { version = "0.1.0", path = "../../crates/core-protocol" }
+sparkflow-core-search = { version = "0.1.0", path = "../../crates/core-search" }
 sparkflow-ui-protocol = { version = "0.1.0", path = "../../crates/ui-protocol" }
 thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sparkflow-platform-macos = { version = "0.1.0", path = "../../crates/platform-macos" }

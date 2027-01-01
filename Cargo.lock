@@ -1785,11 +1785,17 @@ name = "sparkflow-bar"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "serde",
+ "serde_json",
  "sparkflow-core-kernel",
+ "sparkflow-core-protocol",
+ "sparkflow-core-search",
  "sparkflow-platform-macos",
  "sparkflow-platform-windows",
  "sparkflow-ui-protocol",
+ "tempfile",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
