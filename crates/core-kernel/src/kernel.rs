@@ -146,33 +146,34 @@ pub enum PermissionChoice {
     Reject,
 }
 
-struct PendingExecution {
-    workflow_id: String,
-    request: AuthorizationRequest,
+pub(crate) struct PendingExecution {
+    pub(crate) workflow_id: String,
+    pub(crate) request: AuthorizationRequest,
 }
 
-struct PopoverSession {
-    target: SearchItem,
-    actions: Vec<ContextualAction>,
-    return_selected_index: usize,
+pub(crate) struct PopoverSession {
+    pub(crate) target: SearchItem,
+    pub(crate) actions: Vec<ContextualAction>,
+    pub(crate) return_selected_index: usize,
 }
 
-struct MutableState {
-    sequencer: IntentSequencer,
-    reducer: KeyboardReducer,
-    pending: Option<PendingExecution>,
-    popover: Option<PopoverSession>,
-    current_items: Vec<SearchItem>,
-    active_grants: HashMap<String, String>,
-    frecency: FrecencyTable,
-    last_outcome: Option<ExecutionOutcome>,
+pub(crate) struct MutableState {
+    pub(crate) sequencer: IntentSequencer,
+    pub(crate) reducer: KeyboardReducer,
+    pub(crate) pending: Option<PendingExecution>,
+    pub(crate) popover: Option<PopoverSession>,
+    pub(crate) smart_clipboard: crate::smart_clipboard::SmartClipboardSession,
+    pub(crate) current_items: Vec<SearchItem>,
+    pub(crate) active_grants: HashMap<String, String>,
+    pub(crate) frecency: FrecencyTable,
+    pub(crate) last_outcome: Option<ExecutionOutcome>,
 }
 
 pub struct SparkflowKernel {
     config: KernelConfig,
-    state: Arc<ArcSwap<UiStateSnapshot>>,
-    mutable: Arc<Mutex<MutableState>>,
-    executor: Arc<dyn ActionExecutor>,
+    pub(crate) state: Arc<ArcSwap<UiStateSnapshot>>,
+    pub(crate) mutable: Arc<Mutex<MutableState>>,
+    pub(crate) executor: Arc<dyn ActionExecutor>,
     pub(crate) database: Arc<DatabaseSet>,
     pub(crate) audit: Arc<AuditLog>,
     pub(crate) blobs: Arc<BlobStore>,
@@ -184,7 +185,7 @@ pub struct SparkflowKernel {
     pub(crate) web_search: Mutex<WebSearch>,
     pub(crate) actions: Mutex<ActionCatalog>,
     calculator: Calculator,
-    theme: ThemeTokens,
+    pub(crate) theme: ThemeTokens,
 }
 
 impl std::fmt::Debug for SparkflowKernel {
@@ -277,6 +278,7 @@ impl SparkflowKernel {
                 reducer: KeyboardReducer::new(keyboard),
                 pending: None,
                 popover: None,
+                smart_clipboard: crate::smart_clipboard::SmartClipboardSession::default(),
                 current_items: initial_items,
                 active_grants: HashMap::new(),
                 frecency,
@@ -548,6 +550,7 @@ impl SparkflowKernel {
             UiIntentKind::Dismiss => {
                 mutable.pending = None;
                 mutable.popover = None;
+                mutable.smart_clipboard.exit();
                 mutable.reducer = KeyboardReducer::new(KeyboardState::new(
                     KeyboardMode::List,
                     mutable.current_items.len().max(1),
@@ -557,6 +560,7 @@ impl SparkflowKernel {
                     executed: false,
                     should_hide_panel: true,
                     open_studio: false,
+                    paste_to_frontmost: false,
                     message: "已关闭面板".into(),
                 });
                 "dismiss".into()
@@ -594,14 +598,29 @@ impl SparkflowKernel {
             .clone();
         mutable.popover = None;
         mutable.pending = None;
-        mutable.current_items = evaluate_search(
-            query,
-            &self.search,
-            &self.clipboard,
-            &snippets,
-            &web,
-            self.calculator,
-        );
+        let trimmed = query.trim();
+        if let Some(keyword) = crate::smart_clipboard::extract_smart_clipboard_query(trimmed) {
+            mutable
+                .smart_clipboard
+                .enter_from_query(query, keyword, &self.clipboard, &snippets);
+            mutable.current_items = mutable.smart_clipboard.search_items();
+        } else if mutable.smart_clipboard.is_active() && mutable.smart_clipboard.triggered_by_hotkey
+        {
+            mutable
+                .smart_clipboard
+                .enter_from_query(query, trimmed, &self.clipboard, &snippets);
+            mutable.current_items = mutable.smart_clipboard.search_items();
+        } else {
+            mutable.smart_clipboard.exit();
+            mutable.current_items = evaluate_search(
+                query,
+                &self.search,
+                &self.clipboard,
+                &snippets,
+                &web,
+                self.calculator,
+            );
+        }
         mutable.reducer = KeyboardReducer::new(
             KeyboardState::new(KeyboardMode::List, mutable.current_items.len().max(1), 0)
                 .with_search_query(query),
@@ -615,6 +634,15 @@ impl SparkflowKernel {
         sequence: u64,
         key: &str,
     ) -> Result<String, KernelError> {
+        if crate::smart_clipboard::is_open_smart_clipboard_hotkey(key) {
+            return self.open_smart_clipboard_hotkey_locked(mutable);
+        }
+
+        if mutable.smart_clipboard.is_active() && mutable.reducer.state().mode == KeyboardMode::List
+        {
+            return self.handle_smart_clipboard_key_locked(mutable, sequence, key);
+        }
+
         if mutable.reducer.state().mode == KeyboardMode::List
             && let Some(index) = parse_quick_select_index(key)
         {
@@ -670,6 +698,7 @@ impl SparkflowKernel {
                         executed: false,
                         should_hide_panel: true,
                         open_studio: false,
+                        paste_to_frontmost: false,
                         message: "已隐藏面板".into(),
                     });
                     Ok("close".into())
@@ -744,7 +773,7 @@ impl SparkflowKernel {
         Ok(true)
     }
 
-    fn open_popover_locked(&self, mutable: &mut MutableState) -> String {
+    pub(crate) fn open_popover_locked(&self, mutable: &mut MutableState) -> String {
         let selected_index = mutable.reducer.state().selected_index;
         let Some(target) = mutable.current_items.get(selected_index).cloned() else {
             return "open_popover_empty".into();
@@ -808,7 +837,7 @@ impl SparkflowKernel {
         self.execute_locked(mutable, sequence, &chosen.workflow_id)
     }
 
-    fn execute_locked(
+    pub(crate) fn execute_locked(
         &self,
         mutable: &mut MutableState,
         _sequence: u64,
@@ -1033,7 +1062,11 @@ impl SparkflowKernel {
         self.publish(next, sequence, action)
     }
 
-    fn build_snapshot_locked(&self, mutable: &MutableState, sequence: u64) -> UiStateSnapshot {
+    pub(crate) fn build_snapshot_locked(
+        &self,
+        mutable: &MutableState,
+        sequence: u64,
+    ) -> UiStateSnapshot {
         let keyboard = mutable.reducer.state().clone();
         let query = keyboard.search_query.clone();
         if let Some(pending) = mutable.pending.as_ref()
@@ -1056,6 +1089,14 @@ impl SparkflowKernel {
                 &query,
                 &popover.target,
                 &popover.actions,
+            );
+        }
+        if mutable.smart_clipboard.is_active() {
+            return crate::smart_clipboard_ui::build_smart_clipboard_snapshot(
+                sequence,
+                keyboard,
+                &self.theme,
+                &mutable.smart_clipboard,
             );
         }
         snapshot_for(

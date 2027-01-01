@@ -13,6 +13,10 @@ mod files;
 mod kernel;
 mod kernel_helpers;
 mod search_modes;
+mod smart_clipboard;
+mod smart_clipboard_kernel;
+mod smart_clipboard_semantic;
+mod smart_clipboard_ui;
 mod snippets;
 mod ui;
 mod universal_actions;
@@ -20,6 +24,8 @@ mod web_search;
 
 #[cfg(test)]
 mod tests_m6;
+#[cfg(test)]
+mod tests_smart_clipboard;
 
 pub use apps_and_system::{
     AppEntry, AppScanner, CommandResult, EffectLevel, SystemCommand, app_search_items,
@@ -43,6 +49,11 @@ pub use files::{
     is_path_navigation_query,
 };
 pub use kernel::{KernelConfig, KernelError, KernelEvent, PermissionChoice, SparkflowKernel};
+pub use smart_clipboard::{
+    ClipboardCapture, ClipboardDateFilter, ClipboardItemKind, HybridSemanticScore,
+    SmartClipboardEntry, SmartClipboardFilterState, classify_clipboard_kind, hybrid_semantic_score,
+    is_blocked_password_manager, redact_sensitive_text,
+};
 pub use snippets::{
     ExpandedSnippet, Snippet, SnippetStore, expand_snippet, snippet_search_items, snippets_from_map,
 };
