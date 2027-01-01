@@ -1,0 +1,21 @@
+[workspace]
+# Standalone during M0 parallel dev; unified into root Cargo.toml on merge
+
+[package]
+name = "sparkflow-core-sync"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "1"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
