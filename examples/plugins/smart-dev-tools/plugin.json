@@ -1,0 +1,8 @@
+{
+  "id": "starter.dev-tools",
+  "name": "Smart Dev Tools",
+  "keyword": "dev",
+  "script": "run.py",
+  "interpreter": "python3",
+  "timeout_ms": 120
+}

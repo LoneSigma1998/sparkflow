@@ -1,0 +1,13 @@
+{
+  "id": "starter.wasm-unit-converter",
+  "version": "1.0.0",
+  "signer": "sparkflow.starter",
+  "capabilities": [],
+  "quota": {
+    "max-memory-bytes": 1048576,
+    "max-fuel": 2000000,
+    "max-output-bytes": 65536,
+    "max-duration-ms": 120,
+    "max-concurrent-requests": 4
+  }
+}

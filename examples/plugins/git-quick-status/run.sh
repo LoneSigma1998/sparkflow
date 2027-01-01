@@ -25,8 +25,8 @@ json_escape() {
 emit_error() {
   json_escape "$1"; err_title="$ESC"
   json_escape "$2"; err_sub="$ESC"
-  printf '{"items":[{"uid":"starter.git-status.error","title":"%s","subtitle":"%s","valid":false}]}\n' \
-    "$err_title" "$err_sub"
+  printf '{"items":[{"uid":"starter.git-status.error","title":"%s","subtitle":"%s","valid":false,"autocomplete":".","text":{"copy":"%s","largetype":"%s"}}],"variables":{"plugin":"starter.git-status","error":"true"}}\n' \
+    "$err_title" "$err_sub" "$err_sub" "$err_title"
   exit 0
 }
 
@@ -75,7 +75,7 @@ fi
 raw=$(
   "$GIT" -C "$target_dir" status --porcelain=v1 -b 2>/dev/null &
   p1=$!
-  "$GIT" -C "$target_dir" log -1 --format='@SF_COMMIT@%h	%s' 2>/dev/null &
+  "$GIT" -C "$target_dir" log -1 --format='@SF_COMMIT@%h	%H	%s' 2>/dev/null &
   p2=$!
   wait "$p1" 2>/dev/null || true
   wait "$p2" 2>/dev/null || true
@@ -88,6 +88,7 @@ staged=0
 unstaged=0
 untracked=0
 commit_hash=""
+commit_full_hash=""
 commit_subject=""
 
 while IFS= read -r line; do
@@ -96,7 +97,9 @@ while IFS= read -r line; do
     "@SF_COMMIT@"*)
       payload="${line#@SF_COMMIT@}"
       commit_hash="${payload%%	*}"
-      commit_subject="${payload#*	}"
+      rest_commit="${payload#*	}"
+      commit_full_hash="${rest_commit%%	*}"
+      commit_subject="${rest_commit#*	}"
       ;;
     "## "*)
       hdr="${line#\#\# }"
@@ -161,32 +164,50 @@ else
   changes_sub="$staged staged · $unstaged modified · $untracked untracked"
   changes_arg="$changes_title ($changes_sub)"
 fi
+changes_compact="staged=$staged modified=$unstaged untracked=$untracked"
 
 if [ -n "$commit_hash" ]; then
   commit_title="$commit_hash $commit_subject"
-  commit_sub="Latest commit · Enter to copy short SHA"
+  commit_sub="Latest commit · Enter short SHA · ⌘ full SHA · ⌥ branch"
   commit_arg="$commit_hash"
+  commit_auto="$commit_hash"
   commit_valid="true"
+  commit_large="$commit_full_hash — $commit_subject"
 else
   commit_title="No commits yet"
   commit_sub="Repository has no commits on $branch"
   commit_arg=""
+  commit_full_hash=""
+  commit_subject=""
+  commit_auto="$target_dir"
   commit_valid="false"
+  commit_large="No commits yet on $branch"
 fi
 
 json_escape "Branch: $branch"; j_branch_title="$ESC"
-json_escape "$tracking · Enter to copy branch name"; j_branch_sub="$ESC"
+json_escape "$tracking · Enter copy branch · ⌘ git checkout · ⌥ branch + tracking"; j_branch_sub="$ESC"
 json_escape "$branch"; j_branch_arg="$ESC"
+json_escape "Branch: $branch ($tracking)"; j_branch_large="$ESC"
+json_escape "git checkout $branch"; j_branch_cmd="$ESC"
+json_escape "$branch ($tracking)"; j_branch_alt="$ESC"
+json_escape "$target_dir"; j_target="$ESC"
 
 json_escape "$changes_title"; j_changes_title="$ESC"
-json_escape "$changes_sub"; j_changes_sub="$ESC"
+json_escape "$changes_sub · Enter summary · ⌘ compact counts · ⌥ branch"; j_changes_sub="$ESC"
 json_escape "$changes_arg"; j_changes_arg="$ESC"
+json_escape "$changes_title — $changes_sub"; j_changes_large="$ESC"
+json_escape "$changes_compact"; j_changes_compact="$ESC"
 
 json_escape "$commit_title"; j_commit_title="$ESC"
 json_escape "$commit_sub"; j_commit_sub="$ESC"
 json_escape "$commit_arg"; j_commit_arg="$ESC"
+json_escape "$commit_full_hash"; j_commit_full="$ESC"
+json_escape "$commit_subject"; j_commit_subject="$ESC"
+json_escape "$commit_auto"; j_commit_auto="$ESC"
+json_escape "$commit_large"; j_commit_large="$ESC"
 
-printf '{"items":[{"uid":"starter.git-status.branch","title":"%s","subtitle":"%s","arg":"%s","valid":true,"text":{"copy":"%s","largetype":"%s"}},{"uid":"starter.git-status.changes","title":"%s","subtitle":"%s","arg":"%s","valid":true,"text":{"copy":"%s","largetype":"%s"}},{"uid":"starter.git-status.commit","title":"%s","subtitle":"%s","arg":"%s","valid":%s,"text":{"copy":"%s","largetype":"%s"}}]}\n' \
-  "$j_branch_title" "$j_branch_sub" "$j_branch_arg" "$j_branch_arg" "$j_branch_arg" \
-  "$j_changes_title" "$j_changes_sub" "$j_changes_arg" "$j_changes_arg" "$j_changes_arg" \
-  "$j_commit_title" "$j_commit_sub" "$j_commit_arg" "$commit_valid" "$j_commit_arg" "$j_commit_title"
+printf '{"items":[{"uid":"starter.git-status.branch","title":"%s","subtitle":"%s","arg":"%s","autocomplete":"%s","valid":true,"text":{"copy":"%s","largetype":"%s"},"mods":{"cmd":{"subtitle":"⌘Enter: copy git checkout command","arg":"%s","valid":true},"alt":{"subtitle":"⌥Enter: copy branch + tracking status","arg":"%s","valid":true},"ctrl":{"subtitle":"⌃Enter: copy repository path","arg":"%s","valid":true}}},{"uid":"starter.git-status.changes","title":"%s","subtitle":"%s","arg":"%s","autocomplete":"%s","valid":true,"text":{"copy":"%s","largetype":"%s"},"mods":{"cmd":{"subtitle":"⌘Enter: copy compact status counts","arg":"%s","valid":true},"alt":{"subtitle":"⌥Enter: copy branch name","arg":"%s","valid":true},"ctrl":{"subtitle":"⌃Enter: copy git status command","arg":"git status --short --branch","valid":true}}},{"uid":"starter.git-status.commit","title":"%s","subtitle":"%s","arg":"%s","autocomplete":"%s","valid":%s,"text":{"copy":"%s","largetype":"%s"},"mods":{"cmd":{"subtitle":"⌘Enter: copy full commit SHA","arg":"%s","valid":%s},"alt":{"subtitle":"⌥Enter: copy branch name","arg":"%s","valid":true},"ctrl":{"subtitle":"⌃Enter: copy commit subject","arg":"%s","valid":%s}}}],"variables":{"plugin":"starter.git-status","branch":"%s","target":"%s"}}\n' \
+  "$j_branch_title" "$j_branch_sub" "$j_branch_arg" "$j_target" "$j_branch_arg" "$j_branch_large" "$j_branch_cmd" "$j_branch_alt" "$j_target" \
+  "$j_changes_title" "$j_changes_sub" "$j_changes_arg" "$j_target" "$j_changes_arg" "$j_changes_large" "$j_changes_compact" "$j_branch_arg" \
+  "$j_commit_title" "$j_commit_sub" "$j_commit_arg" "$j_commit_auto" "$commit_valid" "$j_commit_arg" "$j_commit_large" "$j_commit_full" "$commit_valid" "$j_branch_arg" "$j_commit_subject" "$commit_valid" \
+  "$j_branch_arg" "$j_target"
