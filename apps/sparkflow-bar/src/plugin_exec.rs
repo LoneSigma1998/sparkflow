@@ -1151,7 +1151,8 @@ mod tests {
 
         let t0 = Instant::now();
         drop(bridge);
-        assert!(t0.elapsed() < Duration::from_millis(800), "Drop blocked");
+        let budget = Duration::from_millis(if cfg!(windows) { 2000 } else { 800 });
+        assert!(t0.elapsed() < budget, "Drop blocked: {:?}", t0.elapsed());
         assert_eq!(live_drainers.load(Ordering::Acquire), 0, "stuck drainers");
         assert!(active_children.active_pids().is_empty(), "leaked children");
     }

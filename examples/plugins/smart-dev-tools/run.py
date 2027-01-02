@@ -340,13 +340,43 @@ def handle_url(payload):
         )
         return
 
-    import urllib.parse
+    _UNRESERVED = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+    _URI_SAFE = _UNRESERVED | frozenset(b":/?#[]@!$&'()*+,;=")
 
-    encoded_strict = urllib.parse.quote(payload, safe="")
-    encoded_plus = urllib.parse.quote_plus(payload)
-    encoded_uri = urllib.parse.quote(payload, safe=":/?#[]@!$&'()*+,;=")
-    decoded_strict = urllib.parse.unquote(payload)
-    decoded_plus = urllib.parse.unquote_plus(payload)
+    def _quote(text, safe_bytes, plus=False):
+        out = []
+        for b in text.encode("utf-8"):
+            if plus and b == 0x20:
+                out.append("+")
+            elif b in safe_bytes:
+                out.append(chr(b))
+            else:
+                out.append(f"%{b:02X}")
+        return "".join(out)
+
+    def _unquote(text, plus=False):
+        if plus:
+            text = text.replace("+", " ")
+        raw = text.encode("utf-8")
+        out = bytearray()
+        i, n = 0, len(raw)
+        while i < n:
+            if raw[i] == 0x25 and i + 2 < n:
+                try:
+                    out.append(int(raw[i + 1 : i + 3], 16))
+                    i += 3
+                    continue
+                except ValueError:
+                    pass
+            out.append(raw[i])
+            i += 1
+        return out.decode("utf-8", errors="replace")
+
+    encoded_strict = _quote(payload, _UNRESERVED)
+    encoded_plus = _quote(payload, _UNRESERVED, plus=True)
+    encoded_uri = _quote(payload, _URI_SAFE)
+    decoded_strict = _unquote(payload)
+    decoded_plus = _unquote(payload, plus=True)
 
     items = [
         make_item(
@@ -383,10 +413,16 @@ def handle_url(payload):
         ),
     ]
 
-    parsed = urllib.parse.urlsplit(decoded_strict)
-    qs_source = parsed.query if parsed.query else (decoded_strict if "=" in decoded_strict and "&" in decoded_strict else "")
+    q_body = decoded_strict.split("#", 1)[0]
+    qs_source = q_body.split("?", 1)[1] if "?" in q_body else (q_body if "=" in q_body and "&" in q_body else "")
     if qs_source:
-        pairs = urllib.parse.parse_qsl(qs_source, keep_blank_values=True)
+        pairs = []
+        for seg in qs_source.split("&"):
+            if not seg:
+                continue
+            k, sep, v = seg.partition("=")
+            if sep or k:
+                pairs.append((_unquote(k, plus=True), _unquote(v, plus=True)))
         if pairs:
             params_obj = {}
             for k, v in pairs:
@@ -929,6 +965,13 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     raw_query = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else ""
+    import os
+    if os.environ.get("SPARKFLOW_GRANT_ID"):
+        emit(
+            [make_item("starter.dev-tools.invoke", raw_query or "Smart Dev Tools", "Executed", raw_query, copy_text=raw_query)],
+            "invoke",
+        )
+        return
     stripped = raw_query.strip()
     if not stripped:
         handle_menu()
