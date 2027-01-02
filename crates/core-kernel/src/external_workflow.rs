@@ -209,6 +209,7 @@ impl SparkflowKernel {
                 workflow_id: trimmed_id.to_owned(),
             },
         ));
+        self.sync_latest_sequence(mutable.sequencer.latest_sequence());
         mutable.approved_external = None;
         mutable.last_outcome = None;
 

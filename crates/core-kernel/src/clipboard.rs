@@ -328,8 +328,9 @@ impl ClipboardVault {
         texts
     }
 
-    /// Clears clipboard entries captured within `window` (e.g. last 5m / 15m),
-    /// destroying their encrypted blobs and thumbnails in lockstep.
+    /// Clears unpinned clipboard entries captured within `window` (e.g. last 5m / 15m),
+    /// preserving pinned items (`pinned = 1`) and destroying unpinned encrypted blobs
+    /// and thumbnails in lockstep.
     pub fn clear_recent(&self, window: Duration) -> Result<usize, ClipboardError> {
         self.clear_recent_at(window, now_seconds())
     }
@@ -343,12 +344,12 @@ impl ClipboardVault {
         let cutoff = now_secs.saturating_sub(window.as_secs());
         let rows = self.db.query_params(
             DatabaseKind::Clipboard,
-            "SELECT blob_ref, expires_at FROM clipboard_entries WHERE created_at >= ?1",
+            "SELECT blob_ref, expires_at FROM clipboard_entries WHERE created_at >= ?1 AND pinned = 0",
             [WriteParameter::Integer(
                 i64::try_from(cutoff).unwrap_or(i64::MAX),
             )],
         )?;
-        let count = self.destroy_rows(&rows)?;
+        let count = self.destroy_rows_filtered(&rows, true)?;
         self.audit.append_clipboard(&serde_json::json!({
             "action": "clear_recent",
             "window_secs": window.as_secs(),
@@ -365,7 +366,7 @@ impl ClipboardVault {
             "SELECT blob_ref, expires_at FROM clipboard_entries",
             std::iter::empty::<WriteParameter>(),
         )?;
-        let count = self.destroy_rows(&rows)?;
+        let count = self.destroy_rows_filtered(&rows, false)?;
         if let Ok(mut pinned) = self.pinned.lock() {
             pinned.clear();
         }
@@ -376,12 +377,25 @@ impl ClipboardVault {
         Ok(count)
     }
 
-    fn destroy_rows(&self, rows: &[Vec<String>]) -> Result<usize, ClipboardError> {
+    fn destroy_rows_filtered(
+        &self,
+        rows: &[Vec<String>],
+        preserve_pinned: bool,
+    ) -> Result<usize, ClipboardError> {
         let mut destroyed = 0_usize;
         for row in rows {
             let Some(id) = row.first().filter(|v| !v.is_empty()) else {
                 continue;
             };
+            if preserve_pinned
+                && self
+                    .pinned
+                    .lock()
+                    .map_err(|_| ClipboardError::Poisoned)?
+                    .contains(id)
+            {
+                continue;
+            }
             let expires_at = row.get(1).and_then(|v| v.parse::<u64>().ok());
             let _ = self.blobs.destroy(&sparkflow_core_index::BlobRef {
                 id: id.clone(),
@@ -393,12 +407,17 @@ impl ClipboardVault {
                 kind: BlobKind::Thumbnail,
                 expires_at,
             });
+            let delete_sql = if preserve_pinned {
+                "DELETE FROM clipboard_entries WHERE blob_ref = ?1 AND pinned = 0"
+            } else {
+                "DELETE FROM clipboard_entries WHERE blob_ref = ?1"
+            };
             self.db.execute_write(
                 DatabaseKind::Clipboard,
-                "DELETE FROM clipboard_entries WHERE blob_ref = ?1",
+                delete_sql,
                 [WriteParameter::Text(id.clone())],
             )?;
-            if let Ok(mut pinned) = self.pinned.lock() {
+            if !preserve_pinned && let Ok(mut pinned) = self.pinned.lock() {
                 pinned.remove(id);
             }
             destroyed = destroyed.saturating_add(1);

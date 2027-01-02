@@ -1,5 +1,7 @@
 //! Lock-free hot-path search with isolated, bounded plugin enrichment.
 
+#![forbid(unsafe_code)]
+
 mod acronym;
 mod frecency;
 pub mod latching;
@@ -632,13 +634,13 @@ fn rank_core_with_scratch(
 
     let mut direct_matches = 0usize;
     for index in 0..items.len() {
+        if query_mask & !char_masks[index] != 0 {
+            continue;
+        }
         if let Some((latched_id, _)) = latched_target
             && items[index].id == latched_id
         {
             latched_index = Some(index);
-        }
-        if query_mask & !char_masks[index] != 0 {
-            continue;
         }
         let text = &texts[index];
         let text_bytes = text.as_bytes();

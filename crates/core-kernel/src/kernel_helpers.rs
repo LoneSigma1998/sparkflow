@@ -565,16 +565,11 @@ pub(crate) fn authorization_request_with_metadata(
                     )));
                 }
             };
-            let effect = if clean_scope == "all" {
-                EffectClass::Irreversible
-            } else {
-                EffectClass::Reversible
-            };
             let resource = format!("clipboard://clear/{clean_scope}");
             (
                 trimmed_id.to_owned(),
                 "clipboard.clear",
-                effect,
+                EffectClass::Irreversible,
                 resource,
                 serde_json::json!({
                     "action": "clear_clipboard",
@@ -714,7 +709,7 @@ pub(crate) fn authorization_request_with_metadata(
         resource,
         effect,
         sensitive: metadata.sensitive || capability_name == "terminal.run",
-        batch: metadata.batch,
+        batch: metadata.batch || capability_name == "clipboard.clear",
         cross_boundary_write: metadata.cross_boundary_write,
         workflow_hash,
         dependency_lock_hash,
@@ -819,6 +814,29 @@ fn sanitize_url_body(url: &str) -> String {
         .to_owned()
 }
 
+fn short_sha256_prefix(input: &str) -> String {
+    let digest = sha256_bytes(input.as_bytes());
+    digest
+        .strip_prefix("sha256:")
+        .unwrap_or(&digest)
+        .chars()
+        .take(16)
+        .collect()
+}
+
+fn redact_dict_or_spell(prefix: &str, rest: &str) -> String {
+    let r = rest.trim();
+    if strip_ascii_prefix_ignore_case(r, "copy:").is_some() {
+        format!("{prefix}/copy")
+    } else if r.eq_ignore_ascii_case("empty") {
+        format!("{prefix}/empty")
+    } else if r.eq_ignore_ascii_case("invalid") {
+        format!("{prefix}/invalid")
+    } else {
+        format!("{prefix}/redacted")
+    }
+}
+
 fn sanitize_plugin_uid(uid: &str) -> String {
     let trimmed = uid.trim();
     if let Some(url) = strip_ascii_prefix_ignore_case(trimmed, "web:") {
@@ -829,14 +847,28 @@ fn sanitize_plugin_uid(uid: &str) -> String {
             format!("web/{body}")
         };
     }
+    if let Some(url) = strip_ascii_prefix_ignore_case(trimmed, "bookmark:") {
+        let body = sanitize_url_body(url);
+        return if body.is_empty() {
+            "bookmark/redacted".into()
+        } else {
+            format!("bookmark/{body}")
+        };
+    }
+    if let Some(cmd) = strip_ascii_prefix_ignore_case(trimmed, "terminal:run:") {
+        return format!("terminal/run/{}", short_sha256_prefix(cmd.trim()));
+    }
+    if let Some(path) = strip_ascii_prefix_ignore_case(trimmed, "quicklook:") {
+        return format!("quicklook/{}", short_sha256_prefix(path.trim()));
+    }
     if strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some() {
         return "calc/result".into();
     }
-    if strip_ascii_prefix_ignore_case(trimmed, "dict:copy:").is_some() {
-        return "dict/copy".into();
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "dict:") {
+        return redact_dict_or_spell("dict", rest);
     }
-    if strip_ascii_prefix_ignore_case(trimmed, "spell:copy:").is_some() {
-        return "spell/copy".into();
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "spell:") {
+        return redact_dict_or_spell("spell", rest);
     }
     if strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some() {
         return "clipboard/copy".into();
@@ -880,10 +912,10 @@ fn sanitize_plugin_workflow_rest(rest: &str) -> String {
 }
 
 /// Sanitizes any workflow ID before persisting it into `audit.sqlite` so
-/// case-varied `web:` / bare `http(s)://` / `text:copy:` / `calc:` payloads and
-/// `plugin:<plugin_id>:<uid>` IDs with embedded URLs, queries, fragments, or
-/// `userinfo@` credentials never leak plaintext secrets (`P1-3`).
-pub(crate) fn sanitize_audit_workflow_id(workflow_id: &str) -> String {
+/// `web:`, `bookmark:`, `terminal:run:`, `dict:`, `spell:`, `quicklook:`,
+/// bare `http(s)://`, `text:copy:`, `calc:`, and `plugin:<id>:<uid>` payloads
+/// never leak plaintext secrets, commands, words, or paths (`P1-10`).
+pub fn sanitize_audit_workflow_id(workflow_id: &str) -> String {
     let trimmed = workflow_id.trim();
     if trimmed.is_empty() {
         return "workflow:empty".into();
@@ -891,6 +923,9 @@ pub(crate) fn sanitize_audit_workflow_id(workflow_id: &str) -> String {
     if strip_ascii_prefix_ignore_case(trimmed, "web:").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "bookmark:").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "terminal:run:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "quicklook:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "dict:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "spell:").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "https://").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "http://").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some()
@@ -935,14 +970,10 @@ pub(crate) fn normalize_scope_resource(workflow_id: &str) -> String {
         return format!("bookmark/{body}");
     }
     if let Some(raw_cmd) = strip_ascii_prefix_ignore_case(trimmed, "terminal:run:") {
-        let digest = sha256_bytes(raw_cmd.trim().as_bytes());
-        let short = digest
-            .strip_prefix("sha256:")
-            .unwrap_or(&digest)
-            .chars()
-            .take(16)
-            .collect::<String>();
-        return format!("terminal/run/{short}");
+        return format!("terminal/run/{}", short_sha256_prefix(raw_cmd.trim()));
+    }
+    if let Some(path) = strip_ascii_prefix_ignore_case(trimmed, "quicklook:") {
+        return format!("quicklook/{}", short_sha256_prefix(path.trim()));
     }
     if strip_ascii_prefix_ignore_case(trimmed, "https://").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "http://").is_some()
@@ -956,11 +987,11 @@ pub(crate) fn normalize_scope_resource(workflow_id: &str) -> String {
     if strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some() {
         return "calc/result".into();
     }
-    if strip_ascii_prefix_ignore_case(trimmed, "dict:copy:").is_some() {
-        return "dict/copy".into();
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "dict:") {
+        return redact_dict_or_spell("dict", rest);
     }
-    if strip_ascii_prefix_ignore_case(trimmed, "spell:copy:").is_some() {
-        return "spell/copy".into();
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "spell:") {
+        return redact_dict_or_spell("spell", rest);
     }
     if strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some() {
         return "clipboard/copy".into();
@@ -1073,11 +1104,7 @@ pub(super) fn build_action_request(
             kind: ActionKind::ClearClipboard {
                 scope: scope.to_owned(),
             },
-            effect: if scope == "all" {
-                ExecutionEffect::Irreversible
-            } else {
-                ExecutionEffect::Reversible
-            },
+            effect: ExecutionEffect::Irreversible,
         });
     }
     if let Some(word) = strip_ascii_prefix_ignore_case(workflow_id.trim(), "spell:copy:") {
@@ -1299,59 +1326,97 @@ pub(super) fn build_action_request(
     })
 }
 
-pub(crate) fn file_buffer_trash_authorization_request(
+pub(crate) fn file_buffer_authorization_request(
+    workflow_id: &str,
     paths: &[std::path::PathBuf],
 ) -> Result<AuthorizationRequest, KernelError> {
     if paths.is_empty() {
         return Err(KernelError::Snapshot(
-            "file buffer is empty for batch trash".into(),
+            "file buffer is empty for batch action".into(),
         ));
     }
-    let metadata = WorkflowTrustMetadata::builtin().with_batch(true);
+    let (capability_name, action_tag, effect, scope_kind) = match workflow_id {
+        "file_buffer:open" => (
+            "workflow.execute",
+            "batch_open",
+            EffectClass::Reversible,
+            "open",
+        ),
+        "file_buffer:reveal" => (
+            "workflow.execute",
+            "batch_reveal",
+            EffectClass::Reversible,
+            "reveal",
+        ),
+        "file_buffer:copy_paths" => (
+            "workflow.execute",
+            "batch_copy_paths",
+            EffectClass::Pure,
+            "copy_paths",
+        ),
+        "file_buffer:trash" => (
+            "file.trash",
+            "batch_trash",
+            EffectClass::Irreversible,
+            "trash",
+        ),
+        _ => {
+            return Err(KernelError::Snapshot(format!(
+                "unknown file_buffer action: {workflow_id}"
+            )));
+        }
+    };
+    let is_batch = paths.len() > 1 || workflow_id == "file_buffer:trash";
+    let metadata = WorkflowTrustMetadata::builtin().with_batch(is_batch);
     let workflow_spec_sha256 = metadata.workflow_spec_sha256()?;
     let dependency_lock_hash = metadata.dependency_lock_sha256()?;
-    let mut canonical_paths = Vec::with_capacity(paths.len());
+    let mut normalized_paths = Vec::with_capacity(paths.len());
     for path in paths {
         let s = path.to_string_lossy().into_owned();
-        if s.trim().is_empty() || s.contains('\0') || s.contains("..") {
+        if s.trim().is_empty()
+            || s.contains('\0')
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
             return Err(KernelError::Snapshot(
-                "invalid path in file buffer batch trash".into(),
+                "invalid path in file buffer action".into(),
             ));
         }
-        canonical_paths.push(s);
+        normalized_paths.push(s);
     }
-    canonical_paths.sort();
-    let digest = canonical_sha256(serde_json::json!({ "paths": &canonical_paths }))?;
+    normalized_paths.sort();
+    let digest = canonical_sha256(serde_json::json!({ "paths": &normalized_paths }))?;
     let short = digest
         .strip_prefix("sha256:")
         .unwrap_or(&digest)
         .chars()
         .take(16)
         .collect::<String>();
-    let resource = format!("file_buffer/trash/{short}");
+    let resource = format!("file_buffer/{scope_kind}/{short}");
     let normalized_params = canonicalize_json(serde_json::json!({
-        "action": "batch_trash",
-        "count": canonical_paths.len(),
+        "action": action_tag,
+        "count": normalized_paths.len(),
         "origin": "builtin",
-        "paths": canonical_paths,
+        "paths": normalized_paths,
         "target": &resource,
     }));
     let workflow_hash = canonical_sha256(serde_json::json!({
-        "capability": "file.trash",
+        "capability": capability_name,
         "parameters": &normalized_params,
         "resource_scope": &resource,
-        "workflow_id": "file_buffer:trash",
+        "workflow_id": workflow_id,
         "workflow_spec_sha256": &workflow_spec_sha256,
     }))?;
     let request = AuthorizationRequest {
         capability: Capability {
-            name: "file.trash".into(),
+            name: capability_name.into(),
             parameters: normalized_params,
         },
         resource,
-        effect: EffectClass::Irreversible,
+        effect,
         sensitive: false,
-        batch: true,
+        batch: is_batch,
         cross_boundary_write: false,
         workflow_hash,
         dependency_lock_hash,

@@ -5,7 +5,7 @@ use sparkflow_core_index::{DatabaseKind, DatabaseSet, WriteParameter};
 use std::collections::HashMap;
 
 pub const MAX_EXPANSION_BYTES: usize = crate::placeholders::MAX_PLACEHOLDER_EXPANSION_BYTES;
-const MAX_PERSISTED_SNIPPETS: usize = 4_096;
+pub const MAX_PERSISTED_SNIPPETS: usize = 4_096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snippet {
@@ -28,6 +28,13 @@ impl SnippetStore {
     pub fn new(snippets: Vec<Snippet>) -> Self {
         Self { snippets }
     }
+    /// Returns `true` if `snippet_id` updates an existing entry or fits within
+    /// [`MAX_PERSISTED_SNIPPETS`].
+    pub fn can_accept(&self, snippet_id: &str) -> bool {
+        self.snippets.iter().any(|s| s.id == snippet_id)
+            || self.snippets.len() < MAX_PERSISTED_SNIPPETS
+    }
+
     pub fn add(&mut self, snippet: Snippet) {
         if let Some(existing) = self.snippets.iter_mut().find(|s| s.id == snippet.id) {
             *existing = snippet;

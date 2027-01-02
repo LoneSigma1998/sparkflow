@@ -12,6 +12,7 @@ pub const MAX_QUERY_HISTORY_ITEM_BYTES: usize = 256;
 const SENSITIVE_QUERY_PREFIXES: &[&str] = &[
     "password",
     "passwd",
+    "passphrase",
     "pwd ",
     "pwd:",
     "pwd=",
@@ -28,6 +29,8 @@ const SENSITIVE_QUERY_PREFIXES: &[&str] = &[
     "-----begin",
     "ssh-rsa",
     "ssh-ed25519",
+    "web:",
+    "bookmark:",
 ];
 
 const SENSITIVE_TOKEN_PREFIXES: &[&str] = &[
@@ -56,9 +59,11 @@ const SENSITIVE_TOKEN_PREFIXES: &[&str] = &[
 const SENSITIVE_KV_MARKERS: &[&str] = &[
     "password=",
     "passwd=",
+    "passphrase=",
     "secret=",
     "token=",
     "api_key=",
+    "api-key=",
     "apikey=",
     "access_token=",
     "client_secret=",
@@ -154,19 +159,21 @@ impl QueryHistory {
     }
 }
 
-/// Strict privacy filter determining whether a query may be stored in session history.
-pub fn should_record_query(query: &str) -> bool {
-    let trimmed = query.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_QUERY_HISTORY_ITEM_BYTES
-        || trimmed.chars().count() <= 1
-        || trimmed.chars().any(|c| c == '\0' || c.is_control())
-    {
-        return false;
+/// Returns `true` if `trimmed` matches any sensitive query prefix, mode, token,
+/// URL credential, or key-value secret pattern (shared by `QueryHistory` and
+/// `KeywordLatching` so secrets never enter RAM history or `catalog.sqlite`).
+pub(crate) fn is_sensitive_or_private_query(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return true;
     }
 
-    if has_mode_prefix(trimmed, "cb") || has_mode_prefix(trimmed, "sn") {
-        return false;
+    if trimmed.starts_with('>')
+        || has_mode_prefix(trimmed, "cb")
+        || has_mode_prefix(trimmed, "sn")
+        || has_mode_prefix(trimmed, "sc")
+        || has_mode_prefix(trimmed, "bm")
+    {
+        return true;
     }
 
     let lower = trimmed.to_ascii_lowercase();
@@ -174,16 +181,16 @@ pub fn should_record_query(query: &str) -> bool {
         .iter()
         .any(|prefix| lower.starts_with(prefix))
     {
-        return false;
+        return true;
     }
     if SENSITIVE_KV_MARKERS
         .iter()
         .any(|marker| lower.contains(marker))
     {
-        return false;
+        return true;
     }
     if contains_url_credentials(&lower) {
-        return false;
+        return true;
     }
 
     for token in trimmed.split(|c: char| {
@@ -193,18 +200,31 @@ pub fn should_record_query(query: &str) -> bool {
             continue;
         }
         if is_jwt_like(token) {
-            return false;
+            return true;
         }
         let token_lower = token.to_ascii_lowercase();
         if SENSITIVE_TOKEN_PREFIXES
             .iter()
             .any(|prefix| token_lower.starts_with(prefix))
         {
-            return false;
+            return true;
         }
     }
 
-    true
+    false
+}
+
+/// Strict privacy filter determining whether a query may be stored in session history.
+pub fn should_record_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_QUERY_HISTORY_ITEM_BYTES
+        || trimmed.chars().count() <= 1
+    {
+        return false;
+    }
+
+    !is_sensitive_or_private_query(trimmed)
 }
 
 fn has_mode_prefix(trimmed: &str, prefix: &str) -> bool {

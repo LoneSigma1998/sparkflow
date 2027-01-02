@@ -7,7 +7,10 @@ use sparkflow_core_search::SearchItem;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -394,18 +397,57 @@ impl SpotlightProvider for StaticSpotlightProvider {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CacheNamespace {
+    FileName,
+    Content,
+    Tags,
+}
+
+impl CacheNamespace {
+    fn from_mode(mode: FileSearchMode) -> Self {
+        match mode {
+            FileSearchMode::Open | FileSearchMode::Find => Self::FileName,
+            FileSearchMode::In => Self::Content,
+            FileSearchMode::Tags => Self::Tags,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedPathEntry {
+    path: PathBuf,
+    is_dir: bool,
+}
+
 #[derive(Clone, Debug)]
 struct CacheEntry {
     stored_at: Instant,
-    paths: Vec<PathBuf>,
+    namespace: CacheNamespace,
+    term_lower: String,
+    /// Complete raw candidate list (with pre-projected `is_dir`) for untruncated prefix reuse.
+    candidates: Vec<CachedPathEntry>,
+    /// Pre-ranked top-K slice for exact-key fast hits.
+    ranked: Vec<CachedPathEntry>,
+    /// True when the provider returned `>= MAX_RAW_CANDIDATES`, meaning prefix reuse
+    /// cannot safely guarantee completeness.
+    truncated: bool,
 }
 
-/// Cached, directory-ranked Spotlight search coordinator.
+type InFlightSlot = Arc<(Mutex<Option<Vec<CachedPathEntry>>>, Condvar)>;
+
+/// Maximum concurrent OS `mdfind` executions so rapid keystroke bursts never
+/// pile up serial 100ms blocking subprocesses.
+const MAX_CONCURRENT_SPOTLIGHT_QUERIES: usize = 1;
+
+/// Cached, prefix-reusing, single-flight directory-ranked Spotlight search coordinator.
 pub struct SpotlightEngine {
     provider: Arc<dyn SpotlightProvider>,
     home_dir: Option<PathBuf>,
     ttl: Duration,
     cache: Mutex<HashMap<String, CacheEntry>>,
+    in_flight: Mutex<HashMap<String, InFlightSlot>>,
+    active_queries: AtomicUsize,
 }
 
 impl SpotlightEngine {
@@ -423,6 +465,8 @@ impl SpotlightEngine {
             home_dir,
             ttl,
             cache: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            active_queries: AtomicUsize::new(0),
         }
     }
 
@@ -431,29 +475,117 @@ impl SpotlightEngine {
     }
 
     pub fn search_paths_with_mode(&self, mode: FileSearchMode, term: &str) -> Vec<PathBuf> {
+        self.search_entries_with_mode(mode, term)
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect()
+    }
+
+    fn search_entries_with_mode(&self, mode: FileSearchMode, term: &str) -> Vec<CachedPathEntry> {
         let Some(clean) = sanitize_spotlight_query(term) else {
             return Vec::new();
         };
-        let cache_key = format!("{mode:?}:{}", clean.to_ascii_lowercase());
+        let namespace = CacheNamespace::from_mode(mode);
+        let term_lower = clean.to_ascii_lowercase();
+        let cache_key = format!("{namespace:?}:{term_lower}");
         let now = Instant::now();
 
-        if let Ok(mut guard) = self.cache.lock()
-            && let Some(entry) = guard.get(&cache_key)
-        {
-            if now.saturating_duration_since(entry.stored_at) < self.ttl {
-                return entry.paths.clone();
+        // 1. Exact cache hit or untruncated prefix-hit reuse (zero subprocesses!)
+        let mut stale_fallback: Option<Vec<CachedPathEntry>> = None;
+        if let Ok(mut guard) = self.cache.lock() {
+            if let Some(entry) = guard.get(&cache_key) {
+                if now.saturating_duration_since(entry.stored_at) < self.ttl {
+                    return entry.ranked.clone();
+                }
+                stale_fallback = Some(entry.ranked.clone());
+                guard.remove(&cache_key);
             }
-            guard.remove(&cache_key);
+            if namespace == CacheNamespace::FileName
+                && let Some(reused) = find_reusable_prefix_matches(
+                    &guard,
+                    &term_lower,
+                    now,
+                    self.ttl,
+                    self.home_dir.as_deref(),
+                )
+            {
+                return reused;
+            }
+            if stale_fallback.is_none() && namespace == CacheNamespace::FileName {
+                stale_fallback =
+                    find_best_effort_prefix_fallback(&guard, &term_lower, self.home_dir.as_deref());
+            }
+        }
+
+        // 2. Single-flight deduplication for identical concurrent queries
+        let (slot, is_leader) = {
+            let Ok(mut inflight) = self.in_flight.lock() else {
+                return stale_fallback.unwrap_or_default();
+            };
+            if let Some(existing) = inflight.get(&cache_key) {
+                (Arc::clone(existing), false)
+            } else {
+                let new_slot = Arc::new((Mutex::new(None), Condvar::new()));
+                inflight.insert(cache_key.clone(), Arc::clone(&new_slot));
+                (new_slot, true)
+            }
+        };
+
+        if !is_leader {
+            let (lock, cvar) = &*slot;
+            if let Ok(mut result_guard) = lock.lock() {
+                if result_guard.is_none() {
+                    let _ = cvar.wait_timeout(result_guard, SPOTLIGHT_TIMEOUT);
+                    result_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                }
+                if let Some(entries) = result_guard.clone() {
+                    return entries;
+                }
+            }
+            return stale_fallback.unwrap_or_default();
+        }
+
+        // 3. Concurrency cap: prevent rapid bursts from piling up serial 100ms mdfind processes
+        let prev_active = self.active_queries.fetch_add(1, Ordering::AcqRel);
+        if prev_active >= MAX_CONCURRENT_SPOTLIGHT_QUERIES {
+            self.active_queries.fetch_sub(1, Ordering::AcqRel);
+            let fallback = stale_fallback.unwrap_or_default();
+            self.finish_in_flight(&cache_key, &slot, fallback.clone());
+            return fallback;
         }
 
         let raw = self
             .provider
             .search_with_mode(mode, &clean, MAX_RAW_CANDIDATES);
-        let ranked =
-            rank_spotlight_paths(raw, &clean, self.home_dir.as_deref(), MAX_SPOTLIGHT_RESULTS);
+        self.active_queries.fetch_sub(1, Ordering::AcqRel);
 
+        let truncated = raw.len() >= MAX_RAW_CANDIDATES;
+        let candidates: Vec<CachedPathEntry> = raw
+            .iter()
+            .map(|p| CachedPathEntry {
+                is_dir: p.is_dir(),
+                path: p.clone(),
+            })
+            .collect();
+        let ranked_paths =
+            rank_spotlight_paths(raw, &clean, self.home_dir.as_deref(), MAX_SPOTLIGHT_RESULTS);
+        let dir_lookup: HashMap<&Path, bool> = candidates
+            .iter()
+            .map(|c| (c.path.as_path(), c.is_dir))
+            .collect();
+        let ranked: Vec<CachedPathEntry> = ranked_paths
+            .into_iter()
+            .map(|path| {
+                let is_dir = dir_lookup.get(path.as_path()).copied().unwrap_or(false);
+                CachedPathEntry { path, is_dir }
+            })
+            .collect();
+
+        let store_time = Instant::now();
         if let Ok(mut guard) = self.cache.lock() {
-            guard.retain(|_, entry| now.saturating_duration_since(entry.stored_at) < self.ttl);
+            guard.retain(|_, entry| {
+                store_time.saturating_duration_since(entry.stored_at) < self.ttl
+            });
             if guard.len() >= MAX_CACHE_ENTRIES
                 && let Some(oldest_key) = guard
                     .iter()
@@ -463,22 +595,39 @@ impl SpotlightEngine {
                 guard.remove(&oldest_key);
             }
             guard.insert(
-                cache_key,
+                cache_key.clone(),
                 CacheEntry {
-                    stored_at: now,
-                    paths: ranked.clone(),
+                    stored_at: store_time,
+                    namespace,
+                    term_lower,
+                    candidates,
+                    ranked: ranked.clone(),
+                    truncated,
                 },
             );
         }
 
+        self.finish_in_flight(&cache_key, &slot, ranked.clone());
         ranked
     }
 
+    fn finish_in_flight(&self, cache_key: &str, slot: &InFlightSlot, result: Vec<CachedPathEntry>) {
+        if let Ok(mut inflight) = self.in_flight.lock() {
+            inflight.remove(cache_key);
+        }
+        let (lock, cvar) = &**slot;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(result);
+            cvar.notify_all();
+        }
+    }
+
     pub fn search_items(&self, mode: FileSearchMode, term: &str) -> Vec<SearchItem> {
-        let paths = self.search_paths_with_mode(mode, term);
-        paths
+        let entries = self.search_entries_with_mode(mode, term);
+        entries
             .into_iter()
-            .map(|path| {
+            .map(|entry| {
+                let path = entry.path;
                 let name = path
                     .file_name()
                     .and_then(|v| v.to_str())
@@ -488,7 +637,7 @@ impl SpotlightEngine {
                 let (id, source) = match mode {
                     FileSearchMode::Open => (
                         format!("file:{path_str}"),
-                        if path.is_dir() {
+                        if entry.is_dir {
                             "directory".to_owned()
                         } else {
                             "spotlight".to_owned()
@@ -509,6 +658,84 @@ impl SpotlightEngine {
             })
             .collect()
     }
+}
+
+/// Reuses a fresh, untruncated cached filename entry whose query term is a strict
+/// substring/prefix of `term_lower` (monotonic filename containment), filtering and
+/// re-ranking purely in memory with zero `mdfind` subprocesses.
+fn find_reusable_prefix_matches(
+    cache: &HashMap<String, CacheEntry>,
+    term_lower: &str,
+    now: Instant,
+    ttl: Duration,
+    home_dir: Option<&Path>,
+) -> Option<Vec<CachedPathEntry>> {
+    let best_parent = cache
+        .values()
+        .filter(|entry| {
+            entry.namespace == CacheNamespace::FileName
+                && !entry.truncated
+                && now.saturating_duration_since(entry.stored_at) < ttl
+                && !entry.term_lower.is_empty()
+                && entry.term_lower.len() < term_lower.len()
+                && term_lower.contains(&entry.term_lower)
+        })
+        .max_by_key(|entry| entry.term_lower.len())?;
+
+    Some(filter_and_rank_cached_entries(
+        &best_parent.candidates,
+        term_lower,
+        home_dir,
+    ))
+}
+
+fn find_best_effort_prefix_fallback(
+    cache: &HashMap<String, CacheEntry>,
+    term_lower: &str,
+    home_dir: Option<&Path>,
+) -> Option<Vec<CachedPathEntry>> {
+    let best = cache
+        .values()
+        .filter(|entry| {
+            entry.namespace == CacheNamespace::FileName
+                && !entry.term_lower.is_empty()
+                && entry.term_lower.len() <= term_lower.len()
+                && term_lower.contains(&entry.term_lower)
+        })
+        .max_by_key(|entry| entry.term_lower.len())?;
+    Some(filter_and_rank_cached_entries(
+        &best.candidates,
+        term_lower,
+        home_dir,
+    ))
+}
+
+fn filter_and_rank_cached_entries(
+    candidates: &[CachedPathEntry],
+    term_lower: &str,
+    home_dir: Option<&Path>,
+) -> Vec<CachedPathEntry> {
+    let mut matching_paths = Vec::new();
+    let mut dir_map: HashMap<&Path, bool> = HashMap::new();
+    for entry in candidates {
+        if entry
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().contains(term_lower))
+        {
+            dir_map.insert(entry.path.as_path(), entry.is_dir);
+            matching_paths.push(entry.path.clone());
+        }
+    }
+    let ranked = rank_spotlight_paths(matching_paths, term_lower, home_dir, MAX_SPOTLIGHT_RESULTS);
+    ranked
+        .into_iter()
+        .map(|path| {
+            let is_dir = dir_map.get(path.as_path()).copied().unwrap_or(false);
+            CachedPathEntry { path, is_dir }
+        })
+        .collect()
 }
 
 /// Ranks Spotlight paths by filename match quality and directory relevance

@@ -82,12 +82,12 @@ fn encode_utf16(text: &str, big_endian: bool) -> Vec<u8> {
 }
 
 #[test]
-fn default_app_roots_include_coreservices_finder_and_preference_panes() {
+fn default_app_roots_include_coreservices_finder_and_exclude_legacy_preference_panes() {
     let roots = default_app_roots();
     assert!(roots.contains(&PathBuf::from("/Applications")));
     assert!(roots.contains(&PathBuf::from("/System/Applications")));
     assert!(roots.contains(&PathBuf::from("/System/Library/CoreServices/Finder.app")));
-    assert!(roots.contains(&PathBuf::from("/System/Library/PreferencePanes")));
+    assert!(!roots.contains(&PathBuf::from("/System/Library/PreferencePanes")));
 }
 
 #[test]
@@ -772,6 +772,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
         .expect("filter copy");
     assert_eq!(kernel.snapshot().keyboard.mode, KeyboardMode::PopoverForm);
     assert_eq!(list_row_titles(&kernel.snapshot()), vec!["复制全部路径"]);
+    // Batch copy_paths (2 files -> batch: true) MUST enter 4-button PermissionConfirm (`CARBON-P1-7`)
     kernel
         .dispatch(UiIntent::new(
             8,
@@ -779,7 +780,14 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
                 key: "Enter".into(),
             },
         ))
-        .expect("copy all paths");
+        .expect("copy all paths enters confirmation");
+    assert_eq!(
+        kernel.snapshot().keyboard.mode,
+        KeyboardMode::PermissionConfirm
+    );
+    kernel
+        .confirm_pending(9, PermissionChoice::AllowOnce)
+        .expect("confirm batch copy_paths");
     match &recorder.requests().last().expect("recorded").kind {
         ActionKind::CopyText { text, .. } => {
             assert!(text.contains("alpha.txt"));
@@ -793,11 +801,11 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
 
     // Re-stage both files rapidly using `⌥↓` twice from row 0
     kernel
-        .dispatch(UiIntent::new(9, UiIntentKind::Select { index: 0 }))
+        .dispatch(UiIntent::new(10, UiIntentKind::Select { index: 0 }))
         .expect("select row 0");
     kernel
         .dispatch(UiIntent::new(
-            10,
+            11,
             UiIntentKind::KeyPress {
                 key: "alt+down".into(),
             },
@@ -805,7 +813,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
         .expect("stage alpha and advance");
     kernel
         .dispatch(UiIntent::new(
-            11,
+            12,
             UiIntentKind::KeyPress {
                 key: "alt+down".into(),
             },
@@ -816,13 +824,13 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
     // Reopen batch UA (`alt+right`), type-to-filter via character KeyPress ("f", "z", "l" -> "批量移到废纸篓")
     kernel
         .dispatch(UiIntent::new(
-            12,
+            13,
             UiIntentKind::KeyPress {
                 key: "alt+right".into(),
             },
         ))
         .expect("reopen batch UA");
-    for (seq, ch) in [(13, "f"), (14, "z"), (15, "l")] {
+    for (seq, ch) in [(14, "f"), (15, "z"), (16, "l")] {
         kernel
             .dispatch(UiIntent::new(
                 seq,
@@ -836,7 +844,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
     let count_before_trash = recorder.len();
     kernel
         .dispatch(UiIntent::new(
-            16,
+            17,
             UiIntentKind::KeyPress {
                 key: "Enter".into(),
             },
@@ -850,7 +858,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
 
     // Confirm -> executes TrashFile for BOTH files and clears them from FileBuffer
     kernel
-        .confirm_pending(17, PermissionChoice::AllowOnce)
+        .confirm_pending(18, PermissionChoice::AllowOnce)
         .expect("confirm batch trash");
     assert_eq!(kernel.snapshot().keyboard.mode, KeyboardMode::List);
     assert_eq!(recorder.len(), count_before_trash + 2);
@@ -864,7 +872,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
     // Add once more then clear with `⌥⌫` and verify chip disappears
     kernel
         .dispatch(UiIntent::new(
-            18,
+            19,
             UiIntentKind::KeyPress {
                 key: "⌥↑".into()
             },
@@ -873,7 +881,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
     assert_eq!(kernel.file_buffer_paths().len(), 1);
     kernel
         .dispatch(UiIntent::new(
-            19,
+            20,
             UiIntentKind::KeyPress {
                 key: "⌥⌫".into()
             },

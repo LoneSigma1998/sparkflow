@@ -6,13 +6,13 @@ use crate::{
     calculator::Calculator,
     clipboard::ClipboardVault,
     dictionary::{
-        DictionaryLookupFn, SpellCheckFn, dictionary_mode_items, parse_dictionary_query,
-        parse_spell_query, spell_mode_items,
+        DictionaryCache, SpellCheckFn, parse_dictionary_query, parse_spell_query, spell_mode_items,
     },
     dynamic_commands::{
-        RunningAppsProvider, VolumesProvider, clipboard_clear_mode_items, dynamic_app_mode_items,
-        dynamic_eject_mode_items, parse_clipboard_clear_query, parse_dynamic_app_query,
-        parse_eject_query,
+        MountedVolume, RunningApp, RunningAppsProvider, VolumesProvider,
+        clipboard_clear_mode_items, dynamic_app_mode_items, dynamic_app_mode_items_from_slice,
+        dynamic_eject_mode_items, dynamic_eject_mode_items_from_slice, parse_clipboard_clear_query,
+        parse_dynamic_app_query, parse_eject_query,
     },
     executor_validation::validate_terminal_command,
     files::{
@@ -205,6 +205,32 @@ pub(crate) fn persist_keyword_latch(database: &DatabaseSet, keyword: &str, entry
             WriteParameter::Integer(i64::try_from(entry.updated_at_ms).unwrap_or(i64::MAX)),
         ],
     );
+    prune_keyword_latches(database);
+}
+
+/// Bounds `kind = 'latch'` rows in `catalog.sqlite` to [`MAX_LATCHING_ENTRIES`] (4,096)
+/// so unbounded growth can never occur across long-lived sessions (`CARBON-P1-10`).
+pub(crate) fn prune_keyword_latches(database: &DatabaseSet) {
+    let Ok(rows) = database.query_params(
+        DatabaseKind::Catalog,
+        "SELECT COUNT(*) FROM catalog_items WHERE kind = 'latch'",
+        std::iter::empty::<WriteParameter>(),
+    ) else {
+        return;
+    };
+    let count = rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|val| val.parse::<usize>().ok())
+        .unwrap_or(0);
+    if count <= MAX_LATCHING_ENTRIES {
+        return;
+    }
+    let _ = database.execute_write(
+        DatabaseKind::Catalog,
+        "DELETE FROM catalog_items WHERE kind = 'latch' AND id NOT IN (SELECT id FROM catalog_items WHERE kind = 'latch' ORDER BY created_at DESC, id DESC LIMIT ?1)",
+        [WriteParameter::Integer(MAX_LATCHING_ENTRIES as i64)],
+    );
 }
 
 pub(crate) fn should_record_keyword_latch(query: &str, workflow_id: &str) -> bool {
@@ -215,14 +241,11 @@ pub(crate) fn should_record_keyword_latch(query: &str, workflow_id: &str) -> boo
     if normalize_latch_keyword(trimmed).is_empty() {
         return false;
     }
-    if trimmed.starts_with('>')
+    if crate::query_history::is_sensitive_or_private_query(trimmed)
         || trimmed.starts_with('\'')
         || is_path_navigation_query(trimmed)
         || parse_spotlight_query(trimmed).is_some()
         || parse_dictionary_query(trimmed).is_some()
-        || strip_mode_prefix(trimmed, "cb").is_some()
-        || strip_mode_prefix(trimmed, "sn").is_some()
-        || strip_mode_prefix(trimmed, "bm").is_some()
         || strip_mode_prefix(trimmed, "clear").is_some()
         || strip_mode_prefix(trimmed, "spell").is_some()
         || strip_mode_prefix(trimmed, "quit").is_some()
@@ -234,6 +257,17 @@ pub(crate) fn should_record_keyword_latch(query: &str, workflow_id: &str) -> boo
         return false;
     }
     true
+}
+
+/// Results pre-fetched outside `mutable.lock()` so cold IO / subprocess queries
+/// never block hot-path kernel state access (`CARBON-P0-4` / `CARBON-P1-3`).
+#[derive(Default)]
+pub(crate) struct PrewarmedSearch {
+    pub(crate) spotlight_items: Option<Vec<SearchItem>>,
+    pub(crate) dictionary_items: Option<Vec<SearchItem>>,
+    pub(crate) bookmark_items: Option<Vec<SearchItem>>,
+    pub(crate) running_apps: Option<Vec<RunningApp>>,
+    pub(crate) volumes: Option<Vec<MountedVolume>>,
 }
 
 pub(crate) fn studio_search_item() -> SearchItem {
@@ -256,14 +290,16 @@ pub(crate) fn evaluate_search(
     web_search: &WebSearch,
     calculator: Calculator,
     spotlight: &SpotlightEngine,
-    dictionary_lookup: Option<&DictionaryLookupFn>,
+    dictionary: &DictionaryCache,
     spell_check: Option<&SpellCheckFn>,
     bookmarks: &BookmarkIndex,
     running_apps: &dyn RunningAppsProvider,
     volumes: &dyn VolumesProvider,
     last_browsed_dir: Option<&Path>,
+    prewarmed: Option<PrewarmedSearch>,
 ) -> Vec<SearchItem> {
     let trimmed = query.trim();
+    let prewarmed = prewarmed.unwrap_or_default();
 
     // 0. Alfred terminal quick-run mode (`> <command>`, always Irreversible + PermissionConfirm)
     if let Some(items) = terminal_quick_run_items(query) {
@@ -284,12 +320,16 @@ pub(crate) fn evaluate_search(
 
     // 2. Alfred live Spotlight file search (`'<query>`, `open <query>`, `find <query>`, `in <query>`, `tags <t1> <t2>`)
     if let Some(file_query) = parse_spotlight_query(trimmed) {
-        return spotlight.search_items(file_query.mode, file_query.term);
+        return prewarmed
+            .spotlight_items
+            .unwrap_or_else(|| spotlight.search_items(file_query.mode, file_query.term));
     }
 
     // 3. Native dictionary lookup (`define <word>` or `d <word>`) and spell check (`spell <word>`)
     if let Some(word) = parse_dictionary_query(trimmed) {
-        return dictionary_mode_items(word, dictionary_lookup);
+        return prewarmed
+            .dictionary_items
+            .unwrap_or_else(|| dictionary.mode_items(word));
     }
     if let Some(word) = parse_spell_query(trimmed) {
         return spell_mode_items(word, spell_check);
@@ -302,15 +342,23 @@ pub(crate) fn evaluate_search(
 
     // 3c. Dynamic running apps (`quit <q>`, `forcequit <q>`, `hide <q>`) and volumes (`eject <q>`)
     if let Some((mode, filter)) = parse_dynamic_app_query(query) {
-        return dynamic_app_mode_items(mode, filter, running_apps);
+        return match prewarmed.running_apps {
+            Some(apps) => dynamic_app_mode_items_from_slice(mode, filter, &apps),
+            None => dynamic_app_mode_items(mode, filter, running_apps),
+        };
     }
     if let Some(filter) = parse_eject_query(query) {
-        return dynamic_eject_mode_items(filter, volumes);
+        return match prewarmed.volumes {
+            Some(vols) => dynamic_eject_mode_items_from_slice(filter, &vols),
+            None => dynamic_eject_mode_items(filter, volumes),
+        };
     }
 
     // 4. Local read-only browser bookmarks (`bm` or `bm <query>`) — strictly prefix-gated
     if let Some(keyword) = strip_mode_prefix(trimmed, "bm") {
-        return bookmarks.search_items(keyword);
+        return prewarmed
+            .bookmark_items
+            .unwrap_or_else(|| bookmarks.search_items(keyword));
     }
 
     // 5. Clipboard history mode (`cb` or `cb <keyword>`)
@@ -441,7 +489,7 @@ fn terminal_quick_run_items(query: &str) -> Option<Vec<SearchItem>> {
     }
 }
 
-fn strip_mode_prefix<'a>(trimmed: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_mode_prefix<'a>(trimmed: &'a str, prefix: &str) -> Option<&'a str> {
     if trimmed.eq_ignore_ascii_case(prefix) {
         return Some("");
     }

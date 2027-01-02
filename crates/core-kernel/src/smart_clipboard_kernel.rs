@@ -4,7 +4,9 @@ use crate::{
     clipboard::ClipboardOutcome,
     executor::{ActionKind, ActionRequest, ExecutionEffect, ExecutionOutcome, validate_path},
     kernel::{KernelError, MutableState, SparkflowKernel},
-    kernel_helpers::{parse_key, parse_quick_select_index},
+    kernel_helpers::{
+        parse_key, parse_quick_select_index, sanitize_audit_workflow_id, sha256_bytes,
+    },
     smart_clipboard::{
         ClipboardCapture, ClipboardDateFilter, ClipboardItemKind, SmartClipboardEntry,
         SmartClipboardFilterState, SmartClipboardNotice, ingest_capture_into_vault, now_unix_secs,
@@ -488,8 +490,11 @@ impl SparkflowKernel {
                         Some(ExecutionOutcome::keep_open(false, "当前条目无本地文件路径"));
                     return Ok("smart_clipboard:quicklook_unavailable".into());
                 };
+                let redacted_wf = sanitize_audit_workflow_id(&format!("quicklook:{path}"));
+                let target_sha256 = sha256_bytes(path.as_bytes());
+                let target_len = path.len();
                 let request = ActionRequest {
-                    workflow_id: format!("quicklook:{path}"),
+                    workflow_id: redacted_wf.clone(),
                     kind: ActionKind::QuickLook { path: path.clone() },
                     effect: ExecutionEffect::Pure,
                 };
@@ -497,7 +502,9 @@ impl SparkflowKernel {
                 self.audit.append_value(
                     "kernel.execute",
                     serde_json::json!({
-                        "workflow_id": request.workflow_id,
+                        "workflow_id": redacted_wf,
+                        "target_sha256": target_sha256,
+                        "target_len": target_len,
                         "mode": "smart_clipboard.quicklook"
                     }),
                 )?;
@@ -511,7 +518,7 @@ impl SparkflowKernel {
                     paste_to_frontmost: false,
                     ..outcome
                 });
-                Ok(format!("smart_clipboard:quicklook:{path}"))
+                Ok(format!("smart_clipboard:{redacted_wf}"))
             }
             SmartClipboardShortcut::DeleteSelected => {
                 let prev_index = mutable.reducer.state().selected_index;
@@ -982,25 +989,32 @@ impl SparkflowKernel {
                 &short_id
             }
         );
-        let slug: String = single_line_excerpt(trimmed, 24)
-            .chars()
-            .filter(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
-            .take(18)
-            .collect();
-        let keyword = if slug.is_empty() {
-            format!(":{snippet_id}")
-        } else {
-            format!(":{}", slug.to_lowercase())
-        };
+        // Never slice plaintext clipboard content into the snippet keyword or audit log (`CARBON-P1-10`).
+        let keyword = format!(":{snippet_id}");
         let snippet = crate::snippets::Snippet {
             id: snippet_id.clone(),
             keyword: keyword.clone(),
             group: "clipboard".into(),
             template: payload,
         };
-        crate::snippets::persist_snippet(&self.database, &snippet);
         let updated_snippets = {
             let mut guard = self.snippets.lock().map_err(|_| KernelError::Poisoned)?;
+            if !guard.can_accept(&snippet_id) {
+                mutable.smart_clipboard.notice = Some(SmartClipboardNotice {
+                    title: "Snippet 存储已满".into(),
+                    body: format!(
+                        "已达到持久化上限（{} 条），请先清理旧片段后再转存",
+                        crate::snippets::MAX_PERSISTED_SNIPPETS
+                    ),
+                    is_warning: true,
+                });
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                    false,
+                    "Snippet 数量已达上限，已拒绝写入",
+                ));
+                return Ok("smart_clipboard:save_snippet_full".into());
+            }
+            crate::snippets::persist_snippet(&self.database, &snippet);
             guard.add(snippet);
             guard.clone()
         };
@@ -1008,7 +1022,7 @@ impl SparkflowKernel {
             "smart_clipboard.save_snippet",
             serde_json::json!({
                 "snippet_id": snippet_id,
-                "keyword": keyword,
+                "keyword_sha256": sha256_bytes(keyword.as_bytes()),
             }),
         );
         self.sync_smart_clipboard_list_locked(mutable, &updated_snippets, selected_index);

@@ -4,15 +4,89 @@
 //! English spelling suggestion table.
 
 use sparkflow_core_search::SearchItem;
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
 
 pub const MAX_DICTIONARY_WORD_BYTES: usize = 128;
+pub const MAX_DICTIONARY_CACHE_ENTRIES: usize = 64;
 const MAX_DEFINITION_BYTES: usize = 8 * 1024;
 const MAX_SPELL_SUGGESTIONS: usize = 8;
 
 /// Pluggable dictionary callback type (e.g. macOS CoreServices DCSCopyTextDefinition
 /// injected by the platform shell while keeping `core-kernel` `#![forbid(unsafe_code)]`).
 pub type DictionaryLookupFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+#[derive(Default)]
+struct DictionaryCacheState {
+    map: HashMap<String, Option<String>>,
+    order: VecDeque<String>,
+}
+
+/// Bounded 64-entry in-memory cache around an optional [`DictionaryLookupFn`]
+/// so cold dictionary lookups execute outside `mutable.lock()` and hot repeat
+/// queries return immediately without hitting disk.
+pub(crate) struct DictionaryCache {
+    lookup: Option<DictionaryLookupFn>,
+    entries: Mutex<DictionaryCacheState>,
+}
+
+impl DictionaryCache {
+    pub(crate) fn new(lookup: Option<DictionaryLookupFn>) -> Self {
+        Self {
+            lookup,
+            entries: Mutex::new(DictionaryCacheState::default()),
+        }
+    }
+
+    pub(crate) fn is_configured(&self) -> bool {
+        self.lookup.is_some()
+    }
+
+    pub(crate) fn lookup_cached(&self, word: &str) -> Option<String> {
+        let lookup_fn = self.lookup.as_ref()?;
+        let trimmed = word.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_DICTIONARY_WORD_BYTES
+            || trimmed.chars().any(|c| c == '\0' || c.is_control())
+        {
+            return None;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if let Ok(guard) = self.entries.lock()
+            && let Some(cached) = guard.map.get(&key)
+        {
+            return cached.clone();
+        }
+        let fetched = lookup_fn(trimmed);
+        if let Ok(mut guard) = self.entries.lock() {
+            if !guard.map.contains_key(&key) {
+                if guard.map.len() >= MAX_DICTIONARY_CACHE_ENTRIES
+                    && let Some(oldest) = guard.order.pop_front()
+                {
+                    guard.map.remove(&oldest);
+                }
+                guard.order.push_back(key.clone());
+            }
+            guard.map.insert(key, fetched.clone());
+        }
+        fetched
+    }
+
+    pub(crate) fn mode_items(&self, word: &str) -> Vec<SearchItem> {
+        let trimmed = word.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_DICTIONARY_WORD_BYTES
+            || trimmed.chars().any(|c| c == '\0' || c.is_control())
+            || !self.is_configured()
+        {
+            return dictionary_mode_items_from_result(trimmed, self.is_configured(), None);
+        }
+        let result = self.lookup_cached(trimmed);
+        dictionary_mode_items_from_result(trimmed, true, result)
+    }
+}
 
 /// Pluggable spell-check callback type (e.g. macOS `NSSpellChecker` injected by the shell).
 pub type SpellCheckFn = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
@@ -531,6 +605,24 @@ fn strip_prefix_space_ascii_case<'a>(input: &'a str, prefix: &str) -> Option<&'a
 
 /// Evaluates a dictionary mode query into semantic `SearchItem` rows.
 pub fn dictionary_mode_items(word: &str, lookup: Option<&DictionaryLookupFn>) -> Vec<SearchItem> {
+    let trimmed = word.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_DICTIONARY_WORD_BYTES
+        || trimmed.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return dictionary_mode_items_from_result(trimmed, lookup.is_some(), None);
+    }
+    let Some(lookup_fn) = lookup else {
+        return dictionary_mode_items_from_result(trimmed, false, None);
+    };
+    dictionary_mode_items_from_result(trimmed, true, lookup_fn(trimmed))
+}
+
+pub(crate) fn dictionary_mode_items_from_result(
+    word: &str,
+    lookup_configured: bool,
+    result: Option<String>,
+) -> Vec<SearchItem> {
     let word = word.trim();
     if word.is_empty() {
         let mut item = SearchItem::new(
@@ -552,7 +644,7 @@ pub fn dictionary_mode_items(word: &str, lookup: Option<&DictionaryLookupFn>) ->
         return vec![item];
     }
 
-    let Some(lookup_fn) = lookup else {
+    if !lookup_configured {
         let mut item = SearchItem::new(
             format!("dict:unavailable:{word}"),
             format!("词典未连接 · {word}"),
@@ -560,9 +652,9 @@ pub fn dictionary_mode_items(word: &str, lookup: Option<&DictionaryLookupFn>) ->
         );
         item.source = "dictionary".into();
         return vec![item];
-    };
+    }
 
-    match lookup_fn(word) {
+    match result {
         Some(raw_definition) if !raw_definition.trim().is_empty() => {
             let definition = truncate_utf8(raw_definition.trim(), MAX_DEFINITION_BYTES);
             let excerpt = first_line_excerpt(&definition, 64);

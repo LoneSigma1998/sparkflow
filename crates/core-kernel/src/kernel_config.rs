@@ -8,11 +8,52 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 use thiserror::Error;
+
+/// Hard upper bound on active built-in capability grants tracked in memory (`CARBON-P2-5`).
+pub const MAX_ACTIVE_GRANTS: usize = 256;
+
+#[derive(Debug, Default)]
+pub(crate) struct BoundedActiveGrants {
+    grants: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedActiveGrants {
+    pub(crate) fn get(&self, key: &str) -> Option<&String> {
+        self.grants.get(key)
+    }
+
+    pub(crate) fn insert(&mut self, key: String, grant_id: String) {
+        if !self.grants.contains_key(&key) {
+            if self.grants.len() >= MAX_ACTIVE_GRANTS
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.grants.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.grants.insert(key, grant_id);
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> Option<String> {
+        let removed = self.grants.remove(key);
+        if removed.is_some() {
+            self.order.retain(|item| item != key);
+        }
+        removed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.grants.len()
+    }
+}
 
 #[derive(Clone)]
 pub struct KernelConfig {
