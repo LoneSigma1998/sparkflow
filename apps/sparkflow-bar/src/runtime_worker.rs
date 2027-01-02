@@ -1053,15 +1053,15 @@ impl KernelWorker {
 
     fn publish_queue_saturation_notice(&mut self) {
         let drops = self.shared.saturated_count.load(Ordering::Acquire);
+        let _ = self.kernel.audit_log().append_value(
+            "runtime.queue_saturated",
+            serde_json::json!({ "dropped_total": drops }),
+        );
         self.publish_warning_notice(
             "queue-saturation-notice",
             "操作队列状态",
             "操作队列已满",
             "部分快速操作因队列达到上限已被安全拒绝，请稍后重试",
-        );
-        let _ = self.kernel.audit_log().append_value(
-            "runtime.queue_saturated",
-            serde_json::json!({ "dropped_total": drops }),
         );
     }
 
