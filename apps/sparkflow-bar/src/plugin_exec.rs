@@ -27,8 +27,8 @@ pub(crate) use plugin_script_exec::invoke_script_plugin;
 #[cfg(unix)]
 use plugin_script_exec::read_bounded_line;
 use plugin_script_exec::{
-    ScriptHostSession, kill_pid_tree, kill_process_tree, read_bounded_stdout, run_script_direct,
-    try_script_host,
+    ScriptHostOutcome, ScriptHostSession, kill_pid_tree, kill_process_tree,
+    kill_reaped_child_group, read_bounded_stdout, run_script_direct, try_script_host,
 };
 pub(crate) use plugin_wasm_exec::invoke_wasm_plugin;
 use plugin_wasm_exec::{WasmHostSession, run_wasm_plugin};
@@ -36,7 +36,8 @@ use plugin_wasm_exec::{WasmHostSession, run_wasm_plugin};
 use super::plugin_integrity::ResolvedWasmQuota;
 #[cfg(test)]
 use super::plugin_integrity::build_wasm_wire_manifest_and_hash;
-use super::plugin_reaper;
+use super::plugin_invoke::is_pure_query_eligible;
+use super::plugin_reaper::{self, CleanupSlotReservation};
 use super::{
     DEFAULT_SCRIPT_TIMEOUT_MS, InstalledPlugin, MAX_MANIFEST_BYTES, MAX_SCRIPT_TIMEOUT_MS,
     PluginArg, PluginBatchCallback, PluginError, PluginItemMeta, PluginKind, PluginQueryBatch,
@@ -217,19 +218,28 @@ pub(super) fn manifest_indicates_wasm(bytes: &[u8]) -> bool {
         .unwrap_or(true)
 }
 
+#[derive(Clone, Copy)]
+struct ActiveChildEntry {
+    pid: Option<u32>,
+    reaped: bool,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct ActiveChildRegistry {
     next_token: Arc<AtomicU64>,
-    pids: Arc<Mutex<BTreeMap<u64, Option<u32>>>>,
+    pids: Arc<Mutex<BTreeMap<u64, ActiveChildEntry>>>,
 }
 
 impl ActiveChildRegistry {
-    fn lock_pids(&self) -> Result<MutexGuard<'_, BTreeMap<u64, Option<u32>>>, PluginError> {
+    fn lock_pids(&self) -> Result<MutexGuard<'_, BTreeMap<u64, ActiveChildEntry>>, PluginError> {
         self.pids
             .lock()
             .map_err(|_| PluginError::Execution("active child registry lock poisoned".into()))
     }
-    pub(super) fn try_reserve(&self) -> Result<ChildSlotReservation, PluginError> {
+    pub(super) fn try_reserve(
+        &self,
+        cleanup_slot: Option<CleanupSlotReservation>,
+    ) -> Result<ChildSlotReservation, PluginError> {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let mut map = self.lock_pids()?;
         if map.len() >= MAX_ACTIVE_CHILDREN {
@@ -237,31 +247,59 @@ impl ActiveChildRegistry {
                 "active child process registry capacity reached".into(),
             ));
         }
-        map.insert(token, None);
+        map.insert(
+            token,
+            ActiveChildEntry {
+                pid: None,
+                reaped: false,
+            },
+        );
         Ok(ChildSlotReservation {
             token,
             bound: false,
+            cleanup_slot,
             registry: self.clone(),
         })
     }
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn register(&self, pid: u32) -> Result<ChildPidGuard, PluginError> {
-        self.try_reserve()?.bind(pid)
+        self.try_reserve(None)?.bind(pid)
     }
     pub(super) fn active_pids(&self) -> Vec<u32> {
         self.pids
             .lock()
-            .map(|m| m.values().filter_map(|p| *p).collect())
+            .map(|m| m.values().filter_map(|e| e.pid).collect())
             .unwrap_or_default()
     }
-    pub(super) fn kill_all(&self) {
-        self.active_pids().into_iter().for_each(kill_pid_tree);
+    pub(super) fn kill_all_async(&self) {
+        let entries: Vec<(u32, bool)> = self
+            .pids
+            .lock()
+            .map(|m| {
+                m.values()
+                    .filter_map(|e| e.pid.map(|pid| (pid, e.reaped)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if entries.is_empty() {
+            return;
+        }
+        plugin_reaper::submit_cleanup(move || {
+            for (pid, reaped) in entries {
+                if reaped {
+                    kill_reaped_child_group(pid);
+                } else {
+                    kill_pid_tree(pid);
+                }
+            }
+        });
     }
 }
 
 pub(super) struct ChildSlotReservation {
     token: u64,
     bound: bool,
+    cleanup_slot: Option<CleanupSlotReservation>,
     registry: ActiveChildRegistry,
 }
 impl ChildSlotReservation {
@@ -269,10 +307,18 @@ impl ChildSlotReservation {
         if pid == 0 {
             return Err(PluginError::Execution("invalid child process id".into()));
         }
-        self.registry.lock_pids()?.insert(self.token, Some(pid));
+        self.registry.lock_pids()?.insert(
+            self.token,
+            ActiveChildEntry {
+                pid: Some(pid),
+                reaped: false,
+            },
+        );
         self.bound = true;
+        let cleanup_slot = self.cleanup_slot.take();
         Ok(ChildPidGuard {
             token: self.token,
+            cleanup_slot,
             registry: self.registry.clone(),
         })
     }
@@ -288,7 +334,20 @@ impl Drop for ChildSlotReservation {
 }
 pub(super) struct ChildPidGuard {
     token: u64,
+    cleanup_slot: Option<CleanupSlotReservation>,
     registry: ActiveChildRegistry,
+}
+impl ChildPidGuard {
+    pub(super) fn mark_reaped(&self) {
+        if let Ok(mut map) = self.registry.pids.lock()
+            && let Some(entry) = map.get_mut(&self.token)
+        {
+            entry.reaped = true;
+        }
+    }
+    pub(super) fn take_cleanup_slot(&mut self) -> Option<CleanupSlotReservation> {
+        self.cleanup_slot.take()
+    }
 }
 impl Drop for ChildPidGuard {
     fn drop(&mut self) {
@@ -454,8 +513,12 @@ fn spawn_pool<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
         .collect()
 }
 
+#[cfg(test)]
 pub(super) fn join_bounded(handles: &mut Vec<JoinHandle<()>>, budget: Duration) {
-    let deadline = Instant::now() + budget;
+    join_until(handles, Instant::now() + budget);
+}
+
+pub(super) fn join_until(handles: &mut Vec<JoinHandle<()>>, deadline: Instant) {
     let mut pending = std::mem::take(handles);
     while !pending.is_empty() {
         let (done, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(JoinHandle::is_finished);
@@ -594,12 +657,8 @@ impl BridgeCore {
         if self.is_shutting_down() {
             return Err(PluginError::Execution("plugin bridge shutting down".into()));
         }
-        if plugin_reaper::is_reaper_overloaded() {
-            return Err(PluginError::Execution(
-                "cleanup coordinator saturated".into(),
-            ));
-        }
-        self.active_children.try_reserve()
+        let cleanup_slot = plugin_reaper::reserve_cleanup_slots(1)?;
+        self.active_children.try_reserve(Some(cleanup_slot))
     }
     pub(super) fn bind_child_slot(
         &self,
@@ -616,28 +675,39 @@ impl BridgeCore {
     }
     pub(super) fn bind_child_slot_with<R: Send + 'static>(
         &self,
-        reservation: ChildSlotReservation,
+        mut reservation: ChildSlotReservation,
         mut child: Child,
         resource: R,
         on_reaped: impl FnOnce(R) + Send + 'static,
     ) -> Result<(Child, ChildPidGuard, R), PluginError> {
-        let (guard, err) = match reservation.bind(child.id()) {
-            Ok(guard) if !self.is_shutting_down() => return Ok((child, guard, resource)),
+        let fallback_slot = reservation.cleanup_slot.take();
+        let (mut guard, err) = match reservation.bind(child.id()) {
+            Ok(mut guard) if !self.is_shutting_down() => {
+                guard.cleanup_slot = fallback_slot;
+                return Ok((child, guard, resource));
+            }
             Ok(guard) => (
                 Some(guard),
                 PluginError::Execution("plugin bridge shutting down".into()),
             ),
             Err(err) => (None, err),
         };
-        plugin_reaper::submit_cleanup(move || {
+        let slot = guard
+            .as_mut()
+            .and_then(ChildPidGuard::take_cleanup_slot)
+            .or(fallback_slot);
+        plugin_reaper::submit_cleanup_reserved(slot, move || {
             kill_process_tree(&mut child);
+            if let Some(ref g) = guard {
+                g.mark_reaped();
+            }
             drop(guard);
             on_reaped(resource);
         });
         Err(err)
     }
-    pub(super) fn kill_active_children(&self) {
-        self.active_children.kill_all();
+    pub(super) fn kill_active_children_async(&self) {
+        self.active_children.kill_all_async();
     }
     fn session_slot<K: Ord + Clone, S: Send + 'static>(
         &self,
@@ -673,14 +743,17 @@ impl BridgeCore {
         self.shutting_down.store(true, Ordering::Release);
         self.latest_sequence.fetch_add(1, Ordering::AcqRel);
     }
-    pub(super) fn shutdown_hosts_bounded(&self, budget: Duration) {
+    pub(super) fn shutdown_hosts_until(&self, dl: Instant) {
         self.begin_shutdown();
-        self.kill_active_children();
-        let dl = Instant::now() + budget;
+        self.kill_active_children_async();
         let busy_script = take_and_clear_idle_slots(&self.script_host_sessions, dl);
         let busy_wasm = take_and_clear_idle_slots(&self.wasm_host_sessions, dl);
         clear_busy_slots_until(busy_script, dl);
         clear_busy_slots_until(busy_wasm, dl);
+    }
+    #[cfg(test)]
+    pub(super) fn shutdown_hosts_bounded(&self, budget: Duration) {
+        self.shutdown_hosts_until(Instant::now() + budget);
     }
     pub(super) fn item_meta(&self, id: &str) -> Option<PluginItemMeta> {
         self.meta_cache.lock().ok().and_then(|c| c.get(id).cloned())
@@ -688,7 +761,12 @@ impl BridgeCore {
     fn cache_batch_metas(&self, batch: &PluginQueryBatch) {
         if let Ok(mut cache) = self.meta_cache.lock() {
             cache.clear();
-            for item in batch.items.iter().take(MAX_CACHED_META) {
+            for item in batch
+                .items
+                .iter()
+                .filter(|it| !it.meta.is_static_placeholder())
+                .take(MAX_CACHED_META)
+            {
                 cache.insert(item.meta.item_id.clone(), item.meta.clone());
             }
         }
@@ -713,23 +791,32 @@ impl BridgeCore {
             if self.is_stale(seq) || self.is_shutting_down() {
                 return PluginQueryBatch::default();
             }
-            if matches!(p.kind, PluginKind::Workflow { script: None, .. }) {
-                agg.items.push(workflow_rich_item(p));
-                continue;
+            match &p.kind {
+                PluginKind::Workflow { .. } => {
+                    agg.items.push(workflow_rich_item(p));
+                    continue;
+                }
+                PluginKind::ScriptFilter { timeout, .. } => {
+                    if !is_pure_query_eligible(p) {
+                        agg.items.push(workflow_rich_item(p));
+                        continue;
+                    }
+                    let pd = (Instant::now() + (*timeout).min(cap)).min(deadline);
+                    pending += usize::from(
+                        exec_tx
+                            .try_send(ExecTask(p.clone(), arg, seq, pd, tx.clone()))
+                            .is_ok(),
+                    );
+                }
+                PluginKind::Wasm { .. } => {
+                    let pd = (Instant::now() + cap).min(deadline);
+                    pending += usize::from(
+                        exec_tx
+                            .try_send(ExecTask(p.clone(), arg, seq, pd, tx.clone()))
+                            .is_ok(),
+                    );
+                }
             }
-            let pt = match &p.kind {
-                PluginKind::ScriptFilter { timeout, .. } => (*timeout).min(cap),
-                PluginKind::Workflow {
-                    script: Some(s), ..
-                } => s.timeout.min(cap),
-                _ => cap,
-            };
-            let pd = (Instant::now() + pt).min(deadline);
-            pending += usize::from(
-                exec_tx
-                    .try_send(ExecTask(p.clone(), arg, seq, pd, tx.clone()))
-                    .is_ok(),
-            );
         }
         drop(tx);
         while got < pending && !self.is_stale(seq) && !self.is_shutting_down() {
@@ -763,13 +850,29 @@ impl BridgeCore {
             return PluginQueryBatch::default();
         }
         let mut b = match &task.0.kind {
-            PluginKind::ScriptFilter { .. }
-            | PluginKind::Workflow {
-                script: Some(_), ..
-            } => try_script_host(self, task, rem, drainer)
-                .unwrap_or_else(|| run_script_direct(self, task, drainer).unwrap_or_default()),
+            PluginKind::ScriptFilter { .. } => {
+                if !is_pure_query_eligible(&task.0) {
+                    PluginQueryBatch {
+                        items: vec![workflow_rich_item(&task.0)],
+                        ..Default::default()
+                    }
+                } else {
+                    match try_script_host(self, task, rem, drainer) {
+                        ScriptHostOutcome::Completed(batch) => batch,
+                        ScriptHostOutcome::HostBinaryUnavailable => {
+                            run_script_direct(self, task, drainer).unwrap_or_default()
+                        }
+                        ScriptHostOutcome::Rejected(_)
+                        | ScriptHostOutcome::TimedOut
+                        | ScriptHostOutcome::ProtocolError(_) => PluginQueryBatch::default(),
+                    }
+                }
+            }
             PluginKind::Wasm { .. } => run_wasm_plugin(self, task),
-            PluginKind::Workflow { script: None, .. } => PluginQueryBatch::default(),
+            PluginKind::Workflow { .. } => PluginQueryBatch {
+                items: vec![workflow_rich_item(&task.0)],
+                ..Default::default()
+            },
         };
         for item in &mut b.items {
             item.meta
@@ -816,8 +919,27 @@ pub(super) fn workflow_rich_item(p: &InstalledPlugin) -> PluginRichItem {
         _ => p.keyword.clone(),
     };
     let sub = non_empty(Some(&text)).map(str::to_owned);
-    let (id, arg) = (format!("plugin:{}", p.id), Some(PluginArg::Single(text)));
-    simple_rich_item(p, id, p.name.clone(), sub, arg, true, BTreeMap::new())
+    let arg = match &p.kind {
+        // Static discoverable rows for script-backed workflows and non-pure script filters
+        // must not populate `arg` with description text, so pressing Enter executes the
+        // script and surfaces its actual output.
+        PluginKind::Workflow {
+            script: Some(_), ..
+        }
+        | PluginKind::ScriptFilter { .. } => None,
+        PluginKind::Workflow { script: None, .. } | PluginKind::Wasm { .. } => {
+            Some(PluginArg::Single(text))
+        }
+    };
+    simple_rich_item(
+        p,
+        format!("plugin:{}", p.id),
+        p.name.clone(),
+        sub,
+        arg,
+        true,
+        BTreeMap::new(),
+    )
 }
 
 #[cfg(unix)]
@@ -940,254 +1062,5 @@ pub(super) fn default_async_timeout() -> Duration {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ms(n: u64) -> Duration {
-        Duration::from_millis(n)
-    }
-    fn flag(v: bool) -> Arc<AtomicBool> {
-        Arc::new(AtomicBool::new(v))
-    }
-    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
-        let dl = Instant::now() + timeout;
-        while !pred() && Instant::now() < dl {
-            thread::sleep(ms(5));
-        }
-        pred()
-    }
-    type DropRec = Arc<(AtomicBool, Mutex<Option<thread::ThreadId>>)>;
-    struct SlowDropSession(Arc<AtomicBool>, DropRec);
-    impl SlowDropSession {
-        fn new(gate: &Arc<AtomicBool>) -> (Self, DropRec) {
-            let rec = Arc::new((AtomicBool::new(false), Mutex::new(None)));
-            (Self(Arc::clone(gate), Arc::clone(&rec)), rec)
-        }
-    }
-    impl Drop for SlowDropSession {
-        fn drop(&mut self) {
-            let _ = wait_until(ms(2000), || self.0.load(Ordering::Acquire));
-            *self.1.1.lock().unwrap() = Some(thread::current().id());
-            self.1.0.store(true, Ordering::Release);
-        }
-    }
-    fn spawn_gated(rel: &Arc<AtomicBool>) -> JoinHandle<()> {
-        let r = Arc::clone(rel);
-        thread::spawn(move || {
-            while !r.load(Ordering::Acquire) {
-                thread::sleep(ms(5));
-            }
-        })
-    }
-    fn fill_slots<S: Send + 'static>(map: &SessionMap<String, S>) -> Vec<SessionSlot<S>> {
-        (0..MAX_SESSION_SLOTS)
-            .map(|i| get_or_insert_slot(map, format!("slot-{i:02}")).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn active_child_registry_fails_closed_at_capacity_without_evicting_existing_pids() {
-        let reg = ActiveChildRegistry::default();
-        let mut guards: Vec<_> = (1..=(MAX_ACTIVE_CHILDREN as u32))
-            .map(|i| reg.register(10_000 + i).unwrap())
-            .collect();
-        let err = reg.register(99_999).err().expect("fail closed");
-        let tracked = reg.active_pids();
-        assert!(err.to_string().contains("capacity reached"));
-        assert_eq!(tracked.len(), MAX_ACTIVE_CHILDREN);
-        assert!(tracked.contains(&10_001) && !tracked.contains(&99_999));
-        assert!(tracked.contains(&(10_000 + MAX_ACTIVE_CHILDREN as u32)));
-        drop(guards.remove(0));
-        let extra = reg.register(88_888).expect("released slot");
-        assert_eq!(reg.active_pids().len(), MAX_ACTIVE_CHILDREN);
-        assert!(reg.active_pids().contains(&88_888));
-        drop((extra, guards));
-        assert!(reg.active_pids().is_empty());
-    }
-
-    #[test]
-    fn session_slot_pool_fails_closed_when_all_slots_are_busy_without_evicting_locked_slot() {
-        let map_lock: SessionMap<String, u32> = Mutex::new(BTreeMap::new());
-        let slots = fill_slots(&map_lock);
-        let mut guards: Vec<_> = slots.iter().map(|s| s.lock().unwrap()).collect();
-        for (i, g) in guards.iter_mut().enumerate() {
-            **g = Some(i as u32);
-        }
-        assert!(get_or_insert_slot(&map_lock, "overflow".into()).is_none());
-        let check = |skip: usize| {
-            let map = map_lock.lock().unwrap();
-            assert_eq!(map.len(), MAX_SESSION_SLOTS);
-            for (i, orig) in slots.iter().enumerate().skip(skip) {
-                assert!(Arc::ptr_eq(orig, &map[&format!("slot-{i:02}")]));
-            }
-            map
-        };
-        assert!(!check(0).contains_key("overflow"));
-        drop(guards.remove(0));
-        let ov = get_or_insert_slot(&map_lock, "overflow".into()).unwrap();
-        assert!(ov.try_lock().is_ok());
-        let map = check(1);
-        assert!(!map.contains_key("slot-00") && map.contains_key("overflow"));
-        drop((map, guards));
-    }
-
-    #[test]
-    fn join_bounded_hands_unfinished_handle_to_reaper_without_detaching() {
-        let (rel, exited) = (flag(false), flag(false));
-        let (r, e) = (Arc::clone(&rel), Arc::clone(&exited));
-        let slow = thread::spawn(move || {
-            while !r.load(Ordering::Acquire) {
-                thread::sleep(ms(2));
-            }
-            e.store(true, Ordering::Release);
-        });
-        let (mut handles, t0) = (vec![thread::spawn(|| {}), slow], Instant::now());
-        join_bounded(&mut handles, ms(25));
-        assert!(handles.is_empty() && t0.elapsed() < ms(120));
-        assert!(!exited.load(Ordering::Acquire) && plugin_reaper::pending_cleanup_count() >= 1);
-        rel.store(true, Ordering::Release);
-        assert!(wait_until(ms(2000), || exited.load(Ordering::Acquire)));
-    }
-
-    #[test]
-    fn eviction_and_shutdown_handoff_slow_drop_sessions_asynchronously() {
-        let (caller_tid, gate) = (thread::current().id(), flag(false));
-        let map_lock: SessionMap<String, SlowDropSession> = Mutex::new(BTreeMap::new());
-        let slots = fill_slots(&map_lock);
-        let (s0, r0) = SlowDropSession::new(&gate);
-        *slots[0].lock().unwrap() = Some(s0);
-        let guards: Vec<_> = slots.iter().skip(1).map(|s| s.lock().unwrap()).collect();
-        let t0 = Instant::now();
-        assert!(get_or_insert_slot(&map_lock, "overflow".into()).is_some());
-        assert!(t0.elapsed() < ms(100) && !r0.0.load(Ordering::Acquire));
-        drop(guards);
-        let ((s1, r1), (s2, r2)) = (SlowDropSession::new(&gate), SlowDropSession::new(&gate));
-        (*slots[1].lock().unwrap(), *slots[2].lock().unwrap()) = (Some(s1), Some(s2));
-        let (busy, (acq_tx, acq_rx)) = (Arc::clone(&slots[2]), mpsc::channel());
-        let holder = thread::spawn(move || {
-            let _g = busy.lock().unwrap();
-            acq_tx.send(()).unwrap();
-            thread::sleep(ms(15));
-        });
-        acq_rx.recv().unwrap();
-        let (t1, dl) = (Instant::now(), Instant::now() + ms(80));
-        clear_busy_slots_until(take_and_clear_idle_slots(&map_lock, dl), dl);
-        assert!(t1.elapsed() < ms(200));
-        drop(slots);
-        holder.join().unwrap();
-        gate.store(true, Ordering::Release);
-        let recs = [&r0, &r1, &r2];
-        assert!(wait_until(ms(2000), || recs
-            .iter()
-            .all(|r| r.0.load(Ordering::Acquire))));
-        recs.iter()
-            .for_each(|r| assert_ne!(*r.1.lock().unwrap(), Some(caller_tid)));
-    }
-
-    #[test]
-    fn shutdown_hosts_bounded_never_blocks_on_locked_slot() {
-        let core = BridgeCore::default();
-        let locked = get_or_insert_slot(&core.script_host_sessions, "busy".into()).unwrap();
-        let _idle = get_or_insert_slot(&core.wasm_host_sessions, (PathBuf::from("w"), "i".into()));
-        let ((acq_tx, acq_rx), (rel_tx, rel_rx)) = (mpsc::channel(), mpsc::channel());
-        let holder = thread::spawn(move || {
-            let _g = locked.lock().unwrap();
-            acq_tx.send(()).unwrap();
-            let _ = rel_rx.recv();
-        });
-        acq_rx.recv().unwrap();
-        let t0 = Instant::now();
-        core.shutdown_hosts_bounded(ms(40));
-        let elapsed = t0.elapsed();
-        let _ = rel_tx.send(());
-        holder.join().unwrap();
-        assert!(elapsed < ms(120) && core.is_shutting_down());
-        assert!(core.script_host_sessions.lock().unwrap().is_empty());
-        assert!(core.wasm_host_sessions.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn clear_busy_slots_and_join_bounded_never_starve_cleanup_workers() {
-        let (rel, gate) = (flag(false), flag(false));
-        let mut handles: Vec<_> = (0..4).map(|_| spawn_gated(&rel)).collect();
-        join_bounded(&mut handles, ms(10));
-        let (mut recs, mut slots) = (Vec::new(), Vec::new());
-        for _ in 0..4 {
-            let (sess, rec) = SlowDropSession::new(&gate);
-            recs.push(rec);
-            slots.push(Arc::new(Mutex::new(Some(sess))));
-        }
-        let guards: Vec<_> = slots.iter().map(|s| s.lock().unwrap()).collect();
-        clear_busy_slots_until(slots.clone(), Instant::now() + ms(5));
-        let ((done_tx, done_rx), t0) = (mpsc::sync_channel(1), Instant::now());
-        plugin_reaper::submit_cleanup(move || {
-            let _ = done_tx.send(());
-        });
-        done_rx.recv_timeout(ms(100)).expect("cleanup starved");
-        assert!(t0.elapsed() < ms(100));
-        rel.store(true, Ordering::Release);
-        drop(guards);
-        gate.store(true, Ordering::Release);
-        assert!(wait_until(ms(2000), || recs
-            .iter()
-            .all(|r| r.0.load(Ordering::Acquire))));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn bind_child_slot_shutdown_race_reaps_child_holds_guard_and_runs_cleanup_after_exit() {
-        use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
-        let pid_alive = |pid: u32| {
-            Command::new("/bin/kill")
-                .args(["-0", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        };
-        let tmp = tempfile::tempdir().unwrap();
-        let sock_dir = tmp.path().join("sock");
-        std::fs::create_dir_all(&sock_dir).unwrap();
-        let core = BridgeCore::default();
-        let res = core.reserve_child_slot().unwrap();
-        let child = Command::new("/bin/sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        core.begin_shutdown();
-        let st = Arc::new([
-            AtomicBool::new(false),
-            AtomicBool::new(true),
-            AtomicBool::new(true),
-        ]);
-        let (s, c, d, t0) = (
-            Arc::clone(&st),
-            core.clone(),
-            sock_dir.clone(),
-            Instant::now(),
-        );
-        let cb: Box<dyn FnOnce() + Send> = Box::new(move || {
-            s[1].store(pid_alive(pid), Ordering::Release);
-            s[2].store(
-                c.active_children.active_pids().contains(&pid),
-                Ordering::Release,
-            );
-            let _ = std::fs::remove_dir_all(&d);
-            s[0].store(true, Ordering::Release);
-        });
-        let err = core.bind_child_slot(res, child, Some(cb)).err().unwrap();
-        assert!(err.to_string().contains("shutting down") && t0.elapsed() < ms(100));
-        assert!(core.active_children.active_pids().contains(&pid) || !pid_alive(pid));
-        assert!(wait_until(ms(3000), || st[0].load(Ordering::Acquire)));
-        assert!(!st[1].load(Ordering::Acquire) && !st[2].load(Ordering::Acquire));
-        assert!(
-            !pid_alive(pid) && !sock_dir.exists() && core.active_children.active_pids().is_empty()
-        );
-    }
-}
+#[path = "plugin_exec_unit_tests.rs"]
+mod tests;

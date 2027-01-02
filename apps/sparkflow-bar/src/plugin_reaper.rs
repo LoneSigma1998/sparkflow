@@ -2,7 +2,12 @@
 //! `sparkflow-bar` warm-path host sessions, timed-out children, busy session
 //! slots, and unfinished teardown `JoinHandle`s.
 //!
-//! Architecture (`CARBON-R6-P1-3`):
+//! Architecture (`CARBON-R6-P1-3`, `CODEX-R6-P1-2`):
+//! - Verified retryable singleton (`Mutex<Option<Arc<CleanupCoordinator>>>`):
+//!   confirms ALL `sf-cleanup-*` closure workers AND `sf-reap-poll` actually
+//!   spawned and entered their loops before publishing the coordinator. On any
+//!   spawn failure, partial threads are shut down cleanly, the singleton stays
+//!   uninitialized (retryable), and callers fail closed.
 //! - Dedicated closure workers (`sf-cleanup-0`, `sf-cleanup-1`) execute ONLY
 //!   finite active cleanup closures (`kill_process_tree`, `remove_dir_all`,
 //!   `drop(WasmHostSession)`, `drop(ScriptHostSession)`). They NEVER block on
@@ -11,18 +16,23 @@
 //!   `VecDeque<PollEntry>` and sweeps every 15ms (`wait_timeout`): it joins
 //!   ONLY already-finished `JoinHandle`s in O(1) and polls `FnMut() -> bool`
 //!   closures (e.g. `slot.try_lock()`) until ready.
-//! - Callers check `is_reaper_overloaded()` (`pending >= 256`) before spawning
-//!   additional children so backlog stays bounded without ever dropping
-//!   ownership or blocking 120ms warm-path callers.
+//! - Atomic slot reservation (`reserve_cleanup_slots`) reserves capacity
+//!   against `MAX_PENDING_CLEANUP_TASKS` BEFORE spawning child processes:
+//!   unused slots release on drop, while consumed slots release ONLY after
+//!   actual cleanup/reaping completes.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use super::PluginError;
+
 const REAPER_WORKERS: usize = 2;
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
+const READY_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const MAX_PENDING_CLEANUP_TASKS: usize = 256;
 
 type CleanupClosure = Box<dyn FnOnce() + Send + 'static>;
@@ -33,12 +43,35 @@ enum PollEntry {
     Poll(PollClosure),
 }
 
+struct WorkerAliveGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct PollerAliveGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for PollerAliveGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 struct CleanupCoordinator {
     closures: Mutex<VecDeque<CleanupClosure>>,
     closures_cv: Condvar,
     polls: Mutex<VecDeque<PollEntry>>,
     polls_cv: Condvar,
     pending: AtomicUsize,
+    shutdown: AtomicBool,
+    live_workers: Arc<AtomicUsize>,
+    poller_alive: Arc<AtomicBool>,
 }
 
 impl CleanupCoordinator {
@@ -49,32 +82,178 @@ impl CleanupCoordinator {
             polls: Mutex::new(VecDeque::with_capacity(32)),
             polls_cv: Condvar::new(),
             pending: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+            live_workers: Arc::new(AtomicUsize::new(0)),
+            poller_alive: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn is_overloaded(&self) -> bool {
-        self.pending.load(Ordering::Acquire) >= MAX_PENDING_CLEANUP_TASKS
+    fn is_healthy(&self) -> bool {
+        !self.shutdown.load(Ordering::Acquire)
+            && self.live_workers.load(Ordering::Acquire) == REAPER_WORKERS
+            && self.poller_alive.load(Ordering::Acquire)
     }
 
-    fn enqueue_closure(&self, task: CleanupClosure) {
+    #[cfg(test)]
+    fn is_overloaded(&self) -> bool {
+        !self.is_healthy() || self.pending.load(Ordering::Acquire) >= MAX_PENDING_CLEANUP_TASKS
+    }
+
+    fn signal_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.closures_cv.notify_all();
+        self.polls_cv.notify_all();
+    }
+
+    fn start_with_spawner<F>(mut spawner: F) -> Result<Arc<Self>, PluginError>
+    where
+        F: FnMut(String, Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>,
+    {
+        let coord = Arc::new(Self::new());
+        let expected_threads = REAPER_WORKERS + 1;
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(expected_threads);
+        let mut handles = Vec::with_capacity(expected_threads);
+
+        let spawn_result: io::Result<()> = (|| {
+            for idx in 0..REAPER_WORKERS {
+                let c = Arc::clone(&coord);
+                let tx = ready_tx.clone();
+                let handle = spawner(
+                    format!("sf-cleanup-{idx}"),
+                    Box::new(move || {
+                        c.live_workers.fetch_add(1, Ordering::AcqRel);
+                        let _guard = WorkerAliveGuard {
+                            counter: Arc::clone(&c.live_workers),
+                        };
+                        let _ = tx.send(());
+                        while let Some(task) = c.pop_closure_blocking() {
+                            task();
+                            c.pending.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }),
+                )?;
+                handles.push(handle);
+            }
+            let c = Arc::clone(&coord);
+            let tx = ready_tx.clone();
+            let poll_handle = spawner(
+                "sf-reap-poll".into(),
+                Box::new(move || {
+                    c.poller_alive.store(true, Ordering::Release);
+                    let _guard = PollerAliveGuard {
+                        flag: Arc::clone(&c.poller_alive),
+                    };
+                    let _ = tx.send(());
+                    c.run_poll_loop();
+                }),
+            )?;
+            handles.push(poll_handle);
+            Ok(())
+        })();
+        drop(ready_tx);
+
+        if let Err(err) = spawn_result {
+            coord.signal_shutdown();
+            for h in handles {
+                let _ = h.join();
+            }
+            return Err(PluginError::Execution(format!(
+                "failed to spawn cleanup coordinator thread: {err}"
+            )));
+        }
+
+        for _ in 0..expected_threads {
+            if ready_rx.recv_timeout(READY_TIMEOUT).is_err() {
+                coord.signal_shutdown();
+                for h in handles {
+                    let _ = h.join();
+                }
+                return Err(PluginError::Execution(
+                    "cleanup coordinator thread failed readiness handshake".into(),
+                ));
+            }
+        }
+
+        if !coord.is_healthy() {
+            coord.signal_shutdown();
+            for h in handles {
+                let _ = h.join();
+            }
+            return Err(PluginError::Execution(
+                "cleanup coordinator unhealthy after startup".into(),
+            ));
+        }
+
+        Ok(coord)
+    }
+
+    fn start_default() -> Result<Arc<Self>, PluginError> {
+        Self::start_with_spawner(|name, body| thread::Builder::new().name(name).spawn(body))
+    }
+
+    fn try_reserve_slots(
+        self: &Arc<Self>,
+        count: usize,
+    ) -> Result<CleanupSlotReservation, PluginError> {
+        if !self.is_healthy() {
+            return Err(PluginError::Execution(
+                "cleanup coordinator is not healthy".into(),
+            ));
+        }
+        if count == 0 {
+            return Ok(CleanupSlotReservation {
+                coord: Arc::clone(self),
+                remaining: 0,
+            });
+        }
+        loop {
+            let cur = self.pending.load(Ordering::Acquire);
+            let Some(next) = cur.checked_add(count) else {
+                return Err(PluginError::Execution(
+                    "cleanup coordinator saturated".into(),
+                ));
+            };
+            if next > MAX_PENDING_CLEANUP_TASKS {
+                return Err(PluginError::Execution(
+                    "cleanup coordinator saturated".into(),
+                ));
+            }
+            if self
+                .pending
+                .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(CleanupSlotReservation {
+                    coord: Arc::clone(self),
+                    remaining: count,
+                });
+            }
+        }
+    }
+
+    fn enqueue_closure(&self, task: CleanupClosure, increment_pending: bool) {
         let mut queue = self.closures.lock().unwrap_or_else(|e| e.into_inner());
-        let overloaded =
-            self.pending.fetch_add(1, Ordering::AcqRel) + 1 >= MAX_PENDING_CLEANUP_TASKS;
-        // Never drop ownership obligations and never block the 120ms caller;
-        // backpressure is enforced upstream via `is_reaper_overloaded()`.
+        let total = if increment_pending {
+            self.pending.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.pending.load(Ordering::Acquire)
+        };
         queue.push_back(task);
-        if overloaded {
+        if total >= MAX_PENDING_CLEANUP_TASKS {
             self.closures_cv.notify_all();
         } else {
             self.closures_cv.notify_one();
         }
     }
 
-    fn pop_closure_blocking(&self) -> CleanupClosure {
+    fn pop_closure_blocking(&self) -> Option<CleanupClosure> {
         let mut queue = self.closures.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(task) = queue.pop_front() {
-                return task;
+                return Some(task);
+            }
+            if self.shutdown.load(Ordering::Acquire) {
+                return None;
             }
             queue = self
                 .closures_cv
@@ -83,9 +262,11 @@ impl CleanupCoordinator {
         }
     }
 
-    fn enqueue_poll(&self, entry: PollEntry) {
+    fn enqueue_poll(&self, entry: PollEntry, increment_pending: bool) {
         let mut queue = self.polls.lock().unwrap_or_else(|e| e.into_inner());
-        self.pending.fetch_add(1, Ordering::AcqRel);
+        if increment_pending {
+            self.pending.fetch_add(1, Ordering::AcqRel);
+        }
         queue.push_back(entry);
         self.polls_cv.notify_one();
     }
@@ -130,14 +311,20 @@ impl CleanupCoordinator {
             {
                 let mut queue = self.polls.lock().unwrap_or_else(|e| e.into_inner());
                 while local.is_empty() && queue.is_empty() {
+                    if self.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
                     queue = self.polls_cv.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
                 local.append(&mut queue);
             }
             self.sweep_polls_once(&mut local);
+            if local.is_empty() && self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
             if !local.is_empty() {
                 let mut queue = self.polls.lock().unwrap_or_else(|e| e.into_inner());
-                if queue.is_empty() {
+                if queue.is_empty() && !self.shutdown.load(Ordering::Acquire) {
                     let (g, _) = self
                         .polls_cv
                         .wait_timeout(queue, POLL_INTERVAL)
@@ -150,65 +337,119 @@ impl CleanupCoordinator {
     }
 }
 
-static COORDINATOR: OnceLock<&'static CleanupCoordinator> = OnceLock::new();
+/// Atomic reservation of `remaining` cleanup slots in [`CleanupCoordinator`].
+/// Unused slots are returned to the pool on [`Drop`]; consumed slots stay
+/// occupied until the asynchronous cleanup/reap operation finishes.
+pub(crate) struct CleanupSlotReservation {
+    coord: Arc<CleanupCoordinator>,
+    remaining: usize,
+}
 
-fn coordinator() -> &'static CleanupCoordinator {
-    COORDINATOR.get_or_init(|| {
-        let coord: &'static CleanupCoordinator = Box::leak(Box::new(CleanupCoordinator::new()));
-        for idx in 0..REAPER_WORKERS {
-            let name = format!("sf-cleanup-{idx}");
-            let _ = thread::Builder::new().name(name).spawn(move || {
-                loop {
-                    let task = coord.pop_closure_blocking();
-                    task();
-                    coord.pending.fetch_sub(1, Ordering::AcqRel);
-                }
-            });
+impl CleanupSlotReservation {
+    /// Consumes one reserved slot to enqueue a finite active cleanup closure.
+    /// The slot is released ONLY after the worker finishes running `task`.
+    pub(crate) fn submit_cleanup(mut self, task: impl FnOnce() + Send + 'static) {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            self.coord.enqueue_closure(Box::new(task), false);
+        } else {
+            self.coord.enqueue_closure(Box::new(task), true);
         }
-        let _ = thread::Builder::new()
-            .name("sf-reap-poll".into())
-            .spawn(move || coord.run_poll_loop());
-        coord
-    })
+    }
+
+    /// Consumes one reserved slot to hand an unfinished `JoinHandle` to
+    /// `sf-reap-poll`. The slot is released ONLY after the handle is joined.
+    pub(crate) fn submit_join_handle(mut self, handle: JoinHandle<()>) {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            self.coord.enqueue_poll(PollEntry::Join(handle), false);
+        } else {
+            self.coord.enqueue_poll(PollEntry::Join(handle), true);
+        }
+    }
+}
+
+impl Drop for CleanupSlotReservation {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            self.coord
+                .pending
+                .fetch_sub(self.remaining, Ordering::AcqRel);
+            self.remaining = 0;
+        }
+    }
+}
+
+static COORDINATOR: Mutex<Option<Arc<CleanupCoordinator>>> = Mutex::new(None);
+
+fn try_coordinator() -> Result<Arc<CleanupCoordinator>, PluginError> {
+    let mut guard = COORDINATOR.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref()
+        && existing.is_healthy()
+    {
+        return Ok(Arc::clone(existing));
+    }
+    let started = CleanupCoordinator::start_default()?;
+    *guard = Some(Arc::clone(&started));
+    Ok(started)
+}
+
+/// Atomically verifies the cleanup coordinator is alive and reserves `count`
+/// cleanup slots BEFORE spawning any child process or background scan thread.
+pub(crate) fn reserve_cleanup_slots(count: usize) -> Result<CleanupSlotReservation, PluginError> {
+    let coord = try_coordinator()?;
+    coord.try_reserve_slots(count)
 }
 
 /// Transfers a finite active cleanup closure (host teardown, process-tree kill,
 /// socket-dir removal) to the dedicated `sf-cleanup-*` workers. Never blocks
 /// the caller thread and is isolated from wedged `JoinHandle` / busy-slot polls.
 pub(crate) fn submit_cleanup(task: impl FnOnce() + Send + 'static) {
-    coordinator().enqueue_closure(Box::new(task));
+    match try_coordinator() {
+        Ok(coord) => coord.enqueue_closure(Box::new(task), true),
+        Err(_) => task(),
+    }
+}
+
+/// Transfers a cleanup closure using an already-reserved slot if present, or
+/// falls back to [`submit_cleanup`].
+pub(crate) fn submit_cleanup_reserved(
+    reservation: Option<CleanupSlotReservation>,
+    task: impl FnOnce() + Send + 'static,
+) {
+    match reservation {
+        Some(res) => res.submit_cleanup(task),
+        None => submit_cleanup(task),
+    }
 }
 
 /// Transfers ownership of an unfinished `JoinHandle` to the non-blocking
 /// `sf-reap-poll` thread, which joins it in O(1) only after `is_finished()`.
 pub(crate) fn submit_join_handle(handle: JoinHandle<()>) {
-    coordinator().enqueue_poll(PollEntry::Join(handle));
+    if let Ok(coord) = try_coordinator() {
+        coord.enqueue_poll(PollEntry::Join(handle), true);
+    } else if handle.is_finished() {
+        let _ = handle.join();
+    }
 }
 
 /// Registers a non-blocking poll closure on `sf-reap-poll` (invoked every 15ms
 /// until it returns `true`), keeping `sf-cleanup-*` workers free of `slot.lock()`.
 pub(crate) fn submit_poll_cleanup(poll_fn: impl FnMut() -> bool + Send + 'static) {
-    coordinator().enqueue_poll(PollEntry::Poll(Box::new(poll_fn)));
+    if let Ok(coord) = try_coordinator() {
+        coord.enqueue_poll(PollEntry::Poll(Box::new(poll_fn)), true);
+    }
 }
 
-/// Returns `true` when queued/in-flight cleanup work reaches
-/// `MAX_PENDING_CLEANUP_TASKS`, allowing callers to fail closed before spawning
-/// more child processes.
-pub(crate) fn is_reaper_overloaded() -> bool {
-    coordinator().is_overloaded()
-}
-
-/// Returns the number of cleanup tasks currently queued or running in the coordinator.
+/// Returns the number of cleanup tasks/reservations currently tracked.
 #[cfg(test)]
 pub(crate) fn pending_cleanup_count() -> usize {
-    coordinator().pending.load(Ordering::Acquire)
+    try_coordinator().map_or(0, |c| c.pending.load(Ordering::Acquire))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
     use std::time::Instant;
 
     #[test]
@@ -305,9 +546,7 @@ mod tests {
             });
         }
 
-        // With 4 wedged JoinHandles AND 4 wedged busy-slot pollers active, a newly
-        // submitted cleanup closure must execute immediately on sf-cleanup-* (< 100ms).
-        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
         let t0 = Instant::now();
         submit_cleanup(move || {
             let _ = done_tx.send(());
@@ -315,13 +554,8 @@ mod tests {
         done_rx
             .recv_timeout(Duration::from_millis(100))
             .expect("submit_cleanup was starved by wedged joins/pollers");
-        assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "cleanup latency too high: {:?}",
-            t0.elapsed()
-        );
+        assert!(t0.elapsed() < Duration::from_millis(100));
 
-        // Release all wedged handles and busy slots and verify everything drains cleanly.
         release.store(true, Ordering::Release);
         drop(guards);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -337,11 +571,13 @@ mod tests {
     #[test]
     fn coordinator_reports_overload_at_capacity_and_recovers_after_drain() {
         let coord = CleanupCoordinator::new();
+        coord.live_workers.store(REAPER_WORKERS, Ordering::Release);
+        coord.poller_alive.store(true, Ordering::Release);
         for _ in 0..(MAX_PENDING_CLEANUP_TASKS - 1) {
-            coord.enqueue_poll(PollEntry::Poll(Box::new(|| true)));
+            coord.enqueue_poll(PollEntry::Poll(Box::new(|| true)), true);
         }
         assert!(!coord.is_overloaded());
-        coord.enqueue_poll(PollEntry::Poll(Box::new(|| true)));
+        coord.enqueue_poll(PollEntry::Poll(Box::new(|| true)), true);
         assert!(coord.is_overloaded());
 
         let mut local = VecDeque::new();
@@ -352,5 +588,121 @@ mod tests {
         );
         assert!(local.is_empty());
         assert!(!coord.is_overloaded());
+    }
+
+    #[test]
+    fn spawn_failure_fails_closed_cleans_up_partial_threads_and_allows_retry() {
+        // Attempt 1: fail on the 2nd worker thread after spawning worker 0.
+        let mut count = 0usize;
+        let err = CleanupCoordinator::start_with_spawner(|name, body| {
+            count += 1;
+            if count == 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "simulated thread limit",
+                ));
+            }
+            thread::Builder::new().name(name).spawn(body)
+        })
+        .err()
+        .expect("partial worker spawn failure must fail closed");
+        assert!(err.to_string().contains("simulated thread limit"));
+
+        // Attempt 2: fail specifically on `sf-reap-poll` after both workers spawned.
+        let err = CleanupCoordinator::start_with_spawner(|name, body| {
+            if name == "sf-reap-poll" {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "simulated poller spawn failure",
+                ));
+            }
+            thread::Builder::new().name(name).spawn(body)
+        })
+        .err()
+        .expect("poller spawn failure must fail closed");
+        assert!(err.to_string().contains("simulated poller spawn failure"));
+
+        // Attempt 3: retry succeeds cleanly and processes work!
+        let coord = CleanupCoordinator::start_default().expect("retry must succeed");
+        assert!(coord.is_healthy());
+        let (tx, rx) = mpsc::sync_channel(1);
+        let res = coord.try_reserve_slots(1).expect("reserve 1 slot");
+        res.submit_cleanup(move || {
+            let _ = tx.send(42u32);
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), 42);
+        let dl = Instant::now() + Duration::from_secs(1);
+        while coord.pending.load(Ordering::Acquire) > 0 && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coord.pending.load(Ordering::Acquire), 0);
+        coord.signal_shutdown();
+    }
+
+    #[test]
+    fn concurrent_atomic_slot_reservation_enforces_cap_and_holds_until_cleanup_finishes() {
+        let coord = CleanupCoordinator::start_default().expect("start coord");
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let granted = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(Mutex::new(Vec::<CleanupSlotReservation>::new()));
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (c, b, g, h) = (
+                    Arc::clone(&coord),
+                    Arc::clone(&barrier),
+                    Arc::clone(&granted),
+                    Arc::clone(&held),
+                );
+                thread::spawn(move || {
+                    b.wait();
+                    let mut local = Vec::new();
+                    for _ in 0..64 {
+                        if let Ok(slot) = c.try_reserve_slots(1) {
+                            g.fetch_add(1, Ordering::AcqRel);
+                            local.push(slot);
+                        }
+                    }
+                    h.lock().unwrap().extend(local);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(granted.load(Ordering::Acquire), MAX_PENDING_CLEANUP_TASKS);
+        assert_eq!(
+            coord.pending.load(Ordering::Acquire),
+            MAX_PENDING_CLEANUP_TASKS
+        );
+        assert!(coord.try_reserve_slots(1).is_err());
+
+        // Consume one reservation on a gated cleanup task: slot MUST remain occupied
+        // until the cleanup task finishes!
+        let mut all = held.lock().unwrap();
+        let consumed = all.pop().unwrap();
+        let (start_tx, start_rx) = mpsc::sync_channel(1);
+        let (rel_tx, rel_rx) = mpsc::sync_channel(1);
+        consumed.submit_cleanup(move || {
+            let _ = start_tx.send(());
+            let _ = rel_rx.recv();
+        });
+        start_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        // Still at full capacity while cleanup is in flight!
+        assert!(coord.try_reserve_slots(1).is_err());
+
+        // Release all unused reservations -> pending drops to 1 (the in-flight cleanup).
+        all.clear();
+        drop(all);
+        assert_eq!(coord.pending.load(Ordering::Acquire), 1);
+
+        // Unblock in-flight cleanup -> pending drops to 0.
+        let _ = rel_tx.send(());
+        let dl = Instant::now() + Duration::from_secs(1);
+        while coord.pending.load(Ordering::Acquire) > 0 && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(coord.pending.load(Ordering::Acquire), 0);
+        coord.signal_shutdown();
     }
 }
