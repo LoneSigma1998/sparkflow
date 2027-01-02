@@ -20,7 +20,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use crate::button_targets::ButtonHitTarget;
 use crate::contrast::Color;
 use crate::layout::{LayoutGeometry, PixelRect};
-use crate::media_decode::DecodedBitmap;
+use crate::media_decode::{DecodedBitmap, composite_bitmap_over_bgra};
 use crate::preview::fit_media_rect;
 use crate::render_plan::{D2dDrawCommand, DrawTextStyle, RenderPlan};
 use crate::types::encode_rgba_png;
@@ -420,7 +420,7 @@ fn paint_plan_to_dc(hdc: HDC, plan: &RenderPlan, layout: &LayoutGeometry, live_e
             }
             D2dDrawCommand::DrawBitmap { rect, bitmap, .. } => {
                 if !rect.is_empty() {
-                    draw_bitmap_gdi(hdc, *rect, bitmap);
+                    draw_bitmap_gdi(hdc, *rect, bitmap, plan.surface_tokens.card_background);
                 }
             }
             D2dDrawCommand::Clip { rect } => {
@@ -596,7 +596,7 @@ fn stroke_rect_gdi(hdc: HDC, rect: PixelRect, color: Color, width: i32, radius: 
     }
 }
 
-fn draw_bitmap_gdi(hdc: HDC, rect: PixelRect, bitmap: &DecodedBitmap) {
+fn draw_bitmap_gdi(hdc: HDC, rect: PixelRect, bitmap: &DecodedBitmap, background: Color) {
     if rect.is_empty() || bitmap.width == 0 || bitmap.height == 0 {
         return;
     }
@@ -610,6 +610,16 @@ fn draw_bitmap_gdi(hdc: HDC, rect: PixelRect, bitmap: &DecodedBitmap) {
     if dest.is_empty() {
         return;
     }
+
+    let composited = composite_bitmap_over_bgra(
+        bitmap,
+        [
+            background.red,
+            background.green,
+            background.blue,
+            background.alpha,
+        ],
+    );
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -646,7 +656,7 @@ fn draw_bitmap_gdi(hdc: HDC, rect: PixelRect, bitmap: &DecodedBitmap) {
             0,
             bitmap.width as i32,
             bitmap.height as i32,
-            bitmap.bgra.as_ptr().cast(),
+            composited.as_ptr().cast(),
             &bmi,
             DIB_RGB_COLORS,
             SRCCOPY,

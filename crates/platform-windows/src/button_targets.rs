@@ -501,6 +501,12 @@ pub(crate) fn layout_calendar_strip(
                     || button.action.starts_with("sc:date:preset:")
                 {
                     presets.push((id, button));
+                } else if id.starts_with("sc-cal-day-pad-")
+                    || button.action.trim() == "sc:cal:noop"
+                    || button.disabled
+                {
+                    // Skip leading weekday padding placeholders and disabled cells
+                    // so they never shadow clickable Gregorian-aligned day buttons.
                 } else {
                     day_btns.push((id, button));
                 }

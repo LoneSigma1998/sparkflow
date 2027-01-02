@@ -726,3 +726,58 @@ fn real_kernel_smart_clipboard_snapshot_avoids_duplicate_rows_and_keeps_detail_p
             .all(|btn| matches!(btn.target, ButtonClickTarget::PermissionDecision(_)))
     );
 }
+
+#[test]
+fn non_list_modes_emit_zero_alt_quick_select_badges() {
+    let layout = PlainSurfaceLayout::compute(LayoutInput::default()).expect("layout");
+    let make_snapshot = |mode: KeyboardMode| UiStateSnapshot {
+        protocol_version: sparkflow_ui_protocol::UI_PROTOCOL_VERSION,
+        sequence: 88,
+        keyboard: match mode {
+            KeyboardMode::PopoverForm => KeyboardState::popover_form(2),
+            KeyboardMode::PermissionConfirm => KeyboardState::permission_confirm(0),
+            KeyboardMode::List => KeyboardState::new(KeyboardMode::List, 3, 0),
+        },
+        capabilities: UiCapabilities::default(),
+        root: SemanticNode::new(
+            "query",
+            "Search",
+            Component::SearchField(SearchField {
+                common: PrimitiveCommon::new("query", "Search"),
+                placeholder: "Search".into(),
+                query: String::new(),
+                shortcut: None,
+            }),
+        )
+        .with_children(vec![SemanticNode::new(
+            "results",
+            "Results",
+            Component::List(List {
+                common: PrimitiveCommon::new("results", "Results"),
+                items: vec!["Alpha".into(), "Beta".into(), "Gamma".into()],
+                selected_index: 0,
+                empty_label: String::new(),
+            }),
+        )]),
+        execution: None,
+    };
+
+    for non_list in [KeyboardMode::PopoverForm, KeyboardMode::PermissionConfirm] {
+        let plan = compile_render_plan(&make_snapshot(non_list), &layout).expect("plan");
+        assert!(
+            plan.shortcut_badges.is_empty(),
+            "{non_list:?} must emit ZERO Alt+1..9 badges"
+        );
+        assert!(
+            !plan.commands.iter().any(|cmd| matches!(
+                cmd,
+                D2dDrawCommand::DrawText { text, .. } if text.starts_with("Alt+")
+            )),
+            "{non_list:?} must draw ZERO Alt+1..9 badge text commands"
+        );
+    }
+
+    let list_plan = compile_render_plan(&make_snapshot(KeyboardMode::List), &layout).expect("list");
+    assert_eq!(list_plan.shortcut_badges.len(), 3);
+    assert_eq!(list_plan.shortcut_badges[0].label, "Alt+1");
+}

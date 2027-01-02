@@ -5,7 +5,7 @@
 //! quick-select slot mapping).
 
 use serde::{Deserialize, Serialize};
-use sparkflow_ui_protocol::{Component, SemanticNode, UiStateSnapshot};
+use sparkflow_ui_protocol::{Component, KeyboardMode, SemanticNode, UiStateSnapshot};
 use std::ops::Range;
 
 /// Maximum number of list rows visible in a single Plain Surface viewport.
@@ -210,6 +210,7 @@ pub fn collect_snapshot_item_ids(snapshot: &UiStateSnapshot) -> Vec<String> {
 /// the exact stable `item_id` at `viewport.offset + (slot - 1)`.
 ///
 /// Fails closed (`None`) when:
+/// - `snapshot.keyboard.mode != KeyboardMode::List` (e.g. `PopoverForm` / `PermissionConfirm`),
 /// - `plan_sequence != snapshot.sequence` (stale rendered plan),
 /// - `viewport` is missing or `slot_1_based` is out of visible bounds, or
 /// - the snapshot's result item list length does not match `viewport.total_items`.
@@ -220,6 +221,9 @@ pub fn resolve_quick_select_item_id(
     plan_sequence: u64,
     slot_1_based: u8,
 ) -> Option<String> {
+    if snapshot.keyboard.mode != KeyboardMode::List {
+        return None;
+    }
     if plan_sequence != snapshot.sequence {
         return None;
     }
@@ -400,5 +404,23 @@ mod tests {
         );
         // Missing viewport fails closed.
         assert_eq!(resolve_quick_select_item_id(&snapshot, None, 77, 1), None);
+
+        // Non-List modes (PopoverForm / PermissionConfirm) MUST fail closed.
+        let popover_snapshot = UiStateSnapshot {
+            keyboard: KeyboardState::popover_form(2),
+            ..snapshot.clone()
+        };
+        assert_eq!(
+            resolve_quick_select_item_id(&popover_snapshot, Some(scrolled), 77, 1),
+            None
+        );
+        let confirm_snapshot = UiStateSnapshot {
+            keyboard: KeyboardState::permission_confirm(0),
+            ..snapshot
+        };
+        assert_eq!(
+            resolve_quick_select_item_id(&confirm_snapshot, Some(scrolled), 77, 1),
+            None
+        );
     }
 }

@@ -593,3 +593,93 @@ fn dismissible_overlay_detection_matches_calendar_filter_bar_and_largetype() {
     snap.root.children = vec![other];
     assert!(snapshot_has_dismissible_overlay(&snap));
 }
+
+#[test]
+fn calendar_skips_leading_pad_noop_and_disabled_buttons_so_days_1_to_5_remain_clickable() {
+    let layout = PlainSurfaceLayout::compute(LayoutInput {
+        width: PlainSurfaceLayout::DEFAULT_PANEL_WIDTH,
+        height: PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT,
+        dpi_percent: 100,
+        row_count: 7,
+        focused: true,
+    })
+    .expect("layout");
+
+    let mut snap = smart_clipboard_snapshot(false, true, false, true);
+    let cal = snap
+        .root
+        .children
+        .iter_mut()
+        .find(|node| node.id == "sc-calendar")
+        .expect("sc-calendar node");
+
+    // Insert leading disabled padding cells `sc-cal-day-pad-0..4` (`sc:cal:noop`)
+    // directly before Jan 1..31 2027, matching Core's Smart Clipboard calendar tree.
+    let first_day_pos = cal
+        .children
+        .iter()
+        .position(|node| node.id == "sc-cal-day-2027-01-01")
+        .expect("Jan 1 position");
+    let mut pads: Vec<SemanticNode> = (0..5u8)
+        .map(|i| {
+            let id = format!("sc-cal-day-pad-{i}");
+            SemanticNode::new(
+                id.clone(),
+                "",
+                Component::Button(Button {
+                    common: PrimitiveCommon::new(id, ""),
+                    label: String::new(),
+                    action: "sc:cal:noop".into(),
+                    kind: ButtonKind::Secondary,
+                    disabled: true,
+                }),
+            )
+        })
+        .collect();
+    // Also add a non-pad disabled cell to verify disabled filtering independently.
+    pads.push(SemanticNode::new(
+        "sc-cal-day-disabled-extra",
+        "×",
+        Component::Button(Button {
+            common: PrimitiveCommon::new("sc-cal-day-disabled-extra", "×"),
+            label: "×".into(),
+            action: "sc:cal:disabled".into(),
+            kind: ButtonKind::Secondary,
+            disabled: true,
+        }),
+    ));
+    cal.children.splice(first_day_pos..first_day_pos, pads);
+
+    let plan =
+        compile_render_plan_with_theme(&snap, &layout, 0, ThemeMode::Dark, true).expect("plan");
+
+    assert!(
+        !plan.buttons.iter().any(|b| {
+            b.id.starts_with("sc-cal-day-pad-")
+                || b.action == "sc:cal:noop"
+                || b.id == "sc-cal-day-disabled-extra"
+        }),
+        "calendar hit targets must never include pad/noop/disabled buttons"
+    );
+
+    for day in 1..=5u8 {
+        let expected_id = format!("sc-cal-day-2027-01-{day:02}");
+        let expected_action = format!("sc:cal:day:2027-01-{day:02}");
+        let btn = plan
+            .buttons
+            .iter()
+            .find(|b| b.id == expected_id)
+            .unwrap_or_else(|| panic!("missing button {expected_id}"));
+        let (cx, cy) = center_of(btn.rect);
+        let hit = plan
+            .hit_button(cx, cy)
+            .unwrap_or_else(|| panic!("hit test failed for {expected_id}"));
+        assert_eq!(hit.id, expected_id);
+        assert_eq!(hit.action, expected_action);
+        assert_ne!(hit.action, "sc:cal:noop");
+        assert_eq!(
+            hit.target,
+            ButtonClickTarget::ExecuteAction(expected_action)
+        );
+    }
+}

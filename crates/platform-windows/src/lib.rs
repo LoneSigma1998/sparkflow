@@ -306,7 +306,7 @@ pub use media_cache::{
 };
 pub use media_decode::{
     DecodedBitmap, MAX_DECODED_PIXELS, MAX_MEDIA_FILE_BYTES, MAX_OUTPUT_DIM, MAX_SOURCE_DIM,
-    MediaDecodeError, decode_media_bytes, decode_media_file,
+    MediaDecodeError, composite_bitmap_over_bgra, decode_media_bytes, decode_media_file,
 };
 pub use os_services::{
     ClipboardFormat, ClipboardMonitorPolicy, DpapiEnvelope, DpapiError, DpapiProvider,
