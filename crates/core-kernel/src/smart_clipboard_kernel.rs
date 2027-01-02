@@ -362,6 +362,7 @@ impl SparkflowKernel {
             }
             SmartClipboardShortcut::SelectCategory(kind) => {
                 mutable.smart_clipboard.category = kind;
+                mutable.smart_clipboard.filter_bar_visible = true;
                 mutable.smart_clipboard.notice = None;
                 self.sync_smart_clipboard_list_locked(mutable, &snippets, 0);
                 mutable.last_outcome = Some(ExecutionOutcome::keep_open(

@@ -325,7 +325,10 @@ pub(super) fn parse_key(value: &str) -> Key {
     }
 }
 
-/// Parses `cmd+1`..`cmd+9`, `alt+1`..`alt+9`, `ctrl+1`..`ctrl+9`, or `⌘1`..`⌘9` into a 0-based row index (`0..=8`).
+/// Parses `cmd+1`..`cmd+9`, `alt+1`..`alt+9`, or `⌘1`..`⌘9` into a 0-based row index (`0..=8`).
+///
+/// Intentionally excludes `ctrl+` so `Ctrl+1..5` remains unambiguous for Smart Clipboard
+/// category switching (especially on Windows) and never executes an un-scrolled List row.
 pub(super) fn parse_quick_select_index(value: &str) -> Option<usize> {
     let trimmed = value.trim();
     if let Some(digit) = trimmed.strip_prefix('⌘') {
@@ -333,7 +336,7 @@ pub(super) fn parse_quick_select_index(value: &str) -> Option<usize> {
     }
     let lower = trimmed.to_ascii_lowercase();
     for prefix in [
-        "cmd+", "command+", "super+", "meta+", "alt+", "option+", "opt+", "ctrl+",
+        "cmd+", "command+", "super+", "meta+", "alt+", "option+", "opt+",
     ] {
         if let Some(digit) = lower.strip_prefix(prefix) {
             return parse_shortcut_digit(digit);

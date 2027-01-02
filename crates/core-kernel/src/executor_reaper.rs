@@ -689,6 +689,7 @@ pub(crate) fn finish_stdin_writer_with_deadline(
     cancel: &Arc<AtomicBool>,
     rx: mpsc::Receiver<StdinWriteReport>,
     handle: thread::JoinHandle<()>,
+    child: &mut Option<Child>,
     child_pid: u32,
     expected_bytes: usize,
     teardown_deadline: Instant,
@@ -714,7 +715,7 @@ pub(crate) fn finish_stdin_writer_with_deadline(
     cancel.store(true, Ordering::Release);
     if !*kill_dispatched && child_pid != 0 {
         *kill_dispatched = true;
-        reservation.enqueue_process_kill(None, child_pid);
+        reservation.enqueue_process_kill(child.take(), child_pid);
     }
 
     let remaining = teardown_deadline.saturating_duration_since(Instant::now());
@@ -783,10 +784,12 @@ fn verify_stdin_write_report(
 /// drainer remains blocked past the initial grace window, dispatches asynchronous
 /// process-tree teardown once (never blocking the caller thread) and hands off
 /// any still-blocked handle to the reaper when `teardown_deadline` expires.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_stderr_drainer_with_deadline(
     cancel: &Arc<AtomicBool>,
     rx: mpsc::Receiver<String>,
     handle: thread::JoinHandle<()>,
+    child: &mut Option<Child>,
     child_pid: u32,
     teardown_deadline: Instant,
     kill_dispatched: &mut bool,
@@ -811,7 +814,7 @@ pub(crate) fn finish_stderr_drainer_with_deadline(
     cancel.store(true, Ordering::Release);
     if !*kill_dispatched && child_pid != 0 {
         *kill_dispatched = true;
-        reservation.enqueue_process_kill(None, child_pid);
+        reservation.enqueue_process_kill(child.take(), child_pid);
     }
 
     let remaining = teardown_deadline.saturating_duration_since(Instant::now());
@@ -853,11 +856,13 @@ pub(crate) fn finish_stdin_writer(
     let reaper = PipeTeardownReaper::global()?;
     let mut reservation = reaper.reserve_slots(2)?;
     let mut kill_dispatched = false;
+    let mut child = None;
     let teardown_deadline = Instant::now() + PIPE_TEARDOWN_TOTAL_BUDGET;
     finish_stdin_writer_with_deadline(
         cancel,
         rx,
         handle,
+        &mut child,
         child_pid,
         expected_bytes,
         teardown_deadline,
@@ -882,11 +887,13 @@ pub(crate) fn finish_stderr_drainer(
         return String::new();
     };
     let mut kill_dispatched = false;
+    let mut child = None;
     let teardown_deadline = Instant::now() + PIPE_TEARDOWN_TOTAL_BUDGET;
     finish_stderr_drainer_with_deadline(
         cancel,
         rx,
         handle,
+        &mut child,
         child_pid,
         teardown_deadline,
         &mut kill_dispatched,
