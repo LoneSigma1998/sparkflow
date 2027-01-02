@@ -947,7 +947,7 @@ fn alfred_v2_fn_modifier_array_args_variables_rerun_and_largetype_e2e() {
         counter_file.display()
     );
     let py_poll = format!(
-        "import os, sys\nf = {:?}\nn = int(open(f).read().strip()) if os.path.exists(f) else 0\nn += 1\nopen(f, 'w').write(str(n))\nif n == 1:\n  sys.stdout.write('{{\"rerun\":0.1,\"items\":[]}}')\nelse:\n  sys.stdout.write(f'{{\"rerun\":0.1,\"items\":[{{\"uid\":\"tick\",\"title\":\"Tick {{n}}\",\"arg\":\"tick-{{n}}\",\"valid\":true}}]}}')\n",
+        "import os, sys\nf = {:?}\nn = int(open(f).read().strip()) if os.path.exists(f) else 0\nn += 1\nopen(f, 'w').write(str(n))\nif n == 1:\n  sys.stdout.write('{{\"rerun\":0.1,\"items\":[]}}')\nelse:\n  sys.stdout.write('{{\"rerun\":0.1,\"items\":[{{\"uid\":\"tick\",\"title\":\"Tick ' + str(n) + '\",\"arg\":\"tick-' + str(n) + '\",\"valid\":true}}]}}')\n",
         counter_file.to_string_lossy()
     );
     install_script_filter(plugins_dir.path(), "v2.poll", "poll", &sh_poll, &py_poll);

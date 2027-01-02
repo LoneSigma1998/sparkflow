@@ -29,7 +29,9 @@ pub const OVERLAPPED_CANCEL_WAIT_MS: u32 = 25;
 mod win_helpers {
     use std::time::{Duration, Instant};
 
-    use super::{FILE_FLAG_FIRST_PIPE_INSTANCE, OVERLAPPED_CANCEL_WAIT_MS};
+    use super::FILE_FLAG_FIRST_PIPE_INSTANCE;
+    #[cfg(test)]
+    use super::OVERLAPPED_CANCEL_WAIT_MS;
 
     pub(crate) const WIN32_INFINITE: u32 = 0xFFFF_FFFF;
     pub(crate) const CONNECT_WAIT_SLICE_MS: u32 = 50;
@@ -95,7 +97,7 @@ mod win_helpers {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 use win_helpers::*;
 
 /// Validates that a control-plane Windows Named Pipe endpoint strictly matches

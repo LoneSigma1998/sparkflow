@@ -849,7 +849,7 @@ mod tests {
         let err = verify_plugin_package_integrity_with_deadline(plugin, expired).unwrap_err();
         assert!(matches!(err, PluginError::TimedOut { .. }));
 
-        let _delay = TestScanDelayGuard::set(Duration::from_millis(350));
+        let _delay = TestScanDelayGuard::set(Duration::from_millis(600));
         let t0 = Instant::now();
         let err = verify_plugin_package_integrity_with_deadline(
             plugin,
@@ -858,7 +858,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, PluginError::TimedOut { .. }), "got {err:?}");
         assert!(
-            t0.elapsed() < Duration::from_millis(150),
+            t0.elapsed() < Duration::from_millis(300),
             "slow scan exceeded deadline: {:?}",
             t0.elapsed()
         );

@@ -358,11 +358,12 @@ pub(crate) fn resolve_controlled_interpreter_with_deadline(
 
 #[cfg(unix)]
 fn is_under_trusted_root(path: &Path, roots: &[&str]) -> bool {
-    if roots.iter().any(|root| path.starts_with(Path::new(root))) {
-        return true;
-    }
+    let under_root = roots.iter().any(|root| path.starts_with(Path::new(root)));
     #[cfg(target_os = "macos")]
     {
+        if under_root {
+            return true;
+        }
         if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix("/Applications/"))
             && let Some((bundle, tail)) = rest.split_once('/')
             && bundle.starts_with("Xcode")
@@ -371,8 +372,12 @@ fn is_under_trusted_root(path: &Path, roots: &[&str]) -> bool {
         {
             return true;
         }
+        false
     }
-    false
+    #[cfg(not(target_os = "macos"))]
+    {
+        under_root
+    }
 }
 
 #[cfg(unix)]
