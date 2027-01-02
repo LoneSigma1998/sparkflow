@@ -16,8 +16,11 @@ import {
   parseAndValidateAlfredV2,
   parseAndVerifyBenchmarkReport,
   parseArgs,
+  parseBarRssOutput,
   resolveBinary,
+  runBarRssStep,
   runStarterPluginsE2EStep,
+  runStudioExitStep,
   snapshotHomeState,
   validateInstalledPluginsDir,
   validateWasmMagic,
@@ -294,6 +297,65 @@ server.listen(socketPath, () => {
 `;
 }
 
+function mockStudioBody({ skipClose = false, wrongToken = false } = {}) {
+  return `
+const net = require('node:net');
+const args = process.argv.slice(2);
+const opt = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : null; };
+if (args.some((a) => a === '--token' || a.startsWith('--token='))) process.exit(3);
+const sockPath = opt('--socket');
+const tokenEnv = opt('--token-env') || 'SPARKFLOW_STUDIO_TOKEN';
+const tokHex = process.env[tokenEnv] || '';
+if (!sockPath || !/^[0-9a-f]{64}$/i.test(tokHex)) process.exit(2);
+const tok = ${wrongToken ? 'Buffer.alloc(32, 0xff)' : "Buffer.from(tokHex, 'hex')"};
+const encV = (val) => { let v = BigInt(val), out = []; do { let b = Number(v & 0x7fn); v >>= 7n; if (v > 0n) b |= 0x80; out.push(b); } while (v > 0n); return Buffer.from(out); };
+const pbB = (n, buf) => { const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, 'utf8'); return Buffer.concat([encV((n << 3) | 2), encV(b.length), b]); };
+const pbV = (n, v) => Buffer.concat([encV(n << 3), encV(v)]);
+const decPb = (buf) => {
+  const m = new Map(); let o = 0;
+  const rv = () => { let v = 0n, s = 0n; while (o < buf.length) { const b = buf[o++]; v |= BigInt(b & 0x7f) << s; if (!(b & 0x80)) return v; s += 7n; } throw new Error('eof'); };
+  while (o < buf.length) {
+    const t = Number(rv()), fn = t >> 3, w = t & 7;
+    if (w === 0) m.set(fn, rv());
+    else if (w === 2) { const l = Number(rv()); m.set(fn, buf.subarray(o, o + l)); o += l; }
+    else if (w === 5) o += 4; else if (w === 1) o += 8;
+  }
+  return m;
+};
+const sendF = (sock, payload) => { const h = Buffer.alloc(4); h.writeUInt32BE(payload.length, 0); sock.write(Buffer.concat([h, payload])); };
+const sock = net.connect(sockPath);
+let buf = Buffer.alloc(0), sid = null;
+const methods = ${skipClose ? "['workflow.list', 'audit.verify_chain']" : "['workflow.list', 'audit.verify_chain', 'studio.close']"};
+let idx = 0;
+const sendNext = () => {
+  if (idx >= methods.length) { sock.end(); process.exit(0); }
+  const m = methods[idx++];
+  sendF(sock, Buffer.concat([pbB(1, 'req-' + idx), pbB(3, sid), pbB(5, m), pbB(6, '{}')]));
+};
+sock.once('connect', () => {
+  sendF(sock, Buffer.concat([pbB(1, pbV(1, 1)), pbB(2, 'sparkflow-studio'), pbB(4, tok)]));
+});
+sock.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (buf.length >= 4) {
+    const len = buf.readUInt32BE(0);
+    if (buf.length < 4 + len) return;
+    const f = decPb(buf.subarray(4, 4 + len));
+    buf = buf.subarray(4 + len);
+    if (!sid) {
+      if (f.get(4) !== 1n) process.exit(4);
+      sid = f.get(3);
+      sendNext();
+    } else {
+      if (f.get(2) !== 200n) process.exit(5);
+      sendNext();
+    }
+  }
+});
+sock.on('error', () => process.exit(6));
+`;
+}
+
 function writeMockReleaseBinaries(binDir, { leakHomeFile = false } = {}) {
   writeExecutableScript(
     binDir,
@@ -307,10 +369,16 @@ function writeMockReleaseBinaries(binDir, { leakHomeFile = false } = {}) {
 const fs = require('node:fs');
 const path = require('node:path');
 ${leakHomeFile ? `if (process.env.HOME) fs.writeFileSync(path.join(process.env.HOME, 'leaked.txt'), 'boom');` : ''}
-const arg = process.argv[2];
-if (arg === '--help') console.log('Usage: sparkflow-bar [OPTIONS]\\n  --help\\n  --version');
-else if (arg === '--version') console.log('sparkflow-bar 0.1.0');
-else process.exit(2);
+const args = process.argv.slice(2);
+if (args[0] === '--help') console.log('Usage: sparkflow-bar [OPTIONS]\\n  --help\\n  --version\\n  --measure-rss\\n  --steady\\n  --data-dir <path>');
+else if (args[0] === '--version') console.log('sparkflow-bar 0.1.0');
+else if (args.includes('--measure-rss')) {
+  const di = args.indexOf('--data-dir');
+  if (di < 0 || !args[di + 1]) process.exit(3);
+  if (process.platform === 'win32') console.log('working_set_bytes=44040192 render_ms=9.500');
+  else if (process.platform === 'linux') console.log('sparkflow-bar RSS measurement requested');
+  else console.log('phys_footprint=38797312 resident_size=44040192 rss_kb=43008 render_ms=11.420');
+} else process.exit(2);
 `,
   );
   writeExecutableScript(
@@ -324,6 +392,7 @@ else process.exit(2);
 `,
   );
   writeExecutableScript(binDir, 'sparkflow-wasm-host', mockWasmHostBody());
+  writeExecutableScript(binDir, 'sparkflow-studio', mockStudioBody());
   writeExecutableScript(
     binDir,
     'sparkflow-package-signer',
@@ -451,6 +520,26 @@ test('formatMarkdownSummary includes benchmark, CLI, plugins, pluginE2E, signing
       { binary: 'sparkflow-bar', version: 'sparkflow-bar 0.1.0', helpLines: 14 },
       { binary: 'sparkflow-helper', version: 'sparkflow-helper 0.1.0', helpLines: 16 },
     ],
+    barRss: {
+      binary: 'sparkflow-bar',
+      steady: true,
+      rssBytes: 38_797_312,
+      rssMiB: 37.0,
+      physFootprintBytes: 38_797_312,
+      residentSizeBytes: 44_040_192,
+      workingSetBytes: null,
+      renderMs: 11.42,
+      source: 'sparkflow-bar:--measure-rss --steady (darwin)',
+    },
+    studioExit: {
+      binary: 'sparkflow-studio',
+      mode: 'studio-uds',
+      authenticated: true,
+      methodsCalled: ['workflow.list', 'audit.verify_chain', 'studio.close'],
+      exitedCleanly: true,
+      processGone: true,
+      ipcCleaned: true,
+    },
     plugins: {
       method: 'install-starter-plugins.sh --verify',
       pluginsDir: '/tmp/sparkflow-dogfood/plugins',
@@ -492,6 +581,8 @@ test('formatMarkdownSummary includes benchmark, CLI, plugins, pluginE2E, signing
   });
 
   assert.match(markdown, /5k hot index cold query p95.*0\.920 ms/);
+  assert.match(markdown, /Direct `sparkflow-bar` steady RSS.*37\.00 MiB/);
+  assert.match(markdown, /`sparkflow-studio` cold-path exit.*processGone=true, ipcCleaned=true/);
   assert.match(markdown, /Plugins executed end-to-end.*5\/5/);
   assert.match(markdown, /starter\.wasm-unit-converter.*wasm-host-uds/);
   assert.match(markdown, /staleDrop=true, invoke=true, workflowHash=true, tamperedWorkflowHashRejected=true, tamperedLockRejected=true, childCleanup=true/);
@@ -910,6 +1001,13 @@ test('CLI executes full isolated dogfood pipeline with all 5 starter plugins wit
   assert.equal(fs.existsSync(path.join(workDir, 'dogfood-summary.md')), true);
   assert.equal(fs.existsSync(path.join(workDir, 'dogfood-summary.json')), true);
   const jsonReport = JSON.parse(fs.readFileSync(path.join(workDir, 'dogfood-summary.json'), 'utf8'));
+  assert.equal(jsonReport.barRss.binary, 'sparkflow-bar');
+  assert.equal(jsonReport.barRss.steady, true);
+  assert.ok(jsonReport.barRss.rssBytes > 0);
+  assert.equal(jsonReport.studioExit.binary, 'sparkflow-studio');
+  assert.equal(jsonReport.studioExit.authenticated, true);
+  assert.equal(jsonReport.studioExit.processGone, true);
+  assert.equal(jsonReport.studioExit.ipcCleaned, true);
   assert.equal(jsonReport.pluginE2E.wasmConverter.mode, 'wasm-host-uds');
   assert.equal(jsonReport.pluginE2E.wasmConverter.staleDropVerified, true);
   assert.equal(jsonReport.pluginE2E.wasmConverter.invokeVerified, true);
@@ -942,4 +1040,54 @@ test('CLI fails closed with exit code 1 when any step mutates HOME', (t) => {
   );
   assert.equal(res.status, 1);
   assert.match(res.stderr, /HOME\/USERPROFILE mutation detected/);
+});
+
+test('parseBarRssOutput and runBarRssStep parse macOS/Windows/Linux outputs and fail closed', (t) => {
+  const mac = parseBarRssOutput('phys_footprint=38797312 resident_size=44040192 rss_kb=43008 render_ms=11.420', 'darwin');
+  assert.equal(mac.rssBytes, 38797312);
+  assert.equal(mac.renderMs, 11.42);
+  assert.equal(mac.needsHostWrapper, false);
+  const win = parseBarRssOutput('working_set_bytes=52428800 render_ms=8.125', 'win32');
+  assert.equal(win.rssBytes, 52428800);
+  assert.equal(win.rssMiB, 50);
+  const lin = parseBarRssOutput('sparkflow-bar RSS measurement requested', 'linux');
+  assert.equal(lin.needsHostWrapper, true);
+  assert.throws(() => parseBarRssOutput('phys_footprint=unavailable resident_size=unavailable rss_kb=unavailable', 'darwin'), /unparseable RSS output/);
+  assert.throws(() => parseBarRssOutput('working_set_bytes=0 render_ms=1.0', 'win32'), /unparseable RSS output/);
+
+  if (process.platform !== 'win32') {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-bar-rss-step-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const binDir = path.join(tmp, 'bin'), workDir = path.join(tmp, 'work');
+    fs.mkdirSync(binDir, { recursive: true }); fs.mkdirSync(workDir, { recursive: true });
+    writeMockReleaseBinaries(binDir);
+    const out = runBarRssStep({ binDir, workDir, pluginsDir: null, env: process.env });
+    assert.equal(out.binary, 'sparkflow-bar');
+    assert.equal(out.steady, true);
+    assert.ok(out.rssBytes > 0);
+  }
+});
+
+test('runStudioExitStep verifies authenticated Protobuf lifecycle, process exit, IPC cleanup, and fails closed', async (t) => {
+  if (process.platform === 'win32') return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sparkflow-studio-exit-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const binDir = path.join(tmp, 'bin'), workDir = path.join(tmp, 'work');
+  fs.mkdirSync(binDir, { recursive: true }); fs.mkdirSync(workDir, { recursive: true });
+
+  writeExecutableScript(binDir, 'sparkflow-studio', mockStudioBody());
+  const ok = await runStudioExitStep({ binDir, workDir, env: process.env });
+  assert.equal(ok.authenticated, true);
+  assert.deepEqual(ok.methodsCalled, ['workflow.list', 'audit.verify_chain', 'studio.close']);
+  assert.equal(ok.exitedCleanly, true);
+  assert.equal(ok.processGone, true);
+  assert.equal(ok.ipcCleaned, true);
+
+  // Fails closed if Studio skips `studio.close`
+  writeExecutableScript(binDir, 'sparkflow-studio', mockStudioBody({ skipClose: true }));
+  await assert.rejects(() => runStudioExitStep({ binDir, workDir, env: process.env }), /did not execute 'studio\.close'/);
+
+  // Fails closed if Studio sends wrong session token
+  writeExecutableScript(binDir, 'sparkflow-studio', mockStudioBody({ wrongToken: true }));
+  await assert.rejects(() => runStudioExitStep({ binDir, workDir, env: process.env }), /sparkflow-studio exited with code=4/);
 });
