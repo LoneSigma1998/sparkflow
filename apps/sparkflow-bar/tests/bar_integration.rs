@@ -274,21 +274,17 @@ fn find_detail_code(n: &SemanticNode) -> Option<(&str, &str)> {
 }
 
 fn assert_uuid_confirm_executes(rt: &KernelRuntime, rec: &RecordingExecutor, seq: &mut u64) {
-    search_select(rt, seq, "uuid", |id, _| {
-        id == "plugin:starter.uuid-generator"
-    });
-    for _ in 0..3 {
+    let before = rec.recorded().len();
+    for _ in 0..4 {
+        *seq = (*seq).max(rt.snapshot().sequence).saturating_add(1);
+        search_select(rt, seq, "uuid", |id, _| {
+            id == "plugin:starter.uuid-generator"
+        });
         send_key(rt, seq, "Enter");
         assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
         rt.dispatch_decision(0);
-        *seq = rt.snapshot().sequence;
-        if rt.should_hide_after_action() {
-            break;
-        }
-        let timed_out = rt.snapshot().root.children.iter().any(|n| {
-            matches!(&n.component, Component::Notice(no) if no.body.contains("超时") || no.body.contains("timed out"))
-        });
-        if !timed_out {
+        *seq = (*seq).max(rt.snapshot().sequence).saturating_add(1);
+        if rt.should_hide_after_action() && rec.recorded().len() > before {
             break;
         }
         thread::sleep(Duration::from_millis(25));
@@ -820,7 +816,11 @@ fn check_starter_audit(rt: &KernelRuntime, plugin_id: &str, expect_wasm: bool) {
         .unwrap_or_else(|| panic!("missing audit for {plugin_id}: {evs:?}"))
         .get("payload")
         .unwrap();
-    assert_eq!(p.get("executed").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        p.get("executed").and_then(Value::as_bool),
+        Some(true),
+        "starter audit for {plugin_id} did not record executed=true: {p:?}"
+    );
     for f in ["workflow_hash", "dependency_lock_hash", "signer"] {
         assert!(
             !p.get(f).and_then(Value::as_str).unwrap_or("").is_empty(),
@@ -859,14 +859,20 @@ fn check_starter_audit(rt: &KernelRuntime, plugin_id: &str, expect_wasm: bool) {
 }
 
 fn enter_until_hidden(rt: &KernelRuntime, seq: &mut u64) {
-    for _ in 0..3 {
+    for _ in 0..4 {
+        *seq = (*seq).max(rt.snapshot().sequence).saturating_add(1);
         send_key(rt, seq, "Enter");
         if rt.should_hide_after_action() {
             return;
         }
-        let timed_out = rt.snapshot().root.children.iter().any(|n| {
-            matches!(&n.component, Component::Notice(no) if no.body.contains("超时") || no.body.contains("timed out"))
-        });
+        let snap = rt.snapshot();
+        let timed_out = find_node(&snap.root, &|c| {
+            matches!(
+                &c.component,
+                Component::Notice(no) if no.body.contains("超时") || no.body.contains("timed out")
+            )
+        })
+        .is_some();
         if !timed_out {
             return;
         }
