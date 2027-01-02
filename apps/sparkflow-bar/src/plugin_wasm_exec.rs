@@ -32,7 +32,8 @@ use crate::plugins::plugin_integrity::create_private_wasm_socket;
 #[cfg(unix)]
 use crate::plugins::plugin_integrity::plugin_interpreter::connect_unix_stream_with_deadline;
 use crate::plugins::plugin_integrity::{
-    build_wasm_wire_manifest_and_hash, decode_hex_32, verify_plugin_package_integrity,
+    PreVerifiedExecution, build_wasm_wire_manifest_and_hash, decode_hex_32,
+    verify_plugin_package_integrity,
 };
 use crate::plugins::plugin_invoke::effect_to_wire_str;
 use crate::plugins::plugin_reaper::submit_cleanup;
@@ -56,6 +57,13 @@ fn evict_wasm_session_async(slot: &mut Option<WasmHostSession>) {
         close_stream(&mut session.stream);
         submit_cleanup(move || drop(session));
     }
+}
+
+#[cfg(unix)]
+fn remove_dir_async(dir: PathBuf) {
+    submit_cleanup(move || {
+        let _ = std::fs::remove_dir_all(&dir);
+    });
 }
 
 fn reap_connect_child_async(
@@ -212,8 +220,14 @@ pub(crate) fn invoke_wasm_plugin(
     plugin: &InstalledPlugin,
     req: &PluginInvokeRequest,
     grant_id: Option<&str>,
-    deadline: Instant,
+    verified: PreVerifiedExecution,
 ) -> Result<PluginInvokeResult, PluginError> {
+    if !verified.matches_plugin(&plugin.id) {
+        return Err(PluginError::Execution(
+            "pre-verified execution token plugin_id mismatch".into(),
+        ));
+    }
+    let (deadline, rem_ms) = (verified.deadline(), verified.budget_ms());
     let PluginKind::Wasm {
         manifest_path,
         host_binary,
@@ -229,17 +243,6 @@ pub(crate) fn invoke_wasm_plugin(
         return Err(PluginError::Execution(
             "invalid sparkflow-wasm-host binary path".into(),
         ));
-    }
-    let rem_ms = deadline
-        .saturating_duration_since(Instant::now())
-        .as_millis()
-        .clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
-    if Instant::now() >= deadline || core.is_shutting_down() {
-        return Err(PluginError::TimedOut { timeout_ms: rem_ms });
-    }
-    if let Err(err) = verify_plugin_package_integrity(plugin) {
-        try_evict_plugin_slot(core, bin, &plugin.id);
-        return Err(err);
     }
     if Instant::now() >= deadline || core.is_shutting_down() {
         return Err(PluginError::TimedOut { timeout_ms: rem_ms });
@@ -431,17 +434,17 @@ impl WasmHostSession {
         }
         let reservation = core.reserve_child_slot().map_err(|e| {
             #[cfg(unix)]
-            let _ = std::fs::remove_dir_all(&socket_dir);
+            remove_dir_async(socket_dir.clone());
             tr(e.to_string())
         })?;
         let mut child = cmd.spawn().map_err(|e| {
             #[cfg(unix)]
-            let _ = std::fs::remove_dir_all(&socket_dir);
+            remove_dir_async(socket_dir.clone());
             tr(e.to_string())
         })?;
         let pid_guard = core.bind_child_slot(reservation, &mut child).map_err(|e| {
             #[cfg(unix)]
-            let _ = std::fs::remove_dir_all(&socket_dir);
+            remove_dir_async(socket_dir.clone());
             tr(e.to_string())
         })?;
         let mut stream = loop {

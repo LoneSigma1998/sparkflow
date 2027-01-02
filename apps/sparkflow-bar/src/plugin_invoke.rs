@@ -20,9 +20,9 @@ use crate::plugins::plugin_integrity::plugin_interpreter::{
 };
 use crate::plugins::plugin_integrity::{
     FrozenFileDigest, FrozenWasmPackage, MAX_SCRIPT_FILE_BYTES, MAX_WASM_MODULE_BYTES,
-    PackageIntegrity, build_wasm_wire_manifest_and_hash, push_lock_integrity,
+    PackageIntegrity, PreVerifiedExecution, build_wasm_wire_manifest_and_hash, push_lock_integrity,
     relative_package_path, resolve_dependency_lock, sha256_hex, tracked_manifest,
-    verify_plugin_package_integrity,
+    verify_plugin_for_execution,
 };
 use crate::plugins::{
     InstalledPlugin, MAX_ALFRED_ARG_ARRAY_LEN, MAX_ALFRED_VARIABLE_VALUE_BYTES,
@@ -235,6 +235,88 @@ impl InstalledPlugin {
 }
 
 impl WarmPluginBridge {
+    #[cfg(test)]
+    pub(crate) fn reset_test_verify_call_count() {
+        crate::plugins::plugin_integrity::reset_test_verify_call_count();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_verify_call_count() -> usize {
+        crate::plugins::plugin_integrity::test_verify_call_count()
+    }
+
+    /// Verifies plugin package files and controlled interpreter ONCE within `deadline`,
+    /// returning a [`PreVerifiedExecution`] token for immediate execution without rescanning.
+    pub(crate) fn verify_plugin_for_execution(
+        &self,
+        plugin: &InstalledPlugin,
+        deadline: Instant,
+    ) -> Result<PreVerifiedExecution, PluginError> {
+        if self.core.is_shutting_down() {
+            return Err(PluginError::Execution(
+                "plugin bridge is shutting down".into(),
+            ));
+        }
+        verify_plugin_for_execution(plugin, deadline)
+    }
+
+    /// Executes a plugin using an already-verified [`PreVerifiedExecution`] token and its
+    /// remaining entry `deadline` (ZERO duplicate disk or SHA-256 scans).
+    pub(crate) fn invoke_plugin_with_verified(
+        &self,
+        plugin: &InstalledPlugin,
+        req: &PluginInvokeRequest,
+        grant_id: Option<&str>,
+        verified: PreVerifiedExecution,
+    ) -> Result<PluginInvokeResult, PluginError> {
+        if self.core.is_shutting_down() {
+            return Err(PluginError::Execution(
+                "plugin bridge is shutting down".into(),
+            ));
+        }
+        if !verified.matches_plugin(&plugin.id) {
+            return Err(PluginError::Execution(
+                "pre-verified execution token plugin_id mismatch".into(),
+            ));
+        }
+        if req.args.len() > MAX_ALFRED_ARG_ARRAY_LEN
+            || req.args.iter().any(|a| a.contains('\0'))
+            || req.query.contains('\0')
+            || req.arg.contains('\0')
+            || req.modifier.as_deref().is_some_and(|m| m.contains('\0'))
+            || grant_id.is_some_and(|g| g.contains('\0'))
+        {
+            return Err(PluginError::Execution(
+                "invalid invoke arguments or control bytes".into(),
+            ));
+        }
+        if Instant::now() >= verified.deadline() {
+            return Err(PluginError::TimedOut {
+                timeout_ms: verified.budget_ms(),
+            });
+        }
+        match &plugin.kind {
+            PluginKind::Wasm { .. } => {
+                invoke_wasm_plugin(&self.core, plugin, req, grant_id, verified)
+            }
+            PluginKind::ScriptFilter { .. }
+            | PluginKind::Workflow {
+                script: Some(_), ..
+            } => {
+                let Some(drainer) = self.stdout_tx.as_ref() else {
+                    return Err(PluginError::Execution("stdout drainer unavailable".into()));
+                };
+                let bytes =
+                    invoke_script_plugin(&self.core, plugin, req, grant_id, verified, drainer)?;
+                Ok(parse_script_invoke_output(plugin, req, &bytes))
+            }
+            PluginKind::Workflow { script: None, .. } => Err(PluginError::Execution(format!(
+                "workflow `{}` has no runnable script entrypoint",
+                plugin.id
+            ))),
+        }
+    }
+
     /// Invokes a discovered plugin (isolated WASM host or isolated script/workflow child)
     /// within a strictly bounded deadline.
     pub fn invoke_plugin(
@@ -249,7 +331,6 @@ impl WarmPluginBridge {
             Duration::from_millis(MAX_INVOKE_TIMEOUT_MS),
         );
         let deadline = Instant::now() + clamped;
-        let timeout_ms = clamped.as_millis() as u64;
         if self.core.is_shutting_down() {
             return Err(PluginError::Execution(
                 "plugin bridge is shutting down".into(),
@@ -266,32 +347,8 @@ impl WarmPluginBridge {
                 "invalid invoke arguments or control bytes".into(),
             ));
         }
-        if Instant::now() >= deadline {
-            return Err(PluginError::TimedOut { timeout_ms });
-        }
-        match &plugin.kind {
-            PluginKind::Wasm { .. } => {
-                invoke_wasm_plugin(&self.core, plugin, req, grant_id, deadline)
-            }
-            PluginKind::ScriptFilter { .. }
-            | PluginKind::Workflow {
-                script: Some(_), ..
-            } => {
-                let Some(drainer) = self.stdout_tx.as_ref() else {
-                    return Err(PluginError::Execution("stdout drainer unavailable".into()));
-                };
-                let bytes =
-                    invoke_script_plugin(&self.core, plugin, req, grant_id, deadline, drainer)?;
-                Ok(parse_script_invoke_output(plugin, req, &bytes))
-            }
-            PluginKind::Workflow { script: None, .. } => {
-                verify_plugin_package_integrity(plugin)?;
-                Err(PluginError::Execution(format!(
-                    "workflow `{}` has no runnable script entrypoint",
-                    plugin.id
-                )))
-            }
-        }
+        let verified = self.verify_plugin_for_execution(plugin, deadline)?;
+        self.invoke_plugin_with_verified(plugin, req, grant_id, verified)
     }
 }
 

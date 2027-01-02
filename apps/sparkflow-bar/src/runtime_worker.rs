@@ -27,8 +27,8 @@ use crate::runtime::{
     parse_quick_select_index, translate_smart_clipboard_chip_key,
 };
 use runtime_plugin_exec::{
-    ExternalDispatchResult, PendingPluginInvocation, PreparedPluginAction, ScheduledRerun,
-    authorize_and_execute_plugin, clamp_rerun_duration, execute_authorized_plugin,
+    ExternalDispatchResult, PLUGIN_INVOKE_TIMEOUT, PendingPluginInvocation, PreparedPluginAction,
+    ScheduledRerun, authorize_and_execute_plugin, clamp_rerun_duration, execute_authorized_plugin,
     execute_plugin_quicklook, prepare_largetype_overlay, prepare_plugin_invocation,
     record_rejected_quicklooks, resolve_copy_for_modifier,
 };
@@ -687,12 +687,14 @@ impl KernelWorker {
             && let Some(pending) = self.pending_plugin_invocation.take()
             && pending.workflow_id == approved.workflow_id
         {
+            let exec_deadline = Instant::now() + PLUGIN_INVOKE_TIMEOUT;
             let outcome = execute_authorized_plugin(
                 &self.kernel,
                 self.executor.as_ref(),
                 &self.bridge,
                 &pending,
                 &approved.grant_id,
+                exec_deadline,
             );
             self.reset_from_kernel(None, eff_seq);
             self.shared.sync_outcome(Some(outcome), None);
@@ -952,6 +954,7 @@ impl KernelWorker {
         modifier: Option<&str>,
         done: RuntimeCompletion,
     ) {
+        let exec_deadline = Instant::now() + PLUGIN_INVOKE_TIMEOUT;
         self.cancel_rerun();
         self.largetype_restore = None;
         self.pending_plugin_invocation = None;
@@ -998,6 +1001,7 @@ impl KernelWorker {
             &self.bridge,
             seq,
             inv,
+            exec_deadline,
         ) {
             ExternalDispatchResult::ConfirmationRequired { pending, snapshot } => {
                 self.pending_plugin_invocation = Some(pending);

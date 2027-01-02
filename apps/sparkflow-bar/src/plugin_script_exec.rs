@@ -24,13 +24,13 @@ use sparkflow_core_protocol::decode_bounded_json;
 use super::{BridgeCore, ChildPidGuard, ExecTask, StdoutJob};
 #[cfg(unix)]
 use super::{host_rpc_bounded, try_lock_until};
-use crate::plugins::plugin_integrity::plugin_interpreter::FrozenScriptFile;
 #[cfg(unix)]
 use crate::plugins::plugin_integrity::plugin_interpreter::connect_unix_stream_with_deadline;
-use crate::plugins::plugin_integrity::verify_script_package_and_interpreter;
-use crate::plugins::plugin_invoke::{
-    MAX_INVOKE_TIMEOUT_MS, sanitize_invoke_variables, var_env_name,
+use crate::plugins::plugin_integrity::plugin_interpreter::{FrozenScriptFile, ResolvedInterpreter};
+use crate::plugins::plugin_integrity::{
+    PreVerifiedExecution, verify_script_package_and_interpreter,
 };
+use crate::plugins::plugin_invoke::{sanitize_invoke_variables, var_env_name};
 use crate::plugins::plugin_reaper::submit_cleanup;
 use crate::plugins::{
     ALLOWED_INTERPRETERS, InstalledPlugin, MAX_SCRIPT_TIMEOUT_MS, MAX_STDOUT_BYTES, PluginError,
@@ -148,6 +148,15 @@ pub(super) fn run_script_direct(
     task: &ExecTask,
     drainer: &mpsc::SyncSender<StdoutJob>,
 ) -> Result<PluginQueryBatch, PluginError> {
+    run_script_direct_inner(core, task, drainer, None)
+}
+
+fn run_script_direct_inner(
+    core: &BridgeCore,
+    task: &ExecTask,
+    drainer: &mpsc::SyncSender<StdoutJob>,
+    preverified_interp: Option<ResolvedInterpreter>,
+) -> Result<PluginQueryBatch, PluginError> {
     let Some(spec) = script_spec_for(&task.0.kind) else {
         return Ok(PluginQueryBatch::default());
     };
@@ -166,7 +175,10 @@ pub(super) fn run_script_direct(
     if rem_now().is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
         return Err(timed_out());
     }
-    let resolved_interp = verify_script_package_and_interpreter(&task.0, spec.interpreter)?;
+    let resolved_interp = match preverified_interp {
+        Some(r) => r,
+        None => verify_script_package_and_interpreter(&task.0, spec.interpreter)?,
+    };
     if rem_now().is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
         return Err(timed_out());
     }
@@ -268,7 +280,7 @@ pub(crate) fn invoke_script_plugin(
     plugin: &InstalledPlugin,
     req: &PluginInvokeRequest,
     grant_id: Option<&str>,
-    deadline: Instant,
+    verified: PreVerifiedExecution,
     drainer: &mpsc::SyncSender<StdoutJob>,
 ) -> Result<Vec<u8>, PluginError> {
     let Some(spec) = script_spec_for(&plugin.kind) else {
@@ -282,17 +294,12 @@ pub(crate) fn invoke_script_plugin(
             spec.interpreter.to_owned(),
         ));
     }
+    let (deadline, budget_ms, resolved_interp) =
+        verified.take_interpreter(plugin, spec.interpreter)?;
     let rem_now = || deadline.saturating_duration_since(Instant::now());
-    let budget_ms = rem_now()
-        .as_millis()
-        .clamp(1, MAX_INVOKE_TIMEOUT_MS as u128) as u64;
     let timed_out = || PluginError::TimedOut {
         timeout_ms: budget_ms,
     };
-    if rem_now().is_zero() {
-        return Err(timed_out());
-    }
-    let resolved_interp = verify_script_package_and_interpreter(plugin, spec.interpreter)?;
     if rem_now().is_zero() {
         return Err(timed_out());
     }
@@ -439,66 +446,73 @@ pub(super) fn try_script_host(
     if Instant::now() >= deadline || core.is_stale(task.2) || core.is_shutting_down() {
         return Some(PluginQueryBatch::default());
     }
-    // Outer map lock is held strictly for O(1) lookup and released before session lock/I/O.
-    let slot = core.script_session_slot(&task.0.id)?;
-    let Some(mut guard) = try_lock_until(&slot, deadline, || {
-        core.is_stale(task.2) || core.is_shutting_down()
-    }) else {
-        return Some(PluginQueryBatch::default());
-    };
-    if guard.is_none() {
-        match connect_script_host(bin, deadline, core, drainer) {
-            Some(session) => *guard = Some(session),
-            None => {
-                if Instant::now() >= deadline || core.is_shutting_down() {
-                    return Some(PluginQueryBatch::default());
+    let host_res: Option<PluginQueryBatch> = (|| {
+        // Outer map lock is held strictly for O(1) lookup and released before session lock/I/O.
+        let slot = core.script_session_slot(&task.0.id)?;
+        let Some(mut guard) = try_lock_until(&slot, deadline, || {
+            core.is_stale(task.2) || core.is_shutting_down()
+        }) else {
+            return Some(PluginQueryBatch::default());
+        };
+        if guard.is_none() {
+            match connect_script_host(bin, deadline, core, drainer) {
+                Some(session) => *guard = Some(session),
+                None => {
+                    return (Instant::now() >= deadline || core.is_shutting_down())
+                        .then(PluginQueryBatch::default);
                 }
-                return None;
             }
         }
-    }
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
-        return Some(PluginQueryBatch::default());
-    }
-    let Ok(frozen_script) = FrozenScriptFile::materialize(&task.0) else {
-        return Some(PluginQueryBatch::default());
-    };
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
-        return Some(PluginQueryBatch::default());
-    }
-    let s = guard.as_mut()?;
-    s.seq = s.seq.saturating_add(1);
-    let ms = rem.as_millis().clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
-    let req = serde_json::json!({ "QueryAlfredFilter": {
-        "request_id": format!("bar-{}", s.seq),
-        "spec": {
-            "program": resolved_interp.canonical_path.to_string_lossy(),
-            "args": interp_args(spec.interpreter, frozen_script.path(), spec.args),
-            "env": sanitized_env(&task.0.id, &task.1),
-            "query": task.1, "timeout_ms": ms,
-            "quarantined": false, "enabled": true, "explicitly_allowed": false
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
+            return Some(PluginQueryBatch::default());
         }
-    }});
-    if s.stream.set_read_timeout(Some(rem)).is_err()
-        || s.stream.set_write_timeout(Some(rem)).is_err()
-    {
-        evict_script_session_async(&mut guard);
-        return None;
+        let Ok(frozen_script) = FrozenScriptFile::materialize(&task.0) else {
+            return Some(PluginQueryBatch::default());
+        };
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
+            return Some(PluginQueryBatch::default());
+        }
+        let s = guard.as_mut()?;
+        s.seq = s.seq.saturating_add(1);
+        let ms = rem.as_millis().clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
+        let req = serde_json::json!({ "QueryAlfredFilter": {
+            "request_id": format!("bar-{}", s.seq),
+            "spec": {
+                "program": resolved_interp.canonical_path.to_string_lossy(),
+                "args": interp_args(spec.interpreter, frozen_script.path(), spec.args),
+                "env": sanitized_env(&task.0.id, &task.1),
+                "query": task.1, "timeout_ms": ms,
+                "quarantined": false, "enabled": true, "explicitly_allowed": false
+            }
+        }});
+        if s.stream.set_read_timeout(Some(rem)).is_err()
+            || s.stream.set_write_timeout(Some(rem)).is_err()
+        {
+            evict_script_session_async(&mut guard);
+            return None;
+        }
+        let rpc_res = host_rpc_bounded(&mut s.stream, &req, 1024 * 1024);
+        drop(frozen_script);
+        let Ok(resp) = rpc_res else {
+            evict_script_session_async(&mut guard);
+            return Some(PluginQueryBatch::default());
+        };
+        let res = resp.get("Result")?;
+        if res.pointer("/output/timed_out") == Some(&Value::Bool(true)) {
+            return Some(PluginQueryBatch::default());
+        }
+        let bytes = serde_json::to_vec(res.get("alfred")?).ok()?;
+        Some(parse_alfred_batch(&task.0.id, &bytes).unwrap_or_default())
+    })();
+    if let Some(batch) = host_res {
+        return Some(batch);
     }
-    let rpc_res = host_rpc_bounded(&mut s.stream, &req, 1024 * 1024);
-    drop(frozen_script);
-    let Ok(resp) = rpc_res else {
-        evict_script_session_async(&mut guard);
-        return Some(PluginQueryBatch::default());
-    };
-    let res = resp.get("Result")?;
-    if res.pointer("/output/timed_out") == Some(&Value::Bool(true)) {
+    if Instant::now() >= task.3 || core.is_stale(task.2) || core.is_shutting_down() {
         return Some(PluginQueryBatch::default());
     }
-    let bytes = serde_json::to_vec(res.get("alfred")?).ok()?;
-    Some(parse_alfred_batch(&task.0.id, &bytes).unwrap_or_default())
+    Some(run_script_direct_inner(core, task, drainer, Some(resolved_interp)).unwrap_or_default())
 }
 
 #[cfg(not(unix))]
