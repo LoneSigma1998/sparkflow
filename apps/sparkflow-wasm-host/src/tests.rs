@@ -67,6 +67,8 @@ fn test_state() -> Arc<Mutex<HostState>> {
         brokers: HashMap::new(),
         audit,
         session: None,
+        session_token: None,
+        grant_replay_cache: GrantReplayCache::default(),
         audit_entries: 0,
     }))
 }
@@ -226,16 +228,18 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
         ResourceScope::exact(["https://api.example.test/v1"]).expect("scope")
     );
 
+    let mk_req = |request_id: &str| ExecutionRequest {
+        request_id: request_id.to_owned(),
+        capability: "demo.run".to_owned(),
+        parameters: vec![("value".to_owned(), "hello".to_owned())],
+        cancel_token: None,
+    };
+
     // Without a grant, irreversible invoke requires confirmation.
     let denied_without_grant = dispatch_request(
         HostRequest::Invoke {
             plugin_id: "demo".to_owned(),
-            request: ExecutionRequest {
-                request_id: "req-no-grant".to_owned(),
-                capability: "demo.run".to_owned(),
-                parameters: vec![("value".to_owned(), "hello".to_owned())],
-                cancel_token: None,
-            },
+            request: mk_req("req-no-grant"),
             grant_id: None,
             effect: CoreEffectClass::Irreversible,
             sensitive: false,
@@ -245,6 +249,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
             expected_workflow_hash: None,
             dependency_lock_hash: Some(normalized_lock.clone()),
             policy_version: Some(custom_policy.clone()),
+            approved_grants: Vec::new(),
         },
         &state,
     );
@@ -278,12 +283,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
     let allowed = dispatch_request(
         HostRequest::Invoke {
             plugin_id: "demo".to_owned(),
-            request: ExecutionRequest {
-                request_id: "req-ok".to_owned(),
-                capability: "demo.run".to_owned(),
-                parameters: vec![("value".to_owned(), "hello".to_owned())],
-                cancel_token: None,
-            },
+            request: mk_req("req-ok"),
             grant_id: Some("trust-valid".to_owned()),
             effect: CoreEffectClass::Irreversible,
             sensitive: false,
@@ -293,6 +293,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
             expected_workflow_hash: None,
             dependency_lock_hash: Some(normalized_lock.clone()),
             policy_version: Some(custom_policy.clone()),
+            approved_grants: Vec::new(),
         },
         &state,
     );
@@ -302,12 +303,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
     let tampered_lock = dispatch_request(
         HostRequest::Invoke {
             plugin_id: "demo".to_owned(),
-            request: ExecutionRequest {
-                request_id: "req-tampered-lock".to_owned(),
-                capability: "demo.run".to_owned(),
-                parameters: vec![("value".to_owned(), "hello".to_owned())],
-                cancel_token: None,
-            },
+            request: mk_req("req-tampered-lock"),
             grant_id: Some("trust-valid".to_owned()),
             effect: CoreEffectClass::Irreversible,
             sensitive: false,
@@ -317,6 +313,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
             expected_workflow_hash: None,
             dependency_lock_hash: Some(format!("sha256:{}", "ff".repeat(32))),
             policy_version: Some(custom_policy.clone()),
+            approved_grants: Vec::new(),
         },
         &state,
     );
@@ -329,12 +326,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
     let stale_grant = dispatch_request(
         HostRequest::Invoke {
             plugin_id: "demo".to_owned(),
-            request: ExecutionRequest {
-                request_id: "req-stale-grant".to_owned(),
-                capability: "demo.run".to_owned(),
-                parameters: vec![("value".to_owned(), "hello".to_owned())],
-                cancel_token: None,
-            },
+            request: mk_req("req-stale-grant"),
             grant_id: Some("trust-stale-lock".to_owned()),
             effect: CoreEffectClass::Irreversible,
             sensitive: false,
@@ -344,6 +336,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
             expected_workflow_hash: None,
             dependency_lock_hash: None,
             policy_version: None,
+            approved_grants: Vec::new(),
         },
         &state,
     );
@@ -356,12 +349,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
     let wrong_resource = dispatch_request(
         HostRequest::Invoke {
             plugin_id: "demo".to_owned(),
-            request: ExecutionRequest {
-                request_id: "req-wrong-scope".to_owned(),
-                capability: "demo.run".to_owned(),
-                parameters: vec![("value".to_owned(), "hello".to_owned())],
-                cancel_token: None,
-            },
+            request: mk_req("req-wrong-scope"),
             grant_id: Some("trust-valid".to_owned()),
             effect: CoreEffectClass::Irreversible,
             sensitive: false,
@@ -371,6 +359,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
             expected_workflow_hash: None,
             dependency_lock_hash: None,
             policy_version: None,
+            approved_grants: Vec::new(),
         },
         &state,
     );
@@ -384,12 +373,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
         let reply = dispatch_request(
             HostRequest::Invoke {
                 plugin_id: "demo".to_owned(),
-                request: ExecutionRequest {
-                    request_id: "req-bad-scope".to_owned(),
-                    capability: "demo.run".to_owned(),
-                    parameters: vec![("value".to_owned(), "hello".to_owned())],
-                    cancel_token: None,
-                },
+                request: mk_req("req-bad-scope"),
                 grant_id: Some("trust-valid".to_owned()),
                 effect: CoreEffectClass::Irreversible,
                 sensitive: false,
@@ -399,6 +383,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
                 expected_workflow_hash: None,
                 dependency_lock_hash: None,
                 policy_version: None,
+                approved_grants: Vec::new(),
             },
             &state,
         );
@@ -413,12 +398,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
         let reply = dispatch_request(
             HostRequest::Invoke {
                 plugin_id: "demo".to_owned(),
-                request: ExecutionRequest {
-                    request_id: "req-bad-policy".to_owned(),
-                    capability: "demo.run".to_owned(),
-                    parameters: vec![("value".to_owned(), "hello".to_owned())],
-                    cancel_token: None,
-                },
+                request: mk_req("req-bad-policy"),
                 grant_id: Some("trust-valid".to_owned()),
                 effect: CoreEffectClass::Irreversible,
                 sensitive: false,
@@ -428,6 +408,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
                 expected_workflow_hash: None,
                 dependency_lock_hash: None,
                 policy_version: Some(bad_policy.to_owned()),
+                approved_grants: Vec::new(),
             },
             &state,
         );
@@ -883,6 +864,7 @@ fn pure_zero_capability_invoke_executes_and_capability_bearing_pure_spoof_fails_
             expected_workflow_hash: None,
             dependency_lock_hash: Some(lock_hash.clone()),
             policy_version: Some("sparkflow.wasm-host.policy.v1".to_owned()),
+            approved_grants: Vec::new(),
         },
         &state,
     );
@@ -915,6 +897,7 @@ fn pure_zero_capability_invoke_executes_and_capability_bearing_pure_spoof_fails_
             expected_workflow_hash: None,
             dependency_lock_hash: Some(format!("sha256:{}", "00".repeat(32))),
             policy_version: Some("sparkflow.wasm-host.policy.v1".to_owned()),
+            approved_grants: Vec::new(),
         },
         &state,
     );
@@ -953,6 +936,7 @@ fn pure_zero_capability_invoke_executes_and_capability_bearing_pure_spoof_fails_
             expected_workflow_hash: None,
             dependency_lock_hash: None,
             policy_version: None,
+            approved_grants: Vec::new(),
         },
         &state,
     );
@@ -1123,6 +1107,7 @@ fn register_and_invoke_enforce_expected_workflow_hash_and_audit_denials() {
             expected_workflow_hash: Some(actual_wf.clone()),
             dependency_lock_hash: None,
             policy_version: None,
+            approved_grants: Vec::new(),
         },
         &state,
     );
@@ -1147,6 +1132,7 @@ fn register_and_invoke_enforce_expected_workflow_hash_and_audit_denials() {
             expected_workflow_hash: Some(wrong_wf.clone()),
             dependency_lock_hash: None,
             policy_version: None,
+            approved_grants: Vec::new(),
         },
         &state,
     );
