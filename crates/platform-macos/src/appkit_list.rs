@@ -12,7 +12,10 @@ use sparkflow_ui_protocol::{Component, KeyboardMode, ListItem, StatusState, UiSt
 
 use crate::appkit::RenderState;
 use crate::asset_loader::RedrawCallback;
+use crate::buffer_strip::is_file_buffer_chip_id;
 use crate::layout::{DEFAULT_VISIBLE_ROWS, PanelLayout, ViewportWindow};
+use crate::modifier_preview::resolve_held_modifier_subtitle;
+use crate::presentation::is_calculator_primary_row;
 use crate::preview::layout_chip_bar;
 use crate::render_helpers::{
     collect_components, find_left_list, first_status, label, label_styled, render_chip_bar,
@@ -31,7 +34,10 @@ pub(crate) fn render_list(
 ) {
     state.rendered_sequence.set(snapshot.sequence);
     let container = &state.left;
-    let chips = collect_left_rail_chips(&snapshot.root);
+    let chips: Vec<_> = collect_left_rail_chips(&snapshot.root)
+        .into_iter()
+        .filter(|chip| !is_file_buffer_chip_id(&chip.common.id))
+        .collect();
     let chip_layout = layout_chip_bar(
         &chips,
         PanelLayout::plain_surface().left_width,
@@ -151,22 +157,45 @@ pub(crate) fn render_list(
             NSLineBreakMode::ByTruncatingTail,
             mtm,
         ));
-        if is_selected && let Some(subtitle) = detail.and_then(|item| item.subtitle.as_deref()) {
+        let held_mods = state.held_modifiers.borrow().active_modifiers();
+        let is_calc = is_calculator_primary_row(
+            snapshot,
+            global_index,
+            detail.map(|item| item.common.id.as_str()),
+        );
+        let original_sub = detail.and_then(|item| item.subtitle.as_deref());
+        let mod_override = is_selected
+            .then(|| {
+                resolve_held_modifier_subtitle(
+                    held_mods,
+                    snapshot.keyboard.mode,
+                    detail.map(|item| item.common.id.as_str()),
+                    original_sub,
+                    is_calc,
+                )
+            })
+            .flatten();
+        if is_selected && let Some(subtitle) = mod_override.or(original_sub) {
             let sub_frame =
                 NSRect::new(NSPoint::new(text_x, y + 7.0), NSSize::new(text_width, 16.0));
-            let sub_line_break = if looks_like_path_text(subtitle) {
+            let sub_line_break = if mod_override.is_none() && looks_like_path_text(subtitle) {
                 NSLineBreakMode::ByTruncatingMiddle
             } else {
                 NSLineBreakMode::ByTruncatingTail
             };
             // SAFETY: `NSFontWeightRegular` is a static AppKit font weight constant.
             let sub_weight = unsafe { NSFontWeightRegular };
+            let sub_color = if mod_override.is_some() {
+                theme.accent
+            } else {
+                theme.text_muted
+            };
             let sub_view = label_styled(
                 subtitle,
                 sub_frame,
                 11.5,
                 sub_weight,
-                theme.text_muted,
+                sub_color,
                 "选中工作流副信息",
                 sub_line_break,
                 mtm,

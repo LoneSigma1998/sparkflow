@@ -9,7 +9,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ptr::{NonNull, null_mut};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,14 +18,27 @@ use objc2::MainThreadMarker;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSApplicationActivationOptions, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSApplicationActivationOptions, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
     NSRunningApplication, NSTextField, NSTextInputClient, NSTextView, NSWindow, NSWorkspace,
 };
+use objc2_foundation::NSString;
 use sparkflow_ui_protocol::{KeyboardMode, UiIntent, UiIntentKind};
 
+use crate::appkit::{RenderState, refresh_session};
 use crate::asset_loader::RedrawCallback;
 use crate::clipboard_monitor::record_previous_app_pid;
-use crate::shortcuts::{CursorState, KeyAction, KeyModifiers, classify_key_event};
+use crate::compact_list::active_mode_str;
+use crate::diag_trace;
+use crate::large_type::{extract_large_type_raw_expression, extract_large_type_text};
+use crate::quicklook::{ShiftQuickLookTapDetector, extract_quicklook_target_path};
+use crate::render_helpers::write_string_to_pasteboard;
+use crate::session_state::{SharedSequence, arm_pending_hide, clear_pending_hide};
+use crate::shortcuts::{
+    CursorState, KeyAction, KeyModifiers, QuickSelectResolution, classify_key_event,
+    extract_copy_text, is_executable_key_action, quick_select_digit_from_key,
+    resolve_viewport_quick_select,
+};
+use crate::types::{RenderMode, SnapshotSource};
 
 pub use crate::types::{IntentSink, RefreshCallback};
 
@@ -122,15 +135,19 @@ impl Drop for EventMonitor {
     }
 }
 
-/// Installs an Alfred 6 local `KeyDown` monitor that protects CJK IME
-/// composition, respects search-field cursor position for `→`, and consumes
-/// handled shortcuts so `NSTextField` neither beeps nor double-dispatches.
+/// Installs an Alfred 6 local `KeyDown | FlagsChanged` monitor that protects
+/// CJK IME composition (`hasMarkedText()`), drives zero-latency hold-to-preview
+/// modifier overrides via `FlagsChanged`, respects search-field cursor position
+/// for `→`, and consumes handled `KeyDown` shortcuts so `NSTextField` neither
+/// beeps nor double-dispatches.
 pub(crate) fn install_keyboard_monitor(
     panel: Retained<NSWindow>,
     search: Retained<NSTextField>,
     search_focused: Rc<Cell<bool>>,
     current_key_context: Rc<dyn Fn() -> (KeyboardMode, bool)>,
     on_action: Rc<dyn Fn(KeyAction)>,
+    on_flags_changed: Rc<dyn Fn(KeyModifiers, CursorState, KeyboardMode)>,
+    on_any_key_down: Rc<dyn Fn()>,
 ) -> Option<EventMonitor> {
     let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit supplies a live event pointer for the duration of the callback.
@@ -139,9 +156,19 @@ pub(crate) fn install_keyboard_monitor(
             return event_ptr.as_ptr();
         }
         let cursor = read_cursor_state(&search, search_focused.get());
-        let search_is_empty = search.stringValue().is_empty();
         let (mode, has_overlay) = current_key_context();
         let modifiers = modifiers_from_flags(event.modifierFlags());
+
+        if event.r#type() == NSEventType::FlagsChanged {
+            // Strict CJK IME guard: never trigger modifier preview while composing.
+            if !cursor.has_marked_text {
+                on_flags_changed(modifiers, cursor, mode);
+            }
+            return event_ptr.as_ptr();
+        }
+
+        on_any_key_down();
+        let search_is_empty = search.stringValue().is_empty();
         let action = classify_key_event(
             event.keyCode(),
             modifiers,
@@ -157,10 +184,290 @@ pub(crate) fn install_keyboard_monitor(
         // Returning NULL consumes the event so NSTextField does not beep or double-fire.
         null_mut()
     });
-    let token = unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &block)
-    }?;
+    let mask = NSEventMask::KeyDown | NSEventMask::FlagsChanged;
+    let token = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) }?;
     Some(EventMonitor { token })
+}
+
+/// Builds the interactive `KeyAction`, `FlagsChanged` (real-time modifier
+/// preview + bare-`Shift` Quick Look tap), and `KeyDown` callbacks for an
+/// active macOS launcher session.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn build_session_input_handlers(
+    state_weak: Weak<RenderState>,
+    source: SnapshotSource,
+    sink: IntentSink,
+    sequence: SharedSequence,
+    completion: RefreshCallback,
+    pending_hide: Rc<Cell<Option<u64>>>,
+    focus: Rc<FocusTracker>,
+    mode: RenderMode,
+    mtm: MainThreadMarker,
+) -> (
+    Rc<dyn Fn(KeyAction)>,
+    Rc<dyn Fn(KeyModifiers, CursorState, KeyboardMode)>,
+    Rc<dyn Fn()>,
+) {
+    let shift_detector = Rc::new(RefCell::new(ShiftQuickLookTapDetector::new()));
+
+    let state_for_keys = state_weak.clone();
+    let source_for_keys = Arc::clone(&source);
+    let sink_for_keys = Arc::clone(&sink);
+    let seq_for_keys = sequence.clone();
+    let completion_for_keys = Arc::clone(&completion);
+    let pending_for_keys = Rc::clone(&pending_hide);
+    let focus_for_keys = Rc::clone(&focus);
+    let shift_for_keys = Rc::clone(&shift_detector);
+
+    let hide_now: Rc<dyn Fn()> = {
+        let state_hide = state_weak.clone();
+        let pending_hide = Rc::clone(&pending_hide);
+        let focus_hide = Rc::clone(&focus);
+        let sink_hide = Arc::clone(&sink);
+        let seq_hide = sequence.clone();
+        let completion_hide = Arc::clone(&completion);
+        let shift_hide = Rc::clone(&shift_detector);
+        Rc::new(move || {
+            let Some(state) = state_hide.upgrade() else {
+                return;
+            };
+            state.large_type.dismiss();
+            state.quicklook.close();
+            state.held_modifiers.borrow_mut().reset();
+            shift_hide.borrow_mut().reset();
+            clear_pending_hide(&pending_hide);
+            if let Some(window) = state.content.window() {
+                window.orderOut(None);
+            }
+            state.search_focused.set(false);
+            diag_trace::panel_hide(active_mode_str(&state));
+            focus_hide.restore_previous();
+            sink_hide(
+                dismiss_intent(seq_hide.next_sequence()),
+                Arc::clone(&completion_hide),
+            );
+        })
+    };
+
+    let hide_for_keys = Rc::clone(&hide_now);
+    let on_key_action: Rc<dyn Fn(KeyAction)> = Rc::new(move |key_action| {
+        let Some(state) = state_for_keys.upgrade() else {
+            return;
+        };
+        let next = || seq_for_keys.next_sequence();
+        match key_action {
+            KeyAction::PassThrough => {}
+            KeyAction::KeyPress("cmd+y") => {
+                let latest = source_for_keys();
+                seq_for_keys.sync_from_snapshot(latest.sequence);
+                if let Some(path) = extract_quicklook_target_path(&latest)
+                    && state.quicklook.toggle_path(&path)
+                {
+                    if !state.quicklook.is_visible()
+                        && let Some(window) = state.content.window()
+                        && window.isVisible()
+                    {
+                        window.makeKeyAndOrderFront(None);
+                        window.makeFirstResponder(Some(&state.search));
+                    }
+                    return;
+                }
+                if state.quicklook.close() {
+                    if let Some(window) = state.content.window()
+                        && window.isVisible()
+                    {
+                        window.makeKeyAndOrderFront(None);
+                        window.makeFirstResponder(Some(&state.search));
+                    }
+                    return;
+                }
+                let seq = next();
+                sink_for_keys(
+                    UiIntent::new(
+                        seq,
+                        UiIntentKind::KeyPress {
+                            key: "cmd+y".into(),
+                        },
+                    ),
+                    Arc::clone(&completion_for_keys),
+                );
+            }
+            KeyAction::KeyPress(key) => {
+                if let Some(digit) = quick_select_digit_from_key(key) {
+                    let latest = source_for_keys();
+                    seq_for_keys.sync_from_snapshot(latest.sequence);
+                    let viewport = *state.viewport.borrow();
+                    let rendered_seq = state.rendered_sequence.get();
+                    match resolve_viewport_quick_select(
+                        &latest,
+                        Some(rendered_seq),
+                        viewport,
+                        digit,
+                    ) {
+                        QuickSelectResolution::SmartClipboardCategory(cat_key) => {
+                            sink_for_keys(
+                                UiIntent::new(
+                                    next(),
+                                    UiIntentKind::KeyPress {
+                                        key: cat_key.into(),
+                                    },
+                                ),
+                                Arc::clone(&completion_for_keys),
+                            );
+                        }
+                        QuickSelectResolution::ExecuteItem {
+                            global_index,
+                            item_id,
+                        } => {
+                            let select_seq = next();
+                            let exec_seq = next();
+                            arm_pending_hide(&pending_for_keys, exec_seq);
+                            sink_for_keys(
+                                UiIntent::new(
+                                    select_seq,
+                                    UiIntentKind::Select {
+                                        index: global_index,
+                                    },
+                                ),
+                                Arc::new(|| {}),
+                            );
+                            sink_for_keys(
+                                UiIntent::new(
+                                    exec_seq,
+                                    UiIntentKind::Execute {
+                                        workflow_id: item_id,
+                                    },
+                                ),
+                                Arc::clone(&completion_for_keys),
+                            );
+                        }
+                        QuickSelectResolution::Ignore => {}
+                    }
+                    return;
+                }
+                let seq = next();
+                if matches!(key, "tab" | "enter" | "right" | "cmd+backspace")
+                    || key.ends_with("+enter")
+                {
+                    state.search_sync.mark_programmatic_replace(seq);
+                }
+                if is_executable_key_action(key_action) {
+                    arm_pending_hide(&pending_for_keys, seq);
+                }
+                sink_for_keys(
+                    UiIntent::new(seq, UiIntentKind::KeyPress { key: key.into() }),
+                    Arc::clone(&completion_for_keys),
+                );
+            }
+            KeyAction::OpenStudio => {
+                let seq = next();
+                arm_pending_hide(&pending_for_keys, seq);
+                sink_for_keys(open_studio_intent(seq), Arc::clone(&completion_for_keys));
+            }
+            KeyAction::CopySelection => {
+                let latest = source_for_keys();
+                seq_for_keys.sync_from_snapshot(latest.sequence);
+                if let Some(text) = extract_copy_text(&latest) {
+                    let _ = write_string_to_pasteboard(&text);
+                }
+            }
+            KeyAction::LargeType | KeyAction::LargeTypeRaw => {
+                let latest = source_for_keys();
+                seq_for_keys.sync_from_snapshot(latest.sequence);
+                let text = if key_action == KeyAction::LargeTypeRaw {
+                    extract_large_type_raw_expression(&latest)
+                } else {
+                    extract_large_type_text(&latest)
+                };
+                if let Some(text) = text {
+                    let restore_window = state.content.window();
+                    let restore_search = Some(state.search.clone());
+                    state.large_type.show(
+                        &text,
+                        restore_window,
+                        restore_search,
+                        Rc::clone(&hide_for_keys),
+                        mtm,
+                    );
+                }
+            }
+            KeyAction::ExitModalMode => {
+                if state.quicklook.close() {
+                    if let Some(window) = state.content.window()
+                        && window.isVisible()
+                    {
+                        window.makeKeyAndOrderFront(None);
+                        window.makeFirstResponder(Some(&state.search));
+                    }
+                    return;
+                }
+                let seq = next();
+                state.search_sync.mark_programmatic_replace(seq);
+                sink_for_keys(
+                    UiIntent::new(
+                        seq,
+                        UiIntentKind::KeyPress {
+                            key: "escape".into(),
+                        },
+                    ),
+                    Arc::clone(&completion_for_keys),
+                );
+            }
+            KeyAction::ClearSearch => {
+                if state.quicklook.close() {
+                    return;
+                }
+                let seq = next();
+                state.search_sync.mark_programmatic_replace(seq);
+                state.search.setStringValue(&NSString::from_str(""));
+                state.hint.setHidden(state.search_focused.get());
+                sink_for_keys(
+                    search_intent(seq, String::new()),
+                    Arc::clone(&completion_for_keys),
+                );
+            }
+            KeyAction::HidePanel => {
+                let _ = (&focus_for_keys, &shift_for_keys);
+                hide_for_keys();
+            }
+        }
+    });
+
+    let state_for_flags = state_weak;
+    let source_for_flags = Arc::clone(&source);
+    let shift_for_flags = Rc::clone(&shift_detector);
+    let on_flags_changed: Rc<dyn Fn(KeyModifiers, CursorState, KeyboardMode)> =
+        Rc::new(move |modifiers, cursor, kb_mode| {
+            let Some(state) = state_for_flags.upgrade() else {
+                return;
+            };
+            let mask_changed = state
+                .held_modifiers
+                .borrow_mut()
+                .on_flags_changed(modifiers, cursor.has_marked_text);
+            if mask_changed {
+                let latest = source_for_flags();
+                refresh_session(&state, &latest, mode, mtm);
+            }
+            if shift_for_flags
+                .borrow_mut()
+                .on_flags_changed(modifiers, cursor, kb_mode)
+            {
+                let latest = source_for_flags();
+                if let Some(path) = extract_quicklook_target_path(&latest) {
+                    let _ = state.quicklook.toggle_path(&path);
+                } else {
+                    let _ = state.quicklook.close();
+                }
+            }
+        });
+
+    let shift_for_keydown = Rc::clone(&shift_detector);
+    let on_any_key_down: Rc<dyn Fn()> = Rc::new(move || {
+        shift_for_keydown.borrow_mut().on_key_down();
+    });
+
+    (on_key_action, on_flags_changed, on_any_key_down)
 }
 
 pub(crate) fn read_cursor_state(search: &NSTextField, focused: bool) -> CursorState {

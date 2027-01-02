@@ -10,6 +10,40 @@ use std::path::{Component as PathComponent, Path, PathBuf};
 
 use sparkflow_ui_protocol::{Chip, ChipTone};
 
+use crate::theme::RgbColor;
+
+/// Parsed 6-digit Hex color swatch extracted from clipboard preview text
+/// matching `^\s*#?([A-Fa-f0-9]{6})\s*$`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HexColorSwatch {
+    pub color: RgbColor,
+    /// Uppercase canonical `#RRGGBB` string.
+    pub hex: String,
+    /// Info-bar text rendered below the swatch (`"Hex Color: #RRGGBB"`).
+    pub info_label: String,
+}
+
+/// Parses clipboard preview text strictly matching `^\s*#?([A-Fa-f0-9]{6})\s*$`
+/// into a [`HexColorSwatch`].
+#[must_use]
+pub fn parse_hex_color_swatch(text: &str) -> Option<HexColorSwatch> {
+    let trimmed = text.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let red = u8::from_str_radix(&digits[0..2], 16).ok()?;
+    let green = u8::from_str_radix(&digits[2..4], 16).ok()?;
+    let blue = u8::from_str_radix(&digits[4..6], 16).ok()?;
+    let hex = format!("#{}", digits.to_ascii_uppercase());
+    let info_label = format!("Hex Color: {hex}");
+    Some(HexColorSwatch {
+        color: RgbColor::rgb(red, green, blue),
+        hex,
+        info_label,
+    })
+}
+
 /// Hard file-size ceiling for native `NSImage` thumbnail previews (20 MiB).
 pub const MAX_MEDIA_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
 /// Vertical height of a single filter chip capsule.
@@ -456,5 +490,48 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hex_color_swatch_matches_strict_6_digit_pattern_and_rejects_boundaries() {
+        let with_hash = parse_hex_color_swatch("#3b82f6").expect("valid #rrggbb");
+        assert_eq!(with_hash.color, RgbColor::rgb(0x3B, 0x82, 0xF6));
+        assert_eq!(with_hash.hex, "#3B82F6");
+        assert_eq!(with_hash.info_label, "Hex Color: #3B82F6");
+
+        let with_whitespace_and_no_hash =
+            parse_hex_color_swatch("  \tff8800 \n").expect("valid padded rrggbb");
+        assert_eq!(
+            with_whitespace_and_no_hash.color,
+            RgbColor::rgb(0xFF, 0x88, 0x00)
+        );
+        assert_eq!(with_whitespace_and_no_hash.hex, "#FF8800");
+        assert_eq!(with_whitespace_and_no_hash.info_label, "Hex Color: #FF8800");
+
+        let black = parse_hex_color_swatch("#000000").expect("black");
+        assert_eq!(black.color, RgbColor::rgb(0, 0, 0));
+        let white = parse_hex_color_swatch("FFFFFF").expect("white");
+        assert_eq!(white.color, RgbColor::rgb(255, 255, 255));
+
+        for invalid in [
+            "",
+            "   ",
+            "#fff",
+            "fff",
+            "#11223344",
+            "##112233",
+            "#11223G",
+            "#11223",
+            "#1122334",
+            "color: #112233",
+            "#112233\n#445566",
+            "0x112233",
+        ] {
+            assert_eq!(
+                parse_hex_color_swatch(invalid),
+                None,
+                "invalid hex input '{invalid}' must not match swatch pattern"
+            );
+        }
     }
 }

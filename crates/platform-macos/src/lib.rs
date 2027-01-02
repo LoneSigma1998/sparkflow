@@ -7,6 +7,7 @@
 //! when this crate is built for macOS.
 
 pub mod asset_loader;
+pub mod buffer_strip;
 pub mod calendar_grid;
 pub mod clipboard_monitor;
 #[cfg(any(target_os = "macos", test))]
@@ -18,10 +19,12 @@ pub mod key_routing;
 pub mod large_type;
 pub mod layout;
 pub mod metrics;
+pub mod modifier_preview;
 pub mod paste_delivery;
 pub mod presentation;
 pub mod preview;
 pub mod preview_decode;
+pub mod quicklook;
 pub mod session_state;
 pub mod shortcuts;
 pub mod smart_controls;
@@ -35,12 +38,20 @@ pub use asset_loader::{
     MAX_IMAGE_TOTAL_PIXELS, MAX_PENDING_ASSETS, MAX_PREVIEW_THUMBNAIL_PX, MacAssetLoader,
     RedrawCallback,
 };
+pub use buffer_strip::{
+    BUFFER_ICON_SIZE, BUFFER_SLOT_WIDTH, BUFFER_STRIP_HEIGHT, BufferOverflowBadge,
+    BufferSlotPlacement, BufferStripItem, BufferStripLayout, buffer_strip_height_for_items,
+    extract_file_buffer_items, is_file_buffer_chip_id, layout_buffer_strip,
+    resolve_buffer_slot_click,
+};
 #[cfg(target_os = "macos")]
 pub use clipboard_monitor::ClipboardMonitor;
 pub use clipboard_monitor::{
-    DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS, MAX_CLIPBOARD_TEXT_BYTES, NativeClipboardEvent,
-    PasteDeliveryOutcome, build_clipboard_event, is_password_manager_bundle,
-    is_sensitive_pasteboard_types, paste_to_previous_app, paste_to_previous_app_detailed,
+    DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS, EMPTY_TYPES_RETRY_DELAY_MS, MAX_CLIPBOARD_TEXT_BYTES,
+    MAX_EMPTY_TYPES_RETRY_TICKS, NativeClipboardEvent, PasteDeliveryOutcome,
+    REMOTE_CLIPBOARD_PASTEBOARD_TYPE, build_clipboard_event, is_password_manager_bundle,
+    is_remote_clipboard_file_list, is_sensitive_pasteboard_types, paste_to_previous_app,
+    paste_to_previous_app_detailed, read_pasteboard_types_with_retry,
 };
 pub use dictionary_macos::{
     MAX_DICTIONARY_RESULT_BYTES, MAX_DICTIONARY_WORD_BYTES, lookup_system_dictionary,
@@ -50,8 +61,10 @@ pub use icons::{
     extract_existing_path, fallback_symbol, resolve_icon_descriptor,
 };
 pub use large_type::{
-    CORNER_RADIUS as LARGE_TYPE_CORNER_RADIUS, LargeTypeLayout, MAX_FONT_SIZE,
-    MAX_LARGE_TYPE_CHARS, MIN_FONT_SIZE, compute_large_type_layout, extract_large_type_text,
+    CORNER_RADIUS as LARGE_TYPE_CORNER_RADIUS, LARGE_TYPE_WINDOW_LEVEL, LargeTypeKeyAction,
+    LargeTypeLayout, MAX_FONT_SIZE, MAX_LARGE_TYPE_CHARS, MIN_FONT_SIZE,
+    classify_large_type_key_event, compute_large_type_layout, extract_large_type_raw_expression,
+    extract_large_type_text,
 };
 pub use layout::{
     DEFAULT_VISIBLE_ROWS, PanelLayout, ScreenPoint, ScreenRect, ViewportWindow, WindowGeometry,
@@ -60,6 +73,13 @@ pub use layout::{
 pub use metrics::{
     MemorySample, RenderMetrics, measure_render, sample_memory, sample_phys_footprint_bytes,
 };
+pub use modifier_preview::{
+    MOD_FOOTER_CMD_CLIPBOARD_SNIPPETS, MOD_MASK_CMD, MOD_MASK_CTRL, MOD_MASK_FN, MOD_MASK_NONE,
+    MOD_MASK_OPT, MOD_MASK_SHIFT, MOD_SUBTITLE_ALT_CALC_PASTE, MOD_SUBTITLE_ALT_FINDER_SEARCH,
+    MOD_SUBTITLE_CMD_REVEAL, MOD_SUBTITLE_CTRL_WEB_SEARCH, ModifierPreviewState,
+    is_clipboard_or_snippets_snapshot, is_local_path_item, mask_to_modifiers, modifiers_to_mask,
+    resolve_held_modifier_footer, resolve_held_modifier_subtitle,
+};
 pub use paste_delivery::is_accessibility_trusted;
 #[cfg(target_os = "macos")]
 pub use paste_delivery::paste_to_previous_app_async;
@@ -67,15 +87,20 @@ pub use presentation::{
     COMPACT_BAR_HEIGHT, COMPACT_BRAND_MARK_SIZE, COMPACT_CORNER_RADIUS, COMPACT_FOOTER_HEIGHT,
     COMPACT_LIST_HEADER_HEIGHT, COMPACT_LIST_VERTICAL_PADDING, COMPACT_MAX_VISIBLE_ROWS,
     COMPACT_ROW_HEIGHT, COMPACT_SEARCH_WELL_HEIGHT, COMPACT_SEARCH_WELL_MARGIN,
-    COMPACT_SEPARATOR_HEIGHT, COMPACT_WIDTH, PanelDimensions, PanelPresentationMode,
-    anchor_top_y_for_screen, anchored_panel_frame, classify_presentation_mode,
-    compute_scrollbar_thumb, dimensions_for_mode, effective_search_query,
-    is_calculator_primary_row, snapshot_result_count,
+    COMPACT_SEPARATOR_HEIGHT, COMPACT_WIDTH, MIN_GLASS_ALPHA_U8, PANEL_WINDOW_LEVEL,
+    PanelDimensions, PanelPresentationMode, anchor_top_y_for_screen, anchored_panel_frame,
+    anchored_panel_frame_with_buffer, classify_presentation_mode, compute_scrollbar_thumb,
+    dimensions_for_mode, effective_search_query, ensure_hit_test_alpha, is_calculator_primary_row,
+    should_exempt_resign_key, snapshot_result_count,
 };
 pub use preview::{
-    ChipBarLayout, ChipPlacement, MAX_MEDIA_PREVIEW_BYTES, MediaPreviewSyntax, MediaPreviewTarget,
-    classify_media_preview_syntax, layout_chip_bar, validate_local_image_source,
-    validate_local_image_source_with_limit,
+    ChipBarLayout, ChipPlacement, HexColorSwatch, MAX_MEDIA_PREVIEW_BYTES, MediaPreviewSyntax,
+    MediaPreviewTarget, classify_media_preview_syntax, layout_chip_bar, parse_hex_color_swatch,
+    validate_local_image_source, validate_local_image_source_with_limit,
+};
+pub use quicklook::{
+    QuickLookPathError, QuickLookStateMachine, QuickLookTransition, ShiftQuickLookTapDetector,
+    extract_quicklook_target_path, validate_quicklook_path,
 };
 pub use session_state::{
     CANONICAL_OPEN_SMART_CLIPBOARD_KEY, SearchSyncGuard, SharedSequence,

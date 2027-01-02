@@ -13,13 +13,16 @@ use sparkflow_ui_protocol::{Component, ListItem, UiStateSnapshot};
 
 use crate::appkit::RenderState;
 use crate::asset_loader::RedrawCallback;
+use crate::buffer_strip::{buffer_strip_height_for_items, extract_file_buffer_items};
 use crate::layout::{PanelLayout, ScreenRect, ViewportWindow};
+use crate::modifier_preview::resolve_held_modifier_subtitle;
 use crate::presentation::{
     COMPACT_BRAND_MARK_SIZE, COMPACT_FOOTER_HEIGHT, COMPACT_LIST_HEADER_HEIGHT,
     COMPACT_MAX_VISIBLE_ROWS, COMPACT_ROW_HEIGHT, COMPACT_SEARCH_WELL_HEIGHT,
     COMPACT_SEARCH_WELL_MARGIN, COMPACT_WIDTH, PanelDimensions, PanelPresentationMode,
-    anchor_top_y_for_screen, anchored_panel_frame, classify_presentation_mode,
-    compute_scrollbar_thumb, dimensions_for_mode, is_calculator_primary_row, snapshot_result_count,
+    anchor_top_y_for_screen, anchored_panel_frame_with_buffer, classify_presentation_mode,
+    compute_scrollbar_thumb, dimensions_for_mode, ensure_hit_test_alpha, is_calculator_primary_row,
+    snapshot_result_count,
 };
 use crate::render_helpers::{
     collect_components, color, cursor_visible_screen_rect, find_left_list, label, label_styled,
@@ -137,18 +140,23 @@ pub(crate) fn style_compact_search_bg(view: &NSView, theme: PlainSurfaceTheme, f
 }
 
 /// Applies the main panel translucent vibrancy or opaque offscreen surface for
-/// the active presentation mode and corner radius.
+/// the active presentation mode, corner radius, and upward `buffer_height`.
+///
+/// Enforces `alpha >= 0.01` ([`ensure_hit_test_alpha`]) on translucent frosted-
+/// glass backing layers to prevent macOS click-through and window shadow loss.
 pub(crate) fn style_panel_surface_for_mode(
     state: &RenderState,
     mode: PanelPresentationMode,
     dims: PanelDimensions,
+    buffer_height: f64,
     theme: PlainSurfaceTheme,
 ) {
     let radius = dims.corner_radius;
+    let total_height = dims.height + buffer_height.max(0.0);
     if let Some(effect) = &state.effect_view {
         effect.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(dims.width, dims.height),
+            NSSize::new(dims.width, total_height),
         ));
         effect.setMaterial(if theme.is_dark() {
             NSVisualEffectMaterial::HUDWindow
@@ -164,9 +172,9 @@ pub(crate) fn style_panel_surface_for_mode(
     if let Some(backdrop) = &state.surface_backdrop {
         backdrop.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(dims.width, dims.height),
+            NSSize::new(dims.width, total_height),
         ));
-        let tint = match (mode.is_compact(), theme.is_dark()) {
+        let tint = ensure_hit_test_alpha(match (mode.is_compact(), theme.is_dark()) {
             // Alfred 6 dark vibrancy: HUDWindow + subtle `#00000033` tint.
             (true, true) => RgbColor::rgba(0, 0, 0, 0x33),
             // Alfred 6 light vibrancy: translucent Popover glass.
@@ -188,10 +196,10 @@ pub(crate) fn style_panel_surface_for_mode(
                 theme.surface.blue,
                 0xDC,
             ),
-        };
+        });
         style_view(
             &state.content,
-            RgbColor::rgba(0, 0, 0, 0),
+            ensure_hit_test_alpha(RgbColor::rgba(0, 0, 0, 0)),
             theme.border,
             radius,
             true,
@@ -210,15 +218,17 @@ pub(crate) fn style_panel_surface_for_mode(
 
 /// Applies container visibility, subview geometry, and search typography for
 /// the active [`PanelPresentationMode`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_presentation_chrome(
     state: &RenderState,
     mode: PanelPresentationMode,
     dims: PanelDimensions,
+    buffer_height: f64,
     row_layout: &SearchRowLayout,
     theme: PlainSurfaceTheme,
     focused: bool,
 ) {
-    style_panel_surface_for_mode(state, mode, dims, theme);
+    style_panel_surface_for_mode(state, mode, dims, buffer_height, theme);
 
     // SAFETY: `NSFontWeightRegular` is a static AppKit font weight constant.
     let regular_weight = unsafe { NSFontWeightRegular };
@@ -540,10 +550,23 @@ pub(crate) fn render_compact_list(
         };
 
         let text_width = (COMPACT_WIDTH - COMPACT_TEXT_X - right_clearance).max(200.0);
-        let subtitle = detail
+        let original_subtitle = detail
             .and_then(|item| item.subtitle.as_deref())
             .map(str::trim)
             .filter(|sub| !sub.is_empty());
+        let held_mods = state.held_modifiers.borrow().active_modifiers();
+        let mod_override = is_selected
+            .then(|| {
+                resolve_held_modifier_subtitle(
+                    held_mods,
+                    snapshot.keyboard.mode,
+                    detail.map(|item| item.common.id.as_str()),
+                    original_subtitle,
+                    is_calc_primary,
+                )
+            })
+            .flatten();
+        let subtitle = mod_override.or(original_subtitle);
 
         let title_y = if subtitle.is_some() {
             row_y + 26.0
@@ -570,7 +593,7 @@ pub(crate) fn render_compact_list(
         ));
 
         if let Some(sub_text) = subtitle {
-            let line_break = if looks_like_path_text(sub_text) {
+            let line_break = if mod_override.is_none() && looks_like_path_text(sub_text) {
                 NSLineBreakMode::ByTruncatingMiddle
             } else {
                 NSLineBreakMode::ByTruncatingTail
@@ -731,7 +754,9 @@ pub(crate) fn position_panel_anchored(
 
     let pres_mode = classify_presentation_mode(snapshot, state.force_dual_pane);
     let dims = dimensions_for_mode(pres_mode, snapshot_result_count(snapshot));
-    let frame = anchored_panel_frame(screen, top_y, dims);
+    let buffer_height =
+        buffer_strip_height_for_items(extract_file_buffer_items(&snapshot.root).len());
+    let frame = anchored_panel_frame_with_buffer(screen, top_y, dims, buffer_height);
     panel.setFrame_display(
         NSRect::new(
             NSPoint::new(frame.x, frame.y),
@@ -739,19 +764,22 @@ pub(crate) fn position_panel_anchored(
         ),
         true,
     );
+    panel.invalidateShadow();
     (pres_mode, dims, frame.y + frame.height)
 }
 
-/// Resizes `window` to `dims` while keeping its top edge locked (`top_y`) and
-/// horizontally centered so the search bar never jumps vertically.
+/// Resizes `window` to `dims` (+ optional upward `buffer_height`) while keeping
+/// the search bar's screen Y coordinate locked (`0px` shift) and calling
+/// `invalidateShadow()` to eliminate macOS shadow artifacts across mode transitions.
 pub(crate) fn apply_anchored_window_resize(
     state: &RenderState,
     window: &NSWindow,
     dims: PanelDimensions,
+    buffer_height: f64,
 ) -> f64 {
     if let (Some(screen), Some(anchor_top)) = (state.anchor_screen.get(), state.anchor_top_y.get())
     {
-        let frame = anchored_panel_frame(screen, anchor_top, dims);
+        let frame = anchored_panel_frame_with_buffer(screen, anchor_top, dims, buffer_height);
         window.setFrame_display(
             NSRect::new(
                 NSPoint::new(frame.x, frame.y),
@@ -759,20 +787,24 @@ pub(crate) fn apply_anchored_window_resize(
             ),
             true,
         );
+        window.invalidateShadow();
         return frame.y + frame.height;
     }
 
     let current = window.frame();
-    let top_y = current.origin.y + current.size.height;
+    let prev_buffer = state.applied_buffer_height.get().max(0.0);
+    let base_top_y = current.origin.y + (current.size.height - prev_buffer);
     let center_x = current.origin.x + current.size.width / 2.0;
+    let total_height = dims.height + buffer_height.max(0.0);
     let next_x = (center_x - dims.width / 2.0).floor();
-    let next_y = top_y - dims.height;
+    let next_y = base_top_y - dims.height;
     window.setFrame_display(
         NSRect::new(
             NSPoint::new(next_x, next_y),
-            NSSize::new(dims.width, dims.height),
+            NSSize::new(dims.width, total_height),
         ),
         true,
     );
-    next_y + dims.height
+    window.invalidateShadow();
+    next_y + total_height
 }

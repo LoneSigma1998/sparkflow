@@ -28,7 +28,9 @@ use crate::icons::BoundedIconCache;
 use crate::layout::{
     PanelLayout, ScreenPoint, ScreenRect, panel_origin_for_screen, select_screen_for_cursor,
 };
+use crate::modifier_preview::resolve_held_modifier_footer;
 use crate::preview::{ChipBarLayout, MediaPreviewSyntax, classify_media_preview_syntax};
+use crate::shortcuts::KeyModifiers;
 use crate::smart_controls::{
     ButtonTargetRegistry, RISK_BADGE_HORIZONTAL_PADDING, RISK_BADGE_MAX_WIDTH,
     RISK_BADGE_MIN_WIDTH, compute_badge_width, format_auxiliary_entry,
@@ -430,6 +432,7 @@ pub(crate) fn render_auxiliary_components(
 pub(crate) fn render_footer(
     container: &NSView,
     snapshot: &UiStateSnapshot,
+    held_modifiers: KeyModifiers,
     theme: PlainSurfaceTheme,
     mtm: MainThreadMarker,
 ) {
@@ -459,15 +462,20 @@ pub(crate) fn render_footer(
     line.setAccessibilityLabel(Some(&NSString::from_str("底栏分隔线")));
     container.addSubview(&line);
 
-    let hint = snapshot
-        .keyboard
-        .hint
-        .entries
-        .iter()
-        .map(|entry| format!("{} {}", entry.key, entry.label))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    let hint_color = if theme.is_dark() {
+    let dynamic_override = resolve_held_modifier_footer(held_modifiers, snapshot);
+    let hint = dynamic_override.map(str::to_owned).unwrap_or_else(|| {
+        snapshot
+            .keyboard
+            .hint
+            .entries
+            .iter()
+            .map(|entry| format!("{} {}", entry.key, entry.label))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    });
+    let hint_color = if dynamic_override.is_some() {
+        theme.accent
+    } else if theme.is_dark() {
         RgbColor::rgb(0xB8, 0xC1, 0xCE)
     } else {
         RgbColor::rgb(71, 85, 105)

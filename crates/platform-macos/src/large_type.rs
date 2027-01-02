@@ -8,6 +8,8 @@
 use sparkflow_ui_protocol::{Component, KeyboardMode, ListItem, SemanticNode, UiStateSnapshot};
 
 use crate::layout::ScreenRect;
+use crate::presentation::{effective_search_query, is_calculator_primary_row};
+use crate::shortcuts::{KEY_CODE_C, KeyModifiers};
 use crate::smart_controls::LARGETYPE_OVERLAY_NODE_ID;
 
 /// Hard character cap so multi-megabyte clipboard entries never stall AppKit
@@ -17,12 +19,43 @@ pub const MAX_LARGE_TYPE_CHARS: usize = 2_048;
 pub const MIN_FONT_SIZE: f64 = 24.0;
 /// Largest adaptive Large Type font size in points.
 pub const MAX_FONT_SIZE: f64 = 96.0;
-/// Horizontal padding inside the rounded Large Type surface.
-pub const HORIZONTAL_PADDING: f64 = 48.0;
-/// Vertical padding inside the rounded Large Type surface.
-pub const VERTICAL_PADDING: f64 = 38.0;
-/// Corner radius for the soft obsidian Large Type overlay.
-pub const CORNER_RADIUS: f64 = 22.0;
+/// Horizontal padding inside the rounded Large Type surface (`40pt` Alfred 6 spec).
+pub const HORIZONTAL_PADDING: f64 = 40.0;
+/// Vertical padding inside the rounded Large Type surface (`40pt` Alfred 6 spec).
+pub const VERTICAL_PADDING: f64 = 40.0;
+/// Corner radius for the soft obsidian Large Type overlay (`25pt` Alfred 6 spec).
+pub const CORNER_RADIUS: f64 = 25.0;
+/// Absolute top-most window level for Large Type (`102`, above launcher `27`).
+pub const LARGE_TYPE_WINDOW_LEVEL: isize = 102;
+
+/// Key action classified while the Large Type overlay is visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LargeTypeKeyAction {
+    /// `⌘C`: copy the Large Type text, dismiss Large Type, AND hide main panel.
+    CopyAndHidePanel,
+    /// Any other key press: dismiss Large Type and restore focus to main panel.
+    DismissOnly,
+}
+
+/// Classifies a `KeyDown` event while Large Type is open (`⌘C` copies and
+/// hides both Large Type and the main panel; any other key dismisses only).
+#[must_use]
+pub const fn classify_large_type_key_event(
+    key_code: u16,
+    modifiers: KeyModifiers,
+) -> LargeTypeKeyAction {
+    if key_code == KEY_CODE_C
+        && modifiers.command
+        && !modifiers.option
+        && !modifiers.control
+        && !modifiers.shift
+        && !modifiers.fn_key
+    {
+        LargeTypeKeyAction::CopyAndHidePanel
+    } else {
+        LargeTypeKeyAction::DismissOnly
+    }
+}
 /// Reserved footer strip height for the subtle dismiss hint.
 const FOOTER_HINT_HEIGHT: f64 = 26.0;
 const MIN_PANEL_WIDTH: f64 = 340.0;
@@ -190,6 +223,82 @@ pub fn extract_large_type_text(snapshot: &UiStateSnapshot) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Extracts the calculator's raw input expression for `⌘⌥L` Large Type
+/// (instead of the evaluated result), falling back to [`extract_large_type_text`]
+/// when the active snapshot is not a calculator entry.
+#[must_use]
+pub fn extract_large_type_raw_expression(snapshot: &UiStateSnapshot) -> Option<String> {
+    let mut nodes = Vec::new();
+    collect_nodes(&snapshot.root, &mut nodes);
+
+    let list = nodes
+        .iter()
+        .find_map(|node| match &node.component {
+            Component::List(list) if list.common.id == "results" => Some(list),
+            _ => None,
+        })
+        .or_else(|| {
+            nodes.iter().find_map(|node| match &node.component {
+                Component::List(list) if list.common.id != "buttons" => Some(list),
+                _ => None,
+            })
+        });
+    let list_items: Vec<&ListItem> = nodes
+        .iter()
+        .filter_map(|node| match &node.component {
+            Component::ListItem(item) => Some(item),
+            _ => None,
+        })
+        .collect();
+
+    let (selected_index, selected_detail) = if let Some(list) = list
+        && !list.items.is_empty()
+    {
+        let idx = list.selected_index.min(list.items.len() - 1);
+        let title = list.items[idx].as_str();
+        let detail = list_items
+            .get(idx)
+            .copied()
+            .filter(|item| item.title == title)
+            .or_else(|| list_items.iter().copied().find(|item| item.title == title));
+        (idx, detail)
+    } else {
+        (0, None)
+    };
+
+    let is_calc = is_calculator_primary_row(
+        snapshot,
+        selected_index,
+        selected_detail.map(|item| item.common.id.as_str()),
+    );
+    if is_calc {
+        let query = effective_search_query(snapshot).trim();
+        if !query.is_empty() {
+            return Some(query.to_owned());
+        }
+        if let Some(subtitle) = selected_detail.and_then(|item| item.subtitle.as_deref())
+            && let Some((_, expr)) = subtitle.split_once("表达式 ")
+        {
+            let trimmed = expr.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        if let Some(code) = nodes.iter().find_map(|node| match &node.component {
+            Component::CodeBlock(code) if !code.code.trim().is_empty() => Some(code.code.as_str()),
+            _ => None,
+        }) && let Some((lhs, _)) = code.split_once('=')
+        {
+            let trimmed = lhs.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    extract_large_type_text(snapshot)
+}
+
 /// Computes the centered screen frame and adaptive font size for `text` on
 /// `screen`.
 #[must_use]
@@ -310,20 +419,22 @@ pub(crate) mod native {
     use objc2::{MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua,
-        NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSFont, NSFontWeightBold,
+        NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType, NSFont, NSFontWeightBold,
         NSLineBreakMode, NSPanel, NSScreen, NSTextAlignment, NSTextField, NSWindow,
         NSWindowCollectionBehavior, NSWindowStyleMask,
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-    use crate::large_type::{CORNER_RADIUS, FOOTER_HINT_HEIGHT, compute_large_type_layout};
+    use crate::events::modifiers_from_flags;
+    use crate::large_type::{
+        CORNER_RADIUS, FOOTER_HINT_HEIGHT, LARGE_TYPE_WINDOW_LEVEL, LargeTypeKeyAction,
+        classify_large_type_key_event, compute_large_type_layout,
+    };
     use crate::layout::{ScreenPoint, ScreenRect, select_screen_for_cursor};
-    use crate::render_helpers::{color, label, style_view};
+    use crate::render_helpers::{color, label, style_view, write_string_to_pasteboard};
     use crate::theme::RgbColor;
 
-    const LARGE_TYPE_WINDOW_LEVEL: isize = 101;
-
-    /// Live macOS `NSPanel` overlay for Alfred-style `⌘L` Large Type.
+    /// Live macOS `NSPanel` overlay for Alfred-style `⌘L` / `⌘⌥L` Large Type.
     pub(crate) struct LargeTypeOverlay {
         panel: Retained<NSPanel>,
         monitor: Option<Retained<AnyObject>>,
@@ -331,11 +442,16 @@ pub(crate) mod native {
 
     impl LargeTypeOverlay {
         /// Shows a soft obsidian rounded Large Type overlay centered on the
-        /// display containing the current mouse cursor. Any key press (including
-        /// `Esc`) or mouse click dismisses the overlay and invokes `on_dismiss`.
+        /// display containing the current mouse cursor.
+        ///
+        /// Pressing `⌘C` copies the Large Type text to the pasteboard, closes
+        /// Large Type, and invokes `on_copy_and_hide` (which hides the main
+        /// panel and restores previous-app focus). Any other key press or mouse
+        /// click dismisses the overlay and invokes `on_dismiss`.
         pub(crate) fn show(
             text: &str,
             on_dismiss: Rc<dyn Fn()>,
+            on_copy_and_hide: Rc<dyn Fn()>,
             mtm: MainThreadMarker,
         ) -> Option<Self> {
             let trimmed = text.trim();
@@ -401,7 +517,7 @@ pub(crate) mod native {
             content.addSubview(&field);
 
             let hint = label(
-                "按 Esc、任意键或点击关闭",
+                "按 ⌘C 复制并隐藏 · 按 Esc、任意键或点击关闭",
                 NSRect::new(
                     NSPoint::new(layout.text_inset_x, 12.0),
                     NSSize::new(text_w, 16.0),
@@ -415,9 +531,23 @@ pub(crate) mod native {
             content.addSubview(&hint);
 
             let dismiss_cb = Rc::clone(&on_dismiss);
+            let copy_hide_cb = Rc::clone(&on_copy_and_hide);
+            let copy_payload = trimmed.to_owned();
             let mask =
                 NSEventMask::KeyDown | NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
-            let block = RcBlock::new(move |_event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+            let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+                // SAFETY: AppKit supplies a live event pointer for the callback duration.
+                let event = unsafe { event_ptr.as_ref() };
+                if event.r#type() == NSEventType::KeyDown {
+                    let mods = modifiers_from_flags(event.modifierFlags());
+                    if classify_large_type_key_event(event.keyCode(), mods)
+                        == LargeTypeKeyAction::CopyAndHidePanel
+                    {
+                        let _ = write_string_to_pasteboard(&copy_payload);
+                        copy_hide_cb();
+                        return null_mut();
+                    }
+                }
                 dismiss_cb();
                 null_mut()
             });
@@ -476,6 +606,7 @@ pub(crate) mod native {
             text: &str,
             restore_window: Option<Retained<NSWindow>>,
             restore_search: Option<Retained<NSTextField>>,
+            on_hide_panel: Rc<dyn Fn()>,
             mtm: MainThreadMarker,
         ) {
             self.dismiss();
@@ -494,7 +625,15 @@ pub(crate) mod native {
                     }
                 }
             });
-            let overlay = LargeTypeOverlay::show(text, on_dismiss, mtm);
+            let slot_copy = Rc::clone(&self.active);
+            let on_copy_and_hide: Rc<dyn Fn()> = Rc::new(move || {
+                if let Some(mut overlay) = slot_copy.borrow_mut().take() {
+                    overlay.close();
+                    crate::diag_trace::large_type_hide();
+                }
+                on_hide_panel();
+            });
+            let overlay = LargeTypeOverlay::show(text, on_dismiss, on_copy_and_hide, mtm);
             if overlay.is_some() {
                 crate::diag_trace::large_type_show(text.trim().chars().count());
             }
@@ -701,5 +840,87 @@ mod tests {
             execution: None,
         };
         assert_eq!(extract_large_type_text(&empty_snap), None);
+    }
+
+    #[test]
+    fn large_type_constants_cmd_opt_l_raw_expression_and_cmd_c_hide_match_alfred6_spec() {
+        assert_eq!(CORNER_RADIUS, 25.0);
+        assert_eq!(HORIZONTAL_PADDING, 40.0);
+        assert_eq!(VERTICAL_PADDING, 40.0);
+        assert_eq!(LARGE_TYPE_WINDOW_LEVEL, 102);
+
+        // ⌘C copies and hides main panel; other keys dismiss Large Type only.
+        assert_eq!(
+            classify_large_type_key_event(KEY_CODE_C, KeyModifiers::command()),
+            LargeTypeKeyAction::CopyAndHidePanel
+        );
+        assert_eq!(
+            classify_large_type_key_event(KEY_CODE_C, KeyModifiers::none()),
+            LargeTypeKeyAction::DismissOnly
+        );
+        assert_eq!(
+            classify_large_type_key_event(crate::shortcuts::KEY_CODE_ESCAPE, KeyModifiers::none()),
+            LargeTypeKeyAction::DismissOnly
+        );
+
+        // Calculator snapshot: ⌘L shows result ("3,072"), ⌘⌥L shows raw expression ("128*24").
+        let mut keyboard = KeyboardState::new(KeyboardMode::List, 1, 0);
+        keyboard.search_query = "128*24".into();
+        let calc_snap = UiStateSnapshot {
+            protocol_version: 1,
+            sequence: 5,
+            keyboard,
+            capabilities: UiCapabilities::default(),
+            root: SemanticNode::new(
+                "root",
+                "Root",
+                Component::List(List {
+                    common: PrimitiveCommon::new("results", "Results"),
+                    items: vec!["= 3,072".into()],
+                    selected_index: 0,
+                    empty_label: String::new(),
+                }),
+            )
+            .with_children(vec![
+                SemanticNode::new(
+                    "calc:3,072",
+                    "= 3,072",
+                    Component::ListItem(ListItem {
+                        common: PrimitiveCommon::new("calc:3,072", "= 3,072"),
+                        title: "= 3,072".into(),
+                        subtitle: Some("按 Enter 复制结果 · 表达式 128*24".into()),
+                        status: Some("calculator".into()),
+                    }),
+                ),
+                SemanticNode::new(
+                    "metric",
+                    "计算器",
+                    Component::Metric(Metric {
+                        common: PrimitiveCommon::new("metric", "计算器"),
+                        label: "计算器".into(),
+                        value: "3,072".into(),
+                        unit: None,
+                        trend: None,
+                    }),
+                ),
+            ]),
+            execution: None,
+        };
+        assert_eq!(
+            extract_large_type_text(&calc_snap).as_deref(),
+            Some("3,072")
+        );
+        assert_eq!(
+            extract_large_type_raw_expression(&calc_snap).as_deref(),
+            Some("128*24")
+        );
+
+        // Fallback to subtitle "表达式 <expr>" when search_query is empty.
+        let mut no_query_calc = calc_snap.clone();
+        no_query_calc.keyboard.search_query.clear();
+        assert_eq!(
+            extract_large_type_raw_expression(&no_query_calc).as_deref(),
+            Some("128*24")
+        );
     }
 }

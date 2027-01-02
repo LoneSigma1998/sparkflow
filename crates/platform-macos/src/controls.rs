@@ -13,8 +13,8 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSButton, NSControl, NSControlTextEditingDelegate, NSPanel, NSTextField, NSTextFieldDelegate,
-    NSTextInputClient, NSTextView, NSWindowDelegate,
+    NSButton, NSControl, NSControlTextEditingDelegate, NSEvent, NSEventModifierFlags, NSPanel,
+    NSTextField, NSTextFieldDelegate, NSTextInputClient, NSTextView, NSWindowDelegate,
 };
 use objc2_foundation::NSNotification;
 use sparkflow_ui_protocol::KeyboardMode;
@@ -27,6 +27,7 @@ use crate::shortcuts::{KeyAction, classify_escape};
 pub(crate) const DECISION_TAG_BASE: isize = 50_000;
 pub(crate) const CHIP_TAG_BASE: isize = 100_000;
 pub(crate) const BUTTON_TARGET_TAG_BASE: isize = 200_000;
+pub(crate) const BUFFER_STRIP_TAG_BASE: isize = 300_000;
 
 pub struct PanelIvars {
     pub action: Rc<dyn Fn(PanelAction)>,
@@ -47,7 +48,14 @@ define_class!(
         #[unsafe(method(buttonPressed:))]
         fn button_pressed(&self, sender: &NSButton) {
             let tag = sender.tag();
-            if tag >= BUTTON_TARGET_TAG_BASE {
+            if tag >= BUFFER_STRIP_TAG_BASE {
+                let option_held =
+                    NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option);
+                (self.ivars().action)(PanelAction::BufferItem(
+                    (tag - BUFFER_STRIP_TAG_BASE) as usize,
+                    option_held,
+                ));
+            } else if tag >= BUTTON_TARGET_TAG_BASE {
                 (self.ivars().action)(PanelAction::Button((tag - BUTTON_TARGET_TAG_BASE) as usize));
             } else if tag >= CHIP_TAG_BASE {
                 (self.ivars().action)(PanelAction::Chip((tag - CHIP_TAG_BASE) as usize));

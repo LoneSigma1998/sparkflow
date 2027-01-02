@@ -518,7 +518,7 @@ fn verify_continuous_refresh_caching_and_stale_search_guard(mtm: MainThreadMarke
     session
         .state
         .large_type
-        .show("3,072 bytes", None, None, mtm);
+        .show("3,072 bytes", None, None, Rc::new(|| {}), mtm);
     assert!(session.state.large_type.is_visible());
     session.state.large_type.dismiss();
     assert!(!session.state.large_type.is_visible());

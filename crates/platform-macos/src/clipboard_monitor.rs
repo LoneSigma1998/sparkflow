@@ -24,6 +24,14 @@ use crate::types::ClipboardEventSink;
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
 /// Default `NSPasteboard::changeCount` polling interval in seconds.
 pub const DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS: f64 = 0.35;
+/// Maximum number of short-interval retries when `NSPasteboard::changeCount`
+/// advances but `pasteboard.types()` is temporarily empty (promised pasteboard race).
+pub const MAX_EMPTY_TYPES_RETRY_TICKS: u8 = 8;
+/// Delay in milliseconds between empty-types pasteboard retry ticks on the
+/// dedicated background clipboard worker thread.
+pub const EMPTY_TYPES_RETRY_DELAY_MS: u64 = 25;
+/// Universal Clipboard remote marker type identifier on macOS.
+pub const REMOTE_CLIPBOARD_PASTEBOARD_TYPE: &str = "com.apple.is-remote-clipboard";
 /// Bounded tick queue depth between the main-run-loop timer and the clipboard worker.
 #[cfg(any(target_os = "macos", test))]
 const CLIPBOARD_TICK_CHANNEL_CAPACITY: usize = 4;
@@ -31,10 +39,12 @@ const CLIPBOARD_TICK_CHANNEL_CAPACITY: usize = 4;
 #[cfg(any(target_os = "macos", test))]
 const CLIPBOARD_WORKER_THREAD_NAME: &str = "sparkflow-macos-clipboard";
 
-/// Standard macOS concealed pasteboard type markers (1Password, Keychain, etc.).
+/// Standard macOS concealed pasteboard type markers (1Password desktop & browser
+/// extension, Keychain, etc.).
 pub const CONCEALED_PASTEBOARD_TYPES: &[&str] = &[
     "org.nspasteboard.ConcealedType",
     "com.agilebits.onepassword",
+    "2BUA8C4S2C.com.agilebits",
 ];
 
 /// Standard macOS transient / auto-generated pasteboard type markers.
@@ -125,22 +135,84 @@ pub fn is_sensitive_pasteboard_types(types: &[&str]) -> (bool, bool) {
     let mut is_transient = false;
     for raw in types {
         let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
         if CONCEALED_PASTEBOARD_TYPES
             .iter()
             .any(|marker| trimmed.eq_ignore_ascii_case(marker))
-            || trimmed.to_ascii_lowercase().contains("concealedtype")
+            || lower.contains("concealedtype")
+            || lower.starts_with("2bua8c4s2c.com.agilebits")
         {
             is_concealed = true;
         }
         if TRANSIENT_PASTEBOARD_TYPES
             .iter()
             .any(|marker| trimmed.eq_ignore_ascii_case(marker))
-            || trimmed.to_ascii_lowercase().contains("transienttype")
+            || lower.contains("transienttype")
         {
             is_transient = true;
         }
     }
     (is_concealed, is_transient)
+}
+
+/// Returns `true` when the pasteboard carries Universal Clipboard's
+/// `com.apple.is-remote-clipboard` marker together with a cross-device file
+/// list (which is ignored by default to avoid triggering slow remote Handoff
+/// file transfers during background clipboard monitoring).
+#[must_use]
+pub fn is_remote_clipboard_file_list(types: &[&str], media_path: Option<&str>) -> bool {
+    let has_remote_marker = types.iter().any(|raw| {
+        raw.trim()
+            .eq_ignore_ascii_case(REMOTE_CLIPBOARD_PASTEBOARD_TYPE)
+    });
+    if !has_remote_marker {
+        return false;
+    }
+    if media_path.is_some_and(|path| !path.trim().is_empty()) {
+        return true;
+    }
+    types.iter().any(|raw| {
+        let trimmed = raw.trim();
+        trimmed.eq_ignore_ascii_case("NSFilenamesPboardType")
+            || trimmed.eq_ignore_ascii_case("public.file-url")
+            || trimmed.eq_ignore_ascii_case("public.file-url-list")
+            || trimmed.eq_ignore_ascii_case("CorePasteboardFlavorType 0x6675726C")
+    })
+}
+
+/// Retries reading `pasteboard.types()` up to `max_retries` times (default
+/// [`MAX_EMPTY_TYPES_RETRY_TICKS`] = 8) when `changeCount` incremented before
+/// the source app finished declaring promised pasteboard types.
+///
+/// `read_types` returns:
+/// - `Some(types)` when the target `changeCount` is still current (`types` may
+///   be empty while the source app is still promising data);
+/// - `None` if `changeCount` advanced or became invalid (aborts immediately).
+pub fn read_pasteboard_types_with_retry<F, S>(
+    max_retries: u8,
+    stop: &std::sync::atomic::AtomicBool,
+    mut read_types: F,
+    mut wait_tick: S,
+) -> Vec<String>
+where
+    F: FnMut() -> Option<Vec<String>>,
+    S: FnMut(u8),
+{
+    for attempt in 0..=max_retries {
+        if stop.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        match read_types() {
+            Some(types) if !types.is_empty() => return types,
+            Some(_) => {
+                if attempt < max_retries {
+                    wait_tick(attempt + 1);
+                }
+            }
+            None => return Vec::new(),
+        }
+    }
+    Vec::new()
 }
 
 /// Returns `true` when `bundle_id` belongs to a known password manager or
@@ -169,8 +241,10 @@ pub fn build_clipboard_event(
     text: Option<String>,
     media_path: Option<String>,
 ) -> NativeClipboardEvent {
-    let (type_concealed, is_transient) = is_sensitive_pasteboard_types(pasteboard_types);
+    let (type_concealed, type_transient) = is_sensitive_pasteboard_types(pasteboard_types);
     let is_concealed = type_concealed || is_password_manager_bundle(source_bundle_id.as_deref());
+    let is_transient =
+        type_transient || is_remote_clipboard_file_list(pasteboard_types, media_path.as_deref());
     let (safe_text, safe_media) = if is_concealed || is_transient {
         (None, None)
     } else {
@@ -463,12 +537,11 @@ mod native {
                             return None;
                         }
                         let pasteboard = NSPasteboard::generalPasteboard();
-                        if stop.load(Ordering::Acquire)
-                            || is_internal_change_count(pasteboard.changeCount())
-                        {
+                        let current_count = pasteboard.changeCount();
+                        if stop.load(Ordering::Acquire) || is_internal_change_count(current_count) {
                             return None;
                         }
-                        read_pasteboard_event(&pasteboard, stop)
+                        read_pasteboard_event(&pasteboard, current_count, stop)
                     })
                 },
                 on_event,
@@ -505,11 +578,41 @@ mod native {
 
     fn read_pasteboard_event(
         pasteboard: &NSPasteboard,
+        expected_change_count: isize,
         stop: &AtomicBool,
     ) -> Option<NativeClipboardEvent> {
         if stop.load(Ordering::Acquire) {
             return None;
         }
+        let owned_types = super::read_pasteboard_types_with_retry(
+            super::MAX_EMPTY_TYPES_RETRY_TICKS,
+            stop,
+            || {
+                if pasteboard.changeCount() != expected_change_count {
+                    return None;
+                }
+                let types = pasteboard
+                    .types()
+                    .map(|array| {
+                        let mut out = Vec::with_capacity(array.count());
+                        for item in array {
+                            out.push(item.to_string());
+                        }
+                        out
+                    })
+                    .unwrap_or_default();
+                Some(types)
+            },
+            |_retry_tick| {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    super::EMPTY_TYPES_RETRY_DELAY_MS,
+                ));
+            },
+        );
+        if owned_types.is_empty() || stop.load(Ordering::Acquire) {
+            return None;
+        }
+
         let workspace = NSWorkspace::sharedWorkspace();
         let frontmost = workspace.frontmostApplication();
         if stop.load(Ordering::Acquire) {
@@ -525,27 +628,17 @@ mod native {
             .and_then(|app| app.bundleIdentifier())
             .map(|bundle| bundle.to_string());
 
-        if stop.load(Ordering::Acquire) {
-            return None;
-        }
-        let owned_types: Vec<String> = pasteboard
-            .types()
-            .map(|array| {
-                let mut out = Vec::with_capacity(array.count());
-                for item in array {
-                    out.push(item.to_string());
-                }
-                out
-            })
-            .unwrap_or_default();
-        if stop.load(Ordering::Acquire) {
-            return None;
-        }
         let type_refs: Vec<&str> = owned_types.iter().map(String::as_str).collect();
 
         let (type_concealed, type_transient) = super::is_sensitive_pasteboard_types(&type_refs);
         let password_mgr = super::is_password_manager_bundle(source_bundle_id.as_deref());
-        if type_concealed || type_transient || password_mgr || stop.load(Ordering::Acquire) {
+        let remote_files = super::is_remote_clipboard_file_list(&type_refs, None);
+        if type_concealed
+            || type_transient
+            || password_mgr
+            || remote_files
+            || stop.load(Ordering::Acquire)
+        {
             return None;
         }
 
@@ -1040,5 +1133,154 @@ mod tests {
         assert!(worker_exited.load(Ordering::Acquire));
         assert!(saw_stop.load(Ordering::Acquire));
         assert!(!sink_called.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn onepassword_browser_extension_and_remote_clipboard_file_lists_are_ignored() {
+        // 1Password browser extension marker (exact and subtype).
+        for marker in [
+            "2BUA8C4S2C.com.agilebits",
+            "2BUA8C4S2C.com.agilebits.onepassword",
+        ] {
+            let (concealed, transient) =
+                is_sensitive_pasteboard_types(&["public.utf8-plain-text", marker]);
+            assert!(concealed, "marker {marker} must be treated as concealed");
+            assert!(!transient);
+            let event = build_clipboard_event(
+                "Safari",
+                Some("com.apple.Safari".to_owned()),
+                &["public.utf8-plain-text", marker],
+                Some("browser-secret-otp".to_owned()),
+                None,
+            );
+            assert!(event.is_concealed);
+            assert!(event.should_ignore());
+            assert_eq!(event.text, None);
+        }
+
+        // Cross-device Universal Clipboard file list is ignored by default.
+        let remote_file_event = build_clipboard_event(
+            "Finder",
+            Some("com.apple.finder".to_owned()),
+            &[
+                REMOTE_CLIPBOARD_PASTEBOARD_TYPE,
+                "NSFilenamesPboardType",
+                "public.file-url",
+            ],
+            Some("photo.png".to_owned()),
+            Some("/tmp/photo.png".to_owned()),
+        );
+        assert!(remote_file_event.should_ignore());
+        assert_eq!(remote_file_event.text, None);
+        assert_eq!(remote_file_event.media_path, None);
+
+        // Plain-text Universal Clipboard (no file list) still passes through cleanly.
+        let remote_text_event = build_clipboard_event(
+            "Notes",
+            Some("com.apple.Notes".to_owned()),
+            &[REMOTE_CLIPBOARD_PASTEBOARD_TYPE, "public.utf8-plain-text"],
+            Some("Copied on iPhone".to_owned()),
+            None,
+        );
+        assert!(!remote_text_event.should_ignore());
+        assert_eq!(remote_text_event.text.as_deref(), Some("Copied on iPhone"));
+    }
+
+    #[test]
+    fn empty_types_race_retry_recovers_within_8_ticks_and_caps_cleanly() {
+        assert_eq!(MAX_EMPTY_TYPES_RETRY_TICKS, 8);
+        let stop = AtomicBool::new(false);
+
+        // 1. Immediate non-empty types -> 0 retries.
+        let mut sleeps = 0u8;
+        let types = read_pasteboard_types_with_retry(
+            MAX_EMPTY_TYPES_RETRY_TICKS,
+            &stop,
+            || Some(vec!["public.utf8-plain-text".to_owned()]),
+            |_| sleeps += 1,
+        );
+        assert_eq!(types, vec!["public.utf8-plain-text"]);
+        assert_eq!(sleeps, 0);
+
+        // 2. Empty for 3 ticks, populated on retry 3 -> recovers cleanly.
+        let mut calls = 0u8;
+        let mut retry_ticks = Vec::new();
+        let recovered = read_pasteboard_types_with_retry(
+            MAX_EMPTY_TYPES_RETRY_TICKS,
+            &stop,
+            || {
+                calls += 1;
+                if calls <= 3 {
+                    Some(Vec::new())
+                } else {
+                    Some(vec!["public.utf8-plain-text".to_owned()])
+                }
+            },
+            |tick| retry_ticks.push(tick),
+        );
+        assert_eq!(recovered, vec!["public.utf8-plain-text"]);
+        assert_eq!(retry_ticks, vec![1, 2, 3]);
+
+        // 3. Populated on the 8th retry (attempt index 8) -> still recovers!
+        let mut calls_8 = 0u8;
+        let mut sleeps_8 = 0u8;
+        let recovered_8 = read_pasteboard_types_with_retry(
+            MAX_EMPTY_TYPES_RETRY_TICKS,
+            &stop,
+            || {
+                calls_8 += 1;
+                if calls_8 <= 8 {
+                    Some(Vec::new())
+                } else {
+                    Some(vec!["public.png".to_owned()])
+                }
+            },
+            |_| sleeps_8 += 1,
+        );
+        assert_eq!(recovered_8, vec!["public.png"]);
+        assert_eq!(sleeps_8, 8);
+
+        // 4. Permanently empty -> stops after exactly 8 retries (9 reads total).
+        let mut calls_exhausted = 0u8;
+        let mut sleeps_exhausted = 0u8;
+        let empty = read_pasteboard_types_with_retry(
+            MAX_EMPTY_TYPES_RETRY_TICKS,
+            &stop,
+            || {
+                calls_exhausted += 1;
+                Some(Vec::new())
+            },
+            |_| sleeps_exhausted += 1,
+        );
+        assert!(empty.is_empty());
+        assert_eq!(calls_exhausted, 9);
+        assert_eq!(sleeps_exhausted, 8);
+
+        // 5. Aborts immediately if changeCount advances (`None`) or stop is signaled.
+        let mut aborted_sleeps = 0u8;
+        let aborted = read_pasteboard_types_with_retry(
+            MAX_EMPTY_TYPES_RETRY_TICKS,
+            &stop,
+            || None,
+            |_| aborted_sleeps += 1,
+        );
+        assert!(aborted.is_empty());
+        assert_eq!(aborted_sleeps, 0);
+
+        let stop_mid = AtomicBool::new(false);
+        let mut mid_sleeps = 0u8;
+        let stopped = read_pasteboard_types_with_retry(
+            MAX_EMPTY_TYPES_RETRY_TICKS,
+            &stop_mid,
+            || Some(Vec::new()),
+            |tick| {
+                mid_sleeps += 1;
+                if tick == 2 {
+                    stop_mid.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert!(stopped.is_empty());
+        assert_eq!(mid_sleeps, 2);
     }
 }
