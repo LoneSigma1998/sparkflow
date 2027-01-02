@@ -5,20 +5,31 @@ use crate::{
     bookmarks::BookmarkIndex,
     calculator::Calculator,
     clipboard::ClipboardVault,
-    dictionary::{DictionaryLookupFn, dictionary_mode_items, parse_dictionary_query},
+    dictionary::{
+        DictionaryLookupFn, SpellCheckFn, dictionary_mode_items, parse_dictionary_query,
+        parse_spell_query, spell_mode_items,
+    },
+    dynamic_commands::{
+        RunningAppsProvider, VolumesProvider, clipboard_clear_mode_items, dynamic_app_mode_items,
+        dynamic_eject_mode_items, parse_clipboard_clear_query, parse_dynamic_app_query,
+        parse_eject_query,
+    },
     executor_validation::validate_terminal_command,
     files::{
         MAX_DIR_BROWSE_ITEMS, browse_directory_query, directory_search_items,
         is_path_navigation_query,
     },
-    snippets::{SnippetStore, expand_snippet},
+    snippets::SnippetStore,
     spotlight::{SpotlightEngine, parse_spotlight_query},
     web_search::{WebSearch, web_search_items},
 };
 use sparkflow_core_index::{DatabaseKind, DatabaseSet, WriteParameter};
-use sparkflow_core_search::{SearchEngine, SearchItem};
+use sparkflow_core_search::{
+    LatchEntry, MAX_LATCHING_ENTRIES, SearchEngine, SearchItem, normalize_latch_keyword,
+};
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -127,6 +138,104 @@ impl FrecencyTable {
     }
 }
 
+pub(crate) fn load_keyword_latches(database: &DatabaseSet) -> Vec<(String, LatchEntry)> {
+    let Ok(rows) = database.query_params(
+        DatabaseKind::Catalog,
+        "SELECT label, payload_ref, created_at FROM catalog_items WHERE kind = 'latch' ORDER BY created_at DESC LIMIT ?1",
+        [WriteParameter::Integer(MAX_LATCHING_ENTRIES as i64)],
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(keyword) = row.first().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let Some(payload) = row.get(1) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+        let Some(item_id) = parsed
+            .get("item_id")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        let strong = parsed
+            .get("strong")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let updated_at_ms = row.get(2).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        out.push((
+            keyword.clone(),
+            LatchEntry {
+                item_id: item_id.to_owned(),
+                strong,
+                updated_at_ms,
+            },
+        ));
+    }
+    out
+}
+
+pub(crate) fn persist_keyword_latch(database: &DatabaseSet, keyword: &str, entry: &LatchEntry) {
+    let norm_kw = normalize_latch_keyword(keyword);
+    if norm_kw.is_empty() || entry.item_id.trim().is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({
+        "item_id": entry.item_id,
+        "strong": entry.strong,
+    })
+    .to_string();
+    let _ = database.execute_write(
+        DatabaseKind::Catalog,
+        "DELETE FROM catalog_items WHERE kind = 'latch' AND label = ?1",
+        [WriteParameter::Text(norm_kw.clone())],
+    );
+    let _ = database.execute_write(
+        DatabaseKind::Catalog,
+        "INSERT INTO catalog_items(kind, label, payload_ref, created_at) VALUES ('latch', ?1, ?2, ?3)",
+        [
+            WriteParameter::Text(norm_kw),
+            WriteParameter::Text(payload),
+            WriteParameter::Integer(i64::try_from(entry.updated_at_ms).unwrap_or(i64::MAX)),
+        ],
+    );
+}
+
+pub(crate) fn should_record_keyword_latch(query: &str, workflow_id: &str) -> bool {
+    if !crate::kernel_helpers::should_record_frecency(workflow_id) {
+        return false;
+    }
+    let trimmed = query.trim();
+    if normalize_latch_keyword(trimmed).is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('>')
+        || trimmed.starts_with('\'')
+        || is_path_navigation_query(trimmed)
+        || parse_spotlight_query(trimmed).is_some()
+        || parse_dictionary_query(trimmed).is_some()
+        || strip_mode_prefix(trimmed, "cb").is_some()
+        || strip_mode_prefix(trimmed, "sn").is_some()
+        || strip_mode_prefix(trimmed, "bm").is_some()
+        || strip_mode_prefix(trimmed, "clear").is_some()
+        || strip_mode_prefix(trimmed, "spell").is_some()
+        || strip_mode_prefix(trimmed, "quit").is_some()
+        || strip_mode_prefix(trimmed, "forcequit").is_some()
+        || strip_mode_prefix(trimmed, "hide").is_some()
+        || strip_mode_prefix(trimmed, "eject").is_some()
+        || trimmed.eq_ignore_ascii_case("previous")
+    {
+        return false;
+    }
+    true
+}
+
 pub(crate) fn studio_search_item() -> SearchItem {
     let mut item = SearchItem::new(
         "studio:open",
@@ -148,7 +257,11 @@ pub(crate) fn evaluate_search(
     calculator: Calculator,
     spotlight: &SpotlightEngine,
     dictionary_lookup: Option<&DictionaryLookupFn>,
+    spell_check: Option<&SpellCheckFn>,
     bookmarks: &BookmarkIndex,
+    running_apps: &dyn RunningAppsProvider,
+    volumes: &dyn VolumesProvider,
+    last_browsed_dir: Option<&Path>,
 ) -> Vec<SearchItem> {
     let trimmed = query.trim();
 
@@ -164,14 +277,35 @@ pub(crate) fn evaluate_search(
             .unwrap_or_default();
     }
 
-    // 2. Alfred live Spotlight file search (`'<query>`, `open <query>`, `find <query>`)
+    // 1b. Previous browsed directory (`previous`)
+    if trimmed.eq_ignore_ascii_case("previous") {
+        return previous_directory_items(last_browsed_dir);
+    }
+
+    // 2. Alfred live Spotlight file search (`'<query>`, `open <query>`, `find <query>`, `in <query>`, `tags <t1> <t2>`)
     if let Some(file_query) = parse_spotlight_query(trimmed) {
         return spotlight.search_items(file_query.mode, file_query.term);
     }
 
-    // 3. Native dictionary lookup (`define <word>` or `d <word>`)
+    // 3. Native dictionary lookup (`define <word>` or `d <word>`) and spell check (`spell <word>`)
     if let Some(word) = parse_dictionary_query(trimmed) {
         return dictionary_mode_items(word, dictionary_lookup);
+    }
+    if let Some(word) = parse_spell_query(trimmed) {
+        return spell_mode_items(word, spell_check);
+    }
+
+    // 3b. Clipboard quick-clear mode (`clear` -> 5m / 15m / all)
+    if let Some(filter) = parse_clipboard_clear_query(trimmed) {
+        return clipboard_clear_mode_items(filter);
+    }
+
+    // 3c. Dynamic running apps (`quit <q>`, `forcequit <q>`, `hide <q>`) and volumes (`eject <q>`)
+    if let Some((mode, filter)) = parse_dynamic_app_query(query) {
+        return dynamic_app_mode_items(mode, filter, running_apps);
+    }
+    if let Some(filter) = parse_eject_query(query) {
+        return dynamic_eject_mode_items(filter, volumes);
     }
 
     // 4. Local read-only browser bookmarks (`bm` or `bm <query>`) — strictly prefix-gated
@@ -196,16 +330,18 @@ pub(crate) fn evaluate_search(
     if !trimmed.is_empty()
         && let Ok(calc) = calculator.evaluate(trimmed)
     {
+        let display_formatted = calc.formatted_display();
+        let copy_raw = calc.copy_value();
         let title = match calc.unit.as_deref() {
             Some(unit) if !matches!(unit, "hex" | "bin" | "oct" | "dec") => {
-                format!("= {} {unit}", calc.display)
+                format!("= {display_formatted} {unit}")
             }
-            _ => format!("= {}", calc.display),
+            _ => format!("= {display_formatted}"),
         };
         let mut calc_item = SearchItem::new(
-            format!("calc:{}", calc.display),
+            format!("calc:{copy_raw}"),
             title,
-            format!("按 Enter 复制结果 · 表达式 {trimmed}"),
+            format!("按 Enter / ⌘C 复制纯数值 {copy_raw} · 表达式 {trimmed}"),
         );
         calc_item.source = "calculator".into();
         if seen.insert(calc_item.id.clone()) {
@@ -347,19 +483,43 @@ fn clipboard_mode_items(clipboard: &ClipboardVault, keyword: &str) -> Vec<Search
         .collect()
 }
 
+fn previous_directory_items(last_browsed_dir: Option<&Path>) -> Vec<SearchItem> {
+    if let Some(dir) = last_browsed_dir {
+        let dir_str = dir.to_string_lossy().into_owned();
+        let mut item = SearchItem::new(
+            format!("dir:previous:{dir_str}"),
+            format!("返回上次浏览目录 · {dir_str}"),
+            format!("按 Enter 或 ⌥⌘/ 立即回到 {dir_str}"),
+        );
+        item.source = "directory".into();
+        vec![item]
+    } else {
+        let mut item = SearchItem::new(
+            "dir:previous:none",
+            "上次浏览目录 · 暂无记录",
+            "使用 / 或 ~ 浏览目录后，可通过 previous 或 ⌥⌘/ 快速返回",
+        );
+        item.source = "directory".into();
+        vec![item]
+    }
+}
+
 fn snippets_mode_items(
     snippets: &SnippetStore,
     clipboard: &ClipboardVault,
     keyword: &str,
 ) -> Vec<SearchItem> {
-    let latest_clip = clipboard.latest_plain_text();
+    let clip_history = clipboard.recent_plain_texts(16);
     snippets
         .search(keyword, None)
         .into_iter()
         .take(MAX_SEARCH_RESULTS)
         .map(|snippet| {
-            let expanded = expand_snippet(&snippet, latest_clip.as_deref(), None);
-            let preview = truncate_utf8(&expanded.text, MAX_CLIPBOARD_PREVIEW_BYTES);
+            let expanded_text = snippets
+                .expand_with_history(&snippet.id, &clip_history, None)
+                .map(|expanded| expanded.text)
+                .unwrap_or_else(|| snippet.template.clone());
+            let preview = truncate_utf8(&expanded_text, MAX_CLIPBOARD_PREVIEW_BYTES);
             let mut item =
                 SearchItem::new(format!("snippet:{}", snippet.id), snippet.keyword, preview);
             item.source = format!("snippet:{}", snippet.group);

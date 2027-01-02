@@ -460,7 +460,7 @@ fn calculator_supports_radix_percent_and_offline_unit_conversions_pinned_at_row_
     let dir = tempdir().expect("tempdir");
     let kernel = SparkflowKernel::open(KernelConfig::new(dir.path())).expect("open");
     for (seq, query, expected_prefix) in [
-        (1, "64gb to mb", "= 65536 mb"),
+        (1, "64gb to mb", "= 65,536 mb"),
         (2, "100 km to mi", "= 62.137119"),
         (3, "37 c to f", "= 98.6 f"),
         (4, "0xff", "= 255 (0xff / 0b11111111)"),
@@ -679,33 +679,29 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
         vec!["alpha.txt", "beta.txt"]
     );
 
-    // `⌥↑` adds alpha.txt
+    // `⌥↓` adds alpha.txt AND automatically advances selection to beta.txt!
     kernel
         .dispatch(UiIntent::new(
             2,
             UiIntentKind::KeyPress {
-                key: "⌥↑".into()
+                key: "⌥↓".into()
             },
         ))
-        .expect("add alpha");
-    // Move down to beta.txt and `alt+up` adds beta.txt
+        .expect("add alpha and advance");
+    assert_eq!(kernel.snapshot().keyboard.selected_index, 1);
+    // `alt+up` toggles beta.txt into buffer
     kernel
         .dispatch(UiIntent::new(
             3,
-            UiIntentKind::KeyPress { key: "Down".into() },
-        ))
-        .expect("down");
-    kernel
-        .dispatch(UiIntent::new(
-            4,
             UiIntentKind::KeyPress {
                 key: "alt+up".into(),
             },
         ))
-        .expect("add beta");
+        .expect("toggle add beta");
     assert_eq!(kernel.file_buffer_paths().len(), 2);
 
     // Verify `Component::Chip` (`File Buffer · 2 项`) sits at the top of the left column before `results`
+    // and projects per-file path metadata as child chips for the 32x32 icon strip
     let snap = kernel.snapshot();
     validate_snapshot(&snap, &limits).expect("valid snapshot with buffer chip");
     let chip_pos = snap
@@ -728,20 +724,21 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
         Component::Chip(chip) => assert_eq!(chip.text, "File Buffer · 2 项"),
         other => panic!("expected Component::Chip, got {other:?}"),
     }
+    assert_eq!(snap.root.children[chip_pos].children.len(), 2);
 
-    // `⌥↓` removes last (beta.txt) -> 1 item, then re-add beta.txt -> 2 items
+    // `⌥←` LIFO pops last (beta.txt) -> 1 item, then `alt+up` toggles beta.txt back in -> 2 items
     kernel
         .dispatch(UiIntent::new(
-            5,
+            4,
             UiIntentKind::KeyPress {
-                key: "⌥↓".into()
+                key: "⌥←".into()
             },
         ))
-        .expect("remove last");
+        .expect("remove last via alt+left");
     assert_eq!(kernel.file_buffer_paths().len(), 1);
     kernel
         .dispatch(UiIntent::new(
-            6,
+            5,
             UiIntentKind::KeyPress {
                 key: "alt+up".into(),
             },
@@ -752,7 +749,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
     // `⌥→` opens batch Universal Actions (`KeyboardMode::PopoverForm`)
     kernel
         .dispatch(UiIntent::new(
-            7,
+            6,
             UiIntentKind::KeyPress {
                 key: "⌥→".into()
             },
@@ -767,7 +764,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
     // Type-to-filter via SearchChanged inside PopoverForm ("copy" -> "复制全部路径")
     kernel
         .dispatch(UiIntent::new(
-            8,
+            7,
             UiIntentKind::SearchChanged {
                 query: "copy".into(),
             },
@@ -777,7 +774,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
     assert_eq!(list_row_titles(&kernel.snapshot()), vec!["复制全部路径"]);
     kernel
         .dispatch(UiIntent::new(
-            9,
+            8,
             UiIntentKind::KeyPress {
                 key: "Enter".into(),
             },
@@ -791,17 +788,41 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
         }
         other => panic!("expected CopyText, got {other:?}"),
     }
+    // `clear_after_action` automatically clears buffer after batch action completes
+    assert!(kernel.file_buffer_paths().is_empty());
+
+    // Re-stage both files rapidly using `⌥↓` twice from row 0
+    kernel
+        .dispatch(UiIntent::new(9, UiIntentKind::Select { index: 0 }))
+        .expect("select row 0");
+    kernel
+        .dispatch(UiIntent::new(
+            10,
+            UiIntentKind::KeyPress {
+                key: "alt+down".into(),
+            },
+        ))
+        .expect("stage alpha and advance");
+    kernel
+        .dispatch(UiIntent::new(
+            11,
+            UiIntentKind::KeyPress {
+                key: "alt+down".into(),
+            },
+        ))
+        .expect("stage beta");
+    assert_eq!(kernel.file_buffer_paths().len(), 2);
 
     // Reopen batch UA (`alt+right`), type-to-filter via character KeyPress ("f", "z", "l" -> "批量移到废纸篓")
     kernel
         .dispatch(UiIntent::new(
-            10,
+            12,
             UiIntentKind::KeyPress {
                 key: "alt+right".into(),
             },
         ))
         .expect("reopen batch UA");
-    for (seq, ch) in [(11, "f"), (12, "z"), (13, "l")] {
+    for (seq, ch) in [(13, "f"), (14, "z"), (15, "l")] {
         kernel
             .dispatch(UiIntent::new(
                 seq,
@@ -815,7 +836,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
     let count_before_trash = recorder.len();
     kernel
         .dispatch(UiIntent::new(
-            14,
+            16,
             UiIntentKind::KeyPress {
                 key: "Enter".into(),
             },
@@ -829,7 +850,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
 
     // Confirm -> executes TrashFile for BOTH files and clears them from FileBuffer
     kernel
-        .confirm_pending(15, PermissionChoice::AllowOnce)
+        .confirm_pending(17, PermissionChoice::AllowOnce)
         .expect("confirm batch trash");
     assert_eq!(kernel.snapshot().keyboard.mode, KeyboardMode::List);
     assert_eq!(recorder.len(), count_before_trash + 2);
@@ -843,7 +864,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
     // Add once more then clear with `⌥⌫` and verify chip disappears
     kernel
         .dispatch(UiIntent::new(
-            16,
+            18,
             UiIntentKind::KeyPress {
                 key: "⌥↑".into()
             },
@@ -852,7 +873,7 @@ fn multi_file_buffer_and_type_to_filter_universal_actions_work_end_to_end() {
     assert_eq!(kernel.file_buffer_paths().len(), 1);
     kernel
         .dispatch(UiIntent::new(
-            17,
+            19,
             UiIntentKind::KeyPress {
                 key: "⌥⌫".into()
             },
@@ -1075,7 +1096,7 @@ fn right_panel_calculator_and_system_copy_is_concise_and_free_of_raw_protocol_st
             _ => None,
         })
         .expect("code block present");
-    assert_eq!(code.code, "128*24 = 3072");
+    assert_eq!(code.code, "128*24 = 3,072");
 
     let resources = snap
         .root

@@ -24,6 +24,7 @@ pub(crate) fn list_snapshot(
     query: &str,
     items: &[SearchItem],
     file_buffer_chip: Option<&str>,
+    file_buffer_paths: &[PathBuf],
 ) -> UiStateSnapshot {
     let rows = items
         .iter()
@@ -66,7 +67,7 @@ pub(crate) fn list_snapshot(
     );
     let mut children = vec![search];
     if let Some(chip_text) = file_buffer_chip {
-        children.push(file_buffer_status_chip(chip_text));
+        children.push(file_buffer_status_chip(chip_text, file_buffer_paths));
     }
     children.push(list);
     let selected = items.get(keyboard.selected_index).or_else(|| items.first());
@@ -122,6 +123,7 @@ pub(crate) fn popover_snapshot(
     target: &SearchItem,
     actions: &[ContextualAction],
     file_buffer_chip: Option<&str>,
+    file_buffer_paths: &[PathBuf],
 ) -> UiStateSnapshot {
     let selected_index = keyboard.field_index.min(actions.len().saturating_sub(1));
     let rows = actions
@@ -182,7 +184,7 @@ pub(crate) fn popover_snapshot(
     let code = clean_target_preview(target);
     let mut children = vec![search];
     if let Some(chip_text) = file_buffer_chip {
-        children.push(file_buffer_status_chip(chip_text));
+        children.push(file_buffer_status_chip(chip_text, file_buffer_paths));
     }
     children.extend([
         list,
@@ -327,7 +329,96 @@ fn detail_nodes_for_item(
     }
 
     let (card_title, summary, risk, badge_text, resources, code_lang, code_body) =
-        if let Some(path) = item.id.strip_prefix("app:") {
+        if let Some(name) = item.id.strip_prefix("app:forcequit:") {
+            (
+                item.title.clone(),
+                "不可逆强杀进程，按 Enter 后需四按钮确认".to_owned(),
+                RiskLevel::Critical,
+                "需确认".to_owned(),
+                vec![Resource {
+                    name: name.to_owned(),
+                    kind: "running_app".into(),
+                    scope: "强制退出".into(),
+                    sensitive: true,
+                }],
+                "text".to_owned(),
+                item.content.clone(),
+            )
+        } else if let Some(name) = item
+            .id
+            .strip_prefix("app:quit:")
+            .or_else(|| item.id.strip_prefix("app:hide:"))
+        {
+            let is_quit = item.id.starts_with("app:quit:");
+            (
+                item.title.clone(),
+                if is_quit {
+                    "Enter 安全退出应用".to_owned()
+                } else {
+                    "Enter 隐藏应用窗口".to_owned()
+                },
+                RiskLevel::Low,
+                if is_quit {
+                    "退出应用"
+                } else {
+                    "隐藏应用"
+                }
+                .to_owned(),
+                vec![Resource {
+                    name: name.to_owned(),
+                    kind: "running_app".into(),
+                    scope: "运行中应用".into(),
+                    sensitive: false,
+                }],
+                "text".to_owned(),
+                item.content.clone(),
+            )
+        } else if let Some(path) = item.id.strip_prefix("volume:eject:") {
+            (
+                item.title.clone(),
+                "Enter 安全推出外接磁盘卷".to_owned(),
+                RiskLevel::Low,
+                "外接卷".to_owned(),
+                vec![Resource {
+                    name: path.to_owned(),
+                    kind: "volume".into(),
+                    scope: "挂载点".into(),
+                    sensitive: false,
+                }],
+                "path".to_owned(),
+                path.to_owned(),
+            )
+        } else if item.id == "clipboard:clear:all" {
+            (
+                item.title.clone(),
+                "不可逆清空全部剪贴板历史，按 Enter 后需四按钮确认".to_owned(),
+                RiskLevel::Critical,
+                "需确认".to_owned(),
+                vec![Resource {
+                    name: "全部剪贴板条目及加密 Blob".into(),
+                    kind: "clipboard".into(),
+                    scope: "安全策略".into(),
+                    sensitive: true,
+                }],
+                "text".to_owned(),
+                item.content.clone(),
+            )
+        } else if item.id.starts_with("clipboard:clear:") {
+            (
+                item.title.clone(),
+                "Enter 立即清理并销毁对应加密 Blob".to_owned(),
+                RiskLevel::Low,
+                "剪贴板清理".to_owned(),
+                vec![Resource {
+                    name: item.title.clone(),
+                    kind: "clipboard".into(),
+                    scope: "定时清理".into(),
+                    sensitive: false,
+                }],
+                "text".to_owned(),
+                item.content.clone(),
+            )
+        } else if let Some(path) = item.id.strip_prefix("app:") {
             let is_pref = path.to_ascii_lowercase().ends_with(".prefpane");
             (
                 item.title.clone(),
@@ -768,14 +859,18 @@ fn format_calculator_equation(
     let answer = match calc_eval {
         Some(res) => match res.unit.as_deref() {
             Some(unit) if !matches!(unit, "hex" | "bin" | "oct" | "dec") => {
-                format!("{} {unit}", res.display)
+                format!("{} {unit}", res.formatted_display())
             }
-            _ => res
-                .display
-                .split_once(" (")
-                .map_or_else(|| res.display.clone(), |(dec, _)| dec.to_owned()),
+            _ => {
+                let grouped = res.formatted_display();
+                if let Some((dec, _)) = grouped.split_once(" (") {
+                    dec.to_owned()
+                } else {
+                    grouped
+                }
+            }
         },
-        None => raw_value.to_owned(),
+        None => format_grouped_decimal(raw_value),
     };
     if expr.is_empty() || expr == answer {
         answer
@@ -1032,7 +1127,30 @@ pub(crate) fn confirmation_snapshot(
     }
 }
 
-fn file_buffer_status_chip(label: &str) -> SemanticNode {
+fn file_buffer_status_chip(label: &str, paths: &[PathBuf]) -> SemanticNode {
+    let item_chips = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let full_path = path.to_string_lossy().into_owned();
+            let base_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&full_path);
+            let node_id = format!("file-buffer-item-{index}");
+            SemanticNode::new(
+                node_id.clone(),
+                non_empty_label(base_name, "暂存文件"),
+                Component::Chip(Chip {
+                    common: PrimitiveCommon::new(node_id, non_empty_label(base_name, "暂存文件")),
+                    text: full_path,
+                    tone: ChipTone::Neutral,
+                    removable: true,
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
     SemanticNode::new(
         "file-buffer-chip",
         label,
@@ -1043,6 +1161,7 @@ fn file_buffer_status_chip(label: &str) -> SemanticNode {
             removable: true,
         }),
     )
+    .with_children(item_chips)
 }
 
 pub(crate) fn attach_file_buffer_chips(snapshot: &mut UiStateSnapshot, paths: &[PathBuf]) {

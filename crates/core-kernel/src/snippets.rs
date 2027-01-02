@@ -1,9 +1,11 @@
 //! Dynamic snippet templates with bounded, deterministic expansion.
 
+use crate::placeholders::{PlaceholderContext, expand_template};
+use sparkflow_core_index::{DatabaseKind, DatabaseSet, WriteParameter};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const MAX_EXPANSION_BYTES: usize = 64 * 1024;
+pub const MAX_EXPANSION_BYTES: usize = crate::placeholders::MAX_PLACEHOLDER_EXPANSION_BYTES;
+const MAX_PERSISTED_SNIPPETS: usize = 4_096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snippet {
@@ -27,7 +29,11 @@ impl SnippetStore {
         Self { snippets }
     }
     pub fn add(&mut self, snippet: Snippet) {
-        if self.snippets.len() < 4096 {
+        if let Some(existing) = self.snippets.iter_mut().find(|s| s.id == snippet.id) {
+            *existing = snippet;
+            return;
+        }
+        if self.snippets.len() < MAX_PERSISTED_SNIPPETS {
             self.snippets.push(snippet);
         }
     }
@@ -51,106 +57,115 @@ impl SnippetStore {
         clipboard: Option<&str>,
         cursor: Option<&str>,
     ) -> Option<ExpandedSnippet> {
-        let snippet = self.snippets.iter().find(|s| s.id == id)?;
-        Some(expand_snippet(snippet, clipboard, cursor))
+        let history = clipboard.map(|v| vec![v.to_owned()]).unwrap_or_default();
+        self.expand_with_history(id, &history, cursor)
     }
+
+    pub fn expand_with_history(
+        &self,
+        id: &str,
+        clipboard_history: &[String],
+        cursor: Option<&str>,
+    ) -> Option<ExpandedSnippet> {
+        let snippet = self.snippets.iter().find(|s| s.id == id)?;
+        let ctx =
+            PlaceholderContext::now(clipboard_history, &self.snippets).with_cursor_value(cursor);
+        let expanded = expand_template(&snippet.template, &ctx);
+        Some(ExpandedSnippet {
+            snippet_id: snippet.id.clone(),
+            text: expanded.text,
+            cursor_offset: expanded.cursor_offset,
+        })
+    }
+
     pub fn all(&self) -> &[Snippet] {
         &self.snippets
     }
 }
+
 pub fn expand_snippet(
     snippet: &Snippet,
     clipboard: Option<&str>,
     cursor_value: Option<&str>,
 ) -> ExpandedSnippet {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let date = format_date(now);
-    let time = format_time(now);
-    let mut result = String::with_capacity(
-        snippet
-            .template
-            .len()
-            .saturating_add(32)
-            .min(MAX_EXPANSION_BYTES),
-    );
-    let mut offset = None;
-    let mut scan_pos = 0;
-    while scan_pos < snippet.template.len() {
-        let remaining = &snippet.template[scan_pos..];
-        if remaining.as_bytes()[0] == b'{'
-            && let Some(end_rel) = remaining.find('}')
-        {
-            let end = scan_pos + end_rel;
-            let key = &snippet.template[scan_pos + 1..end];
-            let value = match key {
-                "date" => Some(date.as_str().to_owned()),
-                "time" => Some(time.as_str().to_owned()),
-                "clipboard" => Some(clipboard.unwrap_or_default().to_owned()),
-                "cursor" => {
-                    offset.get_or_insert(result.len());
-                    Some(cursor_value.unwrap_or_default().to_owned())
-                }
-                "cursor_offset" => Some(result.len().to_string()),
-                _ => None,
-            };
-            if let Some(value) = value {
-                if !push_bounded(&mut result, &value) {
-                    break;
-                }
-                scan_pos = end + 1;
-                continue;
-            }
-        }
-        let character = remaining.chars().next().unwrap_or_default();
-        if !push_bounded(&mut result, &character.to_string()) {
-            break;
-        }
-        scan_pos += character.len_utf8();
-    }
+    let history = clipboard.map(|v| vec![v.to_owned()]).unwrap_or_default();
+    let ctx = PlaceholderContext::now(&history, &[]).with_cursor_value(cursor_value);
+    let expanded = expand_template(&snippet.template, &ctx);
     ExpandedSnippet {
         snippet_id: snippet.id.clone(),
-        cursor_offset: offset.unwrap_or(result.len()).min(result.len()),
-        text: result,
+        text: expanded.text,
+        cursor_offset: expanded.cursor_offset,
     }
 }
 
-fn push_bounded(output: &mut String, value: &str) -> bool {
-    let remaining = MAX_EXPANSION_BYTES.saturating_sub(output.len());
-    if value.len() <= remaining {
-        output.push_str(value);
-        true
-    } else {
-        let mut end = remaining;
-        while end > 0 && !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        output.push_str(&value[..end]);
-        false
+/// Loads snippets persisted into `catalog.sqlite` (`kind = 'snippet'`).
+pub(crate) fn load_persisted_snippets(database: &DatabaseSet) -> Vec<Snippet> {
+    let Ok(rows) = database.query_params(
+        DatabaseKind::Catalog,
+        "SELECT label, payload_ref FROM catalog_items WHERE kind = 'snippet' ORDER BY created_at DESC LIMIT ?1",
+        [WriteParameter::Integer(MAX_PERSISTED_SNIPPETS as i64)],
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(id) = row.first().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let Some(payload) = row.get(1) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+        let keyword = parsed
+            .get("keyword")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(id);
+        let group = parsed
+            .get("group")
+            .and_then(|v| v.as_str())
+            .unwrap_or("saved");
+        let Some(template) = parsed.get("template").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        out.push(Snippet {
+            id: id.clone(),
+            keyword: keyword.to_owned(),
+            group: group.to_owned(),
+            template: template.to_owned(),
+        });
     }
+    out
 }
-fn format_date(seconds: u64) -> String {
-    let days = seconds / 86_400;
-    let (year, month, day) = civil_from_days(days as i64);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-fn format_time(seconds: u64) -> String {
-    let day = seconds % 86_400;
-    format!("{:02}:{:02}:{:02}", day / 3600, (day % 3600) / 60, day % 60)
-}
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    (y + i64::from(m <= 2), m, d)
+
+/// Persists a snippet into `catalog.sqlite` (`kind = 'snippet'`, zero schema changes).
+pub(crate) fn persist_snippet(database: &DatabaseSet, snippet: &Snippet) {
+    let payload = serde_json::json!({
+        "keyword": snippet.keyword,
+        "group": snippet.group,
+        "template": snippet.template,
+    })
+    .to_string();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let _ = database.execute_write(
+        DatabaseKind::Catalog,
+        "DELETE FROM catalog_items WHERE kind = 'snippet' AND label = ?1",
+        [WriteParameter::Text(snippet.id.clone())],
+    );
+    let _ = database.execute_write(
+        DatabaseKind::Catalog,
+        "INSERT INTO catalog_items(kind, label, payload_ref, created_at) VALUES ('snippet', ?1, ?2, ?3)",
+        [
+            WriteParameter::Text(snippet.id.clone()),
+            WriteParameter::Text(payload),
+            WriteParameter::Integer(i64::try_from(now_ms).unwrap_or(i64::MAX)),
+        ],
+    );
 }
 pub fn snippet_search_items(snippets: &[Snippet]) -> Vec<sparkflow_core_search::SearchItem> {
     snippets

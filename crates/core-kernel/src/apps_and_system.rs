@@ -31,9 +31,14 @@ pub enum EffectLevel {
 pub enum SystemCommand {
     LockScreen,
     Sleep,
+    SleepDisplays,
+    OpenTrash,
     EmptyTrash,
     ToggleMute,
+    VolumeUp,
+    VolumeDown,
     QuitApplication,
+    QuitAll,
     OpenClipboardHistory,
     OpenSnippets,
     ScreenSaver,
@@ -49,9 +54,14 @@ impl SystemCommand {
         match self {
             Self::LockScreen => "system.lock_screen",
             Self::Sleep => "system.sleep",
+            Self::SleepDisplays => "system.sleep_displays",
+            Self::OpenTrash => "system.open_trash",
             Self::EmptyTrash => "system.empty_trash",
             Self::ToggleMute => "system.toggle_mute",
+            Self::VolumeUp => "system.volume_up",
+            Self::VolumeDown => "system.volume_down",
             Self::QuitApplication => "system.quit_application",
+            Self::QuitAll => "system.quit_all",
             Self::OpenClipboardHistory => "system.open_clipboard_history",
             Self::OpenSnippets => "system.open_snippets",
             Self::ScreenSaver => "system.screensaver",
@@ -67,9 +77,14 @@ impl SystemCommand {
         match self {
             Self::LockScreen => "锁定屏幕",
             Self::Sleep => "休眠",
+            Self::SleepDisplays => "关闭显示器",
+            Self::OpenTrash => "打开废纸篓",
             Self::EmptyTrash => "清空废纸篓",
             Self::ToggleMute => "切换静音",
+            Self::VolumeUp => "增大音量",
+            Self::VolumeDown => "减小音量",
             Self::QuitApplication => "退出应用",
+            Self::QuitAll => "退出所有应用",
             Self::OpenClipboardHistory => "打开剪贴板历史",
             Self::OpenSnippets => "打开 Snippets",
             Self::ScreenSaver => "屏幕保护",
@@ -85,9 +100,14 @@ impl SystemCommand {
         match self {
             Self::LockScreen => "锁定屏幕 lock screen lockscreen suoping sdpm",
             Self::Sleep => "休眠 sleep xiumian xm",
+            Self::SleepDisplays => "关闭显示器 sleepdisplays sleep displays screen off gbxsq",
+            Self::OpenTrash => "打开废纸篓 trash open trash feizhilou dkfzl",
             Self::EmptyTrash => "清空废纸篓 empty trash emptytrash qingkongfeizhilou qkfzl",
             Self::ToggleMute => "切换静音 mute unmute volume toggle jingyin qhjy",
+            Self::VolumeUp => "增大音量 volup volume up louder yinliang zdyl",
+            Self::VolumeDown => "减小音量 voldown volume down quieter yinliang jxyl",
             Self::QuitApplication => "退出应用 quit app application close tuichu tcyy",
+            Self::QuitAll => "退出所有应用 quitall quit all apps close all tuichu tcsyyy",
             Self::OpenClipboardHistory => "打开剪贴板历史 clipboard history cb jianqieban",
             Self::OpenSnippets => "打开 Snippets snippets text expander sn",
             Self::ScreenSaver => "屏幕保护 screensaver screen saver pingbao pmbh",
@@ -103,12 +123,17 @@ impl SystemCommand {
         match self {
             Self::EmptyTrash
             | Self::QuitApplication
+            | Self::QuitAll
             | Self::Restart
             | Self::Shutdown
             | Self::Logout => EffectLevel::Irreversible,
             Self::LockScreen
             | Self::Sleep
+            | Self::SleepDisplays
+            | Self::OpenTrash
             | Self::ToggleMute
+            | Self::VolumeUp
+            | Self::VolumeDown
             | Self::ScreenSaver
             | Self::EjectAll
             | Self::HideAll => EffectLevel::Reversible,
@@ -116,13 +141,18 @@ impl SystemCommand {
         }
     }
 
-    pub fn all() -> [Self; 13] {
+    pub fn all() -> [Self; 18] {
         [
             Self::LockScreen,
             Self::Sleep,
+            Self::SleepDisplays,
+            Self::OpenTrash,
             Self::EmptyTrash,
             Self::ToggleMute,
+            Self::VolumeUp,
+            Self::VolumeDown,
             Self::QuitApplication,
+            Self::QuitAll,
             Self::OpenClipboardHistory,
             Self::OpenSnippets,
             Self::ScreenSaver,

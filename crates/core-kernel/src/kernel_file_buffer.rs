@@ -22,14 +22,61 @@ impl SparkflowKernel {
             .unwrap_or_default()
     }
 
-    /// Handles `⌥↑` / `⌥↓` / `⌥⌫` / `⌥→` in List mode.
+    /// Configures whether batch File Buffer execution automatically clears staged items.
+    pub fn set_file_buffer_clear_after_action(&self, clear: bool) {
+        if let Ok(mut guard) = self.mutable.lock() {
+            guard.file_buffer.set_clear_after_action(clear);
+        }
+    }
+
+    /// Handles `⌥↑` / `⌥↓` / `⌥←` / `⌥→` / `⌥⌫` in List mode.
     pub(crate) fn handle_file_buffer_hotkey_locked(
         &self,
         mutable: &mut MutableState,
         hotkey: FileBufferHotkey,
     ) -> Result<String, KernelError> {
         match hotkey {
-            FileBufferHotkey::Add => {
+            FileBufferHotkey::Toggle => {
+                let selected_index = mutable.reducer.state().selected_index;
+                let Some(item) = mutable.current_items.get(selected_index) else {
+                    mutable.last_outcome =
+                        Some(ExecutionOutcome::keep_open(false, "当前无可暂存的选中文件"));
+                    return Ok("file_buffer:add_empty".into());
+                };
+                let Some(path) = extract_item_file_path(item) else {
+                    mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                        false,
+                        "当前选中项不是本地文件，无法加入 File Buffer",
+                    ));
+                    return Ok("file_buffer:add_non_file".into());
+                };
+                match mutable.file_buffer.toggle(path) {
+                    Ok(true) => {
+                        let count = mutable.file_buffer.len();
+                        mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                            true,
+                            format!("已加入 File Buffer · 共 {count} 项"),
+                        ));
+                        Ok(format!("file_buffer:add:{count}"))
+                    }
+                    Ok(false) => {
+                        let count = mutable.file_buffer.len();
+                        mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                            true,
+                            format!("已从 File Buffer 移出 · 剩余 {count} 项"),
+                        ));
+                        Ok(format!("file_buffer:remove:{count}"))
+                    }
+                    Err(reason) => {
+                        mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                            false,
+                            format!("操作失败: {reason}"),
+                        ));
+                        Ok("file_buffer:add_rejected".into())
+                    }
+                }
+            }
+            FileBufferHotkey::AddAndAdvance => {
                 let selected_index = mutable.reducer.state().selected_index;
                 let Some(item) = mutable.current_items.get(selected_index) else {
                     mutable.last_outcome =
@@ -43,22 +90,29 @@ impl SparkflowKernel {
                     ));
                     return Ok("file_buffer:add_non_file".into());
                 };
-                match mutable.file_buffer.add(path) {
+                let add_res = mutable.file_buffer.add(path);
+                let item_count = mutable.current_items.len();
+                if item_count > 0 && selected_index + 1 < item_count {
+                    let mut next_keyboard = mutable.reducer.state().clone();
+                    next_keyboard.selected_index = selected_index + 1;
+                    mutable.reducer = KeyboardReducer::new(next_keyboard);
+                }
+                match add_res {
                     Ok(true) => {
                         let count = mutable.file_buffer.len();
                         mutable.last_outcome = Some(ExecutionOutcome::keep_open(
                             true,
-                            format!("已加入 File Buffer · 共 {count} 项"),
+                            format!("已加入 File Buffer 并下移 · 共 {count} 项"),
                         ));
-                        Ok(format!("file_buffer:add:{count}"))
+                        Ok(format!("file_buffer:add_advance:{count}"))
                     }
                     Ok(false) => {
                         let count = mutable.file_buffer.len();
                         mutable.last_outcome = Some(ExecutionOutcome::keep_open(
                             false,
-                            format!("该文件已在 File Buffer 中 · 共 {count} 项"),
+                            format!("该文件已在 File Buffer 中，已下移 · 共 {count} 项"),
                         ));
-                        Ok(format!("file_buffer:duplicate:{count}"))
+                        Ok(format!("file_buffer:duplicate_advance:{count}"))
                     }
                     Err(reason) => {
                         mutable.last_outcome = Some(ExecutionOutcome::keep_open(
@@ -218,6 +272,9 @@ impl SparkflowKernel {
                         "count": paths.len(),
                     }),
                 )?;
+                if mutable.file_buffer.clear_after_action() {
+                    mutable.file_buffer.clear();
+                }
                 mutable.last_outcome = Some(ExecutionOutcome::hidden(format!(
                     "已批量打开 {} 个文件",
                     paths.len()
@@ -242,6 +299,9 @@ impl SparkflowKernel {
                         "count": paths.len(),
                     }),
                 )?;
+                if mutable.file_buffer.clear_after_action() {
+                    mutable.file_buffer.clear();
+                }
                 mutable.last_outcome = Some(ExecutionOutcome::hidden(format!(
                     "已在访达中显示 {} 个文件",
                     paths.len()
@@ -270,6 +330,9 @@ impl SparkflowKernel {
                         "count": paths.len(),
                     }),
                 )?;
+                if mutable.file_buffer.clear_after_action() {
+                    mutable.file_buffer.clear();
+                }
                 mutable.last_outcome = Some(outcome);
                 Ok(format!("execute:file_buffer:copy_paths:{}", paths.len()))
             }
@@ -340,11 +403,127 @@ impl SparkflowKernel {
             };
             self.executor.execute(&req)?;
         }
-        mutable.file_buffer.remove_paths(paths);
+        if mutable.file_buffer.clear_after_action() {
+            mutable.file_buffer.clear();
+        } else {
+            mutable.file_buffer.remove_paths(paths);
+        }
         mutable.last_outcome = Some(ExecutionOutcome::hidden(format!(
             "已批量移到废纸篓 {} 个文件",
             paths.len()
         )));
+        Ok(())
+    }
+
+    /// Handles List-mode ergonomic shortcuts:
+    /// - `⌥⌘/` (`alt+cmd+/`) jumps straight back to the last browsed directory
+    /// - `Backspace` on a trailing-slash directory query jumps up one full parent segment
+    /// - `⌘C` (`cmd+c`) on a calculator item copies the stripped raw numeric value keep-open
+    pub(crate) fn try_handle_list_shortcut_locked(
+        &self,
+        mutable: &mut MutableState,
+        key: &str,
+    ) -> Result<Option<String>, KernelError> {
+        let lower = key.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "alt+cmd+/"
+                | "cmd+alt+/"
+                | "option+cmd+/"
+                | "cmd+option+/"
+                | "opt+cmd+/"
+                | "cmd+opt+/"
+                | "alt+command+/"
+                | "command+alt+/"
+                | "alt+cmd+slash"
+                | "cmd+alt+slash"
+                | "⌥⌘/"
+                | "⌘⌥/"
+        ) {
+            if let Some(dir) = mutable.last_browsed_dir.clone() {
+                let next_query =
+                    crate::kernel_helpers::format_directory_query(&dir.to_string_lossy());
+                self.apply_search_locked(mutable, &next_query)?;
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                    true,
+                    format!("已回到上次浏览目录 {next_query}"),
+                ));
+                return Ok(Some(format!("navigate:previous:{next_query}")));
+            }
+            mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, "暂无上次浏览目录记录"));
+            return Ok(Some("navigate:previous:none".into()));
+        }
+
+        if matches!(lower.as_str(), "backspace" | "⌫") {
+            let query = mutable.reducer.state().search_query.clone();
+            if let Some(parent_query) = crate::files::parent_directory_query(&query) {
+                self.apply_search_locked(mutable, &parent_query)?;
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                    false,
+                    format!("已退回父目录 {parent_query}"),
+                ));
+                return Ok(Some(format!("navigate_parent:{parent_query}")));
+            }
+        }
+
+        if matches!(
+            lower.as_str(),
+            "cmd+c" | "command+c" | "super+c" | "meta+c" | "ctrl+c" | "control+c" | "⌘c"
+        ) {
+            let selected_index = mutable.reducer.state().selected_index;
+            if let Some(item) = mutable.current_items.get(selected_index)
+                && let Some(raw_val) = item.id.strip_prefix("calc:")
+            {
+                let stripped = crate::calculator::strip_thousands_separators(raw_val);
+                let req = ActionRequest {
+                    workflow_id: "calc:<redacted>".into(),
+                    kind: ActionKind::CopyText {
+                        text: stripped.clone(),
+                        label: "计算结果".into(),
+                    },
+                    effect: ExecutionEffect::Pure,
+                };
+                self.executor.execute(&req)?;
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                    true,
+                    format!("已复制纯数值 {stripped}"),
+                ));
+                return Ok(Some("calc:copy_keep_open".into()));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Executes `clipboard:clear:{5m|15m|all}` and destroys all matching blobs.
+    pub(crate) fn complete_clipboard_clear_locked(
+        &self,
+        mutable: &mut MutableState,
+        scope: &str,
+    ) -> Result<(), KernelError> {
+        let (cleared, label) = match scope {
+            "5m" => (
+                self.clipboard
+                    .clear_recent(std::time::Duration::from_secs(5 * 60))?,
+                "最近 5 分钟",
+            ),
+            "15m" => (
+                self.clipboard
+                    .clear_recent(std::time::Duration::from_secs(15 * 60))?,
+                "最近 15 分钟",
+            ),
+            "all" => (self.clipboard.clear_all()?, "全部"),
+            other => {
+                return Err(KernelError::Snapshot(format!(
+                    "unknown clipboard clear scope: {other}"
+                )));
+            }
+        };
+        mutable.smart_clipboard.invalidate_all_clipboard_cache();
+        mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+            true,
+            format!("已清空{label}剪贴板历史（共清理 {cleared} 条并销毁加密 Blob）"),
+        ));
         Ok(())
     }
 }

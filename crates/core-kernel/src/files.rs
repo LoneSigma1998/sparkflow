@@ -360,50 +360,184 @@ pub fn browse_directory_query(query: &str, limit: usize) -> Option<DirectoryBrow
     })
 }
 
+/// When a directory navigation query ends with a trailing path separator (`/` or `\`),
+/// returns the parent directory query (jumping up a full path segment on Backspace).
+///
+/// Examples:
+/// - `/Users/alice/docs/` -> `Some("/Users/alice/")`
+/// - `/Users/` -> `Some("/")`
+/// - `/` -> `None`
+/// - `~/docs/` -> `Some("~/")`
+/// - `~/` -> `None`
+/// - `/Users/alice/doc` (no trailing slash) -> `None`
+pub fn parent_directory_query(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if !is_path_navigation_query(trimmed) {
+        return None;
+    }
+    let sep = if trimmed.ends_with('/') {
+        '/'
+    } else if trimmed.ends_with('\\') {
+        '\\'
+    } else {
+        return None;
+    };
+    if trimmed == "/" || trimmed == "~/" || trimmed == "~\\" {
+        return None;
+    }
+    if is_windows_drive_path(trimmed) && trimmed.len() == 3 {
+        return None;
+    }
+    let without_trailing = trimmed.trim_end_matches(['/', '\\']);
+    if without_trailing.is_empty() || without_trailing == "~" {
+        return None;
+    }
+    let last_sep = without_trailing.rfind(['/', '\\'])?;
+    if last_sep == 0 && without_trailing.starts_with('/') {
+        return Some("/".into());
+    }
+    let parent = &without_trailing[..last_sep];
+    if parent == "~" {
+        return Some(format!("~{sep}"));
+    }
+    if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+        return Some(format!("{parent}{sep}"));
+    }
+    Some(format!("{parent}{sep}"))
+}
+
 fn read_filtered_directory(directory: &Path, prefix: &str, limit: usize) -> Vec<DirectoryEntry> {
     let Ok(read_dir) = fs::read_dir(directory) else {
         return Vec::new();
     };
-    let prefix_lower = prefix.to_ascii_lowercase();
+    let needle_lower = prefix.to_lowercase();
     let show_hidden = prefix.starts_with('.');
-    let mut entries = Vec::new();
+    let mut scored: Vec<(u8, DirectoryEntry)> = Vec::new();
     for entry in read_dir.flatten().take(MAX_DIR_SCAN_ENTRIES) {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !show_hidden && name.starts_with('.') {
             continue;
         }
-        if !prefix_lower.is_empty() && !name.to_ascii_lowercase().starts_with(&prefix_lower) {
+        let Some(tier) = directory_name_match_tier(&name, &needle_lower) else {
             continue;
-        }
+        };
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        entries.push(DirectoryEntry {
-            path: entry.path(),
-            name,
-            is_dir: metadata.is_dir(),
-            size: metadata.len(),
-            modified_at: metadata
-                .modified()
-                .ok()
-                .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
-                .map(|v| v.as_secs())
-                .unwrap_or(0),
-        });
+        scored.push((
+            tier,
+            DirectoryEntry {
+                path: entry.path(),
+                name,
+                is_dir: metadata.is_dir(),
+                size: metadata.len(),
+                modified_at: metadata
+                    .modified()
+                    .ok()
+                    .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
+                    .map(|v| v.as_secs())
+                    .unwrap_or(0),
+            },
+        ));
     }
-    entries.sort_by(|left, right| {
-        right
-            .is_dir
-            .cmp(&left.is_dir)
-            .then_with(|| {
-                left.name
-                    .to_ascii_lowercase()
-                    .cmp(&right.name.to_ascii_lowercase())
-            })
-            .then_with(|| left.path.cmp(&right.path))
+    let has_filter = !needle_lower.is_empty();
+    scored.sort_by(|(l_tier, left), (r_tier, right)| {
+        if has_filter {
+            l_tier
+                .cmp(r_tier)
+                .then_with(|| right.is_dir.cmp(&left.is_dir))
+                .then_with(|| {
+                    left.name
+                        .to_ascii_lowercase()
+                        .cmp(&right.name.to_ascii_lowercase())
+                })
+                .then_with(|| left.path.cmp(&right.path))
+        } else {
+            right
+                .is_dir
+                .cmp(&left.is_dir)
+                .then_with(|| {
+                    left.name
+                        .to_ascii_lowercase()
+                        .cmp(&right.name.to_ascii_lowercase())
+                })
+                .then_with(|| left.path.cmp(&right.path))
+        }
     });
-    entries.truncate(limit);
-    entries
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+/// Multi-tier matcher for in-directory filtering:
+/// 0 = exact, 1 = prefix, 2 = acronym/CamelCase/pinyin initials,
+/// 3 = contiguous substring, 4 = fuzzy ordered subsequence.
+fn directory_name_match_tier(name: &str, needle_lower: &str) -> Option<u8> {
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    let name_lower = name.to_lowercase();
+    if name_lower == needle_lower {
+        return Some(0);
+    }
+    if name_lower.starts_with(needle_lower) {
+        return Some(1);
+    }
+    let word_initials = extract_name_initials(name);
+    if !word_initials.is_empty() && word_initials.starts_with(needle_lower) {
+        return Some(2);
+    }
+    let pinyin = sparkflow_core_search::pinyin_initials(name);
+    if !pinyin.is_empty() && pinyin.starts_with(needle_lower) {
+        return Some(2);
+    }
+    if name_lower.contains(needle_lower) {
+        return Some(3);
+    }
+    if is_char_subsequence(needle_lower, &name_lower) {
+        return Some(4);
+    }
+    None
+}
+
+fn extract_name_initials(name: &str) -> String {
+    let mut initials = String::new();
+    let mut prev_is_sep = true;
+    let mut prev_is_lower = false;
+    for ch in name.chars() {
+        if !ch.is_alphanumeric() {
+            prev_is_sep = true;
+            prev_is_lower = false;
+            continue;
+        }
+        let is_upper = ch.is_uppercase();
+        if prev_is_sep || (is_upper && prev_is_lower) {
+            for lower in ch.to_lowercase() {
+                initials.push(lower);
+            }
+        }
+        prev_is_sep = false;
+        prev_is_lower = ch.is_lowercase();
+    }
+    initials
+}
+
+fn is_char_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut needle_chars = needle.chars();
+    let Some(mut target) = needle_chars.next() else {
+        return true;
+    };
+    for ch in haystack.chars() {
+        if ch == target {
+            match needle_chars.next() {
+                Some(next) => target = next,
+                None => return true,
+            }
+        }
+    }
+    false
 }
 
 pub fn directory_search_items(entries: &[DirectoryEntry]) -> Vec<SearchItem> {

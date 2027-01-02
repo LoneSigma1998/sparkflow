@@ -309,6 +309,106 @@ impl ClipboardVault {
         None
     }
 
+    /// Returns up to `limit` recent readable plain-text clipboard entries (newest first)
+    /// for `{clipboard:N}` placeholder expansion.
+    pub fn recent_plain_texts(&self, limit: usize) -> Vec<String> {
+        let cap = limit.clamp(1, 32);
+        let Ok(records) = self.search("", cap.saturating_mul(2)) else {
+            return Vec::new();
+        };
+        let mut texts = Vec::with_capacity(cap);
+        for record in records {
+            if let Ok(text) = self.paste_plain_text(&record.id) {
+                texts.push(text);
+                if texts.len() >= cap {
+                    break;
+                }
+            }
+        }
+        texts
+    }
+
+    /// Clears clipboard entries captured within `window` (e.g. last 5m / 15m),
+    /// destroying their encrypted blobs and thumbnails in lockstep.
+    pub fn clear_recent(&self, window: Duration) -> Result<usize, ClipboardError> {
+        self.clear_recent_at(window, now_seconds())
+    }
+
+    /// Timestamp-parameterized variant of [`Self::clear_recent`] for deterministic tests.
+    pub fn clear_recent_at(
+        &self,
+        window: Duration,
+        now_secs: u64,
+    ) -> Result<usize, ClipboardError> {
+        let cutoff = now_secs.saturating_sub(window.as_secs());
+        let rows = self.db.query_params(
+            DatabaseKind::Clipboard,
+            "SELECT blob_ref, expires_at FROM clipboard_entries WHERE created_at >= ?1",
+            [WriteParameter::Integer(
+                i64::try_from(cutoff).unwrap_or(i64::MAX),
+            )],
+        )?;
+        let count = self.destroy_rows(&rows)?;
+        self.audit.append_clipboard(&serde_json::json!({
+            "action": "clear_recent",
+            "window_secs": window.as_secs(),
+            "cleared_count": count,
+        }))?;
+        Ok(count)
+    }
+
+    /// Permanently clears all clipboard history entries (including pinned items)
+    /// and destroys every corresponding encrypted blob and thumbnail.
+    pub fn clear_all(&self) -> Result<usize, ClipboardError> {
+        let rows = self.db.query_params(
+            DatabaseKind::Clipboard,
+            "SELECT blob_ref, expires_at FROM clipboard_entries",
+            std::iter::empty::<WriteParameter>(),
+        )?;
+        let count = self.destroy_rows(&rows)?;
+        if let Ok(mut pinned) = self.pinned.lock() {
+            pinned.clear();
+        }
+        self.audit.append_clipboard(&serde_json::json!({
+            "action": "clear_all",
+            "cleared_count": count,
+        }))?;
+        Ok(count)
+    }
+
+    fn destroy_rows(&self, rows: &[Vec<String>]) -> Result<usize, ClipboardError> {
+        let mut destroyed = 0_usize;
+        for row in rows {
+            let Some(id) = row.first().filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let expires_at = row.get(1).and_then(|v| v.parse::<u64>().ok());
+            let _ = self.blobs.destroy(&sparkflow_core_index::BlobRef {
+                id: id.clone(),
+                kind: BlobKind::Original,
+                expires_at,
+            });
+            let _ = self.blobs.destroy(&sparkflow_core_index::BlobRef {
+                id: format!("{id}-thumb"),
+                kind: BlobKind::Thumbnail,
+                expires_at,
+            });
+            self.db.execute_write(
+                DatabaseKind::Clipboard,
+                "DELETE FROM clipboard_entries WHERE blob_ref = ?1",
+                [WriteParameter::Text(id.clone())],
+            )?;
+            if let Ok(mut pinned) = self.pinned.lock() {
+                pinned.remove(id);
+            }
+            destroyed = destroyed.saturating_add(1);
+        }
+        if destroyed > 0 {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(destroyed)
+    }
+
     pub fn pin(&self, id: &str) -> Result<(), ClipboardError> {
         let mut pinned = self.pinned.lock().map_err(|_| ClipboardError::Poisoned)?;
         pinned.insert(id.to_owned());

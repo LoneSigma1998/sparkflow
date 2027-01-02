@@ -1,11 +1,12 @@
 //! Strictly tiered launcher ranking inside `[0.0, CORE_SCORE_BUDGET]`.
 //!
 //! Disjoint score bands guarantee the Alfred-grade priority hierarchy:
-//! 1. Exact Title                  `[0.70, 0.80)`
-//! 2. Title Prefix                 `[0.58, 0.70)`
-//! 3. Acronym (Exact / Prefix)     `[0.46, 0.58)`
-//! 4. Title Contiguous Substring   `[0.32, 0.46)`
-//! 5. Content/Subtitle Substring   `[0.20, 0.32)` and Fuzzy Subsequence `[0.00, 0.20)`
+//! 0. Keyword Latching (Strong / Weak) `[0.795, 0.800]`
+//! 1. Exact Title                      `[0.70, 0.79)`
+//! 2. Title Prefix                     `[0.58, 0.70)`
+//! 3. Acronym (Exact / Prefix)         `[0.46, 0.58)`
+//! 4. Title Contiguous Substring       `[0.32, 0.46)`
+//! 5. Content/Subtitle Substring       `[0.20, 0.32)` and Fuzzy Subsequence `[0.00, 0.20)`
 
 use crate::acronym::AcronymMatch;
 
@@ -13,7 +14,11 @@ pub const CORE_SCORE_BUDGET: f64 = 0.8;
 pub const PLUGIN_SCORE_BUDGET: f64 = 0.2;
 
 const EXACT_TITLE_FLOOR: f64 = 0.70;
-const EXACT_TITLE_BUDGET: f64 = CORE_SCORE_BUDGET - EXACT_TITLE_FLOOR;
+const EXACT_TITLE_CEILING: f64 = 0.79;
+const EXACT_TITLE_BUDGET: f64 = EXACT_TITLE_CEILING - EXACT_TITLE_FLOOR;
+
+const LATCH_WEAK_SCORE: f64 = 0.795;
+const LATCH_STRONG_SCORE: f64 = 0.799;
 
 const PREFIX_TITLE_FLOOR: f64 = 0.58;
 const PREFIX_TITLE_BUDGET: f64 = EXACT_TITLE_FLOOR - PREFIX_TITLE_FLOOR;
@@ -28,6 +33,15 @@ const CONTENT_SUBSTRING_FLOOR: f64 = 0.20;
 const CONTENT_SUBSTRING_BUDGET: f64 = TITLE_SUBSTRING_FLOOR - CONTENT_SUBSTRING_FLOOR;
 
 const FUZZY_BUDGET: f64 = CONTENT_SUBSTRING_FLOOR;
+
+#[inline]
+pub(crate) fn latch_score(strong: bool) -> f64 {
+    if strong {
+        LATCH_STRONG_SCORE
+    } else {
+        LATCH_WEAK_SCORE
+    }
+}
 
 #[inline]
 pub(crate) fn exact_title_score(frecency: f64) -> f64 {

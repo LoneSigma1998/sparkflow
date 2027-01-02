@@ -1,10 +1,11 @@
-//! Bounded multi-file staging buffer (Alfred File Buffer parity).
+//! Bounded multi-file staging buffer (Alfred 6 File Buffer parity).
 //!
 //! Stores up to 64 normalized local paths for multi-file batch operations:
-//! - `⌥↑` (`alt+up`): add currently selected file to buffer
-//! - `⌥↓` (`alt+down`): remove last added file from buffer
-//! - `⌥⌫` (`alt+backspace`): clear buffer
+//! - `⌥↑` (`alt+up`): toggle currently selected file in/out of buffer
+//! - `⌥↓` (`alt+down`): add currently selected file and advance selection down by 1
+//! - `⌥←` (`alt+left`): LIFO pop last added file from buffer
 //! - `⌥→` (`alt+right`): open batch Universal Actions for all buffered paths
+//! - `⌥⌫` (`alt+backspace`): clear buffer
 
 use crate::universal_actions::ContextualAction;
 use sparkflow_core_search::SearchItem;
@@ -17,9 +18,16 @@ use std::{
 pub const MAX_FILE_BUFFER_ITEMS: usize = 64;
 
 /// Multi-file staging buffer holding up to 64 normalized local paths.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileBuffer {
     paths: Vec<PathBuf>,
+    clear_after_action: bool,
+}
+
+impl Default for FileBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Alias exported at crate root alongside legacy `files::FileBuffer`.
@@ -27,7 +35,18 @@ pub type MultiFileBuffer = FileBuffer;
 
 impl FileBuffer {
     pub fn new() -> Self {
-        Self { paths: Vec::new() }
+        Self {
+            paths: Vec::new(),
+            clear_after_action: true,
+        }
+    }
+
+    pub fn clear_after_action(&self) -> bool {
+        self.clear_after_action
+    }
+
+    pub fn set_clear_after_action(&mut self, clear: bool) {
+        self.clear_after_action = clear;
     }
 
     /// Normalizes and appends a local path to the buffer.
@@ -37,6 +56,26 @@ impl FileBuffer {
     pub fn add(&mut self, path: impl AsRef<Path>) -> Result<bool, &'static str> {
         let normalized = normalize_local_path(path.as_ref())?;
         if self.paths.iter().any(|existing| existing == &normalized) {
+            return Ok(false);
+        }
+        if self.paths.len() >= MAX_FILE_BUFFER_ITEMS {
+            return Err("file buffer is full (max 64 paths)");
+        }
+        self.paths.push(normalized);
+        Ok(true)
+    }
+
+    /// Toggles a normalized local path in the buffer (`⌥↑` Alfred 6 semantics).
+    ///
+    /// Returns `Ok(true)` if added, `Ok(false)` if removed, or `Err` if invalid/full.
+    pub fn toggle(&mut self, path: impl AsRef<Path>) -> Result<bool, &'static str> {
+        let normalized = normalize_local_path(path.as_ref())?;
+        if let Some(pos) = self
+            .paths
+            .iter()
+            .position(|existing| existing == &normalized)
+        {
+            self.paths.remove(pos);
             return Ok(false);
         }
         if self.paths.len() >= MAX_FILE_BUFFER_ITEMS {
@@ -180,18 +219,20 @@ pub fn extract_item_file_path(item: &SearchItem) -> Option<&str> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileBufferHotkey {
-    Add,
+    Toggle,
+    AddAndAdvance,
     RemoveLast,
     Clear,
     BatchActions,
 }
 
-/// Parses Alfred File Buffer hotkeys (`⌥↑`, `⌥↓`, `⌥⌫`, `⌥→`).
+/// Parses Alfred 6 File Buffer hotkeys (`⌥↑`, `⌥↓`, `⌥←`, `⌥→`, `⌥⌫`).
 pub(crate) fn parse_file_buffer_hotkey(key: &str) -> Option<FileBufferHotkey> {
     let trimmed = key.trim();
     match trimmed {
-        "⌥↑" | "⌥Up" | "⌥up" => return Some(FileBufferHotkey::Add),
-        "⌥↓" | "⌥Down" | "⌥down" => return Some(FileBufferHotkey::RemoveLast),
+        "⌥↑" | "⌥Up" | "⌥up" => return Some(FileBufferHotkey::Toggle),
+        "⌥↓" | "⌥Down" | "⌥down" => return Some(FileBufferHotkey::AddAndAdvance),
+        "⌥←" | "⌥Left" | "⌥left" => return Some(FileBufferHotkey::RemoveLast),
         "⌥⌫" | "⌥Backspace" | "⌥backspace" | "⌥Delete" | "⌥delete" => {
             return Some(FileBufferHotkey::Clear);
         }
@@ -201,10 +242,12 @@ pub(crate) fn parse_file_buffer_hotkey(key: &str) -> Option<FileBufferHotkey> {
     let lower = trimmed.to_ascii_lowercase();
     match lower.as_str() {
         "alt+up" | "option+up" | "opt+up" | "alt+arrowup" | "option+arrowup" | "opt+arrowup" => {
-            Some(FileBufferHotkey::Add)
+            Some(FileBufferHotkey::Toggle)
         }
         "alt+down" | "option+down" | "opt+down" | "alt+arrowdown" | "option+arrowdown"
-        | "opt+arrowdown" => Some(FileBufferHotkey::RemoveLast),
+        | "opt+arrowdown" => Some(FileBufferHotkey::AddAndAdvance),
+        "alt+left" | "option+left" | "opt+left" | "alt+arrowleft" | "option+arrowleft"
+        | "opt+arrowleft" => Some(FileBufferHotkey::RemoveLast),
         "alt+backspace" | "option+backspace" | "opt+backspace" | "alt+delete" | "option+delete"
         | "opt+delete" => Some(FileBufferHotkey::Clear),
         "alt+right" | "option+right" | "opt+right" | "alt+arrowright" | "option+arrowright"
