@@ -16,7 +16,7 @@ use std::{
 use thiserror::Error;
 
 pub(crate) use crate::executor_reaper::{
-    PIPE_TEARDOWN_TOTAL_BUDGET, PipeTeardownReaper, StdinWriteReport, enqueue_detached_wait_only,
+    PIPE_TEARDOWN_TOTAL_BUDGET, PipeTeardownReaper, StdinWriteReport,
     finish_stderr_drainer_with_deadline, finish_stdin_writer_with_deadline,
     handoff_async_command_teardown,
 };
@@ -908,11 +908,13 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
             }
         }
         LaunchMode::Detached => {
-            let _ = PipeTeardownReaper::global()?;
+            let reaper = PipeTeardownReaper::global()?;
+            let reservation = reaper.reserve_detached_slot()?;
             command.stdin(Stdio::null()).stderr(Stdio::null());
             let mut child = command.spawn()?;
             match child.try_wait()? {
                 Some(status) => {
+                    drop(reservation);
                     if !status.success() {
                         return Err(ActionError::ExecutionFailed(format!(
                             "{} exited immediately with status {}",
@@ -921,7 +923,7 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                     }
                 }
                 None => {
-                    enqueue_detached_wait_only(child)?;
+                    reservation.enqueue_detached(child);
                 }
             }
             Ok(())
@@ -944,7 +946,10 @@ pub fn default_outcome(request: &ActionRequest) -> ExecutionOutcome {
         ActionKind::CopyText { label, .. } => {
             ExecutionOutcome::hidden(format!("已复制{label}到剪贴板"))
         }
-        ActionKind::OpenUrl { url } => ExecutionOutcome::hidden(format!("已在浏览器打开 {url}")),
+        ActionKind::OpenUrl { url } => {
+            let safe_url = url.split(['?', '#']).next().unwrap_or(url);
+            ExecutionOutcome::hidden(format!("已在浏览器打开 {safe_url}"))
+        }
         ActionKind::SystemCommand { command } => {
             ExecutionOutcome::hidden(format!("已执行系统命令 {command}"))
         }

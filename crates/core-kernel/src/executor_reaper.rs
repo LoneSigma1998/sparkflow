@@ -73,6 +73,8 @@ struct QueueInner {
     detached_wait_queue: VecDeque<Child>,
     reserved_slots: usize,
     joining_slots: usize,
+    detached_reserved_slots: usize,
+    detached_checking_slots: usize,
 }
 
 impl QueueInner {
@@ -83,6 +85,8 @@ impl QueueInner {
             detached_wait_queue: VecDeque::with_capacity(16),
             reserved_slots: 0,
             joining_slots: 0,
+            detached_reserved_slots: 0,
+            detached_checking_slots: 0,
         }
     }
 
@@ -92,6 +96,14 @@ impl QueueInner {
 
     fn active_teardowns(&self) -> usize {
         self.pipe_queue.len() + self.kill_queue.len() + self.joining_slots
+    }
+
+    fn detached_occupied(&self) -> usize {
+        self.detached_wait_queue.len() + self.detached_reserved_slots + self.detached_checking_slots
+    }
+
+    fn detached_active(&self) -> usize {
+        self.detached_wait_queue.len() + self.detached_checking_slots
     }
 }
 
@@ -104,6 +116,7 @@ struct ReaperState {
     killer_worker_alive: AtomicBool,
     occupied_slots: AtomicUsize,
     pending: AtomicUsize,
+    detached_occupied: AtomicUsize,
     detached_pending: AtomicUsize,
     enqueued_total: AtomicU64,
     joined_total: AtomicU64,
@@ -122,6 +135,7 @@ impl ReaperState {
             killer_worker_alive: AtomicBool::new(false),
             occupied_slots: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
+            detached_occupied: AtomicUsize::new(0),
             detached_pending: AtomicUsize::new(0),
             enqueued_total: AtomicU64::new(0),
             joined_total: AtomicU64::new(0),
@@ -135,8 +149,10 @@ impl ReaperState {
             .store(inner.occupied(), Ordering::Release);
         self.pending
             .store(inner.active_teardowns(), Ordering::Release);
+        self.detached_occupied
+            .store(inner.detached_occupied(), Ordering::Release);
         self.detached_pending
-            .store(inner.detached_wait_queue.len(), Ordering::Release);
+            .store(inner.detached_active(), Ordering::Release);
     }
 
     fn finish_ready_pipe_batch(&self, ready: Vec<PendingPipeTeardown>) {
@@ -301,6 +317,45 @@ impl Drop for ReaperSlotReservation {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.reserved_slots = guard.reserved_slots.saturating_sub(release);
+            self.reaper.state.sync_counters_locked(&guard);
+        }
+    }
+}
+
+/// Atomic capacity reservation held by a `LaunchMode::Detached` command from
+/// before `Command::spawn()` until the live child either exits immediately or
+/// is transferred into the bounded wait-only reaper queue (`P2-14`).
+///
+/// Unused reservations (e.g. if `spawn()` fails or the child exits immediately)
+/// are automatically released on `Drop` so slots never leak and live unwaited
+/// `Child` handles are never evicted.
+pub(crate) struct DetachedWaitSlotReservation {
+    reaper: Arc<PipeTeardownReaper>,
+    active: bool,
+}
+
+impl DetachedWaitSlotReservation {
+    /// Transfers a running detached child into the bounded wait-only reaper
+    /// queue, consuming this pre-reserved slot.
+    pub(crate) fn enqueue_detached(mut self, child: Child) {
+        if self.active {
+            self.active = false;
+            self.reaper.enqueue_detached_with_reservation(child);
+        }
+    }
+}
+
+impl Drop for DetachedWaitSlotReservation {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut guard = self
+                .reaper
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.detached_reserved_slots = guard.detached_reserved_slots.saturating_sub(1);
             self.reaper.state.sync_counters_locked(&guard);
         }
     }
@@ -488,17 +543,22 @@ impl PipeTeardownReaper {
         self.state.killer_cvar.notify_one();
     }
 
-    /// Hands a detached desktop child (`open`, `qlmanage`, `xdg-open`) to the
-    /// bounded wait-only reaper queue so exited children are reaped via
-    /// non-blocking `try_wait()` with zero zombies and without EVER killing
-    /// still-running desktop apps (`P1-7`).
-    pub(crate) fn enqueue_detached_wait_only(&self, mut child: Child) {
-        if !matches!(child.try_wait(), Ok(None)) {
-            self.state
-                .detached_reaped_total
-                .fetch_add(1, Ordering::AcqRel);
-            return;
+    /// Atomically reserves a bounded detached-wait slot BEFORE spawning a
+    /// `LaunchMode::Detached` child process (`P2-14`).
+    ///
+    /// First reaps any already-exited children in the detached queue via
+    /// non-blocking `try_wait()`. If all capacity slots remain occupied by
+    /// live, checking, or reserved detached processes, returns a clean bounded
+    /// capacity error instead of evicting unwaited live `Child` handles.
+    pub(crate) fn reserve_detached_slot(
+        self: &Arc<Self>,
+    ) -> Result<DetachedWaitSlotReservation, ActionError> {
+        if !self.is_worker_alive() {
+            return Err(ActionError::ExecutionFailed(
+                "pipe teardown reaper worker is not alive; refusing detached command".into(),
+            ));
         }
+        let cap = self.max_pending.clamp(1, MAX_PENDING_DETACHED_WAIT);
         let mut guard = self
             .state
             .inner
@@ -514,16 +574,51 @@ impl PipeTeardownReaper {
                 reaped += 1;
             }
         }
-        let cap = self.max_pending.clamp(1, MAX_PENDING_DETACHED_WAIT);
-        while guard.detached_wait_queue.len() >= cap {
-            let _ = guard.detached_wait_queue.pop_front();
-        }
-        guard.detached_wait_queue.push_back(child);
         if reaped > 0 {
             self.state
                 .detached_reaped_total
                 .fetch_add(reaped, Ordering::AcqRel);
         }
+        if guard.detached_occupied() >= cap {
+            self.state.sync_counters_locked(&guard);
+            return Err(ActionError::ExecutionFailed(format!(
+                "detached wait reaper at capacity ({cap}); refusing new detached command"
+            )));
+        }
+        guard.detached_reserved_slots = guard.detached_reserved_slots.saturating_add(1);
+        self.state.sync_counters_locked(&guard);
+        Ok(DetachedWaitSlotReservation {
+            reaper: Arc::clone(self),
+            active: true,
+        })
+    }
+
+    /// Transfers a detached desktop child (`open`, `qlmanage`, `xdg-open`) into
+    /// the bounded wait-only reaper queue using a pre-reserved slot so exited
+    /// children are reaped via non-blocking `try_wait()` with zero zombies and
+    /// without EVER killing still-running desktop apps or evicting live handles
+    /// (`P1-7`, `P2-14`).
+    fn enqueue_detached_with_reservation(&self, mut child: Child) {
+        if !matches!(child.try_wait(), Ok(None)) {
+            let mut guard = self
+                .state
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.detached_reserved_slots = guard.detached_reserved_slots.saturating_sub(1);
+            self.state
+                .detached_reaped_total
+                .fetch_add(1, Ordering::AcqRel);
+            self.state.sync_counters_locked(&guard);
+            return;
+        }
+        let mut guard = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.detached_reserved_slots = guard.detached_reserved_slots.saturating_sub(1);
+        guard.detached_wait_queue.push_back(child);
         self.state.sync_counters_locked(&guard);
         self.state.killer_cvar.notify_one();
     }
@@ -549,6 +644,11 @@ impl PipeTeardownReaper {
     }
 
     #[cfg(all(test, unix))]
+    pub(crate) fn detached_occupied_count(&self) -> usize {
+        self.state.detached_occupied.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(test, unix))]
     pub(crate) fn detached_pending_count(&self) -> usize {
         self.state.detached_pending.load(Ordering::Acquire)
     }
@@ -557,14 +657,6 @@ impl PipeTeardownReaper {
     pub(crate) fn detached_reaped_count(&self) -> u64 {
         self.state.detached_reaped_total.load(Ordering::Acquire)
     }
-}
-
-/// Enqueues a running detached child process onto the global bounded wait-only
-/// reaper queue so it is cleanly reaped upon exit without ever being killed.
-pub(crate) fn enqueue_detached_wait_only(child: Child) -> Result<(), ActionError> {
-    let reaper = PipeTeardownReaper::global()?;
-    reaper.enqueue_detached_wait_only(child);
-    Ok(())
 }
 
 impl Drop for PipeTeardownReaper {
@@ -652,11 +744,14 @@ fn process_killer_loop(state: Arc<ReaperState>) {
             let drained: Vec<PendingProcessKill> = guard.kill_queue.drain(..).collect();
             let detached: Vec<Child> = guard.detached_wait_queue.drain(..).collect();
             guard.joining_slots = guard.joining_slots.saturating_add(drained.len());
+            guard.detached_checking_slots =
+                guard.detached_checking_slots.saturating_add(detached.len());
             state.sync_counters_locked(&guard);
             (drained, detached)
         };
 
         let batch_len = batch.len();
+        let detached_batch_len = detached_batch.len();
         let mut still_alive = Vec::new();
         let mut completed = 0_u64;
         let now = Instant::now();
@@ -707,6 +802,9 @@ fn process_killer_loop(state: Arc<ReaperState>) {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.joining_slots = guard.joining_slots.saturating_sub(batch_len);
+        guard.detached_checking_slots = guard
+            .detached_checking_slots
+            .saturating_sub(detached_batch_len);
         let had_new_arrivals =
             !guard.kill_queue.is_empty() || !guard.detached_wait_queue.is_empty();
         for item in still_alive {

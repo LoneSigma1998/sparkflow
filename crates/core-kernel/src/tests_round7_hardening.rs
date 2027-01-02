@@ -397,7 +397,10 @@ fn r7_p1_7_detached_unix_commands_reap_cleanly_with_zero_zombies_and_never_kill(
         .spawn()
         .expect("spawn detached child");
     let pid = child.id();
-    isolated.enqueue_detached_wait_only(child);
+    let reservation = isolated
+        .reserve_detached_slot()
+        .expect("reserve detached slot");
+    reservation.enqueue_detached(child);
 
     let reap_deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < reap_deadline {
@@ -1084,4 +1087,109 @@ fn r7_p1_20_semantic_search_256x4096_single_line_records_is_fast_and_redacted() 
         list_row_ids(&kernel.snapshot()).is_empty(),
         "redacted secret value must never match in semantic search"
     );
+}
+
+// ---------------------------------------------------------------------------
+// P1-4: Normalized Capability Aliases & Expanded Floors (No StaticAllowed)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r7_p1_4_normalized_capability_aliases_never_auto_approve_via_static_allowed() {
+    let dir = tempdir().expect("tempdir");
+    let kernel = SparkflowKernel::open(KernelConfig::new(dir.path())).expect("kernel opens");
+    // Verified signature enables `Policy.allow_reversible = true` on external broker.
+    let verified = WorkflowTrustMetadata::external(
+        "acme.verified.publisher",
+        "v1",
+        b"workflow-spec-p1-4".to_vec(),
+        serde_json::json!({ "lock": "sha256:p1-4" }),
+    )
+    .with_verified_signature(true)
+    .with_sensitive(false);
+
+    let pairs: &[(&str, &str, ExecutionEffect)] = &[
+        ("filesystem", "write", ExecutionEffect::Reversible),
+        ("filesystem", "delete", ExecutionEffect::Irreversible),
+        ("file", "delete", ExecutionEffect::Irreversible),
+        ("net", "ws", ExecutionEffect::Irreversible),
+        ("net", "tcp", ExecutionEffect::Irreversible),
+        ("network", "write", ExecutionEffect::Irreversible),
+        ("http", "post", ExecutionEffect::Irreversible),
+        ("process", "spawn", ExecutionEffect::Reversible),
+        ("shell", "run", ExecutionEffect::Reversible),
+        ("secret", "read", ExecutionEffect::Reversible),
+        ("payment", "charge", ExecutionEffect::Irreversible),
+        ("publish", "package", ExecutionEffect::Irreversible),
+    ];
+
+    let mut seq = 1_u64;
+    let mut check_confirm = |cap: &str, expected: ExecutionEffect, in_params: bool| {
+        let (trust, params) = if in_params {
+            (verified.clone(), serde_json::json!({ "capability": cap }))
+        } else {
+            (
+                verified.clone().with_capabilities([cap]),
+                serde_json::json!({ "alias": cap }),
+            )
+        };
+        let auth = kernel
+            .authorize_external_workflow(
+                seq,
+                &format!("plugin:acme.a{seq}:run"),
+                &trust,
+                ExecutionEffect::Pure,
+                &format!("plugin://acme.a/c-{seq}"),
+                params,
+            )
+            .expect("aliased cap enters confirmation");
+        assert!(
+            matches!(auth, ExternalAuthorization::ConfirmationRequired { .. }),
+            "`{cap}` must confirm"
+        );
+        seq += 1;
+        kernel
+            .confirm_pending(seq, PermissionChoice::AllowOnce)
+            .expect("confirm");
+        let ok = kernel.take_approved_external_workflow().expect("approved");
+        assert_eq!(ok.approval_source, GrantApprovalSource::UserApproved);
+        assert_eq!(ok.effect, expected, "floor mismatch for `{cap}`");
+        seq += 1;
+    };
+
+    for (lhs, rhs, expected) in pairs {
+        for sep in ['.', '_', '-', ':', '/'] {
+            check_confirm(&format!("{lhs}{sep}{rhs}"), *expected, false);
+        }
+    }
+    for (cap, expected) in [
+        ("exfiltrate", ExecutionEffect::Irreversible),
+        ("exfiltration.upload", ExecutionEffect::Irreversible),
+        ("credential_get", ExecutionEffect::Reversible),
+        ("password:read", ExecutionEffect::Reversible),
+        ("script/run", ExecutionEffect::Reversible),
+    ] {
+        check_confirm(cap, expected, true);
+    }
+
+    for benign in ["fs.read", "file.read", "filesystem.read", "pure.compute"] {
+        let trust = verified.clone().with_capabilities([benign]);
+        let auth = kernel
+            .authorize_external_workflow(
+                seq,
+                &format!("plugin:acme.b{seq}:run"),
+                &trust,
+                ExecutionEffect::Pure,
+                &format!("plugin://acme.b/c-{seq}"),
+                serde_json::json!({ "cap": benign }),
+            )
+            .expect("benign verified cap authorizes");
+        assert!(matches!(
+            auth,
+            ExternalAuthorization::Authorized {
+                approval_source: GrantApprovalSource::StaticAllowed,
+                ..
+            }
+        ));
+        seq += 1;
+    }
 }

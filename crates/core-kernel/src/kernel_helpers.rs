@@ -232,7 +232,10 @@ fn collect_external_capabilities(
                 }
             }
         }
-        if let Some(single) = obj.get("capability").and_then(|v| v.as_str()) {
+        if let Some(single) = obj.get("capability").and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("name").and_then(|n| n.as_str()))
+        }) {
             push_unique(single);
         }
     }
@@ -674,6 +677,8 @@ fn workflow_action_tag(workflow_id: &str) -> &'static str {
 
 /// Converts a workflow ID into a ResourceScope-safe exact identifier while preserving
 /// exact target identity and still failing closed on null bytes and `..` traversal.
+/// Strips sensitive query/fragment/userinfo components from `web:*` URLs and redacts
+/// inline payloads from `calc:*` and `text:copy:*` workflows.
 fn normalize_scope_resource(workflow_id: &str) -> String {
     if workflow_id.is_empty() {
         return "workflow:empty".into();
@@ -683,11 +688,29 @@ fn normalize_scope_resource(workflow_id: &str) -> String {
     }
     if let Some(url) = workflow_id.strip_prefix("web:") {
         let origin_and_path = url.split(['?', '#']).next().unwrap_or(url);
-        let sanitized = origin_and_path
+        let without_userinfo = if let Some((scheme, rest)) = origin_and_path.split_once("://") {
+            let (authority, path_rest) = rest
+                .split_once('/')
+                .map_or((rest, None), |(auth, path)| (auth, Some(path)));
+            let clean_authority = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            match path_rest {
+                Some(path) => format!("{scheme}://{clean_authority}/{path}"),
+                None => format!("{scheme}://{clean_authority}"),
+            }
+        } else {
+            origin_and_path.to_owned()
+        };
+        let sanitized = without_userinfo
             .replace("://", "/")
             .trim_end_matches('/')
             .replace(['*', '?', '[', '\\'], "_");
-        return format!("web/{}", sanitized.trim_start_matches('/'));
+        let trimmed = sanitized.trim_start_matches('/');
+        if trimmed.is_empty() {
+            return "web/redacted".into();
+        }
+        return format!("web/{trimmed}");
     }
     if workflow_id.starts_with("calc:") {
         return "calc/result".into();
@@ -797,7 +820,7 @@ pub(super) fn build_action_request(
     }
     if let Some(value) = workflow_id.strip_prefix("calc:") {
         return Ok(ActionRequest {
-            workflow_id: workflow_id.to_owned(),
+            workflow_id: "calc:<redacted>".into(),
             kind: ActionKind::CopyText {
                 text: value.to_owned(),
                 label: "计算结果".into(),
@@ -807,7 +830,7 @@ pub(super) fn build_action_request(
     }
     if let Some(text) = workflow_id.strip_prefix("text:copy:") {
         return Ok(ActionRequest {
-            workflow_id: workflow_id.to_owned(),
+            workflow_id: "text:copy:<redacted>".into(),
             kind: ActionKind::CopyText {
                 text: text.to_owned(),
                 label: "文本".into(),
@@ -826,7 +849,7 @@ pub(super) fn build_action_request(
                 .unwrap_or_else(|| rest.to_owned())
         };
         return Ok(ActionRequest {
-            workflow_id: workflow_id.to_owned(),
+            workflow_id: normalize_scope_resource(workflow_id),
             kind: ActionKind::OpenUrl { url },
             effect: ExecutionEffect::Reversible,
         });
@@ -913,6 +936,14 @@ pub(super) fn unix_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+pub(super) fn should_record_frecency(workflow_id: &str) -> bool {
+    !(workflow_id.is_empty()
+        || workflow_id.starts_with("calc:")
+        || workflow_id.starts_with("text:copy:")
+        || (workflow_id.starts_with("web:")
+            && (workflow_id.contains('?') || workflow_id.contains('#'))))
 }
 
 pub(super) fn format_directory_query(path: &str) -> String {
