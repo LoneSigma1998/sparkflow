@@ -4,16 +4,18 @@
 //! R3-P1-7 (exported `validate_windows_system_executable` helper), and
 //! R5-P1-8 (immutable Windows system root ignoring `SystemRoot`/`WINDIR` + handle-based validation).
 
-use crate::executor::{finish_stderr_drainer, finish_stdin_writer};
-use crate::executor_reaper::PipeTeardownReaper;
+use crate::executor::{check_reaper_admission, finish_stderr_drainer, finish_stdin_writer};
+use crate::executor_reaper::{PendingPipeTeardown, PipeTeardownReaper};
+use crate::executor_win_root::verify_windows_root_candidate;
 #[cfg(unix)]
 use crate::{CommandSpec, LaunchMode, execute_command_spec};
 use crate::{
-    immutable_windows_system_root, trusted_windows_system_exe, validate_windows_system_executable,
+    immutable_windows_system_root, set_verified_windows_system_root, trusted_windows_system_exe,
+    validate_windows_system_executable,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -581,4 +583,357 @@ fn r5_p1_8_validate_windows_system_executable_rejects_relative_traversal_and_sym
             "got: {anc_err}"
         );
     }
+}
+
+#[test]
+fn carbon_r6_p1_1_reaper_overflow_never_blocks_caller_or_detaches_and_admission_fails_closed() {
+    let reaper = PipeTeardownReaper::with_capacity(2);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut exited_flags = Vec::new();
+
+    check_reaper_admission(&reaper).expect("empty reaper admits commands");
+
+    // Enqueue 5 stalled handles into a cap-2 reaper (overflowing by 3) while all
+    // handles remain blocked (!is_finished()).
+    for idx in 0..5_u32 {
+        let gate_worker = Arc::clone(&gate);
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_worker = Arc::clone(&exited);
+        let handle = thread::spawn(move || {
+            let (lock, cvar) = &*gate_worker;
+            let mut released = lock.lock().expect("gate lock");
+            while !*released {
+                released = cvar.wait(released).expect("gate wait");
+            }
+            exited_worker.store(true, Ordering::Release);
+        });
+        exited_flags.push(exited);
+
+        let start = Instant::now();
+        reaper.enqueue(PendingPipeTeardown {
+            handle,
+            child_pid: 1000 + idx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "CARBON-R6-P1-1: enqueue #{idx} must NEVER call unbounded join() on caller thread (<50ms), took {elapsed:?}"
+        );
+
+        if idx == 0 {
+            check_reaper_admission(&reaper).expect("below capacity still admits");
+        } else {
+            let err = check_reaper_admission(&reaper)
+                .expect_err("reaper at/over capacity must fail closed");
+            assert!(
+                err.to_string().contains("pipe teardown reaper at capacity"),
+                "unexpected admission error: {err}"
+            );
+        }
+    }
+
+    assert_eq!(
+        reaper.pending_count(),
+        5,
+        "CARBON-R6-P1-1: all 5 stalled handles must remain owned (zero detached JoinHandles)"
+    );
+    assert_eq!(reaper.joined_count(), 0);
+    assert!(
+        exited_flags
+            .iter()
+            .all(|flag| !flag.load(Ordering::Acquire)),
+        "all 5 handles should still be stalled before gate release"
+    );
+
+    // Unblock all stalled handles and verify the reaper joins every single one cleanly.
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().expect("gate lock") = true;
+        cvar.notify_all();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if reaper.joined_count() == 5 && reaper.pending_count() == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(reaper.joined_count(), 5, "all 5 handles must be joined");
+    assert_eq!(reaper.pending_count(), 0, "pending count must drain to 0");
+    assert!(
+        exited_flags.iter().all(|flag| flag.load(Ordering::Acquire)),
+        "every worker must have exited cleanly"
+    );
+    check_reaper_admission(&reaper).expect("drained reaper admits new commands again");
+}
+
+#[test]
+fn carbon_r6_p1_1_reaper_has_head_of_line_immunity() {
+    let reaper = PipeTeardownReaper::with_capacity(4);
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    // Handle #1 stays stalled on `gate` at the front of the queue.
+    let gate_worker = Arc::clone(&gate);
+    let exited_first = Arc::new(AtomicBool::new(false));
+    let exited_first_worker = Arc::clone(&exited_first);
+    let handle_first = thread::spawn(move || {
+        let (lock, cvar) = &*gate_worker;
+        let mut released = lock.lock().expect("gate lock");
+        while !*released {
+            released = cvar.wait(released).expect("gate wait");
+        }
+        exited_first_worker.store(true, Ordering::Release);
+    });
+    reaper.enqueue(PendingPipeTeardown {
+        handle: handle_first,
+        child_pid: 2001,
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+
+    // Handle #2 finishes quickly behind stalled handle #1.
+    let exited_second = Arc::new(AtomicBool::new(false));
+    let exited_second_worker = Arc::clone(&exited_second);
+    let handle_second = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        exited_second_worker.store(true, Ordering::Release);
+    });
+    reaper.enqueue(PendingPipeTeardown {
+        handle: handle_second,
+        child_pid: 2002,
+        cancel: Arc::new(AtomicBool::new(false)),
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        if reaper.joined_count() >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        reaper.joined_count(),
+        1,
+        "CARBON-R6-P1-1: stalled handle #1 must not delay joining finished handle #2"
+    );
+    assert_eq!(reaper.pending_count(), 1);
+    assert!(exited_second.load(Ordering::Acquire));
+    assert!(
+        !exited_first.load(Ordering::Acquire),
+        "handle #1 should still be blocked while handle #2 was already joined"
+    );
+
+    // Release handle #1 and confirm it is joined too.
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().expect("gate lock") = true;
+        cvar.notify_all();
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        if reaper.joined_count() == 2 && reaper.pending_count() == 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(reaper.joined_count(), 2);
+    assert_eq!(reaper.pending_count(), 0);
+    assert!(exited_first.load(Ordering::Acquire));
+}
+
+fn write_pe_fixture(path: &Path, total_len: usize, with_pe_signature: bool) {
+    let mut data = vec![0_u8; total_len];
+    if total_len >= 2 {
+        data[0] = b'M';
+        data[1] = b'Z';
+    }
+    if total_len >= 0x84 {
+        let pe_offset: u32 = 0x80;
+        data[60..64].copy_from_slice(&pe_offset.to_le_bytes());
+        if with_pe_signature {
+            data[0x80..0x84].copy_from_slice(b"PE\0\0");
+        }
+    }
+    std::fs::write(path, data).expect("write PE fixture");
+}
+
+#[test]
+fn carbon_r6_p1_6_hardened_probe_rejects_dummy_stubs_and_verifies_os_artifacts() {
+    let dir = tempdir().expect("tempdir");
+    let win_root = dir.path().join("Windows");
+    let system32 = win_root.join("System32");
+    let winsxs = win_root.join("WinSxS");
+    let config = system32.join("config");
+    std::fs::create_dir_all(&config).expect("create System32/config");
+    std::fs::create_dir_all(&winsxs).expect("create WinSxS");
+
+    let ntoskrnl = system32.join("ntoskrnl.exe");
+    let ntdll = system32.join("ntdll.dll");
+    let kernel32 = system32.join("kernel32.dll");
+    let system_hive = config.join("SYSTEM");
+
+    // 1. Classic unprivileged attacker dummy stub files on a data drive MUST fail closed.
+    std::fs::write(&ntoskrnl, b"MZ-dummy-kernel").expect("dummy ntoskrnl");
+    std::fs::write(&ntdll, b"MZ-dummy-ntdll").expect("dummy ntdll");
+    std::fs::write(&kernel32, b"MZ-dummy-kernel32").expect("dummy kernel32");
+    std::fs::write(&system_hive, b"regf-dummy").expect("dummy hive");
+    std::fs::create_dir_all(winsxs.join("Manifests")).expect("Manifests dir");
+    assert!(
+        verify_windows_root_candidate(&win_root).is_none(),
+        "CARBON-R6-P1-6: tiny dummy stub files must fail hardened OS root probe"
+    );
+
+    // 2. Full-sized files without valid PE\0\0 header MUST fail closed.
+    write_pe_fixture(&ntoskrnl, 1_048_576, false);
+    write_pe_fixture(&ntdll, 524_288, false);
+    write_pe_fixture(&kernel32, 262_144, false);
+    assert!(
+        verify_windows_root_candidate(&win_root).is_none(),
+        "CARBON-R6-P1-6: MZ files lacking valid PE header must fail hardened probe"
+    );
+
+    // 3. Undersized PE binary (1 byte below threshold) MUST fail closed.
+    write_pe_fixture(&ntoskrnl, 1_048_575, true);
+    write_pe_fixture(&ntdll, 524_288, true);
+    write_pe_fixture(&kernel32, 262_144, true);
+    assert!(
+        verify_windows_root_candidate(&win_root).is_none(),
+        "CARBON-R6-P1-6: undersized ntoskrnl.exe must fail hardened probe"
+    );
+
+    // 4. Empty WinSxS directory MUST fail closed even with valid PE binaries.
+    write_pe_fixture(&ntoskrnl, 1_048_576, true);
+    std::fs::remove_dir(winsxs.join("Manifests")).expect("remove Manifests");
+    assert!(
+        verify_windows_root_candidate(&win_root).is_none(),
+        "CARBON-R6-P1-6: empty WinSxS directory must fail hardened probe"
+    );
+    std::fs::create_dir_all(winsxs.join("Manifests")).expect("restore Manifests");
+
+    // 5. Missing System32/config/SYSTEM hive MUST fail closed.
+    std::fs::remove_file(&system_hive).expect("remove SYSTEM hive");
+    assert!(
+        verify_windows_root_candidate(&win_root).is_none(),
+        "CARBON-R6-P1-6: missing System32/config/SYSTEM must fail hardened probe"
+    );
+    std::fs::write(&system_hive, b"regf-hive").expect("restore SYSTEM hive");
+
+    // 6. Symlinked binary MUST fail closed.
+    #[cfg(unix)]
+    {
+        let external_pe = dir.path().join("external_ntoskrnl.exe");
+        write_pe_fixture(&external_pe, 1_048_576, true);
+        std::fs::remove_file(&ntoskrnl).expect("remove real ntoskrnl");
+        std::os::unix::fs::symlink(&external_pe, &ntoskrnl).expect("symlink ntoskrnl");
+        assert!(
+            verify_windows_root_candidate(&win_root).is_none(),
+            "CARBON-R6-P1-6: symlinked ntoskrnl.exe must fail hardened probe"
+        );
+        std::fs::remove_file(&ntoskrnl).expect("remove symlink");
+        write_pe_fixture(&ntoskrnl, 1_048_576, true);
+    }
+
+    // 7. Complete layout check:
+    //    - On non-Windows test hosts, the complete fixture validates.
+    //    - On Windows, an unprivileged readable dummy SYSTEM hive STILL fails closed,
+    //      while the real host OS root passes.
+    #[cfg(not(windows))]
+    {
+        let verified = verify_windows_root_candidate(&win_root)
+            .expect("complete non-symlink PE layout should pass on non-Windows fixture");
+        assert_eq!(
+            verified,
+            std::fs::canonicalize(&win_root).expect("canonicalize win_root")
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert!(
+            verify_windows_root_candidate(&win_root).is_none(),
+            "CARBON-R6-P1-6: readable non-kernel-locked dummy SYSTEM hive must fail closed on Windows"
+        );
+        let host_root = immutable_windows_system_root();
+        assert!(
+            verify_windows_root_candidate(&host_root).is_some(),
+            "real Windows OS root {} must pass hardened probe",
+            host_root.display()
+        );
+    }
+}
+
+#[test]
+fn carbon_r6_p1_6_set_verified_windows_system_root_rejects_invalid_and_seals_valid_root() {
+    const CHILD_MARKER: &str = "SPARKFLOW_TEST_CARBON_R6_P1_6_SET_ROOT_CHILD";
+    if let Some(root_env) = std::env::var_os(CHILD_MARKER) {
+        let valid_root = PathBuf::from(root_env);
+        set_verified_windows_system_root(valid_root)
+            .expect("valid verified root seals OnceLock on first registration");
+        // Idempotent re-registration with the same path succeeds.
+        set_verified_windows_system_root(immutable_windows_system_root())
+            .expect("idempotent re-registration succeeds");
+        // Conflicting second root fails closed.
+        assert!(
+            set_verified_windows_system_root(PathBuf::from(r"Z:\OtherWindows")).is_err(),
+            "conflicting second root must fail closed"
+        );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(immutable_windows_system_root(), Path::new(r"D:\Windows"));
+            assert_eq!(
+                trusted_windows_system_exe(r"System32\taskkill.exe"),
+                r"D:\Windows\System32\taskkill.exe"
+            );
+        }
+        return;
+    }
+
+    // All relative, traversal, UNC, bare-drive, non-local, empty, and NUL paths must fail closed.
+    let invalid_roots = [
+        "",
+        "Windows",
+        r".\Windows",
+        r"..\Windows",
+        r"C:\Windows\..\Evil",
+        "C:/Windows/../Evil",
+        r"C:\Windows\.\System32",
+        r"\\attacker\share\Windows",
+        r"\\?\UNC\attacker\share\Windows",
+        r"C:\",
+        "/tmp/Windows",
+        "C:\\Windows\0evil",
+    ];
+    for raw in invalid_roots {
+        let Err(err) = set_verified_windows_system_root(PathBuf::from(raw)) else {
+            panic!("invalid root {raw:?} must be rejected");
+        };
+        assert!(
+            !err.to_string().is_empty(),
+            "expected non-empty error for {raw:?}"
+        );
+    }
+
+    // Run positive OnceLock sealing in an isolated subprocess so sibling tests see the default root.
+    #[cfg(not(windows))]
+    let child_root = PathBuf::from(r"\\?\d:\Windows\");
+    #[cfg(windows)]
+    let child_root = immutable_windows_system_root();
+
+    let current_exe = std::env::current_exe().expect("current test executable");
+    let output = std::process::Command::new(current_exe)
+        .args([
+            "--exact",
+            "tests_audit_r3::carbon_r6_p1_6_set_verified_windows_system_root_rejects_invalid_and_seals_valid_root",
+            "--nocapture",
+        ])
+        .env(CHILD_MARKER, &child_root)
+        .output()
+        .expect("spawn set_verified_windows_system_root subprocess");
+    assert!(
+        output.status.success(),
+        "set_verified_windows_system_root subprocess failed: status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
