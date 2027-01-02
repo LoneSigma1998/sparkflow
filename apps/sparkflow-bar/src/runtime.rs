@@ -89,6 +89,7 @@ pub struct KernelRuntime {
     bridge: Arc<WarmPluginBridge>,
     shared: Arc<SharedRuntimeState>,
     paste_notice_completions: Arc<Mutex<VecDeque<RuntimeCompletion>>>,
+    last_refresh_callback: Arc<Mutex<Option<RuntimeCompletion>>>,
     worker_handle: Option<JoinHandle<()>>,
     next_sequence: AtomicU64,
 }
@@ -162,18 +163,21 @@ impl KernelRuntime {
         let initial_seq = initial.sequence;
         let shared = Arc::new(SharedRuntimeState::new(initial));
         let paste_notice_completions = Arc::new(Mutex::new(VecDeque::new()));
+        let last_refresh_callback = Arc::new(Mutex::new(None));
         let worker_handle = spawn_kernel_worker(
             Arc::clone(&kernel),
             Arc::clone(&executor),
             Arc::clone(&bridge),
             Arc::clone(&shared),
             Arc::clone(&paste_notice_completions),
+            Arc::clone(&last_refresh_callback),
         )?;
         Ok(Self {
             kernel,
             bridge,
             shared,
             paste_notice_completions,
+            last_refresh_callback,
             worker_handle: Some(worker_handle),
             next_sequence: AtomicU64::new(initial_seq),
         })
@@ -245,10 +249,28 @@ impl KernelRuntime {
         None
     }
 
-    fn alloc_sequence(&self) -> u64 {
+    pub(crate) fn alloc_sequence(&self) -> u64 {
         self.next_sequence
-            .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1)
+            .fetch_max(self.snapshot().sequence, Ordering::AcqRel);
+        let mut cur = self.next_sequence.load(Ordering::Acquire);
+        loop {
+            let next = cur.max(self.snapshot().sequence).saturating_add(1);
+            match self.next_sequence.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(obs) => cur = obs,
+            }
+        }
+    }
+
+    fn remember_refresh_callback(&self, completion: &RuntimeCompletion) {
+        if let Ok(mut slot) = self.last_refresh_callback.lock() {
+            *slot = Some(Arc::clone(completion));
+        }
     }
 }
 
@@ -272,6 +294,7 @@ impl BarRuntime for KernelRuntime {
     }
 
     fn dispatch_with_refresh(&self, intent: UiIntent, completion: RuntimeCompletion) {
+        self.remember_refresh_callback(&completion);
         let Some(sequence) = self.accept_sequence(intent.sequence) else {
             completion();
             return;
@@ -300,6 +323,7 @@ impl BarRuntime for KernelRuntime {
     }
 
     fn dispatch_decision_with_refresh(&self, index: usize, completion: RuntimeCompletion) {
+        self.remember_refresh_callback(&completion);
         let sequence = self.alloc_sequence();
         enqueue_non_blocking(
             &self.shared,
@@ -349,6 +373,7 @@ impl BarRuntime for KernelRuntime {
         completion: Option<RuntimeCompletion>,
     ) {
         if let Some(done) = completion {
+            self.remember_refresh_callback(&done);
             if self.shared.shutting_down.load(Ordering::Acquire) {
                 done();
             } else if let Ok(mut queue) = self.paste_notice_completions.lock() {
@@ -568,7 +593,15 @@ pub(crate) fn is_quicklook_key(kl: &str) -> bool {
 }
 
 pub(crate) fn is_open_smart_clipboard_key(kl: &str) -> bool {
-    matches!(kl, "⌘⇧v" | "⇧⌘v") || has_primary_shift_plus(kl, "+v")
+    matches!(
+        kl,
+        "open-smart-clipboard"
+            | "smart-clipboard-toggle"
+            | "open_smart_clipboard"
+            | "smart_clipboard_toggle"
+            | "⌘⇧v"
+            | "⇧⌘v"
+    ) || has_primary_shift_plus(kl, "+v")
 }
 
 pub(crate) fn parse_plugin_exec_modifier(kl: &str) -> Option<String> {
