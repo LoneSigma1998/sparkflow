@@ -206,6 +206,9 @@ pub(crate) fn render_calendar_card(
     }
 
     for placement in &layout.buttons {
+        if placement.id.starts_with("sc-cal-day-pad-") || placement.action == "sc:cal:noop" {
+            continue;
+        }
         let slot = registry.register(ButtonTarget::ExecuteAction(placement.action.clone()));
         let button = build_calendar_button(placement, slot, theme, target, mtm);
         container.addSubview(&button);
@@ -628,6 +631,17 @@ pub(crate) fn smart_clipboard_with_calendar_and_aux() -> UiStateSnapshot {
             "sc:cal:next-month",
             ButtonKind::Secondary,
         ),
+        SemanticNode::new(
+            "sc-cal-day-pad-0",
+            "占位",
+            Component::Button(Button {
+                common: PrimitiveCommon::new("sc-cal-day-pad-0", "占位"),
+                label: String::new(),
+                action: "sc:cal:noop".to_owned(),
+                kind: ButtonKind::Secondary,
+                disabled: true,
+            }),
+        ),
         make_e2e_btn(
             "sc-cal-day-2026-04-15",
             "15•",
@@ -881,6 +895,19 @@ fn run_native_appkit_e2e_on_main_thread(mtm: MainThreadMarker) {
         );
     }
 
+    // Verify zero sc-cal-day-pad-* / sc:cal:noop buttons were registered.
+    {
+        let reg = session.state.button_targets.borrow();
+        for slot in 0..all_buttons.len() {
+            if let Some(ButtonTarget::ExecuteAction(act)) = reg.get(slot) {
+                assert_ne!(
+                    act, "sc:cal:noop",
+                    "noop calendar pad button leaked into registry"
+                );
+            }
+        }
+    }
+
     // 2. Click all 3 search-row controls + calendar preset/nav/day + auxiliary button via performClick!
     let expected_actions = [
         "sc:toggle:filter",
@@ -1048,4 +1075,26 @@ fn run_native_appkit_e2e_on_main_thread(mtm: MainThreadMarker) {
         confirm_buttons[3].performClick(None);
     }
     assert_eq!(*recorded_decisions.lock().expect("lock"), vec![0, 3]);
+
+    // 5. Verify PopoverForm mode draws ZERO ⌘1..9 shortcut badges in the left rail.
+    let mut popover = smart_clipboard_with_calendar_and_aux();
+    popover.keyboard.mode = KeyboardMode::PopoverForm;
+    refresh_session(&session.state, &popover, RenderMode::List, mtm);
+    for subview in session.state.left.subviews() {
+        if let Ok(field) = subview.downcast::<objc2_app_kit::NSTextField>() {
+            let text = field.stringValue().to_string();
+            assert!(
+                !text.starts_with('⌘'),
+                "PopoverForm must not draw ⌘ quick-select badge, found '{text}'"
+            );
+        }
+    }
+
+    // 6. Verify dropping PanelSession leaves ZERO strong retain cycle on RenderState.
+    let weak_state = std::rc::Rc::downgrade(&session.state);
+    drop(session);
+    assert!(
+        weak_state.upgrade().is_none(),
+        "PanelSession drop must release Rc<RenderState> with zero retain cycle"
+    );
 }

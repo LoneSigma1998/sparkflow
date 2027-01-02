@@ -4,7 +4,7 @@
 //! Extracted from `shortcuts.rs` to keep keyboard arbitration modules small,
 //! focused, and independently testable on all platforms.
 
-use sparkflow_ui_protocol::{Component, SemanticNode, UiStateSnapshot};
+use sparkflow_ui_protocol::{Component, KeyboardMode, SemanticNode, UiStateSnapshot};
 
 use crate::layout::ViewportWindow;
 use crate::shortcuts::{
@@ -182,6 +182,9 @@ pub fn resolve_viewport_quick_select(
     viewport: ViewportWindow,
     digit: usize,
 ) -> QuickSelectResolution {
+    if snapshot.keyboard.mode != KeyboardMode::List {
+        return QuickSelectResolution::Ignore;
+    }
     if !(1..=9).contains(&digit) {
         return QuickSelectResolution::Ignore;
     }
@@ -563,6 +566,42 @@ mod tests {
                 item_id: "wf:item-6".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn viewport_quick_select_returns_ignore_outside_list_mode() {
+        let mut popover_snap = snapshot_with_items(11, 5);
+        popover_snap.keyboard.mode = KeyboardMode::PopoverForm;
+        let mut vp = ViewportWindow::new(7);
+        vp.sync(5, 0);
+
+        for digit in 1..=9 {
+            assert_eq!(
+                resolve_viewport_quick_select(&popover_snap, Some(11), vp, digit),
+                QuickSelectResolution::Ignore,
+                "⌘{digit} must be ignored in PopoverForm mode"
+            );
+        }
+
+        let mut confirm_snap = snapshot_with_items(12, 5);
+        confirm_snap.keyboard = KeyboardState::permission_confirm(4);
+        confirm_snap.root.children.push(SemanticNode::new(
+            "sc-filter-all",
+            "全部",
+            Component::Chip(Chip {
+                common: PrimitiveCommon::new("sc-filter-all", "全部"),
+                text: "全部".into(),
+                tone: ChipTone::Accent,
+                removable: false,
+            }),
+        ));
+        for digit in 1..=9 {
+            assert_eq!(
+                resolve_viewport_quick_select(&confirm_snap, Some(12), vp, digit),
+                QuickSelectResolution::Ignore,
+                "⌘{digit} must be ignored in PermissionConfirm mode"
+            );
+        }
     }
 
     #[test]

@@ -43,6 +43,22 @@ pub enum PasteDeliveryOutcome {
     CopiedOnlyForegroundLost,
 }
 
+/// Returns `true` when the current macOS process is trusted by Accessibility
+/// (`AXIsProcessTrusted()`), allowing synthetic `⌘V` paste delivery.
+///
+/// Always returns `false` on non-macOS targets.
+#[must_use]
+pub fn is_accessibility_trusted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        native::is_accessibility_trusted()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 /// Pure decision helper mapping `(ax_trusted, target_pid, frontmost_pid)` to a
 /// [`PasteDeliveryOutcome`].
 #[must_use]
@@ -126,13 +142,14 @@ where
 /// synthesizes `⌘V` via CoreGraphics without ever blocking the AppKit UI thread.
 #[cfg(target_os = "macos")]
 pub fn paste_to_previous_app(text: &str) -> Result<(), String> {
-    let target_pid = prepare_pasteboard_and_activate(text)?;
+    write_pasteboard_only(text)?;
     if !native::is_accessibility_trusted() {
         return Ok(());
     }
-    let Some(pid) = target_pid else {
+    let Some(pid) = last_previous_app_pid().filter(|&pid| pid > 0) else {
         return Ok(());
     };
+    hide_panel_and_activate_app_pid(pid);
     if native::frontmost_app_pid() == Some(pid) {
         let _ = native::post_synthetic_cmd_v();
         return Ok(());
@@ -169,39 +186,38 @@ pub fn paste_to_previous_app_detailed(text: &str) -> Result<PasteDeliveryOutcome
         last_previous_app_pid(),
         attempts,
         FOREGROUND_POLL_INTERVAL,
-        write_pasteboard_and_hide_panel,
+        write_pasteboard_only,
         native::is_accessibility_trusted,
-        activate_app_pid,
+        hide_panel_and_activate_app_pid,
         native::frontmost_app_pid,
         std::thread::sleep,
         native::post_synthetic_cmd_v,
     )
 }
 
-/// Non-blocking UI-safe variant that writes `NSPasteboard` and activates the
-/// previous app immediately, then runs bounded foreground verification + `⌘V`
-/// on a background thread and reports the verified [`PasteDeliveryOutcome`] to
+/// Non-blocking UI-safe variant that writes `NSPasteboard`, verifies
+/// Accessibility trust and target PID before hiding the panel or activating the
+/// previous app, then runs bounded foreground verification + `⌘V` on a
+/// background thread and reports the verified [`PasteDeliveryOutcome`] to
 /// `on_complete`.
 #[cfg(target_os = "macos")]
 pub fn paste_to_previous_app_async<F>(text: &str, on_complete: F)
 where
     F: FnOnce(Result<PasteDeliveryOutcome, String>) + Send + 'static,
 {
-    let target_pid = match prepare_pasteboard_and_activate(text) {
-        Ok(pid) => pid,
-        Err(error) => {
-            on_complete(Err(error));
-            return;
-        }
-    };
+    if let Err(error) = write_pasteboard_only(text) {
+        on_complete(Err(error));
+        return;
+    }
     if !native::is_accessibility_trusted() {
         on_complete(Ok(PasteDeliveryOutcome::CopiedOnlyNeedsAccessibility));
         return;
     }
-    let Some(pid) = target_pid else {
+    let Some(pid) = last_previous_app_pid().filter(|&pid| pid > 0) else {
         on_complete(Ok(PasteDeliveryOutcome::CopiedOnlyForegroundLost));
         return;
     };
+    hide_panel_and_activate_app_pid(pid);
     let spawn = std::thread::Builder::new()
         .name("sparkflow-paste-delivery".to_owned())
         .spawn(move || {
@@ -214,9 +230,8 @@ where
 }
 
 #[cfg(target_os = "macos")]
-fn write_pasteboard_and_hide_panel(text: &str) -> Result<(), String> {
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSPasteboard, NSPasteboardTypeString};
+fn write_pasteboard_only(text: &str) -> Result<(), String> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
     use objc2_foundation::NSString;
 
     let pasteboard = NSPasteboard::generalPasteboard();
@@ -227,6 +242,13 @@ fn write_pasteboard_and_hide_panel(text: &str) -> Result<(), String> {
         return Err("failed to write text to macOS general pasteboard".to_owned());
     }
     record_internal_change_count(pasteboard.changeCount());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn hide_panel_and_activate_app_pid(pid: i32) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSRunningApplication};
 
     if let Some(mtm) = MainThreadMarker::new() {
         let app = NSApplication::sharedApplication(mtm);
@@ -234,28 +256,11 @@ fn write_pasteboard_and_hide_panel(text: &str) -> Result<(), String> {
             window.orderOut(None);
         }
     }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn activate_app_pid(pid: i32) {
-    use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
-
     if let Some(previous) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
         #[allow(deprecated)]
         let _ =
             previous.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
     }
-}
-
-#[cfg(target_os = "macos")]
-fn prepare_pasteboard_and_activate(text: &str) -> Result<Option<i32>, String> {
-    write_pasteboard_and_hide_panel(text)?;
-    let target_pid = last_previous_app_pid();
-    if let Some(pid) = target_pid {
-        activate_app_pid(pid);
-    }
-    Ok(target_pid)
 }
 
 #[cfg(target_os = "macos")]
@@ -498,5 +503,14 @@ mod tests {
         assert_eq!(wrote, "copied-text");
         assert_eq!(polls.get(), 4);
         assert_eq!(cmd_v_sent.get(), 0, "MUST NOT send ⌘V when foreground lost");
+    }
+
+    #[test]
+    fn accessibility_trust_query_is_exported_and_non_macos_returns_false() {
+        let trusted = is_accessibility_trusted();
+        #[cfg(not(target_os = "macos"))]
+        assert!(!trusted);
+        #[cfg(target_os = "macos")]
+        let _ = trusted;
     }
 }

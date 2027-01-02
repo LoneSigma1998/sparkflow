@@ -8,8 +8,8 @@
 //! low-priority background thread. When an asset finishes loading, the
 //! background thread populates the cache and invokes the redraw callback.
 
-use std::collections::HashSet;
-use std::fs::{self, File};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Component as PathComponent, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,11 +19,14 @@ use std::thread;
 
 use crate::icons::BoundedIconCache;
 use crate::preview::{
-    MediaPreviewTarget, has_disallowed_symlink, validate_local_image_source_with_limit,
+    MediaPreviewTarget, has_disallowed_symlink, is_blocked_special_path,
+    validate_local_image_source_with_limit,
 };
 
 /// Bounded request queue depth between the UI thread and the background loader.
 pub const MAX_PENDING_ASSETS: usize = 64;
+/// Bounded number of redraw callbacks coalesced onto a single in-flight key.
+pub const MAX_CALLBACKS_PER_KEY: usize = 4;
 /// Bounded LRU cache capacity for decoded native file/app icons.
 pub const MAX_CACHED_ICONS: usize = 256;
 /// Bounded LRU cache capacity for decoded local media previews.
@@ -74,15 +77,10 @@ pub enum AssetLookup {
     Unavailable,
 }
 
-struct AssetRequest {
-    key: AssetKey,
-    on_ready_redraw: RedrawCallback,
-}
-
 struct AssetCacheState {
     icons: BoundedIconCache<LoadedAsset>,
     previews: BoundedIconCache<LoadedAsset>,
-    in_flight: HashSet<AssetKey>,
+    in_flight: HashMap<AssetKey, Vec<RedrawCallback>>,
 }
 
 impl AssetCacheState {
@@ -90,7 +88,7 @@ impl AssetCacheState {
         Self {
             icons: BoundedIconCache::new(icon_cap),
             previews: BoundedIconCache::new(preview_cap),
-            in_flight: HashSet::with_capacity(MAX_PENDING_ASSETS.min(64)),
+            in_flight: HashMap::with_capacity(MAX_PENDING_ASSETS.min(64)),
         }
     }
 
@@ -115,7 +113,7 @@ impl AssetCacheState {
 /// on the macOS AppKit UI thread.
 pub struct MacAssetLoader {
     cache: Arc<Mutex<AssetCacheState>>,
-    sender: Mutex<Option<SyncSender<AssetRequest>>>,
+    sender: Mutex<Option<SyncSender<AssetKey>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -155,7 +153,7 @@ impl MacAssetLoader {
             preview_capacity.max(1),
         )));
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::sync_channel::<AssetRequest>(queue_capacity.max(1));
+        let (tx, rx) = mpsc::sync_channel::<AssetKey>(queue_capacity.max(1));
 
         let worker_cache = Arc::clone(&cache);
         let worker_stop = Arc::clone(&stop);
@@ -163,21 +161,24 @@ impl MacAssetLoader {
             .name(ASSET_LOADER_THREAD_NAME.to_owned())
             .spawn(move || {
                 set_low_priority_qos();
-                while let Ok(request) = rx.recv() {
+                while let Ok(key) = rx.recv() {
                     if worker_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    let loaded = loader(&request.key);
+                    let loaded = loader(&key);
                     let is_ready = matches!(loaded, LoadedAsset::Bytes(_));
-                    {
+                    let callbacks = {
                         let mut state = worker_cache
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.in_flight.remove(&request.key);
-                        state.insert(&request.key, loaded);
-                    }
+                        let callbacks = state.in_flight.remove(&key).unwrap_or_default();
+                        state.insert(&key, loaded);
+                        callbacks
+                    };
                     if is_ready && !worker_stop.load(Ordering::Acquire) {
-                        (request.on_ready_redraw)();
+                        for on_ready_redraw in callbacks {
+                            on_ready_redraw();
+                        }
                     }
                 }
             });
@@ -219,13 +220,20 @@ impl MacAssetLoader {
                     LoadedAsset::Unavailable => AssetLookup::Unavailable,
                 };
             }
-            if state.in_flight.contains(key) {
+            if let Some(callbacks) = state.in_flight.get_mut(key) {
+                if !callbacks
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, &on_ready_redraw))
+                    && callbacks.len() < MAX_CALLBACKS_PER_KEY
+                {
+                    callbacks.push(on_ready_redraw);
+                }
                 return AssetLookup::Pending;
             }
             if state.in_flight.len() >= MAX_PENDING_ASSETS {
                 return AssetLookup::Pending;
             }
-            state.in_flight.insert(key.clone());
+            state.in_flight.insert(key.clone(), vec![on_ready_redraw]);
         }
 
         let send_result = {
@@ -234,14 +242,8 @@ impl MacAssetLoader {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match guard.as_ref() {
-                Some(tx) => tx.try_send(AssetRequest {
-                    key: key.clone(),
-                    on_ready_redraw,
-                }),
-                None => Err(TrySendError::Disconnected(AssetRequest {
-                    key: key.clone(),
-                    on_ready_redraw,
-                })),
+                Some(tx) => tx.try_send(key.clone()),
+                None => Err(TrySendError::Disconnected(key.clone())),
             }
         };
 
@@ -305,7 +307,8 @@ fn set_low_priority_qos() {
 }
 
 /// Validates a candidate icon path on the background thread (absolute, no `..`,
-/// no null bytes, non-symlink/non-reparse, and exists on disk).
+/// no null bytes, not under `/net`/`/Network`/`/dev`, non-symlink/non-reparse,
+/// and regular file or directory on disk).
 fn validate_icon_path_off_thread(raw_path: &str) -> Option<&Path> {
     if raw_path.is_empty() || raw_path.contains('\0') {
         return None;
@@ -320,14 +323,65 @@ fn validate_icon_path_off_thread(raw_path: &str) -> Option<&Path> {
     {
         return None;
     }
+    if is_blocked_special_path(path) {
+        return None;
+    }
     if has_disallowed_symlink(path) {
         return None;
     }
     let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() {
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || !(file_type.is_file() || file_type.is_dir()) {
         return None;
     }
     Some(path)
+}
+
+#[cfg(unix)]
+const fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin `<sys/fcntl.h>`: O_NONBLOCK = 0x0004, O_NOFOLLOW = 0x0100.
+        const O_NONBLOCK: i32 = 0x0004;
+        const O_NOFOLLOW: i32 = 0x0100;
+        O_NONBLOCK | O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        const O_NONBLOCK: i32 = 0x0800;
+        const O_NOFOLLOW: i32 = 0x20000;
+        O_NONBLOCK | O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        const O_NONBLOCK: i32 = 0x0800;
+        const O_NOFOLLOW: i32 = 0x10000;
+        O_NONBLOCK | O_NOFOLLOW
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )))]
+    {
+        0
+    }
+}
+
+fn open_media_preview_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = unix_nofollow_nonblock_flags();
+        if flags != 0 {
+            options.custom_flags(flags);
+        }
+    }
+    options.open(path)
 }
 
 fn load_asset_background(key: &AssetKey) -> LoadedAsset {
@@ -345,7 +399,10 @@ fn load_media_preview_background(source: &str, mime_type: &str) -> LoadedAsset {
     else {
         return LoadedAsset::Unavailable;
     };
-    let Ok(file) = File::open(&canonical_path) else {
+    if is_blocked_special_path(&canonical_path) {
+        return LoadedAsset::Unavailable;
+    }
+    let Ok(file) = open_media_preview_file(&canonical_path) else {
         return LoadedAsset::Unavailable;
     };
     let Ok(meta) = file.metadata() else {
@@ -585,5 +642,162 @@ mod tests {
         assert!(!timeout.timed_out() && *guard >= 13);
         assert!(loader.cached_icon_count() <= 4);
         assert!(loader.cached_preview_count() <= 2);
+    }
+
+    #[test]
+    fn attaching_real_callback_while_in_flight_invokes_it_on_completion() {
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_worker = Arc::clone(&gate);
+
+        let loader = MacAssetLoader::with_loader(
+            MAX_CACHED_ICONS,
+            MAX_CACHED_PREVIEWS,
+            MAX_PENDING_ASSETS,
+            Arc::new(move |_key: &AssetKey| {
+                let (lock, cvar) = &*gate_worker;
+                let mut state = lock.lock().expect("lock");
+                state.0 = true; // worker has started loading
+                cvar.notify_all();
+                let (mut _state, timeout) = cvar
+                    .wait_timeout_while(state, Duration::from_secs(2), |s| !s.1)
+                    .expect("wait");
+                assert!(!timeout.timed_out(), "test gate timed out");
+                LoadedAsset::Bytes(Arc::from(&b"ready-icon"[..]))
+            }),
+        );
+
+        let key = AssetKey::FileIcon("/Applications/Calculator.app".to_owned());
+        // Initial enqueue with a no-op callback (simulating pre-wiring initial render).
+        let noop_cb: RedrawCallback = Arc::new(|| {});
+        assert_eq!(
+            loader.lookup_or_enqueue(&key, noop_cb),
+            AssetLookup::Pending
+        );
+
+        // Wait until the worker thread is actively processing `key`.
+        {
+            let (lock, cvar) = &*gate;
+            let state = lock.lock().expect("lock");
+            let (state, timeout) = cvar
+                .wait_timeout_while(state, Duration::from_secs(2), |s| !s.0)
+                .expect("wait");
+            assert!(!timeout.timed_out() && state.0);
+        }
+
+        // Attach extra callbacks + a real redraw callback while the key is
+        // already in-flight, plus overflow callbacks beyond MAX_CALLBACKS_PER_KEY.
+        let extra_hits = Arc::new(AtomicUsize::new(0));
+        for _ in 0..(MAX_CALLBACKS_PER_KEY - 2) {
+            let counter = Arc::clone(&extra_hits);
+            let cb: RedrawCallback = Arc::new(move || {
+                counter.fetch_add(1, Ordering::AcqRel);
+            });
+            assert_eq!(loader.lookup_or_enqueue(&key, cb), AssetLookup::Pending);
+        }
+
+        let real_fired = Arc::new((Mutex::new(false), Condvar::new()));
+        let real_fired_cb = Arc::clone(&real_fired);
+        let real_hits = Arc::new(AtomicUsize::new(0));
+        let real_hits_cb = Arc::clone(&real_hits);
+        let real_cb: RedrawCallback = Arc::new(move || {
+            real_hits_cb.fetch_add(1, Ordering::AcqRel);
+            let (lock, cvar) = &*real_fired_cb;
+            *lock.lock().expect("lock") = true;
+            cvar.notify_all();
+        });
+        assert_eq!(
+            loader.lookup_or_enqueue(&key, Arc::clone(&real_cb)),
+            AssetLookup::Pending
+        );
+
+        // Overflow callbacks beyond MAX_CALLBACKS_PER_KEY (4) must be ignored.
+        let overflow_hits = Arc::new(AtomicUsize::new(0));
+        for _ in 0..3 {
+            let counter = Arc::clone(&overflow_hits);
+            let cb: RedrawCallback = Arc::new(move || {
+                counter.fetch_add(1, Ordering::AcqRel);
+            });
+            assert_eq!(loader.lookup_or_enqueue(&key, cb), AssetLookup::Pending);
+        }
+
+        // Release the worker thread.
+        {
+            let (lock, cvar) = &*gate;
+            lock.lock().expect("lock").1 = true;
+            cvar.notify_all();
+        }
+
+        // Verify the real callback fired upon completion (after prior queued callbacks).
+        let (lock, cvar) = &*real_fired;
+        let guard = lock.lock().expect("lock");
+        let (guard, timeout) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(2), |done| !*done)
+            .expect("wait");
+        assert!(
+            !timeout.timed_out() && *guard,
+            "real redraw callback attached while in-flight must fire on completion"
+        );
+        assert_eq!(real_hits.load(Ordering::Acquire), 1);
+        assert_eq!(
+            extra_hits.load(Ordering::Acquire),
+            MAX_CALLBACKS_PER_KEY - 2
+        );
+        assert_eq!(overflow_hits.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn rejects_autofs_device_and_fifo_paths_without_blocking() {
+        for blocked in [
+            "/net",
+            "/net/host/img.png",
+            "/Network",
+            "/Network/Servers/a.png",
+            "/dev",
+            "/dev/zero",
+        ] {
+            assert_eq!(
+                load_media_preview_background(blocked, "image/png"),
+                LoadedAsset::Unavailable,
+                "preview loader must reject '{blocked}'"
+            );
+            assert!(
+                validate_icon_path_off_thread(blocked).is_none(),
+                "icon validator must reject '{blocked}'"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir()
+                .join(format!("sparkflow-asset-fifo-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp dir");
+            let fifo = dir.join("trap.png");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed");
+
+            let started = Instant::now();
+            assert_eq!(
+                load_media_preview_background(fifo.to_str().unwrap(), "image/png"),
+                LoadedAsset::Unavailable
+            );
+            assert!(validate_icon_path_off_thread(fifo.to_str().unwrap()).is_none());
+
+            // Also verify direct open with O_NONBLOCK | O_NOFOLLOW never blocks on a
+            // TOCTOU file-to-FIFO swap and rejects non-regular metadata.
+            if let Ok(opened) = open_media_preview_file(&fifo) {
+                let meta = opened.metadata().expect("fstat fifo");
+                assert!(!meta.is_file(), "FIFO must not pass meta.is_file()");
+            }
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "FIFO checks must never hang"
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
