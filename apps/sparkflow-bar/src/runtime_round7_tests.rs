@@ -817,11 +817,13 @@ fn r7_p1_17_empty_script_filter_rerun_clears_stale_rows_and_rejects_stale_execut
     let marker = data_dir.path().join("rerun_seen.flag");
     let marker_str = marker.to_string_lossy().replace('\\', "/");
 
+    // Pure read-only script: never writes to disk (obeys OS read-only sandbox);
+    // test flips `marker` externally after observing run 1 so rerun returns `{"items":[]}`.
     let unix_body = format!(
-        "#!/bin/sh\nif [ ! -f \"{marker_str}\" ]; then\n  touch \"{marker_str}\"\n  printf '{{\"rerun\":0.1,\"items\":[{{\"uid\":\"ephemeral-1\",\"title\":\"Transient Row\",\"arg\":\"STALE_ARG\",\"valid\":true}}]}}'\nelse\n  printf '{{\"items\":[]}}'\nfi\n"
+        "#!/bin/sh\nif [ ! -f \"{marker_str}\" ]; then\n  printf '{{\"rerun\":0.1,\"items\":[{{\"uid\":\"ephemeral-1\",\"title\":\"Transient Row\",\"arg\":\"STALE_ARG\",\"valid\":true}}]}}'\nelse\n  printf '{{\"items\":[]}}'\nfi\n"
     );
     let win_body = format!(
-        "import os, sys\np = {marker_str:?}\nif not os.path.exists(p):\n    open(p, 'w').close()\n    sys.stdout.write('{{\"rerun\":0.1,\"items\":[{{\"uid\":\"ephemeral-1\",\"title\":\"Transient Row\",\"arg\":\"STALE_ARG\",\"valid\":true}}]}}')\nelse:\n    sys.stdout.write('{{\"items\":[]}}')\n"
+        "import os, sys\np = {marker_str:?}\nif not os.path.exists(p):\n    sys.stdout.write('{{\"rerun\":0.1,\"items\":[{{\"uid\":\"ephemeral-1\",\"title\":\"Transient Row\",\"arg\":\"STALE_ARG\",\"valid\":true}}]}}')\nelse:\n    sys.stdout.write('{{\"items\":[]}}')\n"
     );
 
     write_script_plugin(
@@ -862,6 +864,7 @@ fn r7_p1_17_empty_script_filter_rerun_clears_stale_rows_and_rejects_stale_execut
             .any(|(_, id)| id == "plugin:ef.clear:ephemeral-1"),
         "run 1 must populate ephemeral-1"
     );
+    fs::write(&marker, b"empty-on-rerun").expect("signal rerun empty");
 
     // Wait for rerun returning `{"items": []}` to clear the stale row from the snapshot!
     wait_until(|| {

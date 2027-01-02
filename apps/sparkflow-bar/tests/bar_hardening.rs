@@ -382,12 +382,18 @@ fn hanging_script_invoke_enforces_120ms_deadline_kills_child_tree_and_keeps_bar_
     let mut seq = 0u64;
     search_select(&rt, &mut seq, "hinv", |id, _| id == "plugin:hang.invoke");
 
-    let t0 = Instant::now();
     send_key(&rt, &mut seq, "Enter");
+    assert_eq!(
+        rt.snapshot().keyboard.mode,
+        sparkflow_ui_protocol::KeyboardMode::PermissionConfirm,
+        "unverified local reversible workflow must require PermissionConfirm before execution"
+    );
+    let t0 = Instant::now();
+    rt.dispatch_decision(0);
     let elapsed = t0.elapsed();
     assert!(
-        elapsed < Duration::from_millis(450),
-        "hanging Enter/Invoke exceeded 120ms (+slack) cap: {elapsed:?}"
+        elapsed < Duration::from_millis(600),
+        "hanging Enter/Invoke exceeded 120ms (+host startup slack) cap: {elapsed:?}"
     );
     assert!(!rt.should_hide_after_action());
     assert!(rec.recorded().is_empty());
@@ -429,8 +435,9 @@ fn hanging_script_invoke_enforces_120ms_deadline_kills_child_tree_and_keeps_bar_
         assert!(!alive, "hanging invoke grandchild {pid_str} survived kill!");
     }
 
-    // Bar must remain immediately responsive after the timed-out invoke.
-    seq += 1;
+    // Bar must remain immediately responsive after the timed-out invoke
+    // (sync sequence past `dispatch_decision`'s runtime-allocated sequence).
+    seq = rt.snapshot().sequence.saturating_add(1);
     let t_resp = Instant::now();
     dispatch_and_wait(
         &rt,

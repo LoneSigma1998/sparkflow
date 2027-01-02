@@ -98,7 +98,15 @@ commit_hash=""
 commit_full_hash=""
 commit_subject=""
 
-while IFS= read -r line; do
+# Iterate lines via pure POSIX parameter expansion (zero heredoc temp files,
+# compatible with macOS Seatbelt read-only sandbox and RLIMIT_FSIZE=0).
+nl='
+'
+rest_raw="${raw}${nl}"
+while [ -n "$rest_raw" ]; do
+  line="${rest_raw%%"$nl"*}"
+  rest_raw="${rest_raw#*"$nl"}"
+  line="${line%}"
   [ -n "$line" ] || continue
   case "$line" in
     "@SF_COMMIT@"*)
@@ -150,9 +158,7 @@ while IFS= read -r line; do
       fi
       ;;
   esac
-done <<EOF
-$raw
-EOF
+done
 
 if [ -z "$branch" ]; then
   emit_error "Not a Git repository" "Pass a repository path or run inside a Git working tree"
