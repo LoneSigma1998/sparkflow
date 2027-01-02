@@ -22,6 +22,12 @@ use crate::preview::{
     MediaPreviewTarget, has_disallowed_symlink, is_blocked_special_path,
     validate_local_image_source_with_limit,
 };
+use crate::preview_decode::decode_and_downscale_preview;
+pub use crate::preview_decode::{
+    ByteBoundedPreviewCache, MAX_CACHED_PREVIEW_BYTES, MAX_IMAGE_DIMENSION_PX,
+    MAX_IMAGE_TOTAL_PIXELS, MAX_PREVIEW_THUMBNAIL_PX, parse_png_dimensions,
+    validate_image_dimensions,
+};
 
 /// Bounded request queue depth between the UI thread and the background loader.
 pub const MAX_PENDING_ASSETS: usize = 64;
@@ -79,15 +85,15 @@ pub enum AssetLookup {
 
 struct AssetCacheState {
     icons: BoundedIconCache<LoadedAsset>,
-    previews: BoundedIconCache<LoadedAsset>,
+    previews: ByteBoundedPreviewCache,
     in_flight: HashMap<AssetKey, Vec<RedrawCallback>>,
 }
 
 impl AssetCacheState {
-    fn new(icon_cap: usize, preview_cap: usize) -> Self {
+    fn new(icon_cap: usize, preview_cap: usize, preview_byte_cap: usize) -> Self {
         Self {
             icons: BoundedIconCache::new(icon_cap),
-            previews: BoundedIconCache::new(preview_cap),
+            previews: ByteBoundedPreviewCache::new(preview_cap, preview_byte_cap),
             in_flight: HashMap::with_capacity(MAX_PENDING_ASSETS.min(64)),
         }
     }
@@ -148,9 +154,32 @@ impl MacAssetLoader {
     where
         F: Fn(&AssetKey) -> LoadedAsset + Send + Sync + 'static,
     {
+        Self::with_loader_and_byte_budget(
+            icon_capacity,
+            preview_capacity,
+            MAX_CACHED_PREVIEW_BYTES,
+            queue_capacity,
+            loader,
+        )
+    }
+
+    /// Spawns a loader with an explicit total preview byte budget in addition to
+    /// entry-count capacities and queue bound.
+    #[must_use]
+    pub fn with_loader_and_byte_budget<F>(
+        icon_capacity: usize,
+        preview_capacity: usize,
+        preview_byte_budget: usize,
+        queue_capacity: usize,
+        loader: Arc<F>,
+    ) -> Self
+    where
+        F: Fn(&AssetKey) -> LoadedAsset + Send + Sync + 'static,
+    {
         let cache = Arc::new(Mutex::new(AssetCacheState::new(
             icon_capacity.max(1),
             preview_capacity.max(1),
+            preview_byte_budget.max(1),
         )));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel::<AssetKey>(queue_capacity.max(1));
@@ -275,6 +304,16 @@ impl MacAssetLoader {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .previews
             .len()
+    }
+
+    /// Returns total bytes currently held in the media preview cache.
+    #[cfg(test)]
+    pub(crate) fn cached_preview_bytes(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .previews
+            .total_bytes()
     }
 }
 
@@ -422,7 +461,10 @@ fn load_media_preview_background(source: &str, mime_type: &str) -> LoadedAsset {
     if buf.is_empty() || (buf.len() as u64) > MAX_ASSET_IMAGE_BYTES {
         return LoadedAsset::Unavailable;
     }
-    LoadedAsset::Bytes(Arc::from(buf))
+    match decode_and_downscale_preview(&buf) {
+        Some(thumbnail_bytes) => LoadedAsset::Bytes(thumbnail_bytes),
+        None => LoadedAsset::Unavailable,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -564,18 +606,21 @@ mod tests {
         fs::create_dir_all(&dir).expect("create temp dir");
 
         let valid_png = dir.join("ok.png");
-        let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        fs::write(&valid_png, png_bytes).expect("write png");
+        let png_bytes = crate::preview_decode::test_png::encode_grayscale_png(16, 16);
+        fs::write(&valid_png, &png_bytes).expect("write png");
 
         let oversized = dir.join("big.png");
         let f = File::create(&oversized).expect("create oversized");
         f.set_len(MAX_ASSET_IMAGE_BYTES + 1).expect("set len");
         drop(f);
 
-        assert_eq!(
-            load_media_preview_background(valid_png.to_str().unwrap(), "image/png"),
-            LoadedAsset::Bytes(Arc::from(png_bytes.as_slice()))
-        );
+        let loaded = load_media_preview_background(valid_png.to_str().unwrap(), "image/png");
+        match loaded {
+            LoadedAsset::Bytes(bytes) => {
+                assert_eq!(parse_png_dimensions(&bytes), Some((16, 16)));
+            }
+            LoadedAsset::Unavailable => panic!("valid 16x16 PNG must load"),
+        }
         assert_eq!(
             load_media_preview_background(oversized.to_str().unwrap(), "image/png"),
             LoadedAsset::Unavailable
@@ -799,5 +844,106 @@ mod tests {
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn preview_cache_enforces_total_byte_budget_with_lru_eviction() {
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let done_signal = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let done_cb_count = Arc::clone(&done_count);
+        let done_cb_sig = Arc::clone(&done_signal);
+        let on_ready: RedrawCallback = Arc::new(move || {
+            let n = done_cb_count.fetch_add(1, Ordering::AcqRel) + 1;
+            let (lock, cvar) = &*done_cb_sig;
+            *lock.lock().expect("lock") = n;
+            cvar.notify_all();
+        });
+
+        // Entry cap is 32, but byte budget is 1024 bytes; each preview returns 400 bytes,
+        // so at most 2 previews (800 bytes <= 1024) can coexist in the cache.
+        let byte_budget = 1024usize;
+        let loader = MacAssetLoader::with_loader_and_byte_budget(
+            MAX_CACHED_ICONS,
+            MAX_CACHED_PREVIEWS,
+            byte_budget,
+            MAX_PENDING_ASSETS,
+            Arc::new(|_key: &AssetKey| LoadedAsset::Bytes(Arc::from(vec![0xABu8; 400]))),
+        );
+
+        for i in 0..6 {
+            let _ = loader.lookup_or_enqueue(
+                &AssetKey::MediaPreview {
+                    source: format!("/tmp/budget-{i}.png"),
+                    mime_type: "image/png".to_owned(),
+                },
+                Arc::clone(&on_ready),
+            );
+        }
+
+        let (lock, cvar) = &*done_signal;
+        let guard = lock.lock().expect("lock");
+        let (guard, timeout) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(2), |n| *n < 6)
+            .expect("wait");
+        assert!(!timeout.timed_out() && *guard >= 6);
+        assert!(
+            loader.cached_preview_bytes() <= byte_budget,
+            "cached preview bytes {} exceeded budget {byte_budget}",
+            loader.cached_preview_bytes()
+        );
+        assert!(loader.cached_preview_count() <= 2);
+        assert!(loader.cached_preview_bytes() <= MAX_CACHED_PREVIEW_BYTES);
+    }
+
+    #[test]
+    fn background_loader_downscales_large_png_off_thread_and_never_stores_full_bytes() {
+        let dir =
+            std::env::temp_dir().join(format!("sparkflow-asset-thumb-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let large_path = dir.join("large_960x720.png");
+        let large_bytes = crate::preview_decode::test_png::encode_grayscale_png(960, 720);
+        fs::write(&large_path, &large_bytes).expect("write large png");
+
+        let bomb_path = dir.join("bomb_9000x100.png");
+        let bomb_bytes = crate::preview_decode::test_png::encode_bomb_header_png(9_000, 100);
+        fs::write(&bomb_path, &bomb_bytes).expect("write bomb png");
+
+        assert_eq!(
+            load_media_preview_background(bomb_path.to_str().unwrap(), "image/png"),
+            LoadedAsset::Unavailable,
+            "decompression bomb must be rejected off-thread"
+        );
+
+        let loaded = load_media_preview_background(large_path.to_str().unwrap(), "image/png");
+        let LoadedAsset::Bytes(thumb_bytes) = loaded else {
+            panic!("valid large PNG must produce thumbnail bytes");
+        };
+        assert!(!thumb_bytes.is_empty());
+        assert!(thumb_bytes.len() <= MAX_CACHED_PREVIEW_BYTES);
+
+        #[cfg(target_os = "macos")]
+        {
+            let (tw, th) =
+                parse_png_dimensions(&thumb_bytes).expect("thumbnail must be a valid PNG");
+            assert!(
+                tw <= MAX_PREVIEW_THUMBNAIL_PX && th <= MAX_PREVIEW_THUMBNAIL_PX,
+                "thumbnail {tw}x{th} must be <= {MAX_PREVIEW_THUMBNAIL_PX}px"
+            );
+            assert!(
+                thumb_bytes.len() < large_bytes.len(),
+                "stored thumbnail ({} B) must be smaller than original ({} B)",
+                thumb_bytes.len(),
+                large_bytes.len()
+            );
+            assert_ne!(
+                thumb_bytes.as_ref(),
+                large_bytes.as_slice(),
+                "original full-size image bytes must NEVER be stored in cache"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

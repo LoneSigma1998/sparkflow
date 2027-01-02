@@ -6,21 +6,19 @@ use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
-    NSImage, NSImageScaling, NSImageView, NSStatusItem, NSTextAlignment, NSTextField, NSView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSImage, NSImageView, NSStatusItem, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
-use sparkflow_ui_protocol::{
-    Component, KeyboardMode, ListItem, StatusState, UiIntent, UiIntentKind, UiStateSnapshot,
-};
+use sparkflow_ui_protocol::{KeyboardMode, UiIntent, UiIntentKind, UiStateSnapshot};
 
+use crate::appkit_list::render_list;
 use crate::asset_loader::{MAX_CACHED_PREVIEWS, MacAssetLoader, RedrawCallback};
 use crate::clipboard_monitor::{ClipboardMonitor, DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS};
 use crate::controls::{PanelWindowDelegate, SearchDelegate, SparkflowPanel, StatusMenuTarget};
@@ -30,10 +28,13 @@ use crate::events::{
 };
 use crate::hotkey::GlobalHotKey;
 use crate::icons::{BoundedIconCache, native::NativeIconResolver};
-use crate::layout::{DEFAULT_VISIBLE_ROWS, PanelLayout, ViewportWindow};
+use crate::layout::{PanelLayout, ViewportWindow};
 use crate::metrics::RenderMetrics;
-use crate::preview::layout_chip_bar;
 use crate::render_helpers::*;
+use crate::session_state::{
+    SharedSequence, arm_pending_hide, clear_pending_hide, open_smart_clipboard_intent,
+    should_consume_pending_hide,
+};
 use crate::shortcuts::{
     KeyAction, QuickSelectResolution, extract_copy_text, format_hotkey_display,
     is_executable_key_action, quick_select_digit_from_key, resolve_viewport_quick_select,
@@ -43,7 +44,7 @@ use crate::smart_controls::{
     dispatch_button_target, layout_search_row, snapshot_has_dismissible_overlay,
 };
 use crate::smart_controls_macos::{render_right, render_search_row_controls};
-use crate::theme::{PlainSurfaceTheme, ThemeMode};
+use crate::theme::ThemeMode;
 pub use crate::types::{
     ClipboardEventSink, DecisionSink, IntentSink, OpenStudioCallback, PanelRefreshHandle,
     RefreshCallback, RenderMode, ResidentOptions, ScreenshotResult, ShouldHideHook, SnapshotSource,
@@ -72,6 +73,8 @@ pub(crate) struct RenderState {
     pub(crate) theme_mode: ThemeMode,
     pub(crate) viewport: RefCell<ViewportWindow>,
     pub(crate) rendered_sequence: Cell<u64>,
+    pub(crate) sequence: SharedSequence,
+    pub(crate) pending_hide_sequence: Rc<Cell<Option<u64>>>,
     pub(crate) icons: RefCell<NativeIconResolver>,
     pub(crate) asset_loader: Arc<MacAssetLoader>,
     pub(crate) preview_images: RefCell<BoundedIconCache<Retained<NSImage>>>,
@@ -119,6 +122,8 @@ pub fn measure_panel(
         Rc::new(|_| {}),
         Rc::new(RefCell::new(ButtonTargetRegistry::new())),
         Rc::new(RefCell::new(None)),
+        SharedSequence::new(snapshot.sequence),
+        Rc::new(Cell::new(None)),
         true,
     )?;
     session.panel.center();
@@ -200,6 +205,8 @@ fn run_panel_inner(
             Rc::new(|_| {}),
             Rc::new(RefCell::new(ButtonTargetRegistry::new())),
             Rc::new(RefCell::new(None)),
+            SharedSequence::new(snapshot.sequence),
+            Rc::new(Cell::new(None)),
             true,
         )?;
         session.panel.center();
@@ -307,7 +314,7 @@ pub fn run_resident_panel(
     let state_for_studio = Rc::clone(&session.state);
     let open_studio_cb = options.open_studio.clone();
     let sink_for_studio = Arc::clone(&sink);
-    let studio_sequence = Arc::new(AtomicU64::new(snapshot.sequence.saturating_add(1_000_000)));
+    let studio_sequence = session.state.sequence.clone();
     let on_open_studio: Rc<dyn Fn()> = Rc::new(move || {
         if panel_for_studio.isVisible() {
             panel_for_studio.orderOut(None);
@@ -316,7 +323,7 @@ pub fn run_resident_panel(
         if let Some(callback) = &open_studio_cb {
             callback();
         } else {
-            let next = studio_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+            let next = studio_sequence.next_sequence();
             sink_for_studio(open_studio_intent(next), Arc::new(|| {}));
         }
     });
@@ -331,35 +338,26 @@ pub fn run_resident_panel(
     let _status_item: Retained<NSStatusItem> =
         build_status_bar_item(mtm, &hotkey_display, &status_target);
 
-    let secondary_seq = Arc::new(AtomicU64::new(snapshot.sequence.saturating_add(2_000_000)));
     let _hotkey_guard: Option<GlobalHotKey> = if options.enable_hotkey {
         let toggle_for_hotkey = Rc::clone(&toggle_panel);
         let secondary = options.secondary_hotkey.as_deref().map(|spec| {
-            let key_value = spec.trim().to_ascii_lowercase();
             let show_for_secondary = Rc::clone(&show_panel);
             let state_for_secondary = Rc::clone(&session.state);
             let source_for_secondary = Arc::clone(&source);
             let sink_for_secondary = Arc::clone(&sink);
-            let seq_for_secondary = Arc::clone(&secondary_seq);
+            let seq_for_secondary = session.state.sequence.clone();
             let refresh_cb = make_main_refresh(
                 Rc::new(move || {
                     refresh_session(&state_for_secondary, &source_for_secondary(), mode, mtm);
                 }),
                 mtm,
             );
-            let cb: Box<dyn Fn()> = Box::new(move || {
-                show_for_secondary();
-                let next = seq_for_secondary.fetch_add(1, Ordering::AcqRel) + 1;
-                sink_for_secondary(
-                    UiIntent::new(
-                        next,
-                        UiIntentKind::KeyPress {
-                            key: key_value.clone(),
-                        },
-                    ),
-                    Arc::clone(&refresh_cb),
-                );
-            });
+            let cb = make_secondary_clipboard_action(
+                show_for_secondary,
+                seq_for_secondary,
+                sink_for_secondary,
+                refresh_cb,
+            );
             (spec, cb)
         });
         match GlobalHotKey::register_pair(
@@ -450,18 +448,17 @@ fn build_interactive_session(
     mtm: MainThreadMarker,
 ) -> Result<PanelSession, String> {
     let refresh_slot: Rc<RefCell<Option<RefreshCallback>>> = Rc::new(RefCell::new(None));
-    let pending_hide_check = Rc::new(Cell::new(false));
+    let pending_hide_sequence: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
     let button_targets = Rc::new(RefCell::new(ButtonTargetRegistry::new()));
     let source_for_action = source.clone();
     let sink_for_action = sink.clone();
     let decisions_for_action = decisions.clone();
     let refresh_for_action = Rc::clone(&refresh_slot);
-    let pending_for_action = Rc::clone(&pending_hide_check);
+    let pending_for_action = Rc::clone(&pending_hide_sequence);
     let targets_for_action = Rc::clone(&button_targets);
-    let event_sequence = Arc::new(AtomicU64::new(snapshot.sequence));
-    let action_sequence = Arc::clone(&event_sequence);
+    let event_sequence = SharedSequence::new(snapshot.sequence);
+    let action_sequence = event_sequence.clone();
     let action = Rc::new(move |event: PanelAction| {
-        let sequence = action_sequence.fetch_add(1, Ordering::AcqRel) + 1;
         let completion = refresh_for_action
             .borrow()
             .as_ref()
@@ -470,6 +467,7 @@ fn build_interactive_session(
         match event {
             PanelAction::Row(index) => {
                 if let Some(sink) = &sink_for_action {
+                    let sequence = action_sequence.next_sequence();
                     sink(
                         UiIntent::new(sequence, UiIntentKind::Select { index }),
                         Arc::clone(&completion),
@@ -482,12 +480,14 @@ fn build_interactive_session(
                         .as_ref()
                         .and_then(|src| {
                             let snap = src();
+                            action_sequence.sync_from_snapshot(snap.sequence);
                             let chips = collect_left_rail_chips(&snap.root);
                             chips
                                 .get(index)
                                 .map(|chip| format!("chip:{}", chip.common.id))
                         })
                         .unwrap_or_else(|| format!("chip:{index}"));
+                    let sequence = action_sequence.next_sequence();
                     sink(
                         UiIntent::new(sequence, UiIntentKind::KeyPress { key: chip_key }),
                         completion,
@@ -497,43 +497,31 @@ fn build_interactive_session(
             PanelAction::Button(slot) => {
                 let target = targets_for_action.borrow().get(slot).cloned();
                 if let Some(target) = target {
-                    let should_arm = match &target {
-                        ButtonTarget::PermissionDecision(_) => true,
-                        ButtonTarget::ExecuteAction(action) => {
-                            !action.trim().is_empty() && !action.starts_with("sc:")
-                        }
-                    };
-                    if should_arm {
-                        pending_for_action.set(true);
-                    }
-                    let outcome = dispatch_button_target(
+                    dispatch_target_with_hide(
                         &target,
-                        sequence,
+                        &action_sequence,
+                        &pending_for_action,
+                        source_for_action.as_ref(),
                         sink_for_action.as_ref(),
                         decisions_for_action.as_ref(),
                         completion,
                     );
-                    if !outcome.dispatched {
-                        pending_for_action.set(false);
-                    }
                 }
             }
             PanelAction::Decision(index) => {
-                pending_for_action.set(true);
                 let target = ButtonTarget::PermissionDecision(PermissionDecisionTarget {
                     decision_index: index,
                     allowed: index != 3,
                 });
-                let outcome = dispatch_button_target(
+                dispatch_target_with_hide(
                     &target,
-                    sequence,
+                    &action_sequence,
+                    &pending_for_action,
+                    source_for_action.as_ref(),
                     sink_for_action.as_ref(),
                     decisions_for_action.as_ref(),
                     completion,
                 );
-                if !outcome.dispatched {
-                    pending_for_action.set(false);
-                }
             }
         }
     });
@@ -546,6 +534,8 @@ fn build_interactive_session(
         action,
         button_targets,
         Rc::clone(&refresh_slot),
+        event_sequence.clone(),
+        Rc::clone(&pending_hide_sequence),
         false,
     )?;
 
@@ -571,7 +561,7 @@ fn build_interactive_session(
         let state_weak: Weak<RenderState> = Rc::downgrade(&session.state);
         let source_for_refresh = Arc::clone(&source);
         let focus_for_hide = Rc::clone(&focus);
-        let pending_for_refresh = Rc::clone(&pending_hide_check);
+        let pending_for_refresh = Rc::clone(&pending_hide_sequence);
         let hide_hook_for_refresh = should_hide_hook.clone();
         let refresh: RefreshSink = Rc::new(move || {
             let Some(state) = state_weak.upgrade() else {
@@ -579,7 +569,7 @@ fn build_interactive_session(
             };
             let latest = source_for_refresh();
             refresh_session(&state, &latest, mode, mtm);
-            if pending_for_refresh.replace(false)
+            if should_consume_pending_hide(&pending_for_refresh, latest.sequence)
                 && let Some(window) = state.content.window()
                 && window.isVisible()
                 && latest.keyboard.mode == KeyboardMode::List
@@ -597,38 +587,50 @@ fn build_interactive_session(
         });
         let completion = make_main_refresh(Rc::clone(&refresh), mtm);
         *refresh_slot.borrow_mut() = Some(Arc::clone(&completion));
-        let asset_redraw = make_coalesced_redraw(Arc::clone(&completion));
+
+        // Asset-ready redraws ONLY repaint icons/thumbnails and NEVER touch
+        // `pending_hide_sequence` or `should_hide_hook`.
+        let state_weak_for_assets: Weak<RenderState> = Rc::downgrade(&session.state);
+        let source_for_assets = Arc::clone(&source);
+        let asset_only_refresh: RefreshSink = Rc::new(move || {
+            let Some(state) = state_weak_for_assets.upgrade() else {
+                return;
+            };
+            let latest = source_for_assets();
+            refresh_session(&state, &latest, mode, mtm);
+        });
+        let asset_completion = make_main_refresh(asset_only_refresh, mtm);
+        let asset_redraw = make_coalesced_redraw(asset_completion);
         *session.state.asset_redraw.borrow_mut() = Some(asset_redraw);
         refresh_session(&session.state, snapshot, mode, mtm);
 
         let source_for_context = Arc::clone(&source);
+        let seq_for_context = event_sequence.clone();
         let current_key_context: Rc<dyn Fn() -> (KeyboardMode, bool)> = Rc::new(move || {
             let snap = source_for_context();
+            seq_for_context.sync_from_snapshot(snap.sequence);
             (snap.keyboard.mode, snapshot_has_dismissible_overlay(&snap))
         });
 
         let state_weak_for_keys: Weak<RenderState> = Rc::downgrade(&session.state);
         let source_for_keys = Arc::clone(&source);
         let sink_for_keys = Arc::clone(&sink);
-        let seq_for_keys = Arc::clone(&event_sequence);
+        let seq_for_keys = event_sequence.clone();
         let completion_for_keys = Arc::clone(&completion);
-        let pending_for_keys = Rc::clone(&pending_hide_check);
+        let pending_for_keys = Rc::clone(&pending_hide_sequence);
         let focus_for_keys = Rc::clone(&focus);
 
         let on_key_action: Rc<dyn Fn(KeyAction)> = Rc::new(move |key_action| {
             let Some(state) = state_weak_for_keys.upgrade() else {
                 return;
             };
-            let next = || {
-                seq_for_keys
-                    .fetch_add(1, Ordering::AcqRel)
-                    .saturating_add(1)
-            };
+            let next = || seq_for_keys.next_sequence();
             match key_action {
                 KeyAction::PassThrough => {}
                 KeyAction::KeyPress(key) => {
                     if let Some(digit) = quick_select_digit_from_key(key) {
                         let latest = source_for_keys();
+                        seq_for_keys.sync_from_snapshot(latest.sequence);
                         let viewport = *state.viewport.borrow();
                         let rendered_seq = state.rendered_sequence.get();
                         match resolve_viewport_quick_select(
@@ -652,10 +654,12 @@ fn build_interactive_session(
                                 global_index,
                                 item_id,
                             } => {
-                                pending_for_keys.set(true);
+                                let select_seq = next();
+                                let exec_seq = next();
+                                arm_pending_hide(&pending_for_keys, exec_seq);
                                 sink_for_keys(
                                     UiIntent::new(
-                                        next(),
+                                        select_seq,
                                         UiIntentKind::Select {
                                             index: global_index,
                                         },
@@ -664,7 +668,7 @@ fn build_interactive_session(
                                 );
                                 sink_for_keys(
                                     UiIntent::new(
-                                        next(),
+                                        exec_seq,
                                         UiIntentKind::Execute {
                                             workflow_id: item_id,
                                         },
@@ -676,20 +680,23 @@ fn build_interactive_session(
                         }
                         return;
                     }
+                    let seq = next();
                     if is_executable_key_action(key_action) {
-                        pending_for_keys.set(true);
+                        arm_pending_hide(&pending_for_keys, seq);
                     }
                     sink_for_keys(
-                        UiIntent::new(next(), UiIntentKind::KeyPress { key: key.into() }),
+                        UiIntent::new(seq, UiIntentKind::KeyPress { key: key.into() }),
                         Arc::clone(&completion_for_keys),
                     );
                 }
                 KeyAction::OpenStudio => {
-                    pending_for_keys.set(true);
-                    sink_for_keys(open_studio_intent(next()), Arc::clone(&completion_for_keys));
+                    let seq = next();
+                    arm_pending_hide(&pending_for_keys, seq);
+                    sink_for_keys(open_studio_intent(seq), Arc::clone(&completion_for_keys));
                 }
                 KeyAction::CopySelection => {
                     let latest = source_for_keys();
+                    seq_for_keys.sync_from_snapshot(latest.sequence);
                     if let Some(text) = extract_copy_text(&latest) {
                         let _ = write_string_to_pasteboard(&text);
                     }
@@ -714,6 +721,7 @@ fn build_interactive_session(
                     );
                 }
                 KeyAction::HidePanel => {
+                    clear_pending_hide(&pending_for_keys);
                     if let Some(window) = state.content.window() {
                         window.orderOut(None);
                     }
@@ -730,7 +738,7 @@ fn build_interactive_session(
             mtm,
             session.state.search.clone(),
             Arc::clone(&sink),
-            Arc::clone(&event_sequence),
+            event_sequence,
             hint_visibility,
             Arc::clone(&completion),
             Rc::clone(&session.state.search_focused),
@@ -770,6 +778,8 @@ fn make_session(
     action: Rc<dyn Fn(PanelAction)>,
     button_targets: Rc<RefCell<ButtonTargetRegistry>>,
     refresh_slot: Rc<RefCell<Option<RefreshCallback>>>,
+    sequence: SharedSequence,
+    pending_hide_sequence: Rc<Cell<Option<u64>>>,
     initial_refresh: bool,
 ) -> Result<PanelSession, String> {
     let layout = PanelLayout::plain_surface();
@@ -848,6 +858,8 @@ fn make_session(
         theme_mode,
         viewport: RefCell::new(ViewportWindow::default_plain_surface()),
         rendered_sequence: Cell::new(snapshot.sequence),
+        sequence,
+        pending_hide_sequence,
         icons: RefCell::new(NativeIconResolver::new()),
         asset_loader: Arc::new(MacAssetLoader::new()),
         preview_images: RefCell::new(BoundedIconCache::new(MAX_CACHED_PREVIEWS)),
@@ -873,6 +885,7 @@ pub(crate) fn refresh_session(
     _mode: RenderMode,
     mtm: MainThreadMarker,
 ) {
+    state.sequence.sync_from_snapshot(snapshot.sequence);
     let layout = PanelLayout::plain_surface();
     let row_layout = layout_search_row(&snapshot.root, layout);
     let next_query = search_query(snapshot);
@@ -960,161 +973,60 @@ pub(crate) fn refresh_session(
     state.content.displayIfNeeded();
 }
 
-fn render_list(
-    state: &RenderState,
-    snapshot: &UiStateSnapshot,
-    theme: PlainSurfaceTheme,
-    on_ready_redraw: &RedrawCallback,
-    mtm: MainThreadMarker,
+fn dispatch_target_with_hide(
+    target: &ButtonTarget,
+    action_sequence: &SharedSequence,
+    pending_hide_sequence: &Cell<Option<u64>>,
+    source: Option<&SnapshotSource>,
+    sink: Option<&IntentSink>,
+    decisions: Option<&DecisionSink>,
+    completion: RefreshCallback,
 ) {
-    state.rendered_sequence.set(snapshot.sequence);
-    let container = &state.left;
-    let chips = collect_left_rail_chips(&snapshot.root);
-    let chip_layout = layout_chip_bar(
-        &chips,
-        PanelLayout::plain_surface().left_width,
-        350.0,
-        12.0,
-        DEFAULT_VISIBLE_ROWS,
-    );
-    if !chip_layout.placements.is_empty() {
-        render_chip_bar(container, &chips, &chip_layout, theme, mtm);
-    }
-
-    let Some(list) = find_left_list(&snapshot.root) else {
-        return;
+    let previous_pending = pending_hide_sequence.get();
+    let (sequence, hide_target_seq) = match target {
+        ButtonTarget::PermissionDecision(_) if decisions.is_some() => {
+            let current_snap_seq = source
+                .map(|src| {
+                    let snap = src();
+                    action_sequence.sync_from_snapshot(snap.sequence);
+                    snap.sequence
+                })
+                .unwrap_or_else(|| action_sequence.current());
+            let next = action_sequence.next_sequence();
+            (next, Some(current_snap_seq.saturating_add(1)))
+        }
+        ButtonTarget::PermissionDecision(_) => {
+            let next = action_sequence.next_sequence();
+            (next, Some(next))
+        }
+        ButtonTarget::ExecuteAction(action) => {
+            let next = action_sequence.next_sequence();
+            let arm = (!action.trim().is_empty() && !action.starts_with("sc:")).then_some(next);
+            (next, arm)
+        }
     };
-    let mut items = list.items.clone();
-    let list_items = collect_components::<ListItem>(&snapshot.root, |component| match component {
-        Component::ListItem(item) => Some(item),
-        _ => None,
-    });
-    for item in &list_items {
-        if !items.iter().any(|title| title == &item.title) {
-            items.push(item.title.clone());
-        }
+    if let Some(target_seq) = hide_target_seq {
+        arm_pending_hide(pending_hide_sequence, target_seq);
     }
-    if items.is_empty() {
-        return;
+    let outcome = dispatch_button_target(target, sequence, sink, decisions, completion);
+    if !outcome.dispatched {
+        pending_hide_sequence.set(previous_pending);
     }
-    let selected = list.selected_index.min(items.len().saturating_sub(1));
-    let mut viewport = state.viewport.borrow_mut();
-    if viewport.max_visible() != chip_layout.max_visible_rows {
-        *viewport = ViewportWindow::new(chip_layout.max_visible_rows);
-    }
-    let visible_range = viewport.sync(items.len(), selected);
-    let status = first_status(&snapshot.root);
-    let status_row = if snapshot.keyboard.mode == KeyboardMode::PermissionConfirm {
-        selected
-    } else {
-        0
-    };
-    let mut icons = state.icons.borrow_mut();
-    let mut top = chip_layout.list_top;
+}
 
-    for (visible_row, global_index) in visible_range.enumerate() {
-        let title = &items[global_index];
-        let is_selected = global_index == selected;
-        let height = if is_selected { 52.0 } else { 38.0 };
-        let y = top - height;
-        if is_selected {
-            let bg = NSView::initWithFrame(
-                NSView::alloc(mtm),
-                NSRect::new(NSPoint::new(12.0, y), NSSize::new(260.0, height)),
-            );
-            style_view(&bg, theme.selected, theme.selected, 10.0, false);
-            bg.setAccessibilityLabel(Some(&NSString::from_str("当前选中工作流")));
-            container.addSubview(&bg);
-        }
-
-        let detail = list_items
-            .get(global_index)
-            .copied()
-            .filter(|item| item.title == *title)
-            .or_else(|| list_items.iter().copied().find(|item| item.title == *title));
-
-        if let Some(resolved) = icons.resolve(
-            title,
-            detail.map(|item| item.common.id.as_str()),
-            detail.and_then(|item| item.subtitle.as_deref()),
-            &state.asset_loader,
-            on_ready_redraw,
-        ) {
-            let icon = NSImageView::initWithFrame(
-                NSImageView::alloc(mtm),
-                NSRect::new(
-                    NSPoint::new(24.0, y + if is_selected { 17.0 } else { 10.0 }),
-                    NSSize::new(18.0, 18.0),
-                ),
-            );
-            icon.setImage(Some(&resolved.image));
-            icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-            if !resolved.is_native_file {
-                icon.setContentTintColor(Some(&color(theme.text_muted)));
-            }
-            icon.setAccessibilityLabel(Some(&NSString::from_str("工作流图标")));
-            container.addSubview(&icon);
-        }
-
-        let title_y = if is_selected { y + 28.0 } else { y + 10.0 };
-        container.addSubview(&label(
-            title,
-            NSRect::new(NSPoint::new(50.0, title_y), NSSize::new(178.0, 18.0)),
-            14.0,
-            theme.text,
-            "工作流项目",
-            mtm,
-        ));
-        if is_selected && let Some(subtitle) = detail.and_then(|item| item.subtitle.as_deref()) {
-            container.addSubview(&label(
-                subtitle,
-                NSRect::new(NSPoint::new(50.0, y + 8.0), NSSize::new(178.0, 15.0)),
-                11.5,
-                theme.text_muted,
-                "选中工作流副信息",
-                mtm,
-            ));
-        }
-
-        let active_status =
-            status.filter(|state| *state != StatusState::Idle && global_index == status_row);
-        if let Some(dot_state) = active_status {
-            let dot = NSView::initWithFrame(
-                NSView::alloc(mtm),
-                NSRect::new(
-                    NSPoint::new(256.0, y + height / 2.0 - 3.0),
-                    NSSize::new(6.0, 6.0),
-                ),
-            );
-            let tint = status_color(dot_state, theme);
-            style_view(&dot, tint, tint, 3.0, false);
-            dot.setAccessibilityLabel(Some(&NSString::from_str("工作流状态")));
-            container.addSubview(&dot);
-        } else if snapshot.keyboard.mode == KeyboardMode::List
-            && let Some(badge) = ViewportWindow::shortcut_badge(visible_row)
-        {
-            let badge_view = label(
-                badge,
-                NSRect::new(
-                    NSPoint::new(232.0, y + height / 2.0 - 8.0),
-                    NSSize::new(32.0, 16.0),
-                ),
-                11.0,
-                theme.text_muted,
-                "快捷执行编号",
-                mtm,
-            );
-            badge_view.setAlignment(NSTextAlignment::Right);
-            container.addSubview(&badge_view);
-        }
-
-        container.addSubview(&transparent_button(
-            NSRect::new(NSPoint::new(8.0, y), NSSize::new(268.0, height)),
-            global_index as isize,
-            mtm,
-        ));
-        top = y - 2.0;
-    }
+pub(crate) fn make_secondary_clipboard_action(
+    show_panel: Rc<dyn Fn()>,
+    sequence: SharedSequence,
+    sink: IntentSink,
+    refresh_cb: RefreshCallback,
+) -> Box<dyn Fn()> {
+    Box::new(move || {
+        show_panel();
+        sink(
+            open_smart_clipboard_intent(&sequence),
+            Arc::clone(&refresh_cb),
+        );
+    })
 }
 
 pub(crate) fn build_interactive_session_for_e2e(
@@ -1124,6 +1036,17 @@ pub(crate) fn build_interactive_session_for_e2e(
     decisions: Option<DecisionSink>,
     mtm: MainThreadMarker,
 ) -> Result<PanelSession, String> {
+    build_interactive_session_with_hide_for_e2e(snapshot, source, sink, decisions, None, mtm)
+}
+
+pub(crate) fn build_interactive_session_with_hide_for_e2e(
+    snapshot: &UiStateSnapshot,
+    source: SnapshotSource,
+    sink: IntentSink,
+    decisions: Option<DecisionSink>,
+    should_hide_hook: Option<ShouldHideHook>,
+    mtm: MainThreadMarker,
+) -> Result<PanelSession, String> {
     build_interactive_session(
         snapshot,
         RenderMode::List,
@@ -1131,7 +1054,7 @@ pub(crate) fn build_interactive_session_for_e2e(
         Some(source),
         Some(sink),
         decisions,
-        None,
+        should_hide_hook,
         Rc::new(FocusTracker::new()),
         mtm,
     )
@@ -1147,4 +1070,17 @@ pub(crate) fn build_interactive_session_for_e2e(
 #[doc(hidden)]
 pub fn verify_native_smart_clipboard_e2e() -> Result<(), String> {
     crate::smart_controls_macos::verify_native_smart_clipboard_controls_e2e()
+}
+
+/// Runs the offscreen macOS AppKit resident sequence, asset-redraw hide-gating,
+/// canonical clipboard hotkey, and filter-bar row-badge E2E check on the OS
+/// main thread.
+///
+/// ```
+/// #[cfg(target_os = "macos")]
+/// sparkflow_platform_macos::appkit::verify_native_resident_session_e2e().unwrap();
+/// ```
+#[doc(hidden)]
+pub fn verify_native_resident_session_e2e() -> Result<(), String> {
+    crate::appkit_e2e::verify_native_resident_session_e2e()
 }

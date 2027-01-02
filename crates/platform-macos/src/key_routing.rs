@@ -122,6 +122,24 @@ pub fn snapshot_has_smart_clipboard_filter_bar(snapshot: &UiStateSnapshot) -> bo
     node_has_filter_bar(&snapshot.root)
 }
 
+/// Returns the monochrome shortcut badge (`⌘1`..`⌘9`) to draw on a 0-based
+/// visible list row, or `None` when quick-select is inactive or conflicts with
+/// an active overlay (such as `⌘1..5` when the Smart Clipboard category filter
+/// bar is expanded).
+#[must_use]
+pub fn list_row_shortcut_badge(
+    snapshot: &UiStateSnapshot,
+    visible_row: usize,
+) -> Option<&'static str> {
+    if snapshot.keyboard.mode != KeyboardMode::List {
+        return None;
+    }
+    if visible_row < 5 && snapshot_has_smart_clipboard_filter_bar(snapshot) {
+        return None;
+    }
+    ViewportWindow::shortcut_badge(visible_row)
+}
+
 fn node_has_filter_bar(node: &SemanticNode) -> bool {
     if node.id.starts_with("sc-filter-") {
         return true;
@@ -566,6 +584,43 @@ mod tests {
                 item_id: "wf:item-6".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn list_row_badges_suppress_cmd_1_to_5_when_smart_clipboard_filter_bar_visible() {
+        let plain = snapshot_with_items(1, 9);
+        assert_eq!(list_row_shortcut_badge(&plain, 0), Some("⌘1"));
+        assert_eq!(list_row_shortcut_badge(&plain, 4), Some("⌘5"));
+        assert_eq!(list_row_shortcut_badge(&plain, 5), Some("⌘6"));
+        assert_eq!(list_row_shortcut_badge(&plain, 8), Some("⌘9"));
+
+        let mut filtered = snapshot_with_items(2, 9);
+        filtered.root.children.push(SemanticNode::new(
+            "sc-filter-all",
+            "全部",
+            Component::Chip(Chip {
+                common: PrimitiveCommon::new("sc-filter-all", "全部"),
+                text: "全部".into(),
+                tone: ChipTone::Accent,
+                removable: false,
+            }),
+        ));
+        for row in 0..5 {
+            assert_eq!(
+                list_row_shortcut_badge(&filtered, row),
+                None,
+                "row {row} must hide ⌘1..5 badge when filter bar owns category shortcuts"
+            );
+        }
+        assert_eq!(list_row_shortcut_badge(&filtered, 5), Some("⌘6"));
+        assert_eq!(list_row_shortcut_badge(&filtered, 6), Some("⌘7"));
+        assert_eq!(list_row_shortcut_badge(&filtered, 8), Some("⌘9"));
+
+        let mut confirm = snapshot_with_items(3, 9);
+        confirm.keyboard = KeyboardState::permission_confirm(4);
+        for row in 0..9 {
+            assert_eq!(list_row_shortcut_badge(&confirm, row), None);
+        }
     }
 
     #[test]

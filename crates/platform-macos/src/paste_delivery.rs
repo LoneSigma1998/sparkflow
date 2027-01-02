@@ -195,6 +195,75 @@ pub fn paste_to_previous_app_detailed(text: &str) -> Result<PasteDeliveryOutcome
     )
 }
 
+/// Injectable helper implementing [`paste_to_previous_app_async`] while
+/// guaranteeing `on_complete` is invoked **exactly once** even if spawning the
+/// background delivery thread fails.
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paste_to_previous_app_async_with_spawner<
+    FWrite,
+    FTrust,
+    FLastPid,
+    FActivate,
+    FVerify,
+    FSpawn,
+    FComplete,
+>(
+    text: &str,
+    write_pasteboard: FWrite,
+    is_trusted: FTrust,
+    last_pid: FLastPid,
+    activate_target: FActivate,
+    verify_and_paste: FVerify,
+    spawn_worker: FSpawn,
+    on_complete: FComplete,
+) where
+    FWrite: FnOnce(&str) -> Result<(), String>,
+    FTrust: FnOnce() -> bool,
+    FLastPid: FnOnce() -> Option<i32>,
+    FActivate: FnOnce(i32),
+    FVerify: FnOnce(i32) -> Result<PasteDeliveryOutcome, String> + Send + 'static,
+    FSpawn: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
+    FComplete: FnOnce(Result<PasteDeliveryOutcome, String>) + Send + 'static,
+{
+    if let Err(error) = write_pasteboard(text) {
+        on_complete(Err(error));
+        return;
+    }
+    if !is_trusted() {
+        on_complete(Ok(PasteDeliveryOutcome::CopiedOnlyNeedsAccessibility));
+        return;
+    }
+    let Some(pid) = last_pid().filter(|&pid| pid > 0) else {
+        on_complete(Ok(PasteDeliveryOutcome::CopiedOnlyForegroundLost));
+        return;
+    };
+    activate_target(pid);
+
+    let callback_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(on_complete)));
+    let worker_slot = std::sync::Arc::clone(&callback_slot);
+    let spawn = spawn_worker(Box::new(move || {
+        let outcome = verify_and_paste(pid);
+        if let Some(cb) = worker_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            cb(outcome);
+        }
+    }));
+    if let Err(err) = spawn {
+        eprintln!("sparkflow-platform-macos: failed to spawn paste delivery thread: {err}");
+        if let Some(cb) = callback_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            cb(Err(format!("failed to spawn paste delivery thread: {err}")));
+        }
+    }
+}
+
 /// Non-blocking UI-safe variant that writes `NSPasteboard`, verifies
 /// Accessibility trust and target PID before hiding the panel or activating the
 /// previous app, then runs bounded foreground verification + `⌘V` on a
@@ -205,28 +274,21 @@ pub fn paste_to_previous_app_async<F>(text: &str, on_complete: F)
 where
     F: FnOnce(Result<PasteDeliveryOutcome, String>) + Send + 'static,
 {
-    if let Err(error) = write_pasteboard_only(text) {
-        on_complete(Err(error));
-        return;
-    }
-    if !native::is_accessibility_trusted() {
-        on_complete(Ok(PasteDeliveryOutcome::CopiedOnlyNeedsAccessibility));
-        return;
-    }
-    let Some(pid) = last_previous_app_pid().filter(|&pid| pid > 0) else {
-        on_complete(Ok(PasteDeliveryOutcome::CopiedOnlyForegroundLost));
-        return;
-    };
-    hide_panel_and_activate_app_pid(pid);
-    let spawn = std::thread::Builder::new()
-        .name("sparkflow-paste-delivery".to_owned())
-        .spawn(move || {
-            let outcome = verify_foreground_and_paste(pid, FOREGROUND_POLL_ATTEMPTS);
-            on_complete(outcome);
-        });
-    if let Err(error) = spawn {
-        eprintln!("sparkflow-platform-macos: failed to spawn paste delivery thread: {error}");
-    }
+    paste_to_previous_app_async_with_spawner(
+        text,
+        write_pasteboard_only,
+        native::is_accessibility_trusted,
+        last_previous_app_pid,
+        hide_panel_and_activate_app_pid,
+        |pid| verify_foreground_and_paste(pid, FOREGROUND_POLL_ATTEMPTS),
+        |task| {
+            std::thread::Builder::new()
+                .name("sparkflow-paste-delivery".to_owned())
+                .spawn(task)
+                .map(|_| ())
+        },
+        on_complete,
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -512,5 +574,92 @@ mod tests {
         assert!(!trusted);
         #[cfg(target_os = "macos")]
         let _ = trusted;
+    }
+
+    #[test]
+    fn async_paste_invokes_on_complete_exactly_once_when_thread_spawn_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(Mutex::new(
+            Option::<Result<PasteDeliveryOutcome, String>>::None,
+        ));
+        let calls_cb = Arc::clone(&calls);
+        let recorded_cb = Arc::clone(&recorded);
+
+        paste_to_previous_app_async_with_spawner(
+            "clipboard payload",
+            |_| Ok(()),
+            || true,
+            || Some(4242),
+            |_| {},
+            |_| Ok(PasteDeliveryOutcome::Pasted),
+            |_task| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "EAGAIN",
+                ))
+            },
+            move |outcome| {
+                calls_cb.fetch_add(1, Ordering::AcqRel);
+                *recorded_cb.lock().expect("lock") = Some(outcome);
+            },
+        );
+
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "on_complete must fire exactly once on spawn failure"
+        );
+        let err = recorded
+            .lock()
+            .expect("lock")
+            .take()
+            .expect("result recorded")
+            .expect_err("spawn failure must report Err");
+        assert!(
+            err.contains("failed to spawn paste delivery thread"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn async_paste_invokes_on_complete_exactly_once_on_successful_spawn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(Mutex::new(
+            Option::<Result<PasteDeliveryOutcome, String>>::None,
+        ));
+        let calls_cb = Arc::clone(&calls);
+        let recorded_cb = Arc::clone(&recorded);
+
+        paste_to_previous_app_async_with_spawner(
+            "clipboard payload",
+            |_| Ok(()),
+            || true,
+            || Some(4242),
+            |_| {},
+            |pid| {
+                assert_eq!(pid, 4242);
+                Ok(PasteDeliveryOutcome::Pasted)
+            },
+            |task| {
+                task();
+                Ok(())
+            },
+            move |outcome| {
+                calls_cb.fetch_add(1, Ordering::AcqRel);
+                *recorded_cb.lock().expect("lock") = Some(outcome);
+            },
+        );
+
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            recorded.lock().expect("lock").take(),
+            Some(Ok(PasteDeliveryOutcome::Pasted))
+        );
     }
 }
