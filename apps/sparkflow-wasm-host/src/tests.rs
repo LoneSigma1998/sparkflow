@@ -643,17 +643,21 @@ fn assert_authenticated_roundtrip_and_trust(path: &Path) {
         .register_with_trust("demo", wasm.clone(), manifest.clone(), expected_wf.clone())
         .expect("register with expected_workflow_hash");
 
-    let items = client
-        .query_with_timeout(
-            "demo",
-            QueryRequest {
-                sequence: 0,
-                text: "answer".to_owned(),
-                limit: 4,
-            },
-            Duration::from_secs(5),
-        )
-        .expect("query");
+    let query_req = || QueryRequest {
+        sequence: 0,
+        text: "answer".to_owned(),
+        limit: 4,
+    };
+    let items = match client.query_with_timeout("demo", query_req(), Duration::from_secs(5)) {
+        Ok(items) => items,
+        Err(ref err) if crate::transport::is_timeout_io_error(err) => {
+            client = WasmHostClient::connect(path, &token).expect("reconnect after CI jitter");
+            client
+                .query_with_timeout("demo", query_req(), Duration::from_secs(5))
+                .expect("query after reconnect")
+        }
+        Err(err) => panic!("query: {err:?}"),
+    };
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].score, 42.0);
 

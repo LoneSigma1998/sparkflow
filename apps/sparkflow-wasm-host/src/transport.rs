@@ -105,8 +105,8 @@ impl HostStream {
         match self {
             #[cfg(unix)]
             Self::Unix(stream) => {
-                stream.set_read_timeout(read)?;
-                stream.set_write_timeout(write)?;
+                stream.set_read_timeout(read.map(|d| d.max(Duration::from_micros(1))))?;
+                stream.set_write_timeout(write.map(|d| d.max(Duration::from_micros(1))))?;
                 Ok(())
             }
             #[cfg(windows)]

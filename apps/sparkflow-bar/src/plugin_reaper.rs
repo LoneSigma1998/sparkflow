@@ -100,8 +100,15 @@ impl CleanupCoordinator {
     }
 
     fn signal_shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
+        {
+            let _closures = self.closures.lock().unwrap_or_else(|e| e.into_inner());
+            self.shutdown.store(true, Ordering::Release);
+        }
         self.closures_cv.notify_all();
+        {
+            let _polls = self.polls.lock().unwrap_or_else(|e| e.into_inner());
+            self.shutdown.store(true, Ordering::Release);
+        }
         self.polls_cv.notify_all();
     }
 
