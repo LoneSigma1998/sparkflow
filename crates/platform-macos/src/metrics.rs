@@ -25,6 +25,15 @@ pub fn sample_memory() -> MemorySample {
     }
 }
 
+/// Fast, non-blocking macOS `phys_footprint` query using `task_info` without
+/// spawning `/bin/ps`. Returns `None` on non-macOS hosts.
+#[must_use]
+pub fn sample_phys_footprint_bytes() -> Option<u64> {
+    platform_memory()
+        .map(|(phys, _)| phys)
+        .filter(|&bytes| bytes != 0)
+}
+
 #[must_use]
 pub fn measure_render<F, T>(render: F) -> (T, RenderMetrics)
 where

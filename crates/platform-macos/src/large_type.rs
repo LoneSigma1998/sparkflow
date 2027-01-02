@@ -467,6 +467,7 @@ pub(crate) mod native {
         pub(crate) fn dismiss(&self) {
             if let Some(mut overlay) = self.active.borrow_mut().take() {
                 overlay.close();
+                crate::diag_trace::large_type_hide();
             }
         }
 
@@ -482,6 +483,7 @@ pub(crate) mod native {
             let on_dismiss: Rc<dyn Fn()> = Rc::new(move || {
                 if let Some(mut overlay) = slot.borrow_mut().take() {
                     overlay.close();
+                    crate::diag_trace::large_type_hide();
                 }
                 if let Some(window) = &restore_window
                     && window.isVisible()
@@ -493,6 +495,9 @@ pub(crate) mod native {
                 }
             });
             let overlay = LargeTypeOverlay::show(text, on_dismiss, mtm);
+            if overlay.is_some() {
+                crate::diag_trace::large_type_show(text.trim().chars().count());
+            }
             *self.active.borrow_mut() = overlay;
         }
     }
