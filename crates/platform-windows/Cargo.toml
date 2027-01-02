@@ -7,6 +7,7 @@ rust-version.workspace = true
 description = "Windows Win32/Direct2D/DirectComposition Plain Surface thin shell and OS services"
 
 [dependencies]
+flate2 = "1.2"
 serde.workspace = true
 serde_json.workspace = true
 sparkflow-ui-protocol = { version = "0.1.0", path = "../ui-protocol" }
