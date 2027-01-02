@@ -13,6 +13,15 @@ use thiserror::Error;
 /// Hard upper bound for cached Windows icon path resolutions.
 pub const MAX_ICON_CACHE_ENTRIES: usize = 256;
 
+/// Logical icon container size (18×18 px per `design.md`).
+pub const ROW_ICON_SIZE_LOGICAL: i32 = 18;
+
+/// Logical leading padding between a list row's left edge and its 18×18 icon slot.
+pub const ROW_ICON_LEADING_PAD_LOGICAL: i32 = 8;
+
+/// Logical horizontal gap between the 18×18 row icon slot and the row title text.
+pub const ROW_ICON_TEXT_GAP_LOGICAL: i32 = 8;
+
 /// Maximum length of a single launch target or argument string.
 const MAX_LAUNCH_INPUT_BYTES: usize = 2_048;
 
@@ -77,6 +86,160 @@ pub struct IconEntry {
     pub source_path: String,
     pub fallback_kind: IconFallbackKind,
     pub icon_resource: String,
+}
+
+/// Non-blocking row icon resolution combining [`IconPathCache`] classification
+/// with an optional validated local image path for off-UI-thread [`crate::WinMediaCache`]
+/// decoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRowIcon {
+    pub entry: IconEntry,
+    /// Safe local filesystem image path (`.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`/`.bmp`)
+    /// validated fail-closed before enqueueing on `sf-win-media`, if applicable.
+    pub media_path: Option<String>,
+    /// Monochrome rounded fallback glyph name rendered whenever no decoded bitmap
+    /// is cached yet.
+    pub fallback_icon_name: &'static str,
+}
+
+/// Maps an [`IconFallbackKind`] to its deterministic monochrome row-icon draw name.
+#[must_use]
+pub const fn row_icon_fallback_name(kind: IconFallbackKind) -> &'static str {
+    match kind {
+        IconFallbackKind::Executable => "row-icon-executable",
+        IconFallbackKind::Shortcut => "row-icon-shortcut",
+        IconFallbackKind::ClickOnceApp => "row-icon-clickonce",
+        IconFallbackKind::Directory => "row-icon-directory",
+        IconFallbackKind::Document => "row-icon-document",
+        IconFallbackKind::WebLink => "row-icon-web-link",
+        IconFallbackKind::Generic => "row-icon-generic",
+    }
+}
+
+/// Resolves a visible list row's icon metadata strictly in-memory (ZERO disk I/O
+/// on the UI thread) through [`IconPathCache`].
+///
+/// If the row references a safe local image file, [`ResolvedRowIcon::media_path`]
+/// carries the validated path for non-blocking [`crate::WinMediaCache`] lookup;
+/// otherwise (or while the bitmap is decoding off-thread), callers render
+/// [`ResolvedRowIcon::fallback_icon_name`] inside the aligned 18×18 logical slot.
+pub fn resolve_row_icon(
+    cache: &mut IconPathCache,
+    title: &str,
+    subtitle: Option<&str>,
+    status: Option<&str>,
+) -> ResolvedRowIcon {
+    let (candidate, is_directory) = extract_row_icon_candidate(title, subtitle, status);
+    let entry = cache.resolve_or_insert(&candidate, is_directory);
+    let media_path = if !is_directory && is_decodable_icon_image_path(&candidate) {
+        crate::preview::validate_local_media_path(&candidate).ok()
+    } else {
+        None
+    };
+    let fallback_icon_name = row_icon_fallback_name(entry.fallback_kind);
+    ResolvedRowIcon {
+        entry,
+        media_path,
+        fallback_icon_name,
+    }
+}
+
+fn extract_row_icon_candidate(
+    title: &str,
+    subtitle: Option<&str>,
+    status: Option<&str>,
+) -> (String, bool) {
+    if let Some(sub) = subtitle.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(path) = normalize_file_uri_or_path(sub) {
+            let is_dir = path.ends_with('\\') || path.ends_with('/');
+            return (path, is_dir);
+        }
+        if starts_with_ignore_ascii_case(sub, "https://")
+            || starts_with_ignore_ascii_case(sub, "http://")
+        {
+            return (sub.to_owned(), false);
+        }
+    }
+
+    let trimmed_title = title.trim();
+    if let Some(path) = normalize_file_uri_or_path(trimmed_title) {
+        let is_dir = path.ends_with('\\') || path.ends_with('/');
+        return (path, is_dir);
+    }
+    if starts_with_ignore_ascii_case(trimmed_title, "https://")
+        || starts_with_ignore_ascii_case(trimmed_title, "http://")
+    {
+        return (trimmed_title.to_owned(), false);
+    }
+    if has_known_file_extension(trimmed_title) {
+        return (trimmed_title.to_owned(), false);
+    }
+
+    if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = st.to_ascii_lowercase();
+        if let Some(after_dot) = st.rsplit('·').next().map(str::trim)
+            && has_known_file_extension(after_dot)
+        {
+            return (after_dot.to_owned(), false);
+        }
+        if matches!(lower.as_str(), "app" | "application" | "apps") {
+            return (format!("{trimmed_title}.exe"), false);
+        }
+        if matches!(lower.as_str(), "dir" | "directory" | "folder" | "folders") {
+            return (format!("{trimmed_title}\\"), true);
+        }
+        if matches!(lower.as_str(), "web" | "url" | "link" | "bookmark") {
+            return ("https://sparkflow.local".to_owned(), false);
+        }
+        if matches!(lower.as_str(), "file" | "files" | "document" | "doc") {
+            return (format!("{trimmed_title}.txt"), false);
+        }
+    }
+
+    (trimmed_title.to_owned(), false)
+}
+
+fn normalize_file_uri_or_path(value: &str) -> Option<String> {
+    if starts_with_ignore_ascii_case(value, "file:///") {
+        let rest = &value[8..];
+        let b = rest.as_bytes();
+        if b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\')
+        {
+            return Some(rest.to_owned());
+        }
+        return Some(format!("/{rest}"));
+    }
+    let b = value.as_bytes();
+    let is_windows_drive =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let is_posix_abs = value.starts_with('/') && value.len() > 1 && !value.starts_with("//");
+    if is_windows_drive || is_posix_abs {
+        Some(value.to_owned())
+    } else {
+        None
+    }
+}
+
+fn has_known_file_extension(name: &str) -> bool {
+    let file_name = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || ext.is_empty() || ext.len() > 10 || ext.contains(char::is_whitespace) {
+        return false;
+    }
+    ext.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_decodable_icon_image_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 /// Classifies a Windows target path into its deterministic fallback icon category.

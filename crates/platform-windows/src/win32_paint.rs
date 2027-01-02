@@ -420,7 +420,8 @@ fn paint_plan_to_dc(hdc: HDC, plan: &RenderPlan, layout: &LayoutGeometry, live_e
             }
             D2dDrawCommand::DrawBitmap { rect, bitmap, .. } => {
                 if !rect.is_empty() {
-                    draw_bitmap_gdi(hdc, *rect, bitmap, plan.surface_tokens.card_background);
+                    let bg = bitmap_background_for_rect(*rect, plan, layout);
+                    draw_bitmap_gdi(hdc, *rect, bitmap, bg);
                 }
             }
             D2dDrawCommand::Clip { rect } => {
@@ -542,6 +543,32 @@ fn is_badge_rect(rect: PixelRect, plan: &RenderPlan, layout: &LayoutGeometry) ->
         && rect.width <= badge_w
         && rect.x > 0
         && rect.right() <= layout.left_column.right()
+}
+
+fn bitmap_background_for_rect(
+    rect: PixelRect,
+    plan: &RenderPlan,
+    layout: &LayoutGeometry,
+) -> Color {
+    if layout.left_column.contains(rect) {
+        let on_selected_row = plan.commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                D2dDrawCommand::FillRect {
+                    rect: fill_rect,
+                    color,
+                    ..
+                } if *color == plan.surface_tokens.selected_row_background && fill_rect.contains(rect)
+            )
+        });
+        if on_selected_row {
+            plan.surface_tokens.selected_row_background
+        } else {
+            plan.surface_tokens.surface
+        }
+    } else {
+        plan.surface_tokens.card_background
+    }
 }
 
 fn fill_rect_gdi(hdc: HDC, rect: PixelRect, color: Color, radius: i32) {
@@ -747,6 +774,112 @@ fn draw_icon_gdi(hdc: HDC, rect: PixelRect, name: &str, color: Color, stroke_wid
                 let _ = LineTo(hdc, cx + diag_x, cy + diag_y);
                 let _ = MoveToEx(hdc, cx + diag_x, cy - diag_y, null_mut());
                 let _ = LineTo(hdc, cx - diag_x, cy + diag_y);
+            }
+            "row-icon-executable" | "row-icon-clickonce" => {
+                // Rounded 18x18 monochrome app window badge with titlebar divider.
+                let _ = RoundRect(
+                    hdc,
+                    rect.x + 1,
+                    rect.y + 1,
+                    rect.right() - 1,
+                    rect.bottom() - 1,
+                    5,
+                    5,
+                );
+                let bar_y = rect.y + (rect.height / 3).max(4);
+                let _ = MoveToEx(hdc, rect.x + 2, bar_y, null_mut());
+                let _ = LineTo(hdc, rect.right() - 2, bar_y);
+            }
+            "row-icon-shortcut" => {
+                // Rounded monochrome badge with diagonal shortcut arrow.
+                let _ = RoundRect(
+                    hdc,
+                    rect.x + 1,
+                    rect.y + 1,
+                    rect.right() - 1,
+                    rect.bottom() - 1,
+                    5,
+                    5,
+                );
+                let pad = (rect.width / 4).max(3);
+                let left = rect.x + pad;
+                let right = rect.right() - pad;
+                let top = rect.y + pad;
+                let bottom = rect.bottom() - pad;
+                let _ = MoveToEx(hdc, left, bottom, null_mut());
+                let _ = LineTo(hdc, right, top);
+                let _ = MoveToEx(hdc, right - 3, top, null_mut());
+                let _ = LineTo(hdc, right, top);
+                let _ = LineTo(hdc, right, top + 3);
+            }
+            "row-icon-directory" => {
+                // Monochrome rounded folder outline.
+                let tab_h = (rect.height / 4).max(3);
+                let tab_r = rect.x + (rect.width / 2).max(5);
+                let _ = RoundRect(
+                    hdc,
+                    rect.x + 1,
+                    rect.y + tab_h,
+                    rect.right() - 1,
+                    rect.bottom() - 1,
+                    4,
+                    4,
+                );
+                let _ = MoveToEx(hdc, rect.x + 2, rect.y + tab_h, null_mut());
+                let _ = LineTo(hdc, rect.x + 3, rect.y + 2);
+                let _ = LineTo(hdc, tab_r, rect.y + 2);
+                let _ = LineTo(hdc, tab_r + 2, rect.y + tab_h);
+            }
+            "row-icon-document" => {
+                // Monochrome rounded page with two crisp text lines.
+                let _ = RoundRect(
+                    hdc,
+                    rect.x + 2,
+                    rect.y + 1,
+                    rect.right() - 2,
+                    rect.bottom() - 1,
+                    4,
+                    4,
+                );
+                let y1 = rect.y + (rect.height * 2) / 5;
+                let y2 = rect.y + (rect.height * 3) / 5;
+                let _ = MoveToEx(hdc, rect.x + 5, y1, null_mut());
+                let _ = LineTo(hdc, rect.right() - 5, y1);
+                let _ = MoveToEx(hdc, rect.x + 5, y2, null_mut());
+                let _ = LineTo(hdc, rect.right() - 6, y2);
+            }
+            "row-icon-web-link" => {
+                // Monochrome globe outline with equator & vertical axis.
+                let _ = Ellipse(
+                    hdc,
+                    rect.x + 1,
+                    rect.y + 1,
+                    rect.right() - 1,
+                    rect.bottom() - 1,
+                );
+                let cx = rect.x + rect.width / 2;
+                let cy = rect.y + rect.height / 2;
+                let _ = MoveToEx(hdc, rect.x + 2, cy, null_mut());
+                let _ = LineTo(hdc, rect.right() - 2, cy);
+                let _ = MoveToEx(hdc, cx, rect.y + 2, null_mut());
+                let _ = LineTo(hdc, cx, rect.bottom() - 2);
+            }
+            "row-icon-generic" => {
+                // Rounded monochrome command badge with subtle `>` prompt chevron.
+                let _ = RoundRect(
+                    hdc,
+                    rect.x + 1,
+                    rect.y + 1,
+                    rect.right() - 1,
+                    rect.bottom() - 1,
+                    5,
+                    5,
+                );
+                let cx = rect.x + rect.width / 2;
+                let cy = rect.y + rect.height / 2;
+                let _ = MoveToEx(hdc, cx - 2, cy - 3, null_mut());
+                let _ = LineTo(hdc, cx + 2, cy);
+                let _ = LineTo(hdc, cx - 2, cy + 3);
             }
             _ => {
                 let _ = RoundRect(hdc, rect.x, rect.y, rect.right(), rect.bottom(), 6, 6);

@@ -4,11 +4,9 @@
 
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 
-use sparkflow_ui_protocol::{
-    Component, KeyboardMode, SemanticNode, UiIntent, UiIntentKind, UiStateSnapshot,
-};
+use sparkflow_ui_protocol::{Component, SemanticNode, UiIntent, UiIntentKind, UiStateSnapshot};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, HBRUSH, HFONT, HGDIOBJ, InvalidateRect,
@@ -38,9 +36,11 @@ use crate::clipboard_paste::{
 };
 use crate::contrast::ThemeMode;
 use crate::keyboard::{SearchInputCursor, WindowsKeyCommand, WindowsKeyContext};
+use crate::launcher::IconPathCache;
 use crate::layout::{LayoutGeometry, LayoutInput, PlainSurfaceLayout};
 use crate::media_cache::{MediaLookup, WinMediaCache};
-use crate::render_plan::{RenderPlan, RenderPlanOptions, compile_render_plan_with_media};
+use crate::panel_state::{PanelRefreshKind, PanelSyncState};
+use crate::render_plan::{RenderPlan, RenderPlanOptions, compile_render_plan_with_media_and_icons};
 use crate::types::{
     DecisionSink, IntentSink, OpenStudioCallback, RefreshCallback, RenderMode, ResidentOptions,
     ShouldHideHook, SnapshotSource, extract_copy_text,
@@ -51,7 +51,8 @@ use crate::win32_paint::{
     PaintHitTargets, color_to_colorref, compute_hit_targets, create_gdi_font, to_wide_null,
 };
 use crate::win32_shell::{
-    SHELL_WINDOW_CLASS, WM_APP_REFRESH, Win32Shell, Win32ShellConfig, detect_system_dark_mode,
+    SHELL_WINDOW_CLASS, WM_APP_MEDIA_REFRESH, WM_APP_REFRESH, Win32Shell, Win32ShellConfig,
+    detect_system_dark_mode,
 };
 use crate::win32_wndproc::{
     active_cursor_monitor_work_area, edit_subclass_proc, ensure_window_class_registered,
@@ -59,7 +60,7 @@ use crate::win32_wndproc::{
 };
 
 /// System tray icon callback message (`NOTIFYICONDATAW.uCallbackMessage`).
-pub(crate) const WM_APP_TRAY: u32 = WM_APP + 2;
+pub(crate) const WM_APP_TRAY: u32 = WM_APP + 3;
 
 pub(crate) const IDC_SEARCH_EDIT: usize = 101;
 pub(crate) const TRAY_ICON_ID: u32 = 1;
@@ -115,11 +116,10 @@ pub(crate) struct PanelRuntimeState {
     pub(crate) clipboard_worker: Option<WindowsClipboardWorker>,
     pub(crate) clipboard_tick_sender: Option<ClipboardTickSender>,
     pub(crate) media_cache: WinMediaCache,
-    pub(crate) secondary_hotkey_key: Option<String>,
-    sequence: Arc<AtomicU64>,
+    pub(crate) icon_cache: IconPathCache,
+    pub(crate) sync_state: PanelSyncState,
     viewport_offset: usize,
     pub(crate) suppress_edit_change: bool,
-    pending_hide_check: bool,
     pub(crate) visible: bool,
     pub(crate) resident: bool,
     pub(crate) allow_destroy: bool,
@@ -144,8 +144,20 @@ impl PanelRuntimeState {
         })
     }
 
+    fn media_refresh_callback(&self) -> RefreshCallback {
+        let hwnd_atomic = Arc::clone(&self.hwnd_atomic);
+        Arc::new(move || {
+            let raw = hwnd_atomic.load(Ordering::Acquire);
+            if raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(raw as HWND, WM_APP_MEDIA_REFRESH, 0, 0);
+                }
+            }
+        })
+    }
+
     fn next_sequence(&self) -> u64 {
-        self.sequence.fetch_add(1, Ordering::AcqRel) + 1
+        self.sync_state.next_sequence()
     }
 
     pub(crate) fn recompile_plan(&mut self) {
@@ -169,7 +181,7 @@ impl PanelRuntimeState {
                 )
             };
         let dpi_percent = ((self.shell.config.dpi.clamp(96, 288) * 100) / 96).clamp(100, 300);
-        let refresh = self.refresh_callback();
+        let refresh = self.media_refresh_callback();
         if let Ok((layout, plan)) = compile_snapshot_plan_with_media(
             &self.snapshot,
             width,
@@ -179,6 +191,7 @@ impl PanelRuntimeState {
             self.theme_mode,
             self.system_dark,
             self.visible,
+            &mut self.icon_cache,
             Some((&self.media_cache, refresh)),
         ) {
             if let Some(vp) = plan.viewport {
@@ -272,6 +285,7 @@ impl PanelRuntimeState {
         let bounds = self.shell.position_on_work_area(work_area);
         if let Some(source) = &self.source {
             self.snapshot = source();
+            self.sync_state.sync_from_snapshot(self.snapshot.sequence);
         }
         self.visible = true;
         self.recompile_plan();
@@ -297,7 +311,7 @@ impl PanelRuntimeState {
 
     pub(crate) fn hide_panel(&mut self, restore_focus: bool) {
         self.visible = false;
-        self.pending_hide_check = false;
+        self.sync_state.clear_pending_hide();
         if restore_focus {
             let _ = self.shell.hide_and_restore_focus();
         } else if !self.hwnd.is_null() {
@@ -316,32 +330,40 @@ impl PanelRuntimeState {
     }
 
     pub(crate) fn dispatch_intent(&mut self, kind: UiIntentKind, check_auto_hide: bool) {
-        if check_auto_hide {
-            self.pending_hide_check = true;
-        }
-        if let Some(sink) = &self.sink {
+        if self.sink.is_some() {
             let seq = self.next_sequence();
+            if check_auto_hide {
+                self.sync_state.arm_pending_hide(seq);
+            }
             let refresh = self.refresh_callback();
-            sink(UiIntent::new(seq, kind), refresh);
+            if let Some(sink) = &self.sink {
+                sink(UiIntent::new(seq, kind), refresh);
+            }
         }
     }
 
     pub(crate) fn dispatch_decision(&mut self, decision: PermissionDecision) {
-        self.pending_hide_check = true;
         let refresh = self.refresh_callback();
-        if let Some(decisions) = &self.decisions {
-            decisions(decision.decision_index(), refresh);
-        } else if let Some(sink) = &self.sink {
+        if self.decisions.is_some() {
             let seq = self.next_sequence();
-            sink(
-                UiIntent::new(
-                    seq,
-                    UiIntentKind::PermissionDecision {
-                        allowed: decision.is_allowed(),
-                    },
-                ),
-                refresh,
-            );
+            self.sync_state.arm_pending_hide(seq);
+            if let Some(decisions) = &self.decisions {
+                decisions(decision.decision_index(), refresh);
+            }
+        } else if self.sink.is_some() {
+            let seq = self.next_sequence();
+            self.sync_state.arm_pending_hide(seq);
+            if let Some(sink) = &self.sink {
+                sink(
+                    UiIntent::new(
+                        seq,
+                        UiIntentKind::PermissionDecision {
+                            allowed: decision.is_allowed(),
+                        },
+                    ),
+                    refresh,
+                );
+            }
         }
     }
 
@@ -433,18 +455,31 @@ impl PanelRuntimeState {
                 }
             }
             other => {
-                if matches!(
-                    other,
-                    WindowsKeyCommand::ExecuteSelected
-                        | WindowsKeyCommand::ExecuteWithModifier { .. }
-                ) {
-                    self.pending_hide_check = true;
+                if self.sink.is_some() {
+                    let seq = self.next_sequence();
+                    if let Some(intent) = other.to_ui_intent(seq) {
+                        if matches!(
+                            other,
+                            WindowsKeyCommand::ExecuteSelected
+                                | WindowsKeyCommand::ExecuteWithModifier { .. }
+                        ) {
+                            self.sync_state.arm_pending_hide(seq);
+                        }
+                        let refresh = self.refresh_callback();
+                        if let Some(sink) = &self.sink {
+                            sink(intent, refresh);
+                        }
+                    }
                 }
-                if let Some(intent) = other.to_ui_intent(self.next_sequence())
-                    && let Some(sink) = &self.sink
-                {
-                    sink(intent, self.refresh_callback());
-                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_media_refresh(&mut self) {
+        self.recompile_plan();
+        if !self.hwnd.is_null() {
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, null(), 0);
             }
         }
     }
@@ -452,6 +487,7 @@ impl PanelRuntimeState {
     pub(crate) fn handle_refresh(&mut self) {
         if let Some(source) = &self.source {
             self.snapshot = source();
+            self.sync_state.sync_from_snapshot(self.snapshot.sequence);
         }
         self.recompile_plan();
         self.sync_edit_text_from_snapshot();
@@ -460,14 +496,13 @@ impl PanelRuntimeState {
                 let _ = InvalidateRect(self.hwnd, null(), 0);
             }
         }
-        if self.pending_hide_check
-            && self.visible
-            && self.snapshot.keyboard.mode == KeyboardMode::List
+        if self.sync_state.take_hide_check_if_ready(
+            PanelRefreshKind::Snapshot,
+            self.visible,
+            self.snapshot.keyboard.mode,
+        ) && self.should_hide_hook.as_ref().is_some_and(|hook| hook())
         {
-            self.pending_hide_check = false;
-            if self.should_hide_hook.as_ref().is_some_and(|hook| hook()) {
-                self.hide_panel(true);
-            }
+            self.hide_panel(true);
         }
     }
 
@@ -696,10 +731,6 @@ impl PanelWindowGuard {
                 dpi,
             },
         );
-        let secondary_hotkey_key = options
-            .secondary_hotkey
-            .as_deref()
-            .map(|spec| spec.trim().to_ascii_lowercase());
         let on_clipboard_event = options.on_clipboard_event;
 
         let state_ptr = Box::into_raw(Box::new(PanelRuntimeState {
@@ -724,11 +755,10 @@ impl PanelWindowGuard {
             clipboard_worker: None,
             clipboard_tick_sender: None,
             media_cache,
-            secondary_hotkey_key,
-            sequence: Arc::new(AtomicU64::new(seq)),
+            icon_cache: IconPathCache::new(),
+            sync_state: PanelSyncState::new(seq),
             viewport_offset: 0,
             suppress_edit_change: false,
-            pending_hide_check: false,
             visible: false,
             resident,
             allow_destroy: !resident,
@@ -854,6 +884,7 @@ pub(crate) fn compile_snapshot_plan(
     system_dark: bool,
     focused: bool,
 ) -> Result<(LayoutGeometry, RenderPlan), String> {
+    let mut icon_cache = IconPathCache::new();
     compile_snapshot_plan_with_media(
         snapshot,
         width,
@@ -863,6 +894,7 @@ pub(crate) fn compile_snapshot_plan(
         theme_mode,
         system_dark,
         focused,
+        &mut icon_cache,
         None,
     )
 }
@@ -877,6 +909,7 @@ pub(crate) fn compile_snapshot_plan_with_media(
     theme_mode: ThemeMode,
     system_dark: bool,
     focused: bool,
+    icon_cache: &mut IconPathCache,
     media_cache: Option<(&WinMediaCache, RefreshCallback)>,
 ) -> Result<(LayoutGeometry, RenderPlan), String> {
     let layout = PlainSurfaceLayout::compute(LayoutInput {
@@ -893,9 +926,11 @@ pub(crate) fn compile_snapshot_plan_with_media(
         system_dark,
     };
     let plan =
-        compile_render_plan_with_media(snapshot, &layout, options, |path| match &media_cache {
-            Some((cache, refresh)) => cache.lookup_or_enqueue(path, Some(Arc::clone(refresh))),
-            None => MediaLookup::Loading,
+        compile_render_plan_with_media_and_icons(snapshot, &layout, options, icon_cache, |path| {
+            match &media_cache {
+                Some((cache, refresh)) => cache.lookup_or_enqueue(path, Some(Arc::clone(refresh))),
+                None => MediaLookup::Loading,
+            }
         })
         .map_err(|err| format!("render plan compilation failed: {err}"))?;
     Ok((layout, plan))

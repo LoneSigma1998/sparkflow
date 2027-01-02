@@ -45,6 +45,9 @@ pub const VK_PROCESSKEY: u32 = 0xE5;
 
 /// Async UI-thread refresh message marshaled via `PostMessageW` from background workers.
 pub const WM_APP_REFRESH: u32 = WM_APP + 1;
+/// Dedicated media-cache redraw message marshaled via `PostMessageW` from `sf-win-media`.
+/// Recompiles the render plan and invalidates the window without touching `pending_hide_sequence`.
+pub const WM_APP_MEDIA_REFRESH: u32 = WM_APP + 2;
 
 const HKEY_CURRENT_USER_RAW: *mut core::ffi::c_void =
     -2_147_483_647_i32 as isize as *mut core::ffi::c_void;
