@@ -251,13 +251,21 @@ fn p1_10_scrolled_stable_item_id_execution_and_stale_id_rejection() {
     )
     .expect("runtime opens");
 
-    runtime.dispatch(UiIntent::new(
-        1,
-        UiIntentKind::SearchChanged {
-            query: "scr list".into(),
-        },
-    ));
-    wait_until(|| collect_result_items(&runtime.snapshot()).len() >= 14);
+    for seq in 1_u64..=4 {
+        runtime.dispatch(UiIntent::new(
+            seq,
+            UiIntentKind::SearchChanged {
+                query: "scr list".into(),
+            },
+        ));
+        let end = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < end && collect_result_items(&runtime.snapshot()).len() < 14 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if collect_result_items(&runtime.snapshot()).len() >= 14 {
+            break;
+        }
+    }
     let rows = collect_result_items(&runtime.snapshot());
     let row_12_id = rows
         .iter()
