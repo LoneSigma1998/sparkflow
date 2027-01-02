@@ -484,10 +484,13 @@ impl ScriptProcessRunner {
             }
         }
 
-        if let (Some(script_path), Some(expected_script_id)) = (
-            spec.expected_script_path.as_deref(),
-            spec.expected_script_identity,
-        ) {
+        if let Some(script_path) = spec.expected_script_path.as_deref() {
+            let expected_script_id = spec.expected_script_identity.ok_or_else(|| {
+                ProcessError::ProgramIdentityMismatch(format!(
+                    "expected_script_path `{}` requires expected_script_identity",
+                    script_path.display()
+                ))
+            })?;
             let (fresh_script, verified_bytes) = verify_path_and_read_bytes(
                 script_path,
                 expected_script_id,
@@ -499,40 +502,39 @@ impl ScriptProcessRunner {
             .map_err(|error| ProcessError::ProgramIdentityMismatch(error.to_string()))?;
             held_script_file = Some(fresh_script);
 
+            // Fail closed (CARBON-P1-9): if an expected script path was verified, it MUST
+            // bind to an exact argument slot rather than silently passing raw arguments.
+            let script_arg_idx =
+                locate_script_arg_index(&effective_args, script_path).ok_or_else(|| {
+                    ProcessError::ProgramIdentityMismatch(format!(
+                        "expected script path `{}` could not be bound to any argument",
+                        script_path.display()
+                    ))
+                })?;
+
             #[cfg(unix)]
             {
-                if let Some(script_arg_idx) = locate_script_arg_index(&effective_args, script_path)
-                {
-                    if let Some(rewritten) = bind_unix_inline_script_args(
-                        &spec.program,
-                        &effective_args,
-                        script_arg_idx,
-                        &verified_bytes,
-                    ) {
-                        effective_args = rewritten;
-                    } else {
-                        let snapshot =
-                            SealedScriptSnapshot::create(&verified_bytes, Some(script_path))
-                                .map_err(ProcessError::Spawn)?;
-                        if let FileIdentity::Unix { dev, ino } = snapshot.identity() {
-                            pre_exec_checks.push(build_pre_exec_check(snapshot.path(), dev, ino)?);
-                        }
-                        effective_args[script_arg_idx] =
-                            snapshot.path().to_string_lossy().into_owned();
-                        sealed_script = Some(snapshot);
+                if let Some(rewritten) = bind_unix_inline_script_args(
+                    &spec.program,
+                    &effective_args,
+                    script_arg_idx,
+                    &verified_bytes,
+                ) {
+                    effective_args = rewritten;
+                } else {
+                    let snapshot = SealedScriptSnapshot::create(&verified_bytes, Some(script_path))
+                        .map_err(ProcessError::Spawn)?;
+                    if let FileIdentity::Unix { dev, ino } = snapshot.identity() {
+                        pre_exec_checks.push(build_pre_exec_check(snapshot.path(), dev, ino)?);
                     }
-                } else if let FileIdentity::Unix { dev, ino } = expected_script_id {
-                    pre_exec_checks.push(build_pre_exec_check(script_path, dev, ino)?);
+                    effective_args[script_arg_idx] = snapshot.path().to_string_lossy().into_owned();
+                    sealed_script = Some(snapshot);
                 }
             }
             #[cfg(not(unix))]
             {
                 let _ = verified_bytes;
-                if let Some(script_arg_idx) = locate_script_arg_index(&effective_args, script_path)
-                {
-                    effective_args[script_arg_idx] =
-                        canonical_non_verbatim_windows_path(script_path);
-                }
+                effective_args[script_arg_idx] = canonical_non_verbatim_windows_path(script_path);
             }
         }
 
@@ -842,9 +844,8 @@ fn locate_script_arg_index(args: &[String], script_path: &Path) -> Option<usize>
             return Some(index);
         }
         #[cfg(not(unix))]
-        {
-            let trimmed = arg.trim();
-            let base = strip_windows_ads_suffix(trimmed).unwrap_or(trimmed);
+        if arg == arg.trim() {
+            let base = strip_windows_ads_suffix(arg).unwrap_or(arg);
             let base_path = Path::new(base);
             if base_path == script_path
                 || fs::canonicalize(base_path).ok().as_deref() == Some(script_path)

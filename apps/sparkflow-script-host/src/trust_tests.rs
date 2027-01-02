@@ -921,3 +921,92 @@ fn cmd_exe_batch_files_and_windows_unc_or_device_paths_fail_closed() {
         );
     }
 }
+
+#[test]
+fn carbon_p1_9_rejects_whitespace_padded_local_paths_and_extensionless_relative_ads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main_script = dir.path().join("main.sh");
+    let extless_target = dir.path().join("run");
+    let literal_colon_file = dir.path().join("helper:alt");
+    let literal_padded_file = dir.path().join(" leading.sh");
+    fs::write(&main_script, "#!/bin/sh\nprintf ok\n").expect("write main.sh");
+    fs::write(&extless_target, "#!/bin/sh\nprintf run\n").expect("write extensionless run");
+    fs::write(&literal_colon_file, "#!/bin/sh\nprintf alt\n").expect("write helper:alt");
+    fs::write(&literal_padded_file, "#!/bin/sh\nprintf padded\n").expect("write leading.sh");
+
+    let main_str = main_script.to_string_lossy().into_owned();
+
+    // 1. Local file arguments with leading/trailing whitespace MUST fail closed.
+    for padded in [
+        format!(" {main_str}"),
+        format!("{main_str} "),
+        format!("\t{main_str}\n"),
+        " /nonexistent/local/script.sh".to_owned(),
+        " ./relative/script.sh ".to_owned(),
+    ] {
+        let mut s = ScriptSpec::new("/bin/sh");
+        s.args = vec![padded.clone()];
+        assert!(
+            build_authorized_execution_spec(&s, QUERY_TIMEOUT).is_err(),
+            "padded local file arg `{padded:?}` must fail closed"
+        );
+    }
+    // Padded relative file existing inside plugin root MUST also fail closed.
+    let mut padded_in_root = ScriptSpec::new("/bin/sh");
+    padded_in_root.args = vec![main_str.clone(), " leading.sh".to_owned()];
+    assert!(
+        build_authorized_execution_spec(&padded_in_root, QUERY_TIMEOUT).is_err(),
+        "whitespace-padded filename under plugin root must fail closed"
+    );
+
+    // 2. Extensionless relative NTFS ADS in script slot (even without backing file) MUST fail closed.
+    for ads_script_arg in [
+        "run:evil",
+        "script:payload:$DATA",
+        "run:evil:stream",
+        "run:",
+        ":evil",
+        "run::$DATA",
+        "sub/run:evil",
+        "run:evil/sub",
+    ] {
+        let mut s = ScriptSpec::new("/bin/sh");
+        s.args = vec![ads_script_arg.to_owned()];
+        assert!(
+            build_authorized_execution_spec(&s, QUERY_TIMEOUT).is_err(),
+            "extensionless ADS script arg `{ads_script_arg}` must fail closed"
+        );
+    }
+
+    // 3. Extensionless relative ADS following a valid script when base (`run`) OR full
+    //    string (`helper:alt`) exists under the plugin root MUST fail closed!
+    for root_ads_arg in ["run:evil", "helper:alt", "anything:stream:$DATA", "a:b:c"] {
+        let mut s = ScriptSpec::new("/bin/sh");
+        s.args = vec![main_str.clone(), root_ads_arg.to_owned()];
+        assert!(
+            build_authorized_execution_spec(&s, QUERY_TIMEOUT).is_err(),
+            "ADS arg `{root_ads_arg}` matching plugin root or ADS syntax must fail closed"
+        );
+    }
+
+    // 4. Benign non-path colon args (`12:30`, `key:value` not matching any file, URLs) still pass.
+    for benign in [
+        vec![main_str.clone(), "12:30".to_owned()],
+        vec![main_str.clone(), "12:30:45".to_owned()],
+        vec![main_str.clone(), "key:value".to_owned()],
+        vec![main_str.clone(), "https://example.com/path?a=1".to_owned()],
+        vec![
+            "-c".to_owned(),
+            "printf ok".to_owned(),
+            "key:value".to_owned(),
+        ],
+        vec!["12:30".to_owned()],
+    ] {
+        let mut s = ScriptSpec::new("/bin/sh");
+        s.args = benign.clone();
+        assert!(
+            build_authorized_execution_spec(&s, QUERY_TIMEOUT).is_ok(),
+            "benign colon args `{benign:?}` must remain allowed"
+        );
+    }
+}

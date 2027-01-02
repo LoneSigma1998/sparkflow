@@ -554,7 +554,23 @@ fn has_uri_scheme(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-fn reject_forbidden_positional_arg(trimmed: &str) -> Result<(), HostError> {
+fn path_exists_any(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok() || fs::metadata(path).is_ok()
+}
+
+fn is_clock_or_numeric_colon_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.contains(':')
+        && value
+            .split(':')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn reject_forbidden_positional_arg(
+    trimmed: &str,
+    plugin_root: Option<&Path>,
+    is_script_slot: bool,
+) -> Result<(), HostError> {
     let bytes = trimmed.as_bytes();
     if bytes.is_empty() {
         return Ok(());
@@ -575,25 +591,34 @@ fn reject_forbidden_positional_arg(trimmed: &str) -> Result<(), HostError> {
         validate_and_strip_local_path(trimmed).map_err(denied)?;
         return Ok(());
     }
-    // 3. Non-drive NTFS ADS while preserving benign URLs (`https://...`, `http://...`)
-    //    and non-path query args (`ts 1700000000`, `12:30`, `key:value`).
+    // 3. Non-drive NTFS ADS (including extensionless relative `run:evil`) while preserving
+    //    benign URLs (`https://...`, `http://...`) and non-path query args (`12:30`, `key:value`).
     if trimmed.contains(':') {
-        if trimmed.to_ascii_uppercase().ends_with(":$DATA") || trimmed.starts_with(':') {
+        if trimmed.to_ascii_uppercase().ends_with(":$DATA")
+            || trimmed.starts_with(':')
+            || trimmed.ends_with(':')
+        {
             return Err(denied("Windows NTFS alternate data streams are forbidden"));
         }
         if !has_uri_scheme(trimmed) {
-            if trimmed.contains("::") {
+            if trimmed.contains("::") || trimmed.contains(['/', '\\']) {
                 return Err(denied("Windows NTFS alternate data streams are forbidden"));
             }
-            if let Some(sep_pos) = trimmed.find(['/', '\\'])
-                && trimmed[sep_pos + 1..].contains(':')
-            {
-                return Err(denied("Windows NTFS alternate data streams are forbidden"));
-            }
-            if let Some((before, _)) = trimmed.split_once(':')
-                && before.contains('.')
-            {
-                return Err(denied("Windows NTFS alternate data streams are forbidden"));
+            if let Some((before, after)) = trimmed.split_once(':') {
+                let exists_in_cwd_or_root = !before.is_empty()
+                    && (path_exists_any(Path::new(before))
+                        || path_exists_any(Path::new(trimmed))
+                        || plugin_root.is_some_and(|root| {
+                            path_exists_any(&root.join(before))
+                                || path_exists_any(&root.join(trimmed))
+                        }));
+                let has_ads_syntax = before.contains('.')
+                    || after.contains('$')
+                    || (after.contains(':') && !is_clock_or_numeric_colon_token(trimmed))
+                    || (is_script_slot && !is_clock_or_numeric_colon_token(trimmed));
+                if exists_in_cwd_or_root || has_ads_syntax {
+                    return Err(denied("Windows NTFS alternate data streams are forbidden"));
+                }
             }
         }
     }
@@ -603,6 +628,8 @@ fn reject_forbidden_positional_arg(trimmed: &str) -> Result<(), HostError> {
 fn discover_script_file(args: &[String]) -> Result<Option<PathBuf>, HostError> {
     let mut index = 0;
     let mut after_double_dash = false;
+    let mut saw_inline_code = false;
+    let mut discovered: Option<PathBuf> = None;
     while index < args.len() {
         let arg = &args[index];
         if !after_double_dash {
@@ -612,6 +639,7 @@ fn discover_script_file(args: &[String]) -> Result<Option<PathBuf>, HostError> {
                 continue;
             }
             if is_inline_code_flag(arg) {
+                saw_inline_code = true;
                 index += 2;
                 continue;
             }
@@ -623,22 +651,43 @@ fn discover_script_file(args: &[String]) -> Result<Option<PathBuf>, HostError> {
         if !arg.is_empty() && !arg.contains('\0') {
             let trimmed = arg.trim();
             if !trimmed.is_empty() {
-                if is_forbidden_batch_script(Path::new(trimmed)) {
+                if is_forbidden_batch_script(Path::new(trimmed))
+                    || (arg != trimmed && is_forbidden_batch_script(Path::new(arg)))
+                {
                     return Err(denied(format!("Windows batch script `{arg}` is forbidden")));
                 }
-                reject_forbidden_positional_arg(trimmed)?;
-                if validate_and_strip_local_path(trimmed).is_ok()
-                    && let Ok(meta) = fs::metadata(trimmed)
+                let plugin_root = discovered.as_deref().and_then(Path::parent);
+                let is_script_slot = discovered.is_none() && !saw_inline_code;
+                reject_forbidden_positional_arg(trimmed, plugin_root, is_script_slot)?;
+                if arg != trimmed {
+                    let is_local_file_arg = path_exists_any(Path::new(arg))
+                        || path_exists_any(Path::new(trimmed))
+                        || plugin_root.is_some_and(|root| {
+                            path_exists_any(&root.join(arg)) || path_exists_any(&root.join(trimmed))
+                        })
+                        || trimmed.contains(['/', '\\'])
+                        || Path::new(trimmed).is_absolute();
+                    if is_local_file_arg {
+                        return Err(denied(format!(
+                            "local file path argument `{arg}` must not contain leading or trailing whitespace"
+                        )));
+                    }
+                }
+                if discovered.is_none()
+                    && !saw_inline_code
+                    && arg == trimmed
+                    && validate_and_strip_local_path(arg).is_ok()
+                    && let Ok(meta) = fs::metadata(arg)
                     && meta.is_file()
-                    && let Ok(canonical) = fs::canonicalize(trimmed)
+                    && let Ok(canonical) = fs::canonicalize(arg)
                 {
-                    return Ok(Some(canonical));
+                    discovered = Some(canonical);
                 }
             }
         }
         index += 1;
     }
-    Ok(None)
+    Ok(discovered)
 }
 
 struct VerifiedScriptTarget {

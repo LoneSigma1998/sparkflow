@@ -8,6 +8,7 @@ Windows Low-Integrity (`S-1-16-4096`) read-only sandbox.
 
 import json
 import os
+import stat
 import sys
 import zlib
 
@@ -95,21 +96,55 @@ def _is_hex_oid(value):
     return len(value) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in value)
 
 
+def _is_safe_ref_name(ref_name):
+    if not ref_name or not ref_name.startswith("refs/"):
+        return False
+    if ".." in ref_name or "\\" in ref_name or ":" in ref_name or "\x00" in ref_name:
+        return False
+    parts = ref_name.split("/")
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def _decompress_loose_object(obj_path, max_compressed=65536, max_uncompressed=262144):
+    try:
+        st = os.lstat(obj_path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_compressed:
+            return None
+        with open(obj_path, "rb") as fh:
+            compressed = fh.read(max_compressed + 1)
+        if len(compressed) > max_compressed:
+            return None
+        dobj = zlib.decompressobj()
+        raw = dobj.decompress(compressed, max_uncompressed)
+        if dobj.unconsumed_tail:
+            return None
+        tail = dobj.flush()
+        if not dobj.eof or len(raw) + len(tail) > max_uncompressed:
+            return None
+        return raw + tail
+    except (OSError, zlib.error):
+        return None
+
+
 def _read_ref_oid(gitdir, commondir, ref_name):
+    if not _is_safe_ref_name(ref_name):
+        return ""
     for base in (gitdir, commondir):
         ref_path = os.path.join(base, *ref_name.split("/"))
-        if os.path.isfile(ref_path):
-            try:
+        try:
+            st = os.lstat(ref_path)
+            if stat.S_ISREG(st.st_mode):
                 with open(ref_path, "r", encoding="utf-8", errors="replace") as fh:
-                    val = fh.readline().strip()
+                    val = fh.readline(256).strip()
                 if _is_hex_oid(val):
                     return val.lower()
-            except OSError:
-                pass
+        except OSError:
+            pass
     for base in (commondir, gitdir):
         packed = os.path.join(base, "packed-refs")
-        if os.path.isfile(packed):
-            try:
+        try:
+            st = os.lstat(packed)
+            if stat.S_ISREG(st.st_mode) and st.st_size <= 1_048_576:
                 with open(packed, "r", encoding="utf-8", errors="replace") as fh:
                     for line in fh:
                         if not line or line.startswith(("#", "^")):
@@ -117,8 +152,8 @@ def _read_ref_oid(gitdir, commondir, ref_name):
                         parts = line.strip().split(" ", 1)
                         if len(parts) == 2 and parts[1] == ref_name and _is_hex_oid(parts[0]):
                             return parts[0].lower()
-            except OSError:
-                pass
+        except OSError:
+            pass
     return ""
 
 
@@ -129,12 +164,18 @@ def try_read_head_commit_fast(target_dir):
         return None
     head_path = os.path.join(gitdir, "HEAD")
     try:
+        st = os.lstat(head_path)
+        if not stat.S_ISREG(st.st_mode):
+            return None
         with open(head_path, "r", encoding="utf-8", errors="replace") as fh:
-            head = fh.readline().strip()
+            head = fh.readline(512).strip()
     except OSError:
         return None
     if head.startswith("ref: "):
-        oid = _read_ref_oid(gitdir, commondir, head[5:].strip())
+        ref_name = head[5:].strip()
+        if not _is_safe_ref_name(ref_name):
+            return None
+        oid = _read_ref_oid(gitdir, commondir, ref_name)
     elif _is_hex_oid(head):
         oid = head.lower()
     else:
@@ -143,39 +184,35 @@ def try_read_head_commit_fast(target_dir):
         return None
     for base in (commondir, gitdir):
         obj_path = os.path.join(base, "objects", oid[:2], oid[2:])
-        if not os.path.isfile(obj_path):
+        raw = _decompress_loose_object(obj_path)
+        if raw is None:
             continue
-        try:
-            with open(obj_path, "rb") as fh:
-                raw = zlib.decompress(fh.read(65536))
-            if not raw.startswith(b"commit "):
-                return None
-            nul = raw.find(b"\x00")
-            if nul < 0:
-                return None
-            body = raw[nul + 1 :].decode("utf-8", errors="replace")
-            sep = body.find("\n\n")
-            hdr_part = body[:sep] if sep >= 0 else body
-            tree_oid = ""
-            for hline in hdr_part.splitlines():
-                if hline.startswith("tree "):
-                    cand = hline[5:].strip().lower()
-                    if len(cand) == 40 and _is_hex_oid(cand):
-                        tree_oid = cand
-                    break
-            msg = body[sep + 2 :] if sep >= 0 else ""
-            subject_lines = []
-            for line in msg.splitlines():
-                stripped = line.strip()
-                if not stripped:
-                    if subject_lines:
-                        break
-                    continue
-                subject_lines.append(stripped)
-            subject = " ".join(subject_lines)
-            return (oid[:7], oid, subject, tree_oid, gitdir, commondir, head)
-        except (OSError, zlib.error):
+        if not raw.startswith(b"commit "):
             return None
+        nul = raw.find(b"\x00")
+        if nul < 0:
+            return None
+        body = raw[nul + 1 :].decode("utf-8", errors="replace")
+        sep = body.find("\n\n")
+        hdr_part = body[:sep] if sep >= 0 else body
+        tree_oid = ""
+        for hline in hdr_part.splitlines():
+            if hline.startswith("tree "):
+                cand = hline[5:].strip().lower()
+                if len(cand) == 40 and _is_hex_oid(cand):
+                    tree_oid = cand
+                break
+        msg = body[sep + 2 :] if sep >= 0 else ""
+        subject_lines = []
+        for line in msg.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                if subject_lines:
+                    break
+                continue
+            subject_lines.append(stripped)
+        subject = " ".join(subject_lines)
+        return (oid[:7], oid, subject, tree_oid, gitdir, commondir, head)
     return None
 
 
@@ -184,12 +221,8 @@ def _read_loose_flat_tree(commondir, tree_oid):
     if len(tree_oid) != 40:
         return None
     obj_path = os.path.join(commondir, "objects", tree_oid[:2], tree_oid[2:])
-    if not os.path.isfile(obj_path):
-        return None
-    try:
-        with open(obj_path, "rb") as fh:
-            raw = zlib.decompress(fh.read(65536))
-    except (OSError, zlib.error):
+    raw = _decompress_loose_object(obj_path)
+    if raw is None:
         return None
     if not raw.startswith(b"tree "):
         return None
@@ -204,14 +237,18 @@ def _read_loose_flat_tree(commondir, tree_oid):
         if sp < 0:
             return None
         mode = raw[pos:sp]
-        if mode not in (b"100644", b"100755"):
+        if mode == b"100644":
+            mode_int = 0o100644
+        elif mode == b"100755":
+            mode_int = 0o100755
+        else:
             return None
         name_end = raw.find(b"\x00", sp + 1)
         if name_end < 0 or name_end + 21 > end:
             return None
         name = raw[sp + 1 : name_end].decode("utf-8", errors="surrogateescape")
         oid_bytes = raw[name_end + 1 : name_end + 21]
-        entries[name] = oid_bytes
+        entries[name] = (mode_int, oid_bytes)
         if len(entries) > 64:
             return None
         pos = name_end + 21
@@ -219,16 +256,17 @@ def _read_loose_flat_tree(commondir, tree_oid):
 
 
 def _read_flat_index_v23(gitdir):
-    """Parse a small flat Git index (v2/v3, <= 64 entries, no conflicts or subdirs)."""
+    """Parse a small flat Git index (v2/v3, <= 64 entries, no conflicts, CE_VALID, or subdirs)."""
     idx_path = os.path.join(gitdir, "index")
-    if not os.path.isfile(idx_path):
-        return None
     try:
+        st = os.lstat(idx_path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 262144:
+            return None
         with open(idx_path, "rb") as fh:
-            data = fh.read(262144)
+            data = fh.read(262145)
     except OSError:
         return None
-    if len(data) < 12 or data[:4] != b"DIRC":
+    if len(data) < 12 or len(data) > 262144 or data[:4] != b"DIRC":
         return None
     import struct
 
@@ -240,9 +278,13 @@ def _read_flat_index_v23(gitdir):
     for _ in range(count):
         if pos + 62 > len(data):
             return None
+        mode = struct.unpack(">I", data[pos + 24 : pos + 28])[0]
+        if mode not in (0o100644, 0o100755):
+            return None
         oid_bytes = data[pos + 40 : pos + 60]
         flags = struct.unpack(">H", data[pos + 60 : pos + 62])[0]
-        if (flags & 0x3000) != 0 or (version == 3 and (flags & 0x4000) != 0):
+        # Reject CE_VALID (assume-unchanged, 0x8000), CE_EXTENDED (0x4000), and merge stages (0x3000).
+        if (flags & 0xF000) != 0:
             return None
         name_start = pos + 62
         name_end = data.find(b"\x00", name_start)
@@ -251,7 +293,7 @@ def _read_flat_index_v23(gitdir):
         name = data[name_start:name_end].decode("utf-8", errors="surrogateescape")
         if "/" in name or "\\" in name:
             return None
-        entries[name] = oid_bytes
+        entries[name] = (mode, oid_bytes)
         entry_len = (name_end - pos) + 1
         pos += (entry_len + 7) & ~7
     return entries
@@ -261,8 +303,9 @@ def try_read_fast_git_status(target_dir, fast_commit):
     """Compute exact Git status in pure Python (<1ms) for small flat local repos.
 
     Falls back to `git status --porcelain=v1 -b` whenever the repository has
-    subdirectories, ignore rules, submodules, tracking remotes, CRLF conversion,
-    packed trees, index v4, or > 64 entries.
+    subdirectories, ignore rules, `.gitattributes`, `.DS_Store`, submodules,
+    tracking remotes, CRLF conversion, special files (FIFO/device/symlink),
+    assume-unchanged (`CE_VALID`), packed trees, index v4, or > 64 entries.
     """
     if fast_commit is None:
         return None
@@ -273,13 +316,15 @@ def try_read_fast_git_status(target_dir, fast_commit):
         return None
     if not head.startswith("ref: refs/heads/"):
         return None
-    branch = head[len("ref: refs/heads/") :]
+    ref_name = head[5:].strip()
+    if not _is_safe_ref_name(ref_name):
+        return None
+    branch = ref_name[len("refs/heads/") :]
     if not branch:
         return None
-    if os.path.exists(os.path.join(target_dir, ".gitignore")) or os.path.exists(
-        os.path.join(target_dir, ".gitmodules")
-    ):
-        return None
+    for fallback_file in (".gitignore", ".gitmodules", ".gitattributes", ".DS_Store"):
+        if os.path.lexists(os.path.join(target_dir, fallback_file)):
+            return None
     exclude_path = os.path.join(gitdir, "info", "exclude")
     if os.path.isfile(exclude_path):
         try:
@@ -290,6 +335,7 @@ def try_read_fast_git_status(target_dir, fast_commit):
                         return None
         except OSError:
             return None
+    filemode_enabled = os.name != "nt"
     cfg_path = os.path.join(gitdir, "config")
     if os.path.isfile(cfg_path):
         try:
@@ -297,6 +343,14 @@ def try_read_fast_git_status(target_dir, fast_commit):
                 cfg_text = fh.read(65536)
             if f'[branch "{branch}"]' in cfg_text:
                 return None
+            for cfg_line in cfg_text.splitlines():
+                stripped = cfg_line.strip().lower()
+                if stripped.startswith("filemode") and "=" in stripped:
+                    val = stripped.split("=", 1)[1].strip()
+                    if val in ("false", "0", "no", "off"):
+                        filemode_enabled = False
+                elif stripped.startswith(("excludesfile", "attributesfile", "autocrlf")):
+                    return None
         except OSError:
             return None
 
@@ -313,7 +367,10 @@ def try_read_fast_git_status(target_dir, fast_commit):
             for entry in it:
                 if entry.name == ".git":
                     continue
-                if entry.is_symlink() or entry.is_dir(follow_symlinks=False):
+                if entry.name in (".gitignore", ".gitmodules", ".gitattributes", ".DS_Store"):
+                    return None
+                st = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode):
                     return None
                 work_files[entry.name] = entry.path
                 if len(work_files) > 64:
@@ -338,21 +395,28 @@ def try_read_fast_git_status(target_dir, fast_commit):
         is_staged = head_tree.get(name) != index_entries.get(name)
         is_unstaged = False
         if in_index:
+            idx_mode, idx_oid = index_entries[name]
             if not in_work:
                 is_unstaged = True
             else:
                 try:
                     st = os.lstat(work_files[name])
-                    if st.st_size > 1_048_576:
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > 1_048_576:
                         return None
+                    if filemode_enabled:
+                        work_mode = 0o100755 if (st.st_mode & stat.S_IXUSR) else 0o100644
+                        if work_mode != idx_mode:
+                            is_unstaged = True
                     with open(work_files[name], "rb") as fh:
-                        content = fh.read()
+                        content = fh.read(1_048_577)
+                    if len(content) > 1_048_576:
+                        return None
                 except OSError:
                     return None
                 blob_sha = hashlib.sha1(
                     f"blob {len(content)}\0".encode("ascii") + content
                 ).digest()
-                if blob_sha != index_entries[name]:
+                if blob_sha != idx_oid:
                     if b"\r\n" in content:
                         # Delegate CRLF / core.autocrlf comparisons to real git.
                         return None

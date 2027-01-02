@@ -519,12 +519,38 @@ fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .map(|_| &s[prefix.len()..])
 }
 
-/// Redacts inline user payloads from `web:*`, `text:copy:*`, `calc:*`, `plugin:<id>:<uid>`,
-/// and raw URL workflow IDs so secrets never enter `audit.sqlite` (`P1-10`, `P1-3`).
+/// Redacts inline user payloads from `web:*`, `bookmark:*`, `terminal:run:*`, `dict:*`,
+/// `spell:*`, `quicklook:*`, `text:copy:*`, `calc:*`, `plugin:<id>:<uid>`, and raw URL
+/// workflow IDs so secrets never enter `audit.sqlite` (`P1-10`, `P1-3`, `CARBON-P1-10`).
 pub(super) fn sanitize_audit_workflow_id(workflow_id: &str) -> String {
     let t = workflow_id.trim();
     if let Some(rest) = strip_ascii_prefix(t, "web:") {
-        return format!("web:{}", sanitize_audit_url(rest));
+        let clean = sanitize_audit_url(rest);
+        return if clean.is_empty() {
+            "web:<redacted>".into()
+        } else {
+            format!("web:{clean}")
+        };
+    }
+    if let Some(rest) = strip_ascii_prefix(t, "bookmark:") {
+        let clean = sanitize_audit_url(rest);
+        return if clean.is_empty() {
+            "bookmark:<redacted>".into()
+        } else {
+            format!("bookmark:{clean}")
+        };
+    }
+    if strip_ascii_prefix(t, "terminal:run:").is_some() {
+        return "terminal:run:<redacted>".into();
+    }
+    if strip_ascii_prefix(t, "dict:").is_some() {
+        return "dict:<redacted>".into();
+    }
+    if strip_ascii_prefix(t, "spell:").is_some() {
+        return "spell:<redacted>".into();
+    }
+    if strip_ascii_prefix(t, "quicklook:").is_some() {
+        return "quicklook:<redacted>".into();
     }
     if strip_ascii_prefix(t, "text:copy:").is_some() {
         return "text:copy:<redacted>".into();
@@ -767,8 +793,10 @@ pub(super) fn build_warning_notice_snapshot(
 /// Returns `true` when `workflow_id` is a recognized built-in / direct action identifier
 /// that may be dispatched even when it is not currently rendered as a list row.
 pub(super) fn is_direct_builtin_workflow_id(workflow_id: &str) -> bool {
-    matches!(workflow_id, "studio:open" | "daily_workflow")
-        || crate::runtime::is_open_smart_clipboard_key(&workflow_id.trim().to_ascii_lowercase())
+    let trimmed = workflow_id.trim();
+    trimmed.eq_ignore_ascii_case("studio:open")
+        || trimmed.eq_ignore_ascii_case("daily_workflow")
+        || crate::runtime::is_open_smart_clipboard_key(&trimmed.to_ascii_lowercase())
         || [
             "sc:",
             "system.",
@@ -780,9 +808,17 @@ pub(super) fn is_direct_builtin_workflow_id(workflow_id: &str) -> bool {
             "web:",
             "clipboard:",
             "snippet:",
+            "settings:",
+            "bookmark:",
+            "terminal:run:",
+            "volume:eject:",
+            "file_buffer:",
+            "dir:previous:",
+            "dict:",
+            "spell:",
         ]
         .iter()
-        .any(|prefix| workflow_id.starts_with(prefix))
+        .any(|prefix| strip_ascii_prefix(trimmed, prefix).is_some())
 }
 
 /// Resolves fallback Large Type text for a non-plugin list row from the snapshot tree.
@@ -1095,35 +1131,43 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 }
 
 /// Extracts the best copyable payload from a non-plugin snapshot (Calculator, File, App,
-/// Web, Snippet, Demo, or general ListItem) for keep-open copy shortcuts (`⌘C`/`⇧⌘C`/`Ctrl+C`).
+/// Bookmark, Web, Snippet, Demo, or general ListItem) for keep-open copy shortcuts
+/// (`⌘C`/`⇧⌘C`/`Ctrl+C`). Matches compound prefixes (`file:reveal:`, `app:quit:`, etc.)
+/// before generic prefixes and strips thousands separators from calculator results.
 pub(crate) fn resolve_non_plugin_copy_payload(
     snapshot: &UiStateSnapshot,
 ) -> Option<(String, String, &'static str)> {
     let selected = selected_list_item(snapshot);
     if let Some((ref id, _, _)) = selected {
-        if let Some(val) = id
-            .strip_prefix("calc:")
-            .map(str::trim)
+        if let Some(val) = strip_ascii_prefix(id, "calc:")
+            .map(sparkflow_core_kernel::strip_thousands_separators)
             .filter(|s| !s.is_empty())
         {
-            return Some((id.clone(), val.to_owned(), "计算结果"));
+            return Some((id.clone(), val, "计算结果"));
         }
-        if let Some(path) = id
-            .strip_prefix("file:")
+        if let Some(path) = strip_ascii_prefix(id, "file:reveal:")
+            .or_else(|| strip_ascii_prefix(id, "file:open:"))
+            .or_else(|| strip_ascii_prefix(id, "file:copy_path:"))
+            .or_else(|| strip_ascii_prefix(id, "file:"))
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             return Some((id.clone(), path.to_owned(), "文件路径"));
         }
-        if let Some(path) = id
-            .strip_prefix("app:")
+        if let Some(target) = strip_ascii_prefix(id, "app:quit:")
+            .or_else(|| strip_ascii_prefix(id, "app:forcequit:"))
+            .or_else(|| strip_ascii_prefix(id, "app:hide:"))
+            .or_else(|| strip_ascii_prefix(id, "app:"))
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return Some((id.clone(), path.to_owned(), "应用路径"));
+            return Some((id.clone(), target.to_owned(), "应用路径"));
         }
-        if let Some(url) = id.strip_prefix("web:").map(str::trim)
-            && (url.starts_with("https://") || url.starts_with("http://"))
+        if let Some(url) = strip_ascii_prefix(id, "bookmark:")
+            .or_else(|| strip_ascii_prefix(id, "web:"))
+            .map(str::trim)
+            && (strip_ascii_prefix(url, "https://").is_some()
+                || strip_ascii_prefix(url, "http://").is_some())
         {
             return Some((id.clone(), url.to_owned(), "链接"));
         }
@@ -1136,7 +1180,8 @@ pub(crate) fn resolve_non_plugin_copy_payload(
         return Some((fallback_id, code, "条目内容"));
     }
     if let Some(metric) = find_metric_text(&snapshot.root) {
-        return Some((fallback_id, metric, "计算结果"));
+        let cleaned = sparkflow_core_kernel::strip_thousands_separators(&metric);
+        return Some((fallback_id, cleaned, "计算结果"));
     }
     if let Some(code) = find_code_block_text(&snapshot.root, None) {
         return Some((fallback_id, code, "条目内容"));

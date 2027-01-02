@@ -1025,6 +1025,10 @@ impl KernelWorker {
         let Some(merged) = self.build_merged(base, index) else {
             return false;
         };
+        // CARBON-P1-11: Every published non-empty warm plugin batch and ScheduledRerun
+        // snapshot MUST strictly increment `snapshot.sequence` so viewports never keep
+        // `rendered_seq == snapshot.sequence` and route `⌘1..9` onto unrendered rows.
+        self.notice_seq_bump_pending = true;
         self.store_snapshot(merged);
         true
     }
@@ -1194,3 +1198,7 @@ mod tests;
 #[cfg(test)]
 #[path = "runtime_round7_tests.rs"]
 mod round7_tests;
+
+#[cfg(test)]
+#[path = "runtime_round7_extra_tests.rs"]
+mod round7_extra_tests;
