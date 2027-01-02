@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -u patsub_replacement 2>/dev/null || true
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -391,6 +392,7 @@ cat > "$APP_PATH/Contents/Info.plist" <<EOF
 ${ICON_PLIST_ENTRY}
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>Sparkflow uses Apple Events to inspect the active window, restore focus, and run user-approved system automation workflows (Sparkflow 需要 Apple Events 权限以读取当前窗口、恢复焦点并执行用户授权的系统自动化工作流).</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>

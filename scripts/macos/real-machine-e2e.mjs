@@ -33,6 +33,7 @@ import {
   checkRetinaScreenshots,
   detectActiveWindowServer,
   percentile,
+  prepareLiveStarterPlugins,
   renderMarkdownReport,
 } from './real-machine-checks.mjs';
 
@@ -48,6 +49,7 @@ export {
   checkRetinaScreenshots,
   detectActiveWindowServer,
   percentile,
+  prepareLiveStarterPlugins,
   renderMarkdownReport,
 };
 

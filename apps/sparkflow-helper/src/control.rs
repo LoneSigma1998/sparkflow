@@ -123,6 +123,8 @@ where
         if let Some(detector) = self.secure_input_detector.as_ref() {
             self.snippets
                 .set_secure_input(detector.is_secure_input_enabled());
+        } else if self.snippets.secure_input_guard().is_secure_input_enabled() {
+            self.snippets.clear();
         }
     }
 
@@ -249,6 +251,7 @@ where
                 serde_json::to_vec(&report).map_err(|error| ControlError::Json(error.to_string()))
             }
             "focus.capture" => {
+                self.snippets.reset_for_window_change();
                 let snapshot = self
                     .focus
                     .capture()
@@ -256,6 +259,7 @@ where
                 serde_json::to_vec(&snapshot).map_err(|error| ControlError::Json(error.to_string()))
             }
             "focus.restore" => {
+                self.snippets.reset_for_window_change();
                 let status = self
                     .focus
                     .restore()
@@ -687,5 +691,119 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn focus_capture_and_restore_clear_snippet_buffer() {
+        let mut service = HelperControlPlane::with_hotkey_backend(
+            MockFocusBackend::successful(FocusSnapshot::default(), BackendRestoreResult::Restored),
+            Box::new(CountingBackend {
+                registers: Arc::new(Mutex::new(Vec::new())),
+                unregisters: Arc::new(Mutex::new(Vec::new())),
+                fail_register: false,
+            }),
+        );
+        service.set_secure_input_detector(Box::new(SecureInputGuard::new(false)));
+        service
+            .dispatch(
+                "snippet.register",
+                br#"{"trigger":":sig","template":"Best regards"}"#,
+            )
+            .expect("register snippet");
+
+        for key in [":", "s"] {
+            service
+                .dispatch("snippet.feed", format!(r#"{{"key":"{key}"}}"#).as_bytes())
+                .expect("feed");
+        }
+        service
+            .dispatch("focus.capture", b"{}")
+            .expect("focus capture");
+        let state: Value =
+            serde_json::from_slice(&service.dispatch("snippet.state", b"{}").expect("state"))
+                .expect("decode state");
+        assert_eq!(state["buffer"], "");
+
+        // Completing "ig" after focus.capture must not expand ":sig".
+        for key in ["i", "g"] {
+            let reply: Value = serde_json::from_slice(
+                &service
+                    .dispatch("snippet.feed", format!(r#"{{"key":"{key}"}}"#).as_bytes())
+                    .expect("feed"),
+            )
+            .expect("decode");
+            assert_eq!(reply["expanded"], Value::Null);
+        }
+
+        // Repeat for focus.restore.
+        service
+            .dispatch("snippet.feed", br#"{"key":"\u0015"}"#)
+            .expect("ctrl+u");
+        for key in [":", "s"] {
+            service
+                .dispatch("snippet.feed", format!(r#"{{"key":"{key}"}}"#).as_bytes())
+                .expect("feed");
+        }
+        service
+            .dispatch("focus.restore", b"{}")
+            .expect("focus restore");
+        let state: Value =
+            serde_json::from_slice(&service.dispatch("snippet.state", b"{}").expect("state"))
+                .expect("decode state");
+        assert_eq!(state["buffer"], "");
+        for key in ["i", "g"] {
+            let reply: Value = serde_json::from_slice(
+                &service
+                    .dispatch("snippet.feed", format!(r#"{{"key":"{key}"}}"#).as_bytes())
+                    .expect("feed"),
+            )
+            .expect("decode");
+            assert_eq!(reply["expanded"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn secure_input_transition_via_state_clears_buffer_without_password_keystrokes() {
+        let guard = SecureInputGuard::new(false);
+        let mut service = HelperControlPlane::with_hotkey_backend(
+            MockFocusBackend::successful(FocusSnapshot::default(), BackendRestoreResult::Restored),
+            Box::new(CountingBackend {
+                registers: Arc::new(Mutex::new(Vec::new())),
+                unregisters: Arc::new(Mutex::new(Vec::new())),
+                fail_register: false,
+            }),
+        );
+        service.set_secure_input_detector(Box::new(guard.clone()));
+        service
+            .dispatch(
+                "snippet.register",
+                br#"{"trigger":":sig","template":"Best regards"}"#,
+            )
+            .expect("register snippet");
+
+        for key in [":", "s"] {
+            service
+                .dispatch("snippet.feed", format!(r#"{{"key":"{key}"}}"#).as_bytes())
+                .expect("feed");
+        }
+        // Enter password field; only snippet.state runs (no keystrokes fed).
+        guard.pause();
+        let state_secure: Value =
+            serde_json::from_slice(&service.dispatch("snippet.state", b"{}").expect("state"))
+                .expect("decode");
+        assert_eq!(state_secure["secure_input"], Value::Bool(true));
+        assert_eq!(state_secure["buffer"], "");
+
+        // Leave password field and type "ig" — buffer must stay cleared.
+        guard.resume();
+        for key in ["i", "g"] {
+            let reply: Value = serde_json::from_slice(
+                &service
+                    .dispatch("snippet.feed", format!(r#"{{"key":"{key}"}}"#).as_bytes())
+                    .expect("feed"),
+            )
+            .expect("decode");
+            assert_eq!(reply["expanded"], Value::Null);
+        }
     }
 }

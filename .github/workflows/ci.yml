@@ -33,6 +33,13 @@ jobs:
       - name: Governance unit tests
         shell: bash
         run: node --test tools/check-workspace-bounds/*.test.mjs tools/lint/*.test.mjs
+      - name: macOS packaging and script tests
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          bash -n scripts/macos/build-app-bundle.sh
+          bash -n scripts/macos/login-item.sh
+          node --test scripts/macos/macos-scripts.test.mjs
       - name: Run local governance gates
         shell: bash
         run: node tools/lint/run-all.mjs

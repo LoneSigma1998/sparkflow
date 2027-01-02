@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -26,6 +26,7 @@ pub const MAX_SNIPPETS_FILE_BYTES: usize = 1024 * 1024;
 pub struct SecureInputGuard {
     secure: Arc<AtomicBool>,
     override_set: Arc<AtomicBool>,
+    secure_epoch: Arc<AtomicU64>,
 }
 
 /// Platform adapters can implement this trait when they obtain the state from
@@ -46,6 +47,7 @@ impl SecureInputGuard {
         Self {
             secure: Arc::new(AtomicBool::new(secure_input_enabled)),
             override_set: Arc::new(AtomicBool::new(true)),
+            secure_epoch: Arc::new(AtomicU64::new(u64::from(secure_input_enabled))),
         }
     }
 
@@ -56,7 +58,13 @@ impl SecureInputGuard {
         Self {
             secure: Arc::new(AtomicBool::new(false)),
             override_set: Arc::new(AtomicBool::new(false)),
+            secure_epoch: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    #[must_use]
+    pub fn secure_epoch(&self) -> u64 {
+        self.secure_epoch.load(Ordering::Acquire)
     }
 
     pub fn is_secure_input_enabled(&self) -> bool {
@@ -72,6 +80,9 @@ impl SecureInputGuard {
     }
 
     pub fn set_secure_input(&self, enabled: bool) {
+        if enabled {
+            self.secure_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         self.secure.store(enabled, Ordering::Release);
         self.override_set.store(true, Ordering::Release);
     }
@@ -281,6 +292,7 @@ pub struct SnippetExpander {
     snippets: HashMap<String, String>,
     buffer: VecDeque<char>,
     secure_input: SecureInputGuard,
+    last_secure_epoch: u64,
     context: PlaceholderContext,
 }
 
@@ -299,10 +311,12 @@ impl SnippetExpander {
     }
 
     pub fn with_guard(secure_input: SecureInputGuard) -> Self {
+        let last_secure_epoch = secure_input.secure_epoch();
         Self {
             snippets: HashMap::new(),
             buffer: VecDeque::with_capacity(MAX_BUFFER_CHARS),
             secure_input,
+            last_secure_epoch,
             context: PlaceholderContext::current(),
         }
     }
@@ -454,10 +468,13 @@ impl SnippetExpander {
 
     pub fn clear(&mut self) {
         self.buffer.clear();
+        self.last_secure_epoch = self.secure_input.secure_epoch();
     }
 
     pub fn buffer_contents(&self) -> String {
-        if self.secure_input.is_enabled() {
+        if self.secure_input.is_enabled()
+            || self.secure_input.secure_epoch() != self.last_secure_epoch
+        {
             String::new()
         } else {
             self.buffer.iter().collect()
@@ -465,15 +482,21 @@ impl SnippetExpander {
     }
 
     pub fn buffer_len(&self) -> usize {
-        if self.secure_input.is_enabled() {
+        if self.secure_input.is_enabled()
+            || self.secure_input.secure_epoch() != self.last_secure_epoch
+        {
             0
         } else {
             self.buffer.len()
         }
     }
 
-    pub fn set_secure_input(&self, enabled: bool) {
+    pub fn set_secure_input(&mut self, enabled: bool) {
         self.secure_input.set_secure_input(enabled);
+        if enabled {
+            self.buffer.clear();
+            self.last_secure_epoch = self.secure_input.secure_epoch();
+        }
     }
 
     pub fn set_context(&mut self, context: PlaceholderContext) {
@@ -520,20 +543,25 @@ impl SnippetExpander {
     /// Feeds one key and returns detailed expansion info (text, backspace count, cursor offset)
     /// when a registered trigger is recognized. Secure Input causes the key to be discarded immediately.
     pub fn feed_key_detailed(&mut self, key: char) -> Option<SnippetExpansion> {
+        let epoch = self.secure_input.secure_epoch();
         if self.secure_input.is_enabled() {
             self.buffer.clear();
+            self.last_secure_epoch = epoch;
             return None;
         }
-        if matches!(key, '\r' | '\n' | '\t' | '\u{1b}') || ('\u{f700}'..='\u{f8ff}').contains(&key)
-        {
+        if epoch != self.last_secure_epoch {
             self.buffer.clear();
-            return None;
+            self.last_secure_epoch = epoch;
         }
         if key == '\u{8}' || key == '\u{7f}' {
             self.buffer.pop_back();
             return None;
         }
-        if key.is_control() {
+        if ('\u{00}'..='\u{1f}').contains(&key)
+            || ('\u{f700}'..='\u{f8ff}').contains(&key)
+            || key.is_control()
+        {
+            self.buffer.clear();
             return None;
         }
         if self.buffer.len() == MAX_BUFFER_CHARS {
@@ -572,7 +600,7 @@ impl SnippetExpander {
 
     /// Clears recognition state after the active window changes.
     pub fn reset_for_window_change(&mut self) {
-        self.buffer.clear();
+        self.clear();
     }
 }
 
@@ -780,5 +808,79 @@ mod tests {
             expander.load_from_file(&link),
             Err(SnippetError::SymlinkRejected)
         );
+    }
+
+    #[test]
+    fn set_secure_input_true_clears_buffer_and_prevents_cross_password_trigger() {
+        let mut expander = SnippetExpander::new();
+        expander.register(":sig", "Best regards").expect("register");
+        assert_eq!(expander.feed_key(':'), None);
+        assert_eq!(expander.feed_key('s'), None);
+        assert_eq!(expander.buffer_contents(), ":s");
+
+        // Entering a password field clears the buffer immediately even if no keys arrive during Secure Input.
+        expander.set_secure_input(true);
+        assert!(expander.buffer_contents().is_empty());
+        assert_eq!(expander.buffer_len(), 0);
+
+        // Exiting the password field must not allow ":s" + "ig" to concatenate and trigger.
+        expander.set_secure_input(false);
+        assert!(expander.buffer_contents().is_empty());
+        assert_eq!(expander.feed_key('i'), None);
+        assert_eq!(expander.feed_key('g'), None);
+        assert_eq!(expander.buffer_contents(), "ig");
+    }
+
+    #[test]
+    fn shared_guard_pause_resume_without_keys_discards_pre_password_buffer() {
+        let guard = SecureInputGuard::new(false);
+        let mut expander = SnippetExpander::with_guard(guard.clone());
+        expander.register(":sig", "Best regards").expect("register");
+        assert_eq!(expander.feed_key(':'), None);
+        assert_eq!(expander.feed_key('s'), None);
+
+        guard.pause();
+        guard.resume();
+        assert!(expander.buffer_contents().is_empty());
+        assert_eq!(expander.buffer_len(), 0);
+        assert_eq!(expander.feed_key('i'), None);
+        assert_eq!(expander.feed_key('g'), None);
+        assert_eq!(expander.buffer_contents(), "ig");
+    }
+
+    #[test]
+    fn ascii_control_keys_clear_buffer_while_backspace_pops_one_char() {
+        let mut expander = SnippetExpander::new();
+        expander.register(":sig", "Best regards").expect("register");
+
+        // Every ASCII control byte in 0x00..=0x1F except BS (0x08) must clear the buffer.
+        for byte in 0x00u8..=0x1fu8 {
+            if byte == 0x08 {
+                continue;
+            }
+            expander.clear();
+            assert_eq!(expander.feed_key(':'), None);
+            assert_eq!(expander.feed_key('s'), None);
+            assert_eq!(expander.feed_key(byte as char), None);
+            assert_eq!(
+                expander.buffer_len(),
+                0,
+                "control key 0x{byte:02x} must clear buffer"
+            );
+            assert_eq!(expander.feed_key('i'), None);
+            assert_eq!(expander.feed_key('g'), None);
+        }
+
+        // Explicit backspace (BS 0x08 and DEL 0x7F) only pops the previous character.
+        for bs in ['\u{8}', '\u{7f}'] {
+            expander.clear();
+            assert_eq!(expander.feed_key(':'), None);
+            assert_eq!(expander.feed_key('s'), None);
+            assert_eq!(expander.feed_key('x'), None);
+            assert_eq!(expander.feed_key(bs), None);
+            assert_eq!(expander.buffer_contents(), ":s");
+            assert_eq!(expander.feed_key('i'), None);
+            assert_eq!(expander.feed_key('g'), Some("Best regards".into()));
+        }
     }
 }

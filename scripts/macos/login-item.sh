@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -u patsub_replacement 2>/dev/null || true
 
 LABEL="com.sparkflow.bar"
 PLIST_NAME="${LABEL}.plist"
@@ -35,6 +36,25 @@ xml_escape() {
   s="${s//\"/&quot;}"
   s="${s//\'/&apos;}"
   printf '%s' "$s"
+}
+
+xml_unescape() {
+  local s="$1"
+  local out=""
+  while [[ "$s" == *"&"* ]]; do
+    out+="${s%%&*}"
+    s="${s#*&}"
+    case "$s" in
+      amp\;*)  out+="&";  s="${s#amp;}" ;;
+      lt\;*)   out+="<";  s="${s#lt;}" ;;
+      gt\;*)   out+=">";  s="${s#gt;}" ;;
+      quot\;*) out+="\""; s="${s#quot;}" ;;
+      apos\;*) out+="'";  s="${s#apos;}" ;;
+      *)       out+="&" ;;
+    esac
+  done
+  out+="$s"
+  printf '%s' "$out"
 }
 
 json_escape() {
@@ -220,6 +240,7 @@ case "$ACTION" in
           exit
         }
       ' "$PLIST_PATH" || true)"
+      program="$(xml_unescape "$program")"
     fi
     launchctl_state="$(check_launchctl_loaded)"
     if [[ "$JSON_OUT" -eq 1 ]]; then
@@ -270,7 +291,11 @@ case "$ACTION" in
       PROG_ARGS_XML+="    <string>$(xml_escape "$arg")</string>"$'\n'
     done
 
-    LOG_DIR="${TMPDIR:-/tmp}"
+    if [[ "$CUSTOM_LAUNCH_AGENTS_DIR" -eq 1 ]]; then
+      LOG_DIR="$(abs_path "$LAUNCH_AGENTS_DIR")/Logs"
+    else
+      LOG_DIR="${HOME%/}/Library/Logs/Sparkflow"
+    fi
     LOG_DIR="${LOG_DIR%/}"
     STDOUT_LOG="$LOG_DIR/sparkflow-bar.stdout.log"
     STDERR_LOG="$LOG_DIR/sparkflow-bar.stderr.log"
@@ -308,18 +333,26 @@ EOF
 
     if [[ "$DRY_RUN" -eq 1 ]]; then
       if [[ "$JSON_OUT" -eq 1 ]]; then
-        printf '{"action":"install","dry_run":true,"label":"%s","plist_path":"%s","executable":"%s","isolated":%s}\n' \
+        printf '{"action":"install","dry_run":true,"label":"%s","plist_path":"%s","executable":"%s","log_dir":"%s","isolated":%s}\n' \
           "$LABEL" "$(json_escape "$PLIST_PATH")" "$(json_escape "$EXECUTABLE_PATH")" \
+          "$(json_escape "$LOG_DIR")" \
           "$([[ "$CUSTOM_LAUNCH_AGENTS_DIR" -eq 1 ]] && echo true || echo false)"
       else
         echo "[dry-run] Would write LaunchAgent plist to: $PLIST_PATH"
         echo "[dry-run] Executable: $EXECUTABLE_PATH"
+        echo "[dry-run] Log dir: $LOG_DIR (mode 0700)"
         printf '%s\n' "$PLIST_CONTENT"
       fi
       exit 0
     fi
 
+    if [[ -L "$LOG_DIR" ]]; then
+      echo "error: refusing symlink log directory: $LOG_DIR" >&2
+      exit 1
+    fi
     mkdir -p "$LAUNCH_AGENTS_DIR"
+    mkdir -p "$LOG_DIR"
+    chmod 0700 "$LOG_DIR"
     printf '%s\n' "$PLIST_CONTENT" > "$PLIST_PATH"
     chmod 0644 "$PLIST_PATH"
 
@@ -339,11 +372,12 @@ EOF
     fi
 
     if [[ "$JSON_OUT" -eq 1 ]]; then
-      printf '{"action":"install","dry_run":false,"label":"%s","plist_path":"%s","executable":"%s","launchctl":"%s","isolated":%s}\n' \
+      printf '{"action":"install","dry_run":false,"label":"%s","plist_path":"%s","executable":"%s","log_dir":"%s","launchctl":"%s","isolated":%s}\n' \
         "$LABEL" "$(json_escape "$PLIST_PATH")" "$(json_escape "$EXECUTABLE_PATH")" \
+        "$(json_escape "$LOG_DIR")" \
         "$launchctl_result" "$([[ "$CUSTOM_LAUNCH_AGENTS_DIR" -eq 1 ]] && echo true || echo false)"
     else
-      echo "Installed LaunchAgent: $PLIST_PATH (executable=$EXECUTABLE_PATH, launchctl=$launchctl_result)"
+      echo "Installed LaunchAgent: $PLIST_PATH (executable=$EXECUTABLE_PATH, log_dir=$LOG_DIR, launchctl=$launchctl_result)"
     fi
     ;;
 

@@ -123,7 +123,12 @@ export function buildIsolatedEnv(workDir, baseEnv = process.env) {
 /**
  * 1. Verify Sparkflow.app bundle structure, Info.plist, executables, codesign, and helper --self-test.
  */
-export function checkBundleAndPermissions({ appBundle, binDir, env = process.env }) {
+export function checkBundleAndPermissions({
+  appBundle,
+  binDir,
+  env = process.env,
+  requireCodesign = false,
+}) {
   const start = nowMs();
   const errors = [];
   const metrics = {
@@ -132,10 +137,12 @@ export function checkBundleAndPermissions({ appBundle, binDir, env = process.env
     bundle_id: null,
     ls_ui_element: null,
     high_res_capable: null,
+    apple_events_usage_description: null,
     macos_binaries_ok: false,
     helper_binaries_ok: false,
     icon_present: false,
     studio_web_present: false,
+    ad_hoc_signed: null,
     codesign_status: 'not_checked',
     helper_self_test: null,
     tcc: null,
@@ -151,6 +158,7 @@ export function checkBundleAndPermissions({ appBundle, binDir, env = process.env
     const executable = readPlistString(xml, 'CFBundleExecutable');
     metrics.ls_ui_element = readPlistBool(xml, 'LSUIElement');
     metrics.high_res_capable = readPlistBool(xml, 'NSHighResolutionCapable');
+    metrics.apple_events_usage_description = readPlistString(xml, 'NSAppleEventsUsageDescription');
     const minOs = readPlistString(xml, 'LSMinimumSystemVersion');
 
     if (metrics.bundle_id !== 'com.sparkflow.bar') {
@@ -167,6 +175,9 @@ export function checkBundleAndPermissions({ appBundle, binDir, env = process.env
     }
     if (metrics.high_res_capable !== true) {
       errors.push(`expected NSHighResolutionCapable=true, got ${String(metrics.high_res_capable)}`);
+    }
+    if (!metrics.apple_events_usage_description || !metrics.apple_events_usage_description.trim()) {
+      errors.push('missing NSAppleEventsUsageDescription in Info.plist');
     }
     if (!minOs) {
       errors.push('missing LSMinimumSystemVersion in Info.plist');
@@ -201,9 +212,34 @@ export function checkBundleAndPermissions({ appBundle, binDir, env = process.env
     path.join(appBundle, 'Contents', 'Resources', 'studio-web', 'index.html'),
   );
 
+  let bundleMeta = null;
+  const bundleMetaPath = path.join(appBundle, 'Contents', 'Resources', 'bundle-metadata.json');
+  if (fs.existsSync(bundleMetaPath)) {
+    try {
+      bundleMeta = JSON.parse(fs.readFileSync(bundleMetaPath, 'utf8'));
+      metrics.ad_hoc_signed = Boolean(bundleMeta?.ad_hoc_signed);
+    } catch (err) {
+      errors.push(`invalid bundle-metadata.json: ${err.message}`);
+    }
+  }
+
   if (process.platform === 'darwin' && fs.existsSync(appBundle)) {
     const cs = runSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', appBundle], { env });
-    metrics.codesign_status = cs.status === 0 ? 'valid' : 'unsigned_or_ad_hoc_missing';
+    if (cs.status === 0 && !cs.error) {
+      metrics.codesign_status = 'valid';
+    } else {
+      const detail = (cs.stderr || cs.stdout || cs.error?.message || `exit=${cs.status}`).trim();
+      const unsignedOnly = !cs.error && /code object is not signed at all/i.test(detail);
+      const explicitlyUnsigned = bundleMeta !== null
+        && bundleMeta.ad_hoc_signed === false
+        && !requireCodesign;
+      if (explicitlyUnsigned && unsignedOnly) {
+        metrics.codesign_status = 'unsigned';
+      } else {
+        metrics.codesign_status = 'failed';
+        errors.push(`codesign --verify --deep --strict failed: ${detail}`);
+      }
+    }
   }
 
   // Run sparkflow-helper --self-test from bundle Helpers (or binDir fallback)
@@ -790,6 +826,14 @@ print(String(data: json, encoding: .utf8)!)
 }
 
 /**
+ * Copies repository starter plugins from `<repoRoot>/examples/plugins` into the isolated live plugins dir.
+ */
+export function prepareLiveStarterPlugins(repoRoot, livePluginsDir) {
+  const starterPluginsDir = path.join(repoRoot, 'examples', 'plugins');
+  return copyStarterPlugins(starterPluginsDir, livePluginsDir);
+}
+
+/**
  * 5. Real GUI resident process E2E (active WindowServer + --live-gui required).
  */
 export async function checkLiveGuiResident({
@@ -834,10 +878,13 @@ export async function checkLiveGuiResident({
   const livePluginsDir = path.join(workDir, 'live-plugins');
   fs.mkdirSync(liveDataDir, { recursive: true });
   fs.mkdirSync(livePluginsDir, { recursive: true });
+  let starterPluginsCopied = [];
   try {
-    copyStarterPlugins(repoRoot, livePluginsDir);
-  } catch {
-    // Starter plugins optional if running outside full source tree
+    starterPluginsCopied = prepareLiveStarterPlugins(repoRoot, livePluginsDir);
+  } catch (err) {
+    errors.push(
+      `failed to copy starter plugins from ${path.join(repoRoot, 'examples', 'plugins')}: ${err.message}`,
+    );
   }
 
   const barBin = resolveBinary(binDir, 'sparkflow-bar', process.platform);
@@ -858,6 +905,7 @@ export async function checkLiveGuiResident({
   const metrics = {
     pid: child.pid ?? null,
     duration_sec: durationSec,
+    starter_plugins_loaded: starterPluginsCopied,
     steady_phys_footprint_bytes: null,
     steady_rss_bytes: null,
     steady_cpu_percent: null,

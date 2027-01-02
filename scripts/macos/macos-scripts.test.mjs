@@ -12,11 +12,13 @@ import {
   assertValidReportShape,
   buildMinimalAlfredWorkflowZip,
   checkAppKitMemory,
+  checkBundleAndPermissions,
   checkCoreBenchmarks,
   checkLiveGuiResident,
   checkRetinaScreenshots,
   parseArgs,
   percentile,
+  prepareLiveStarterPlugins,
   renderMarkdownReport,
   runRealMachineSuite,
 } from './real-machine-e2e.mjs';
@@ -278,6 +280,7 @@ test('build-app-bundle.sh supports --dry-run and produces valid Sparkflow.app la
     assert.match(plist, /<key>CFBundleName<\/key><string>Sparkflow<\/string>/);
     assert.match(plist, /<key>CFBundleExecutable<\/key><string>sparkflow-bar<\/string>/);
     assert.match(plist, /<key>LSUIElement<\/key><true\/>/);
+    assert.match(plist, /<key>NSAppleEventsUsageDescription<\/key><string>[^<]+Apple Events[^<]+<\/string>/);
     assert.match(plist, /<key>NSHighResolutionCapable<\/key><true\/>/);
     assert.match(plist, /<key>LSMinimumSystemVersion<\/key><string>13\.0<\/string>/);
 
@@ -338,11 +341,25 @@ test('build-app-bundle.sh supports --dry-run and produces valid Sparkflow.app la
 test('login-item.sh manages com.sparkflow.bar.plist strictly inside --launch-agents-dir', () => {
   const tmp = makeTempDir('sparkflow-login-item-test-');
   try {
-    const fakeApp = path.join(tmp, 'Apps & Tools', 'Sparkflow.app');
+    const fakeApp = path.join(tmp, "Apps & 'Tools'", 'Sparkflow.app');
     const fakeBin = path.join(fakeApp, 'Contents', 'MacOS', 'sparkflow-bar');
     const agentsDir = path.join(tmp, 'LaunchAgents');
     const dataDir = path.join(tmp, 'data');
+    const fakeHome = path.join(tmp, 'fake-home');
+    fs.mkdirSync(fakeHome, { recursive: true });
     writeExecutable(fakeBin, '#!/usr/bin/env bash\necho ok\n');
+
+    // Default (no --launch-agents-dir) dry-run targets ~/Library/Logs/Sparkflow (not /tmp) and writes nothing
+    const defaultDry = spawnSync(
+      'bash',
+      [LOGIN_ITEM_SCRIPT, '--install', fakeApp, '--dry-run'],
+      { encoding: 'utf8', env: { ...process.env, HOME: fakeHome } },
+    );
+    assert.equal(defaultDry.status, 0, defaultDry.stderr);
+    assert.match(defaultDry.stdout, /Library\/Logs\/Sparkflow\/sparkflow-bar\.stdout\.log/);
+    assert.match(defaultDry.stdout, /Library\/Logs\/Sparkflow\/sparkflow-bar\.stderr\.log/);
+    assert.doesNotMatch(defaultDry.stdout, /<string>\/tmp\//);
+    assert.equal(fs.existsSync(path.join(fakeHome, 'Library')), false, 'dry-run must not create ~/Library');
 
     // Initial status: not installed
     const st0 = spawnSync(
@@ -371,8 +388,9 @@ test('login-item.sh manages com.sparkflow.bar.plist strictly inside --launch-age
     assert.equal(dry.status, 0, dry.stderr);
     assert.equal(JSON.parse(dry.stdout).dry_run, true);
     assert.equal(fs.existsSync(path.join(agentsDir, 'com.sparkflow.bar.plist')), false);
+    assert.equal(fs.existsSync(path.join(agentsDir, 'Logs')), false);
 
-    // Real isolated install with XML special chars (&) in path
+    // Real isolated install with XML special chars (& and ') in path
     const inst = spawnSync(
       'bash',
       [
@@ -391,17 +409,26 @@ test('login-item.sh manages com.sparkflow.bar.plist strictly inside --launch-age
     assert.equal(instJson.isolated, true);
     assert.equal(instJson.launchctl, 'skipped');
 
+    // Isolated log directory lives under --launch-agents-dir/Logs with 0700 permissions (never /tmp or $HOME)
+    const isolatedLogDir = path.join(agentsDir, 'Logs');
+    assert.equal(fs.existsSync(isolatedLogDir), true, 'isolated Logs directory should be created');
+    assert.equal(fs.statSync(isolatedLogDir).mode & 0o777, 0o700, 'log directory must be chmod 700');
+    assert.equal(instJson.log_dir, fs.realpathSync(isolatedLogDir));
+
     const plistPath = path.join(agentsDir, 'com.sparkflow.bar.plist');
     assert.equal(fs.existsSync(plistPath), true);
     const xml = fs.readFileSync(plistPath, 'utf8');
     assert.match(xml, /<string>com\.sparkflow\.bar<\/string>/);
-    assert.match(xml, /Apps &amp; Tools\/Sparkflow\.app\/Contents\/MacOS\/sparkflow-bar/);
+    assert.match(xml, /Apps &amp; &apos;Tools&apos;\/Sparkflow\.app\/Contents\/MacOS\/sparkflow-bar/);
     assert.match(xml, /<string>--resident<\/string>/);
     assert.match(xml, /<string>--data-dir<\/string>/);
     assert.match(xml, /<string>alt\+space<\/string>/);
     assert.match(xml, /<key>RunAtLoad<\/key>\s*<true\/>/);
+    assert.match(xml, /LaunchAgents\/Logs\/sparkflow-bar\.stdout\.log/);
+    assert.match(xml, /LaunchAgents\/Logs\/sparkflow-bar\.stderr\.log/);
+    assert.doesNotMatch(xml, /<string>\/tmp\//);
 
-    // Status after install
+    // Status after install unescapes XML entities cleanly
     const st1 = spawnSync(
       'bash',
       [LOGIN_ITEM_SCRIPT, '--status', '--launch-agents-dir', agentsDir, '--json'],
@@ -411,6 +438,8 @@ test('login-item.sh manages com.sparkflow.bar.plist strictly inside --launch-age
     const st1Json = JSON.parse(st1.stdout);
     assert.equal(st1Json.installed, true);
     assert.equal(st1Json.valid_plist, true);
+    assert.equal(st1Json.program, fs.realpathSync(fakeBin));
+    assert.doesNotMatch(st1Json.program, /&amp;|&apos;|&quot;|&lt;|&gt;/);
 
     // Uninstall dry-run preserves plist
     const unDry = spawnSync(
@@ -568,6 +597,111 @@ test('real-machine-e2e.mjs runs full isolated suite, emits JSON + Markdown, and 
     const cliJson = JSON.parse(cliRes.stdout);
     assert.equal(cliJson.overall, 'PASS');
     assert.match(renderMarkdownReport(cliJson), /App Bundle & TCC Permissions/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('prepareLiveStarterPlugins copies examples/plugins and fails closed when missing or invalid', () => {
+  const tmp = makeTempDir('sparkflow-starter-plugins-test-');
+  try {
+    const dest = path.join(tmp, 'live-plugins');
+    const copied = prepareLiveStarterPlugins(REPO_ROOT, dest);
+    assert.ok(copied.length >= 5, `expected >= 5 starter plugins, got ${copied.join(', ')}`);
+    assert.ok(copied.includes('uuid-generator'));
+    assert.ok(copied.includes('wasm-unit-converter'));
+    assert.equal(fs.existsSync(path.join(dest, '.git')), false);
+    assert.equal(fs.existsSync(path.join(dest, 'CLAUDE.md')), false);
+
+    // Missing examples/plugins fails closed instead of silently swallowing
+    const emptyRepo = path.join(tmp, 'empty-repo');
+    fs.mkdirSync(emptyRepo, { recursive: true });
+    assert.throws(
+      () => prepareLiveStarterPlugins(emptyRepo, path.join(tmp, 'dest-empty')),
+      /starter plugins source directory not found/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('checkBundleAndPermissions enforces NSAppleEventsUsageDescription and codesign integrity', () => {
+  const tmp = makeTempDir('sparkflow-codesign-check-test-');
+  try {
+    const binDir = path.join(tmp, 'bin');
+    const unsignedOut = path.join(tmp, 'unsigned');
+    createMockBinaries(binDir);
+
+    const unsignedBuild = spawnSync(
+      'bash',
+      [BUILD_BUNDLE_SCRIPT, '--bin-dir', binDir, '--out-dir', unsignedOut, '--version', '0.1.0'],
+      { encoding: 'utf8' },
+    );
+    assert.equal(unsignedBuild.status, 0, unsignedBuild.stderr);
+    const unsignedApp = path.join(unsignedOut, 'Sparkflow.app');
+
+    // Marking ad_hoc_signed: true on an unsigned bundle MUST fail codesign verification on macOS
+    if (process.platform === 'darwin') {
+      const metaPath = path.join(unsignedApp, 'Contents', 'Resources', 'bundle-metadata.json');
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      meta.ad_hoc_signed = true;
+      fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+
+      const failedClaim = checkBundleAndPermissions({ appBundle: unsignedApp, binDir });
+      assert.equal(failedClaim.status, 'FAIL');
+      assert.equal(failedClaim.metrics.codesign_status, 'failed');
+      assert.ok(
+        failedClaim.errors.some((e) => e.includes('codesign --verify --deep --strict failed')),
+        `expected codesign error, got: ${failedClaim.errors.join('; ')}`,
+      );
+
+      // Ad-hoc signed bundle passes initially, then fails when a sealed resource is tampered with
+      const signedOut = path.join(tmp, 'signed');
+      const signedBuild = spawnSync(
+        'bash',
+        [
+          BUILD_BUNDLE_SCRIPT,
+          '--bin-dir', binDir,
+          '--out-dir', signedOut,
+          '--version', '0.1.0',
+          '--ad-hoc-sign',
+        ],
+        { encoding: 'utf8' },
+      );
+      assert.equal(signedBuild.status, 0, signedBuild.stderr);
+      const signedApp = path.join(signedOut, 'Sparkflow.app');
+
+      const signedPass = checkBundleAndPermissions({ appBundle: signedApp, binDir });
+      assert.equal(signedPass.status, 'PASS', signedPass.errors.join('; '));
+      assert.equal(signedPass.metrics.ad_hoc_signed, true);
+      assert.equal(signedPass.metrics.codesign_status, 'valid');
+
+      // Tamper a sealed resource inside the signed bundle -> codesign verify must fail closed
+      fs.writeFileSync(
+        path.join(signedApp, 'Contents', 'Resources', 'tampered.txt'),
+        'unauthorized modification',
+      );
+      const tamperedFail = checkBundleAndPermissions({ appBundle: signedApp, binDir });
+      assert.equal(tamperedFail.status, 'FAIL');
+      assert.equal(tamperedFail.metrics.codesign_status, 'failed');
+      assert.ok(
+        tamperedFail.errors.some((e) => e.includes('codesign --verify --deep --strict failed')),
+        `expected codesign tamper error, got: ${tamperedFail.errors.join('; ')}`,
+      );
+    }
+
+    // Missing NSAppleEventsUsageDescription in Info.plist fails closed
+    const plistPath = path.join(unsignedApp, 'Contents', 'Info.plist');
+    const stripped = fs
+      .readFileSync(plistPath, 'utf8')
+      .replace(/.*NSAppleEventsUsageDescription.*\n/, '');
+    fs.writeFileSync(plistPath, stripped);
+    const missingDesc = checkBundleAndPermissions({ appBundle: unsignedApp, binDir });
+    assert.equal(missingDesc.status, 'FAIL');
+    assert.ok(
+      missingDesc.errors.some((e) => e.includes('NSAppleEventsUsageDescription')),
+      `expected NSAppleEventsUsageDescription error, got: ${missingDesc.errors.join('; ')}`,
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
