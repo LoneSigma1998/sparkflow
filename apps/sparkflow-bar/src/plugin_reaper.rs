@@ -238,19 +238,44 @@ impl CleanupCoordinator {
         }
     }
 
-    fn enqueue_closure(&self, task: CleanupClosure, increment_pending: bool) {
+    fn try_claim_one_slot(&self) -> Result<(), PluginError> {
+        if !self.is_healthy() {
+            return Err(PluginError::Execution(
+                "cleanup coordinator is not healthy".into(),
+            ));
+        }
+        loop {
+            let cur = self.pending.load(Ordering::Acquire);
+            if cur >= MAX_PENDING_CLEANUP_TASKS {
+                return Err(PluginError::Execution(
+                    "cleanup coordinator saturated".into(),
+                ));
+            }
+            if self
+                .pending
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    fn enqueue_closure_reserved(&self, task: CleanupClosure) {
         let mut queue = self.closures.lock().unwrap_or_else(|e| e.into_inner());
-        let total = if increment_pending {
-            self.pending.fetch_add(1, Ordering::AcqRel) + 1
-        } else {
-            self.pending.load(Ordering::Acquire)
-        };
+        let total = self.pending.load(Ordering::Acquire);
         queue.push_back(task);
         if total >= MAX_PENDING_CLEANUP_TASKS {
             self.closures_cv.notify_all();
         } else {
             self.closures_cv.notify_one();
         }
+    }
+
+    fn try_enqueue_closure(&self, task: CleanupClosure) -> Result<(), PluginError> {
+        self.try_claim_one_slot()?;
+        self.enqueue_closure_reserved(task);
+        Ok(())
     }
 
     fn pop_closure_blocking(&self) -> Option<CleanupClosure> {
@@ -269,13 +294,16 @@ impl CleanupCoordinator {
         }
     }
 
-    fn enqueue_poll(&self, entry: PollEntry, increment_pending: bool) {
+    fn enqueue_poll_reserved(&self, entry: PollEntry) {
         let mut queue = self.polls.lock().unwrap_or_else(|e| e.into_inner());
-        if increment_pending {
-            self.pending.fetch_add(1, Ordering::AcqRel);
-        }
         queue.push_back(entry);
         self.polls_cv.notify_one();
+    }
+
+    fn try_enqueue_poll(&self, entry: PollEntry) -> Result<(), PluginError> {
+        self.try_claim_one_slot()?;
+        self.enqueue_poll_reserved(entry);
+        Ok(())
     }
 
     fn sweep_polls_once(&self, local: &mut VecDeque<PollEntry>) -> usize {
@@ -353,14 +381,27 @@ pub(crate) struct CleanupSlotReservation {
 }
 
 impl CleanupSlotReservation {
+    /// Splits off `count` reserved slots into a separate [`CleanupSlotReservation`]
+    /// without releasing capacity back to the pool.
+    pub(crate) fn split(&mut self, count: usize) -> Option<Self> {
+        if count == 0 || self.remaining < count {
+            return None;
+        }
+        self.remaining -= count;
+        Some(Self {
+            coord: Arc::clone(&self.coord),
+            remaining: count,
+        })
+    }
+
     /// Consumes one reserved slot to enqueue a finite active cleanup closure.
     /// The slot is released ONLY after the worker finishes running `task`.
     pub(crate) fn submit_cleanup(mut self, task: impl FnOnce() + Send + 'static) {
         if self.remaining > 0 {
             self.remaining -= 1;
-            self.coord.enqueue_closure(Box::new(task), false);
+            self.coord.enqueue_closure_reserved(Box::new(task));
         } else {
-            self.coord.enqueue_closure(Box::new(task), true);
+            let _ = self.coord.try_enqueue_closure(Box::new(task));
         }
     }
 
@@ -369,9 +410,27 @@ impl CleanupSlotReservation {
     pub(crate) fn submit_join_handle(mut self, handle: JoinHandle<()>) {
         if self.remaining > 0 {
             self.remaining -= 1;
-            self.coord.enqueue_poll(PollEntry::Join(handle), false);
+            self.coord.enqueue_poll_reserved(PollEntry::Join(handle));
+        } else if self
+            .coord
+            .try_enqueue_poll(PollEntry::Join(handle))
+            .is_err()
+        {
+            // Saturated fallback: slot count invariant is preserved.
+        }
+    }
+
+    /// Consumes one reserved slot to register a non-blocking poll closure on
+    /// `sf-reap-poll`. The slot is released ONLY when `poll_fn` returns `true`.
+    pub(crate) fn submit_poll_cleanup(mut self, poll_fn: impl FnMut() -> bool + Send + 'static) {
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            self.coord
+                .enqueue_poll_reserved(PollEntry::Poll(Box::new(poll_fn)));
         } else {
-            self.coord.enqueue_poll(PollEntry::Join(handle), true);
+            let _ = self
+                .coord
+                .try_enqueue_poll(PollEntry::Poll(Box::new(poll_fn)));
         }
     }
 }
@@ -402,24 +461,30 @@ fn try_coordinator() -> Result<Arc<CleanupCoordinator>, PluginError> {
 }
 
 /// Atomically verifies the cleanup coordinator is alive and reserves `count`
-/// cleanup slots BEFORE spawning any child process or background scan thread.
+/// cleanup slots BEFORE spawning any child process, host session, or scan thread.
 pub(crate) fn reserve_cleanup_slots(count: usize) -> Result<CleanupSlotReservation, PluginError> {
     let coord = try_coordinator()?;
     coord.try_reserve_slots(count)
 }
 
-/// Transfers a finite active cleanup closure (host teardown, process-tree kill,
-/// socket-dir removal) to the dedicated `sf-cleanup-*` workers. Never blocks
-/// the caller thread and is isolated from wedged `JoinHandle` / busy-slot polls.
-pub(crate) fn submit_cleanup(task: impl FnOnce() + Send + 'static) {
-    match try_coordinator() {
-        Ok(coord) => coord.enqueue_closure(Box::new(task), true),
-        Err(_) => task(),
-    }
+/// Transfers a finite active cleanup closure to the dedicated `sf-cleanup-*`
+/// workers, strictly capped by `MAX_PENDING_CLEANUP_TASKS`. Fails closed on
+/// saturation or coordinator startup failure (never silently running blocking
+/// teardown inline during admission).
+pub(crate) fn try_submit_cleanup(task: impl FnOnce() + Send + 'static) -> Result<(), PluginError> {
+    let coord = try_coordinator()?;
+    coord.try_enqueue_closure(Box::new(task))
 }
 
-/// Transfers a cleanup closure using an already-reserved slot if present, or
-/// falls back to [`submit_cleanup`].
+/// Best-effort bounded cleanup submission used only on teardown paths that
+/// could not pre-reserve a slot; strictly obeys `MAX_PENDING_CLEANUP_TASKS`.
+pub(crate) fn submit_cleanup(task: impl FnOnce() + Send + 'static) {
+    let _ = try_submit_cleanup(task);
+}
+
+/// Transfers a cleanup closure using an already-reserved slot (guaranteed O(1)
+/// admission with zero bypass), falling back to bounded [`try_submit_cleanup`]
+/// only if no reservation was attached.
 pub(crate) fn submit_cleanup_reserved(
     reservation: Option<CleanupSlotReservation>,
     task: impl FnOnce() + Send + 'static,
@@ -430,21 +495,45 @@ pub(crate) fn submit_cleanup_reserved(
     }
 }
 
+/// Transfers ownership of an unfinished `JoinHandle` to `sf-reap-poll` using a
+/// pre-reserved slot if provided, or strictly capped by `MAX_PENDING_CLEANUP_TASKS`.
+pub(crate) fn submit_join_handle_reserved(
+    reservation: Option<CleanupSlotReservation>,
+    handle: JoinHandle<()>,
+) {
+    match reservation {
+        Some(res) => res.submit_join_handle(handle),
+        None => submit_join_handle(handle),
+    }
+}
+
 /// Transfers ownership of an unfinished `JoinHandle` to the non-blocking
-/// `sf-reap-poll` thread, which joins it in O(1) only after `is_finished()`.
+/// `sf-reap-poll` thread, strictly capped by `MAX_PENDING_CLEANUP_TASKS`.
 pub(crate) fn submit_join_handle(handle: JoinHandle<()>) {
     if let Ok(coord) = try_coordinator() {
-        coord.enqueue_poll(PollEntry::Join(handle), true);
+        let _ = coord.try_enqueue_poll(PollEntry::Join(handle));
     } else if handle.is_finished() {
         let _ = handle.join();
     }
 }
 
+/// Registers a non-blocking poll closure on `sf-reap-poll` using a pre-reserved
+/// slot if provided, or strictly capped by `MAX_PENDING_CLEANUP_TASKS`.
+pub(crate) fn submit_poll_cleanup_reserved(
+    reservation: Option<CleanupSlotReservation>,
+    poll_fn: impl FnMut() -> bool + Send + 'static,
+) {
+    match reservation {
+        Some(res) => res.submit_poll_cleanup(poll_fn),
+        None => submit_poll_cleanup(poll_fn),
+    }
+}
+
 /// Registers a non-blocking poll closure on `sf-reap-poll` (invoked every 15ms
-/// until it returns `true`), keeping `sf-cleanup-*` workers free of `slot.lock()`.
+/// until it returns `true`), strictly capped by `MAX_PENDING_CLEANUP_TASKS`.
 pub(crate) fn submit_poll_cleanup(poll_fn: impl FnMut() -> bool + Send + 'static) {
     if let Ok(coord) = try_coordinator() {
-        coord.enqueue_poll(PollEntry::Poll(Box::new(poll_fn)), true);
+        let _ = coord.try_enqueue_poll(PollEntry::Poll(Box::new(poll_fn)));
     }
 }
 
@@ -581,11 +670,26 @@ mod tests {
         coord.live_workers.store(REAPER_WORKERS, Ordering::Release);
         coord.poller_alive.store(true, Ordering::Release);
         for _ in 0..(MAX_PENDING_CLEANUP_TASKS - 1) {
-            coord.enqueue_poll(PollEntry::Poll(Box::new(|| true)), true);
+            coord
+                .try_enqueue_poll(PollEntry::Poll(Box::new(|| true)))
+                .expect("under cap");
         }
         assert!(!coord.is_overloaded());
-        coord.enqueue_poll(PollEntry::Poll(Box::new(|| true)), true);
+        coord
+            .try_enqueue_poll(PollEntry::Poll(Box::new(|| true)))
+            .expect("exact cap");
         assert!(coord.is_overloaded());
+        // P1-6: unreserved enqueue MUST fail closed past MAX_PENDING_CLEANUP_TASKS!
+        assert!(coord.try_enqueue_closure(Box::new(|| {})).is_err());
+        assert!(
+            coord
+                .try_enqueue_poll(PollEntry::Poll(Box::new(|| true)))
+                .is_err()
+        );
+        assert_eq!(
+            coord.pending.load(Ordering::Acquire),
+            MAX_PENDING_CLEANUP_TASKS
+        );
 
         let mut local = VecDeque::new();
         local.append(&mut *coord.polls.lock().unwrap());

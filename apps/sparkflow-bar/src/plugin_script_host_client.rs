@@ -1,91 +1,88 @@
-//! `sparkflow-script-host` UDS session lifecycle, graceful `Cancel` + disconnect
-//! teardown (`P1-4`), and HMAC-SHA256 `CoreGrantToken` invoke/query RPC (`P0-1`,
-//! `#![forbid(unsafe_code)]`).
+//! Cross-platform `sparkflow-script-host` IPC session lifecycle (Unix UDS &
+//! Windows Named Pipe), graceful `Cancel` + disconnect teardown (`P1-4`),
+//! per-syscall remaining-deadline RPC (`P1-2`), OS-level `read_only_sandbox`
+//! on pure queries (`P0-3`), and HMAC-SHA256 `CoreGrantToken` invoke RPC
+//! (`P0-3`, `P1-8`, `#![forbid(unsafe_code)]`).
 
-#[cfg(unix)]
 use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::io::{self, Write};
+use std::io;
 #[cfg(unix)]
 use std::net::Shutdown;
-#[cfg(unix)]
 use std::path::Path;
-#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-#[cfg(unix)]
 use std::thread;
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-#[cfg(unix)]
 use serde_json::Value;
-#[cfg(unix)]
 use sparkflow_core_protocol::decode_bounded_json;
 
 use super::ScriptHostOutcome;
-#[cfg(unix)]
-use super::plugin_script_auth;
-#[cfg(unix)]
+use super::plugin_script_grant;
 use super::{
     interp_args, kill_reaped_child_group, kill_unreaped_process_tree, sanitized_env,
     script_host_env, script_spec_for, validate_interp_and_script,
 };
 use crate::plugins::PluginQueryBatch;
-use crate::plugins::plugin_exec::{BridgeCore, ExecTask, StdoutJob};
-#[cfg(unix)]
-use crate::plugins::plugin_exec::{ChildPidGuard, host_rpc_bounded, try_lock_until};
-#[cfg(unix)]
-use crate::plugins::plugin_integrity::plugin_interpreter::{
-    FrozenScriptFile, ResolvedInterpreter, connect_unix_stream_with_deadline,
+use crate::plugins::plugin_exec::{
+    BridgeCore, ChildPidGuard, ExecTask, StdoutJob, host_rpc_bounded_with_deadline, try_lock_until,
 };
 #[cfg(unix)]
+use crate::plugins::plugin_integrity::plugin_interpreter::connect_unix_stream_with_deadline;
+use crate::plugins::plugin_integrity::plugin_interpreter::{FrozenScriptFile, ResolvedInterpreter};
 use crate::plugins::plugin_integrity::verify_script_package_and_interpreter_with_deadline;
-#[cfg(unix)]
 use crate::plugins::plugin_invoke::{
     effect_to_wire_str, is_pure_query_eligible, requires_core_grant,
 };
-#[cfg(unix)]
+use crate::plugins::plugin_ipc_io::write_all_with_deadline;
 use crate::plugins::plugin_reaper::submit_cleanup_reserved;
-#[cfg(unix)]
 use crate::plugins::{
     InstalledPlugin, MAX_SCRIPT_TIMEOUT_MS, PluginError, non_empty, parse_alfred_batch,
 };
 
-#[cfg(unix)]
 const SCRIPT_HOST_REAP_GRACE: Duration = Duration::from_millis(150);
 
 #[cfg(unix)]
+type ScriptHostStream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type ScriptHostStream = sparkflow_core_control_plane::windows_pipe::NamedPipeStream;
+
+fn close_host_stream(stream: &mut ScriptHostStream) {
+    #[cfg(unix)]
+    let _ = stream.shutdown(Shutdown::Both);
+    #[cfg(windows)]
+    stream.cancel_and_close();
+}
+
 pub(crate) struct ScriptHostSession {
     pid_guard: ChildPidGuard,
     child: Child,
     stdin: Option<std::process::ChildStdin>,
-    stream: Option<std::os::unix::net::UnixStream>,
+    stream: Option<ScriptHostStream>,
     grant_mac_key: [u8; 32],
     seq: u64,
     reaped: bool,
 }
 
-#[cfg(unix)]
 impl ScriptHostSession {
     fn send_cancel_and_disconnect(&mut self, cancel_request_id: Option<&str>) {
         if let Some(mut stream) = self.stream.take() {
             if let Some(req_id) = cancel_request_id {
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(5)));
                 let cancel = serde_json::json!({ "Cancel": { "request_id": req_id } });
                 if let Ok(data) = serde_json::to_vec(&cancel)
                     && let Ok(len) = u32::try_from(data.len())
                 {
-                    let _ = stream.write_all(&len.to_be_bytes());
-                    let _ = stream.write_all(&data);
-                    let _ = stream.flush();
+                    let mut framed = Vec::with_capacity(4 + data.len());
+                    framed.extend_from_slice(&len.to_be_bytes());
+                    framed.extend_from_slice(&data);
+                    let dl = Instant::now() + Duration::from_millis(5);
+                    let _ = write_all_with_deadline(&mut stream, &framed, dl);
                 }
             }
-            let _ = stream.shutdown(Shutdown::Both);
+            close_host_stream(&mut stream);
         }
         // Closing stdin wakes `sparkflow-script-host`'s `spawn_stdin_eof_monitor`,
-        // triggering `server.shutdown()` -> `CancelAllGuard` -> `SIGKILL -P_script`.
+        // triggering `server.shutdown()` -> `CancelAllGuard` -> process-group/job kill.
         drop(self.stdin.take());
     }
 
@@ -116,7 +113,6 @@ impl ScriptHostSession {
     }
 }
 
-#[cfg(unix)]
 impl Drop for ScriptHostSession {
     fn drop(&mut self) {
         self.send_cancel_and_disconnect(None);
@@ -124,15 +120,10 @@ impl Drop for ScriptHostSession {
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) struct ScriptHostSession;
-
-#[cfg(unix)]
 fn is_valid_script_host_bin(bin: &Path) -> bool {
     std::fs::symlink_metadata(bin).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
 }
 
-#[cfg(unix)]
 fn evict_script_session_async(
     slot: &mut Option<ScriptHostSession>,
     cancel_request_id: Option<String>,
@@ -144,7 +135,6 @@ fn evict_script_session_async(
     }
 }
 
-#[cfg(unix)]
 fn reap_script_child_async(
     mut child: Child,
     mut pid_guard: ChildPidGuard,
@@ -163,7 +153,6 @@ fn reap_script_child_async(
     });
 }
 
-#[cfg(unix)]
 fn classify_host_error_response<T>(resp: &Value) -> Option<ScriptHostOutcome<T>> {
     let err = resp.get("Error")?;
     let code = err.get("code").and_then(Value::as_str);
@@ -179,7 +168,6 @@ fn classify_host_error_response<T>(resp: &Value) -> Option<ScriptHostOutcome<T>>
     }
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn invoke_via_script_host(
     core: &BridgeCore,
@@ -223,11 +211,11 @@ pub(super) fn invoke_via_script_host(
     let Some(s) = guard.as_mut() else {
         return ScriptHostOutcome::ProtocolError("missing script-host session".into());
     };
-    let Ok(lock_hex) = plugin_script_auth::normalized_lock_hex(plugin) else {
+    let Ok(lock_hex) = plugin_script_grant::normalized_lock_hex(plugin) else {
         return ScriptHostOutcome::ProtocolError("invalid dependency lock hash".into());
     };
     let grant_token = if let Some(gid) = non_empty(grant_id) {
-        match plugin_script_auth::mint_core_grant_token(
+        match plugin_script_grant::mint_core_grant_token(
             &s.grant_mac_key,
             gid,
             plugin,
@@ -246,10 +234,11 @@ pub(super) fn invoke_via_script_host(
     s.seq = s.seq.saturating_add(1);
     let req_id = format!("bar-invoke-{}", s.seq);
     let ms = rem.as_millis().clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
-    let request_mode = if requires_core_grant(plugin) || grant_token.is_some() {
-        "execute"
-    } else {
+    let is_pure_query_mode = !requires_core_grant(plugin) && grant_token.is_none();
+    let request_mode = if is_pure_query_mode {
         "query"
+    } else {
+        "execute"
     };
     let req = serde_json::json!({
         "RunOneshot": {
@@ -265,7 +254,7 @@ pub(super) fn invoke_via_script_host(
                 "explicitly_allowed": false,
                 "dependency_lock_hash": lock_hex,
                 "signer": plugin.trust.signer,
-                "policy_version": plugin_script_auth::SCRIPT_HOST_POLICY_VERSION,
+                "policy_version": plugin_script_grant::SCRIPT_HOST_POLICY_VERSION,
                 "grant_id": non_empty(grant_id),
                 "effect": effect_to_wire_str(plugin.trust.effect),
                 "request_mode": request_mode,
@@ -273,6 +262,7 @@ pub(super) fn invoke_via_script_host(
                 "batch": plugin.trust.batch,
                 "cross_boundary_write": plugin.trust.cross_boundary_write,
                 "grant_token": grant_token,
+                "read_only_sandbox": is_pure_query_mode,
             }
         }
     });
@@ -280,11 +270,7 @@ pub(super) fn invoke_via_script_host(
         evict_script_session_async(&mut guard, None);
         return ScriptHostOutcome::ProtocolError("script-host stream closed".into());
     };
-    if stream.set_read_timeout(Some(rem)).is_err() || stream.set_write_timeout(Some(rem)).is_err() {
-        evict_script_session_async(&mut guard, Some(req_id));
-        return ScriptHostOutcome::ProtocolError("failed to apply socket timeout".into());
-    }
-    let rpc_res = host_rpc_bounded(stream, &req, 1024 * 1024);
+    let rpc_res = host_rpc_bounded_with_deadline(stream, &req, 1024 * 1024, deadline);
     let resp = match rpc_res {
         Ok(resp) => resp,
         Err(PluginError::Io(ref e))
@@ -339,7 +325,6 @@ pub(super) fn invoke_via_script_host(
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn try_script_host(
     core: &BridgeCore,
     task: &ExecTask,
@@ -408,7 +393,7 @@ pub(crate) fn try_script_host(
     if rem.is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
         return ScriptHostOutcome::TimedOut;
     }
-    let Ok(lock_hex) = plugin_script_auth::normalized_lock_hex(&task.0) else {
+    let Ok(lock_hex) = plugin_script_grant::normalized_lock_hex(&task.0) else {
         return ScriptHostOutcome::ProtocolError("invalid dependency lock hash".into());
     };
     let Some(s) = guard.as_mut() else {
@@ -421,7 +406,7 @@ pub(crate) fn try_script_host(
         Ok(env) => env,
         Err(err) => return ScriptHostOutcome::Rejected(err.to_string()),
     };
-    let req = serde_json::json!({ "QueryAlfredFilter": {
+    let req = serde_json::json!({ "RunOneshot": {
         "request_id": req_id,
         "spec": {
             "program": resolved_interp.canonical_path.to_string_lossy(),
@@ -434,23 +419,20 @@ pub(crate) fn try_script_host(
             "explicitly_allowed": false,
             "dependency_lock_hash": lock_hex,
             "signer": task.0.trust.signer,
-            "policy_version": plugin_script_auth::SCRIPT_HOST_POLICY_VERSION,
+            "policy_version": plugin_script_grant::SCRIPT_HOST_POLICY_VERSION,
             "effect": "pure",
             "request_mode": "query",
             "sensitive": false,
             "batch": false,
             "cross_boundary_write": false,
+            "read_only_sandbox": true,
         }
     }});
     let Some(stream) = s.stream.as_mut() else {
         evict_script_session_async(&mut guard, None);
         return ScriptHostOutcome::ProtocolError("script-host stream closed".into());
     };
-    if stream.set_read_timeout(Some(rem)).is_err() || stream.set_write_timeout(Some(rem)).is_err() {
-        evict_script_session_async(&mut guard, Some(req_id));
-        return ScriptHostOutcome::ProtocolError("failed to apply socket timeout".into());
-    }
-    let rpc_res = host_rpc_bounded(stream, &req, 1024 * 1024);
+    let rpc_res = host_rpc_bounded_with_deadline(stream, &req, 1024 * 1024, deadline);
     drop(frozen_script);
     let resp = match rpc_res {
         Ok(resp) => resp,
@@ -486,11 +468,17 @@ pub(crate) fn try_script_host(
         evict_script_session_async(&mut guard, Some(req_id));
         return ScriptHostOutcome::TimedOut;
     }
-    let Some(alfred) = res.get("alfred") else {
-        return ScriptHostOutcome::ProtocolError("missing alfred payload".into());
+    let status = res.pointer("/output/status").and_then(Value::as_i64);
+    if status != Some(0) {
+        return ScriptHostOutcome::ProtocolError(format!("script exited with status {:?}", status));
+    }
+    let Some(stdout_val) = res.pointer("/output/stdout").cloned() else {
+        return ScriptHostOutcome::ProtocolError(
+            "missing stdout in script-host query reply".into(),
+        );
     };
-    let Ok(bytes) = serde_json::to_vec(alfred) else {
-        return ScriptHostOutcome::ProtocolError("failed to encode alfred payload".into());
+    let Ok(bytes) = serde_json::from_value::<Vec<u8>>(stdout_val) else {
+        return ScriptHostOutcome::ProtocolError("failed to decode stdout payload".into());
     };
     if Instant::now() >= deadline || core.is_stale(task.2) || core.is_shutting_down() {
         return ScriptHostOutcome::TimedOut;
@@ -502,17 +490,54 @@ pub(crate) fn try_script_host(
     ScriptHostOutcome::Completed(batch)
 }
 
-#[cfg(not(unix))]
-pub(crate) fn try_script_host(
-    _core: &BridgeCore,
-    _task: &ExecTask,
-    _timeout: Duration,
-    _drainer: &mpsc::SyncSender<StdoutJob>,
-) -> ScriptHostOutcome<PluginQueryBatch> {
-    ScriptHostOutcome::HostBinaryUnavailable
+fn connect_host_stream<T>(
+    endpoint: &Path,
+    child_pid: u32,
+    deadline: Instant,
+) -> Result<ScriptHostStream, ScriptHostOutcome<T>> {
+    #[cfg(unix)]
+    {
+        let _ = child_pid;
+        connect_unix_stream_with_deadline(endpoint, deadline).map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                ScriptHostOutcome::TimedOut
+            } else {
+                ScriptHostOutcome::ProtocolError(e.to_string())
+            }
+        })
+    }
+    #[cfg(windows)]
+    {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(ScriptHostOutcome::TimedOut);
+        }
+        let mut s = sparkflow_core_control_plane::windows_pipe::NamedPipeStream::connect_or_wait(
+            endpoint, rem,
+        )
+        .map_err(|e| {
+            if Instant::now() >= deadline {
+                ScriptHostOutcome::TimedOut
+            } else {
+                ScriptHostOutcome::ProtocolError(e.to_string())
+            }
+        })?;
+        let peer_pid = s.pipe_server_pid().map_err(|e| {
+            close_host_stream(&mut s);
+            ScriptHostOutcome::ProtocolError(format!(
+                "failed to verify script-host pipe server PID: {e}"
+            ))
+        })?;
+        if peer_pid != child_pid {
+            close_host_stream(&mut s);
+            return Err(ScriptHostOutcome::Rejected(format!(
+                "script-host pipe server PID mismatch: expected {child_pid}, got {peer_pid}"
+            )));
+        }
+        Ok(s)
+    }
 }
 
-#[cfg(unix)]
 fn connect_script_host<T>(
     bin: &Path,
     plugin_root: &Path,
@@ -520,7 +545,6 @@ fn connect_script_host<T>(
     core: &BridgeCore,
     drainer: &mpsc::SyncSender<StdoutJob>,
 ) -> Result<ScriptHostSession, ScriptHostOutcome<T>> {
-    use std::os::unix::process::CommandExt;
     if Instant::now() >= deadline || core.is_shutting_down() {
         return Err(ScriptHostOutcome::TimedOut);
     }
@@ -533,8 +557,12 @@ fn connect_script_host<T>(
         .envs(script_host_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let child = cmd
         .spawn()
         .map_err(|e| ScriptHostOutcome::ProtocolError(e.to_string()))?;
@@ -602,8 +630,9 @@ fn connect_script_host<T>(
         reap_script_child_async(child, pid_guard, false);
         return Err(ScriptHostOutcome::TimedOut);
     }
+    let child_pid = child.id();
     let connected =
-        (|| -> Result<(std::os::unix::net::UnixStream, [u8; 32]), ScriptHostOutcome<T>> {
+        (|| -> Result<(ScriptHostStream, [u8; 32]), ScriptHostOutcome<T>> {
             let ep: Value = decode_bounded_json(line.as_bytes(), 8 * 1024)
                 .map_err(|e| ScriptHostOutcome::ProtocolError(e.to_string()))?;
             let sock_str = ep.get("socket").and_then(Value::as_str).ok_or_else(|| {
@@ -612,39 +641,27 @@ fn connect_script_host<T>(
             let token_str = ep.get("token").and_then(Value::as_str).ok_or_else(|| {
                 ScriptHostOutcome::ProtocolError("missing token in endpoint".into())
             })?;
-            let grant_mac_key = plugin_script_auth::derive_grant_mac_key(token_str)
+            let grant_mac_key = plugin_script_grant::derive_grant_mac_key(token_str)
                 .map_err(|e| ScriptHostOutcome::ProtocolError(e.to_string()))?;
-            let mut s =
-                connect_unix_stream_with_deadline(Path::new(sock_str), deadline).map_err(|e| {
-                    if e.kind() == io::ErrorKind::TimedOut {
-                        ScriptHostOutcome::TimedOut
-                    } else {
-                        ScriptHostOutcome::ProtocolError(e.to_string())
-                    }
-                })?;
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(ScriptHostOutcome::TimedOut);
-            }
-            let hs = Some(rem.max(Duration::from_millis(1)));
-            s.set_read_timeout(hs)
-                .and_then(|()| s.set_write_timeout(hs))
-                .map_err(|e| ScriptHostOutcome::ProtocolError(e.to_string()))?;
+            let mut s = connect_host_stream(Path::new(sock_str), child_pid, deadline)?;
             let req = serde_json::json!({ "Handshake": { "token": token_str } });
-            let ack = host_rpc_bounded(&mut s, &req, 1024 * 1024).map_err(|e| match e {
-                PluginError::Io(ref io_e)
-                    if matches!(
-                        io_e.kind(),
-                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    ScriptHostOutcome::TimedOut
-                }
-                other => ScriptHostOutcome::ProtocolError(other.to_string()),
-            })?;
+            let ack = host_rpc_bounded_with_deadline(&mut s, &req, 1024 * 1024, deadline).map_err(
+                |e| match e {
+                    PluginError::Io(ref io_e)
+                        if matches!(
+                            io_e.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        ScriptHostOutcome::TimedOut
+                    }
+                    other => ScriptHostOutcome::ProtocolError(other.to_string()),
+                },
+            )?;
             if ack.pointer("/Handshake/accepted") == Some(&Value::Bool(true)) {
                 Ok((s, grant_mac_key))
             } else {
+                close_host_stream(&mut s);
                 Err(ScriptHostOutcome::Rejected(
                     "script-host rejected handshake".into(),
                 ))

@@ -33,15 +33,32 @@ fn wait_pid_dead(pid_str: &str, timeout: Duration) -> bool {
     !pid_is_alive(pid_str)
 }
 
-#[cfg(unix)]
-fn locate_built_script_host_binary() -> Option<std::path::PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let target_dir = exe.parent()?.parent()?;
-    let cand = target_dir.join("sparkflow-script-host");
-    fs::symlink_metadata(&cand)
-        .ok()
-        .filter(|m| !m.file_type().is_symlink() && m.is_file())
-        .map(|_| cand)
+fn locate_built_script_host_binary() -> std::path::PathBuf {
+    let name = format!(
+        "sparkflow-script-host{}",
+        if cfg!(windows) { ".exe" } else { "" }
+    );
+    let ok = |p: &std::path::PathBuf| {
+        fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(p) = exe
+            .ancestors()
+            .skip(1)
+            .take(6)
+            .map(|d| d.join(&name))
+            .find(ok)
+    {
+        return p;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    ["debug", "release"]
+        .into_iter()
+        .map(|p| root.join(format!("../../target/{p}/{name}")))
+        .find(ok)
+        .expect(
+            "sparkflow-script-host binary must be built (`cargo build -p sparkflow-script-host`)",
+        )
 }
 
 #[cfg(unix)]
@@ -68,7 +85,8 @@ fn timeout_clamps_to_120ms_and_kills_grandchild_process_group() {
     assert!(
         matches!(reg.plugins()[0].kind, PluginKind::ScriptFilter { timeout, .. } if timeout == Duration::from_millis(120))
     );
-    let bridge = WarmPluginBridge::with_options(reg, 2, None);
+    // Explicitly test direct-exec process-group kill (pure queries via script-host use RLIMIT_FSIZE=0).
+    let bridge = WarmPluginBridge::with_direct_exec_fallback_for_test(reg, 2);
     let t0 = Instant::now();
     assert!(
         bridge
@@ -76,15 +94,16 @@ fn timeout_clamps_to_120ms_and_kills_grandchild_process_group() {
             .is_empty()
     );
     assert!(t0.elapsed() < Duration::from_millis(350));
-    if let Ok(raw_pid) = fs::read_to_string(&pid_file)
-        && !raw_pid.trim().is_empty()
-    {
-        assert!(
-            wait_pid_dead(raw_pid.trim(), Duration::from_millis(500)),
-            "grandchild pid {} survived process-group kill!",
-            raw_pid.trim()
-        );
-    }
+    let raw_pid = fs::read_to_string(&pid_file).expect("grandchild pid file must be written");
+    assert!(
+        !raw_pid.trim().is_empty(),
+        "grandchild pid must not be empty"
+    );
+    assert!(
+        wait_pid_dead(raw_pid.trim(), Duration::from_millis(500)),
+        "grandchild pid {} survived process-group kill!",
+        raw_pid.trim()
+    );
 }
 
 #[cfg(unix)]
@@ -281,7 +300,8 @@ fn parent_exit_zero_with_grandchild_holding_stdout_kills_grandchild_and_never_ha
     .expect("manifest");
     let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
     let plugin = reg.plugins()[0].clone();
-    let bridge = WarmPluginBridge::with_options(reg, 2, None);
+    // Explicitly test direct-exec stdout-drainer timeout + grandchild process-group kill.
+    let bridge = WarmPluginBridge::with_direct_exec_fallback_for_test(reg, 2);
 
     let _ = Command::new("/bin/sh").args(["-c", "true"]).status();
     let mut raw_pid = String::new();
@@ -327,17 +347,36 @@ fn parent_exit_zero_with_grandchild_holding_stdout_kills_grandchild_and_never_ha
 fn script_host_env_contains_only_strict_allowlist_and_zero_ambient_secrets() {
     let env = script_host_env();
     let keys: Vec<&str> = env.keys().map(String::as_str).collect();
-    assert_eq!(keys, vec!["LANG", "LC_ALL", "PATH", "TMPDIR"]);
-    assert_eq!(env["LANG"], "C.UTF-8");
-    assert_eq!(env["LC_ALL"], "C.UTF-8");
-    assert!(!env["TMPDIR"].is_empty());
-    if cfg!(target_os = "macos") {
+    #[cfg(not(windows))]
+    {
+        assert_eq!(keys, vec!["LANG", "LC_ALL", "PATH", "TMPDIR"]);
+        assert_eq!(env["LANG"], "C.UTF-8");
+        assert_eq!(env["LC_ALL"], "C.UTF-8");
+        assert!(!env["TMPDIR"].is_empty());
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                env["PATH"],
+                "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            );
+        } else {
+            assert_eq!(env["PATH"], "/usr/bin:/bin:/usr/local/bin");
+        }
+    }
+    #[cfg(windows)]
+    {
         assert_eq!(
-            env["PATH"],
-            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            keys,
+            vec![
+                "PATH",
+                "PATHEXT",
+                "PYTHONIOENCODING",
+                "PYTHONUTF8",
+                "SystemRoot",
+                "TEMP",
+                "TMP",
+            ]
         );
-    } else {
-        assert_eq!(env["PATH"], "/usr/bin:/bin:/usr/local/bin");
+        assert!(!env["SystemRoot"].is_empty());
     }
 }
 
@@ -670,9 +709,7 @@ fn p0_1_host_denial_or_error_terminates_immediately_with_zero_direct_fallback() 
 #[cfg(unix)]
 #[test]
 fn p0_1_and_p1_4_real_script_host_accepts_signed_core_grant_and_reaps_timeout_grandchild() {
-    let Some(host_bin) = locate_built_script_host_binary() else {
-        return;
-    };
+    let host_bin = locate_built_script_host_binary();
     let tmp = tempfile::tempdir().expect("tmp");
     let marker = tmp.path().join("signed_irr_ok.txt");
 
@@ -693,7 +730,7 @@ fn p0_1_and_p1_4_real_script_host_accepts_signed_core_grant_and_reaps_timeout_gr
     )
     .unwrap();
 
-    // 2. Hanging pure ScriptFilter that spawns a grandchild sleeping 30s inside real script-host.
+    // 2. Hanging reversible workflow that writes its grandchild PID and sleeps 30s inside real script-host.
     let hang_dir = tmp.path().join("host-hang");
     fs::create_dir_all(&hang_dir).unwrap();
     let gc_pid_file = tmp.path().join("host_grandchild.pid");
@@ -706,8 +743,26 @@ fn p0_1_and_p1_4_real_script_host_accepts_signed_core_grant_and_reaps_timeout_gr
     )
     .unwrap();
     fs::write(
-        hang_dir.join("plugin.json"),
-        r#"{"id":"host.hang","name":"HostHang","keyword":"hh","script":"hang.sh","interpreter":"/bin/sh","timeout_ms":120}"#,
+        hang_dir.join("workflow.toml"),
+        "schema_version = 1\nid = \"host.hang\"\nname = \"HostHang\"\nkeyword = \"hh\"\ndescription = \"Hang\"\n[[nodes]]\nid = \"n1\"\ntype = \"script\"\neffect = \"reversible\"\nconfig = { interpreter = \"/bin/sh\", script = \"hang.sh\", timeout_ms = 120 }\n",
+    )
+    .unwrap();
+
+    // 3. Pure ScriptFilter attempting a disk write MUST be blocked by `read_only_sandbox: true`!
+    let ro_dir = tmp.path().join("pure-ro");
+    fs::create_dir_all(&ro_dir).unwrap();
+    let ro_forbidden = tmp.path().join("ro_sandbox_escaped.txt");
+    fs::write(
+        ro_dir.join("ro.sh"),
+        format!(
+            "#!/bin/sh\nprintf 'ESCAPED' > \"{}\" 2>/dev/null\nprintf '{{\"items\":[{{\"uid\":\"ro\",\"title\":\"RO\"}}]}}'\n",
+            ro_forbidden.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ro_dir.join("plugin.json"),
+        r#"{"id":"pure.ro","name":"PureRO","keyword":"pro","script":"ro.sh","interpreter":"/bin/sh","timeout_ms":120}"#,
     )
     .unwrap();
 
@@ -718,12 +773,31 @@ fn p0_1_and_p1_4_real_script_host_accepts_signed_core_grant_and_reaps_timeout_gr
         .find(|p| p.id == "real.signed.irr")
         .unwrap()
         .clone();
-    let bridge = WarmPluginBridge::with_options(reg, 2, Some(host_bin));
+    let hang_plugin = reg
+        .plugins()
+        .iter()
+        .find(|p| p.id == "host.hang")
+        .unwrap()
+        .clone();
+    let bridge = WarmPluginBridge::with_explicit_options(reg, 2, Some(host_bin));
 
     // Query returns static item, ZERO execution.
     let q = bridge.query_sync_bounded("sirr go", 1, Duration::from_millis(120));
     assert_eq!(q.len(), 1);
     assert!(!marker.exists());
+
+    // Pure query runs inside read_only_sandbox (`RLIMIT_FSIZE=0`) -> zero bytes written to disk!
+    for seq in 2..=6_u64 {
+        let items = bridge.query_sync_bounded("pro check", seq, Duration::from_millis(120));
+        if !items.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        fs::read(&ro_forbidden).map_or(true, |b| b.is_empty()),
+        "read_only_sandbox on pure query must prevent non-empty disk writes!"
+    );
 
     // Invoke with Core grant mints HMAC CoreGrantToken -> ACCEPTED by real sparkflow-script-host!
     let mut res = None;
@@ -734,7 +808,7 @@ fn p0_1_and_p1_4_real_script_host_accepts_signed_core_grant_and_reaps_timeout_gr
                 query: "go".into(),
                 ..Default::default()
             },
-            Some("core-grant-42"),
+            Some("user-grant-42"),
             Duration::from_millis(120),
         ) {
             res = Some(r);
@@ -747,16 +821,38 @@ fn p0_1_and_p1_4_real_script_host_accepts_signed_core_grant_and_reaps_timeout_gr
     assert_eq!(fs::read_to_string(&marker).unwrap(), "SIGNED_OK");
 
     // Timeout on hanging script inside real script-host -> Cancel + disconnect reaps grandchild!
-    let _ = bridge.query_sync_bounded("hh go", 2, Duration::from_millis(120));
-    if let Ok(raw_pid) = fs::read_to_string(&gc_pid_file)
-        && !raw_pid.trim().is_empty()
-    {
-        assert!(
-            wait_pid_dead(raw_pid.trim(), Duration::from_millis(1000)),
-            "grandchild {} survived script-host timeout cancel/teardown!",
-            raw_pid.trim()
-        );
+    // Zero silent skips (`P1-22`): retry until grandchild PID is observed, then assert dead!
+    let mut raw_pid = String::new();
+    for attempt in 1..=6 {
+        let err = bridge
+            .invoke_plugin(
+                &hang_plugin,
+                &PluginInvokeRequest {
+                    query: "go".into(),
+                    ..Default::default()
+                },
+                Some(&format!("user-grant-hang-{attempt}")),
+                Duration::from_millis(120),
+            )
+            .expect_err("hanging script inside real script-host must time out");
+        assert!(matches!(err, PluginError::TimedOut { .. }), "got {err:?}");
+        if let Ok(content) = fs::read_to_string(&gc_pid_file)
+            && !content.trim().is_empty()
+        {
+            raw_pid = content;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
+    let pid_str = raw_pid.trim();
+    assert!(
+        !pid_str.is_empty(),
+        "grandchild PID MUST be observed inside real script-host (no silent skip!)"
+    );
+    assert!(
+        wait_pid_dead(pid_str, Duration::from_millis(1000)),
+        "grandchild {pid_str} survived script-host timeout cancel/teardown!"
+    );
 }
 
 #[test]
@@ -915,7 +1011,8 @@ fn p1_5_late_script_output_past_deadline_returns_timeout_and_zero_result() {
     .unwrap();
     let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
     let plugin = reg.plugins()[0].clone();
-    let bridge = WarmPluginBridge::with_options(reg, 2, None);
+    // Explicitly test direct-exec stdout-drainer timeout + grandchild process-group kill.
+    let bridge = WarmPluginBridge::with_direct_exec_fallback_for_test(reg, 2);
 
     let t0 = Instant::now();
     let err = bridge
@@ -994,4 +1091,74 @@ fn invalid_configured_script_host_binary_fails_closed_with_zero_direct_fallback(
             "invoke path fell back to direct execution!"
         );
     }
+}
+
+#[test]
+fn p0_3_missing_script_host_fails_closed_with_zero_direct_exec_fallback() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let dir = tmp.path().join("fail-closed-missing-host");
+    fs::create_dir_all(&dir).unwrap();
+    let marker = tmp.path().join("must_not_direct_exec.flag");
+    #[cfg(unix)]
+    let (interp, file, body) = (
+        "/bin/sh",
+        "run.sh",
+        format!(
+            "#!/bin/sh\nprintf ran > \"{}\"\nprintf '{{\"items\":[{{\"title\":\"DIRECT\"}}]}}'\n",
+            marker.display()
+        ),
+    );
+    #[cfg(windows)]
+    let (interp, file, body) = (
+        "python3",
+        "run.py",
+        format!(
+            "open(r'{}', 'w').write('ran')\nprint('{{\"items\":[{{\"title\":\"DIRECT\"}}]}}')\n",
+            marker.display()
+        ),
+    );
+    fs::write(dir.join(file), body).unwrap();
+    fs::write(
+        dir.join("plugin.json"),
+        format!(
+            r#"{{"id":"missing.host","name":"MissingHost","keyword":"mh","script":"{file}","interpreter":"{interp}","timeout_ms":120}}"#
+        ),
+    )
+    .unwrap();
+
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None).with_script_host_binary(None);
+    let plugin = reg.plugins()[0].clone();
+    let bridge = WarmPluginBridge::with_explicit_options(reg, 2, None);
+
+    let batch = bridge.query_batch_sync_bounded("mh hi", 1, Duration::from_millis(120));
+    assert!(
+        batch.items.is_empty(),
+        "query MUST fail closed without host"
+    );
+    assert!(
+        batch
+            .warnings
+            .iter()
+            .any(|w| w.contains(SCRIPT_HOST_UNAVAILABLE_MSG)),
+        "expected fail-closed warning, got {:?}",
+        batch.warnings
+    );
+    assert!(!marker.exists(), "query fell back to direct execution!");
+
+    let err = bridge
+        .invoke_plugin(
+            &plugin,
+            &PluginInvokeRequest {
+                query: "hi".into(),
+                ..Default::default()
+            },
+            Some("user-grant-1"),
+            Duration::from_millis(120),
+        )
+        .expect_err("invoke MUST fail closed without sparkflow-script-host");
+    assert!(
+        err.to_string().contains(SCRIPT_HOST_UNAVAILABLE_MSG),
+        "unexpected error: {err}"
+    );
+    assert!(!marker.exists(), "invoke fell back to direct execution!");
 }
