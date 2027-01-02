@@ -26,18 +26,26 @@ mod dispatch;
 mod grant_token;
 mod helpers;
 mod transport;
+mod windows_irp;
+mod windows_transport;
 
 pub use dispatch::{
-    canonical_dependency_lock_hash, canonical_workflow_hash, clamp_query_timeout,
-    validate_workflow_hash,
+    canonical_dependency_lock_hash, canonical_module_hash, canonical_workflow_hash,
+    clamp_query_timeout, validate_workflow_hash,
 };
 pub use grant_token::{
-    ApprovedGrantError, ApprovedGrantPayload, ApprovedGrantToken, GRANT_NONCE_BYTES,
-    GrantVerificationContext, MAX_APPROVED_GRANT_CLOCK_SKEW_MS, MAX_APPROVED_GRANT_TTL_MS,
-    MAX_APPROVED_GRANTS_PER_INVOKE, compute_approved_grant_mac, compute_canonical_params_digest,
-    generate_grant_nonce, verify_approved_grant_token,
+    APPROVAL_SOURCE_STATIC_ALLOWED, APPROVAL_SOURCE_USER_APPROVED, APPROVED_GRANT_TOKEN_VERSION,
+    ApprovedGrantError, ApprovedGrantPayload, ApprovedGrantToken, ExpectedGrantContext,
+    GRANT_NONCE_BYTES, GrantVerificationContext, MAX_APPROVED_GRANT_CLOCK_SKEW_MS,
+    MAX_APPROVED_GRANT_TTL_MS, MAX_APPROVED_GRANTS_PER_INVOKE, compute_approved_grant_mac,
+    compute_canonical_params_digest, effect_class_name, generate_grant_nonce,
+    is_valid_approval_source, is_valid_effect_name, verify_approved_grant_token,
 };
-pub use transport::validate_windows_pipe_name;
+pub use windows_irp::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, IrpReaperFull, IrpReaperPool, IrpSlotReservation,
+    MAX_PENDING_CANCELLED_IRPS, OVERLAPPED_CANCEL_WAIT_MS,
+};
+pub use windows_transport::validate_windows_pipe_name;
 
 use dispatch::{build_trust_binding, dispatch_request};
 use grant_token::{GrantReplayCache, RedactedSessionSecret};
@@ -129,6 +137,8 @@ enum HostRequest {
         dependency_lock_hash: Option<String>,
         #[serde(default)]
         policy_version: Option<String>,
+        #[serde(default)]
+        declared_effect: Option<CoreEffectClass>,
     },
     Query {
         plugin_id: String,
@@ -185,6 +195,8 @@ pub struct PluginRegistrationMetadata {
     pub dependency_lock_hash: Option<String>,
     #[serde(default)]
     pub policy_version: Option<String>,
+    #[serde(default)]
+    pub declared_effect: Option<CoreEffectClass>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -225,9 +237,12 @@ struct HostState {
 struct RegisteredPlugin {
     wasm: Vec<u8>,
     manifest: PluginManifest,
+    module_hash: String,
     workflow_hash: String,
     dependency_lock_hash: String,
     policy_version: String,
+    declared_effect: CoreEffectClass,
+    is_pure_query_allowed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -519,6 +534,7 @@ impl WasmHostClient {
                 expected_workflow_hash: metadata.expected_workflow_hash,
                 dependency_lock_hash: metadata.dependency_lock_hash,
                 policy_version: metadata.policy_version,
+                declared_effect: metadata.declared_effect,
             },
             deadline,
         )? {

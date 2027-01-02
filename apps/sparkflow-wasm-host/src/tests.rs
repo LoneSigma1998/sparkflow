@@ -58,6 +58,7 @@ fn test_manifest() -> PluginManifest {
 fn sign_test_grant(
     session_token: &str,
     grant_id: &str,
+    wasm: &[u8],
     manifest: &PluginManifest,
     workflow_hash: &str,
     request: &ExecutionRequest,
@@ -71,10 +72,15 @@ fn sign_test_grant(
         .unwrap_or(&[]);
     let now = unix_now_ms();
     let payload = ApprovedGrantPayload {
+        token_version: APPROVED_GRANT_TOKEN_VERSION,
         grant_id: grant_id.to_owned(),
         nonce: generate_grant_nonce().expect("nonce"),
         workflow_id: manifest.id.clone(),
+        module_hash: canonical_module_hash(wasm),
         workflow_hash: workflow_hash.to_owned(),
+        dependency_lock_hash: canonical_dependency_lock_hash(manifest, wasm),
+        policy_version: DEFAULT_POLICY_VERSION.to_owned(),
+        signer: manifest.signer.clone(),
         capability: request.capability.clone(),
         canonical_params_digest: compute_canonical_params_digest(
             &request.capability,
@@ -82,10 +88,28 @@ fn sign_test_grant(
             declared,
             &request.parameters,
         ),
-        issued_at_unix_ms: now,
-        expires_at_unix_ms: now + 30_000,
+        resource_scope: resource.to_owned(),
+        effect: "reversible".to_owned(),
+        sensitive: false,
+        batch: false,
+        cross_boundary_write: false,
+        approval_source: APPROVAL_SOURCE_USER_APPROVED.to_owned(),
+        issued_at_ms: now,
+        expires_at_ms: now + 30_000,
     };
     ApprovedGrantToken::sign(session_token, payload)
+}
+
+fn reg_req(plugin_id: &str, wasm: Vec<u8>, manifest: PluginManifest) -> HostRequest {
+    HostRequest::Register {
+        plugin_id: plugin_id.to_owned(),
+        wasm,
+        manifest,
+        expected_workflow_hash: None,
+        dependency_lock_hash: None,
+        policy_version: None,
+        declared_effect: None,
+    }
 }
 
 fn test_state() -> Arc<Mutex<HostState>> {
@@ -237,6 +261,7 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
             expected_workflow_hash: None,
             dependency_lock_hash: Some(explicit_lock),
             policy_version: Some(custom_policy.clone()),
+            declared_effect: None,
         },
         &state,
     );
@@ -414,17 +439,7 @@ fn register_rejects_empty_signer_and_malformed_trust_metadata() {
         let mut manifest = test_manifest();
         manifest.signer = bad_signer.to_owned();
         assert!(validate_manifest_metadata(&manifest).is_err());
-        let reply = dispatch_request(
-            HostRequest::Register {
-                plugin_id: "demo".to_owned(),
-                wasm: wasm.clone(),
-                manifest,
-                expected_workflow_hash: None,
-                dependency_lock_hash: None,
-                policy_version: None,
-            },
-            &state,
-        );
+        let reply = dispatch_request(reg_req("demo", wasm.clone(), manifest), &state);
         assert!(
             matches!(reply, HostReply::Error { .. }),
             "accepted bad signer {bad_signer:?}"
@@ -437,6 +452,20 @@ fn register_rejects_empty_signer_and_malformed_trust_metadata() {
         assert!(validate_manifest_metadata(&manifest).is_err());
     }
 
+    let reg_meta = |lock: Option<String>, policy: Option<String>| {
+        dispatch_request(
+            HostRequest::Register {
+                plugin_id: "demo".to_owned(),
+                wasm: wasm.clone(),
+                manifest: test_manifest(),
+                expected_workflow_hash: None,
+                dependency_lock_hash: lock,
+                policy_version: policy,
+                declared_effect: None,
+            },
+            &state,
+        )
+    };
     for bad_lock in [
         "",
         "   ",
@@ -451,19 +480,11 @@ fn register_rejects_empty_signer_and_malformed_trust_metadata() {
             validate_dependency_lock_hash(bad_lock).is_err(),
             "accepted invalid lock hash {bad_lock:?}"
         );
-        let reply = dispatch_request(
-            HostRequest::Register {
-                plugin_id: "demo".to_owned(),
-                wasm: wasm.clone(),
-                manifest: test_manifest(),
-                expected_workflow_hash: None,
-                dependency_lock_hash: Some(bad_lock.to_owned()),
-                policy_version: None,
-            },
-            &state,
-        );
         assert!(
-            matches!(reply, HostReply::Error { .. }),
+            matches!(
+                reg_meta(Some(bad_lock.to_owned()), None),
+                HostReply::Error { .. }
+            ),
             "register accepted invalid lock hash {bad_lock:?}"
         );
     }
@@ -473,19 +494,11 @@ fn register_rejects_empty_signer_and_malformed_trust_metadata() {
             validate_policy_version(bad_policy).is_err(),
             "accepted invalid policy version {bad_policy:?}"
         );
-        let reply = dispatch_request(
-            HostRequest::Register {
-                plugin_id: "demo".to_owned(),
-                wasm: wasm.clone(),
-                manifest: test_manifest(),
-                expected_workflow_hash: None,
-                dependency_lock_hash: None,
-                policy_version: Some(bad_policy.to_owned()),
-            },
-            &state,
-        );
         assert!(
-            matches!(reply, HostReply::Error { .. }),
+            matches!(
+                reg_meta(None, Some(bad_policy.to_owned())),
+                HostReply::Error { .. }
+            ),
             "register accepted invalid policy version {bad_policy:?}"
         );
     }
@@ -534,22 +547,13 @@ fn strict_120ms_timeout_clamping_is_enforced_everywhere() {
     );
     assert!(effective_query_timeout(&clamped, Some(0)).is_err());
 
-    // Execute a spinning guest with a 10s requested timeout and verify it is
-    // bounded well below the requested 10s by the hard 120ms/fuel cap.
+    // Execute a pure zero-capability spinning guest with a 10s requested timeout
+    // and verify it is bounded well below 10s by the hard 120ms/fuel cap.
     let state = test_state();
     let mut spin_manifest = test_manifest();
     spin_manifest.id = "spinner".to_owned();
-    let reg = dispatch_request(
-        HostRequest::Register {
-            plugin_id: "spinner".to_owned(),
-            wasm: spinning_plugin(),
-            manifest: spin_manifest,
-            expected_workflow_hash: None,
-            dependency_lock_hash: None,
-            policy_version: None,
-        },
-        &state,
-    );
+    spin_manifest.capabilities.clear();
+    let reg = dispatch_request(reg_req("spinner", spinning_plugin(), spin_manifest), &state);
     assert!(matches!(reg, HostReply::Registered));
     let started = Instant::now();
     let reply = dispatch_request(
@@ -643,23 +647,27 @@ fn assert_authenticated_roundtrip_and_trust(path: &Path) {
         .register_with_trust("demo", wasm.clone(), manifest.clone(), expected_wf.clone())
         .expect("register with expected_workflow_hash");
 
+    // Non-pure plugin (`demo` declares `demo.run`) MUST fail closed on Query (`P1-1`).
     let query_req = || QueryRequest {
         sequence: 0,
         text: "answer".to_owned(),
         limit: 4,
     };
-    let items = match client.query_with_timeout("demo", query_req(), Duration::from_secs(5)) {
-        Ok(items) => items,
-        Err(ref err) if crate::transport::is_timeout_io_error(err) => {
-            client = WasmHostClient::connect(path, &token).expect("reconnect after CI jitter");
-            client
-                .query_with_timeout("demo", query_req(), Duration::from_secs(5))
-                .expect("query after reconnect")
-        }
-        Err(err) => panic!("query: {err:?}"),
-    };
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].score, 42.0);
+    assert!(
+        client.query("demo", query_req()).is_err(),
+        "non-pure capability-bearing plugin must be denied on Query"
+    );
+    // Pure zero-capability plugin succeeds on Query.
+    let mut pure_manifest = manifest.clone();
+    pure_manifest.id = "demo-pure".to_owned();
+    pure_manifest.capabilities.clear();
+    client
+        .register("demo-pure", wasm.clone(), pure_manifest)
+        .expect("register pure query plugin");
+    let items = client
+        .query_with_timeout("demo-pure", query_req(), Duration::from_secs(5))
+        .expect("pure query");
+    assert_eq!((items.len(), items[0].score), (1, 42.0));
 
     let demo_exec = ExecutionRequest {
         request_id: "r1".to_owned(),
@@ -674,6 +682,7 @@ fn assert_authenticated_roundtrip_and_trust(path: &Path) {
     let invoke_grant = sign_test_grant(
         &token,
         "live-invoke-grant",
+        &wasm,
         &manifest,
         &expected_wf,
         &demo_exec,
@@ -849,6 +858,7 @@ fn pure_zero_capability_invoke_executes_and_capability_bearing_pure_spoof_fails_
             expected_workflow_hash: None,
             dependency_lock_hash: Some(lock_hash.clone()),
             policy_version: Some("sparkflow.wasm-host.policy.v1".to_owned()),
+            declared_effect: None,
         },
         &state,
     );
@@ -915,14 +925,7 @@ fn pure_zero_capability_invoke_executes_and_capability_bearing_pure_spoof_fails_
     let mut cap_manifest = test_manifest();
     cap_manifest.id = "cap.plugin".to_owned();
     let reg2 = dispatch_request(
-        HostRequest::Register {
-            plugin_id: cap_manifest.id.clone(),
-            wasm,
-            manifest: cap_manifest.clone(),
-            expected_workflow_hash: None,
-            dependency_lock_hash: None,
-            policy_version: None,
-        },
+        reg_req(&cap_manifest.id, wasm, cap_manifest.clone()),
         &state,
     );
     assert!(matches!(reg2, HostReply::Registered));
@@ -1049,6 +1052,7 @@ fn register_and_invoke_enforce_expected_workflow_hash_and_audit_denials() {
             expected_workflow_hash: Some(wrong_wf.clone()),
             dependency_lock_hash: None,
             policy_version: None,
+            declared_effect: None,
         },
         &state,
     );
@@ -1085,11 +1089,12 @@ fn register_and_invoke_enforce_expected_workflow_hash_and_audit_denials() {
     let reg_ok = dispatch_request(
         HostRequest::Register {
             plugin_id: "demo".to_owned(),
-            wasm,
+            wasm: wasm.clone(),
             manifest: manifest.clone(),
             expected_workflow_hash: Some(raw_upper_wf.clone()),
             dependency_lock_hash: None,
             policy_version: None,
+            declared_effect: None,
         },
         &state,
     );
@@ -1140,6 +1145,7 @@ fn register_and_invoke_enforce_expected_workflow_hash_and_audit_denials() {
     let ok_grant = sign_test_grant(
         &session_secret,
         "wf-ok-grant",
+        &wasm,
         &manifest,
         &actual_wf,
         &ok_req,

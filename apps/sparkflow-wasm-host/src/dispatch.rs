@@ -3,8 +3,9 @@ use super::{
     MAX_PLUGINS, MAX_QUERY_DURATION_MS, QUERY_TIMEOUT, RegisteredPlugin,
 };
 use crate::grant_token::{
-    ApprovedGrantError, GrantVerificationContext, MAX_APPROVED_GRANTS_PER_INVOKE,
-    compute_canonical_params_digest, verify_approved_grant_token,
+    APPROVAL_SOURCE_STATIC_ALLOWED, APPROVAL_SOURCE_USER_APPROVED, ApprovedGrantError,
+    ExpectedGrantContext, MAX_APPROVED_GRANTS_PER_INVOKE, compute_canonical_params_digest,
+    effect_class_name, verify_approved_grant_token,
 };
 use crate::helpers::{encode_hex, unix_now_ms};
 use serde::Serialize;
@@ -59,6 +60,20 @@ struct CanonicalLockMetadata<'a> {
     version: &'a str,
     signer: &'a str,
     capabilities: Vec<CanonicalCapability<'a>>,
+}
+
+/// Computes the canonical SHA-256 hash (`sha256:<64-hex>`) of raw WASM bytes.
+pub fn canonical_module_hash(wasm: &[u8]) -> String {
+    format!("{SHA256_PREFIX}{}", encode_hex(&Sha256::digest(wasm)))
+}
+
+const fn effect_rank(effect: CoreEffectClass) -> u8 {
+    match effect {
+        CoreEffectClass::Pure => 0,
+        CoreEffectClass::Reversible => 1,
+        CoreEffectClass::Compensable => 2,
+        CoreEffectClass::Irreversible => 3,
+    }
 }
 
 /// Computes the canonical SHA-256 workflow hash over the plugin's canonical
@@ -321,6 +336,7 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             expected_workflow_hash,
             dependency_lock_hash,
             policy_version,
+            declared_effect,
         } => {
             if plugin_id.trim().is_empty() || plugin_id != plugin_id.trim() || wasm.is_empty() {
                 return HostReply::Error {
@@ -335,6 +351,23 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             if let Err(message) = validate_manifest_metadata(&manifest) {
                 return HostReply::Error { message };
             }
+            if !manifest.capabilities.is_empty()
+                && matches!(declared_effect, Some(CoreEffectClass::Pure))
+            {
+                return HostReply::Error {
+                    message: "capability-bearing plugins cannot register pure declared_effect"
+                        .to_owned(),
+                };
+            }
+            let effective_declared_effect =
+                declared_effect.unwrap_or(if manifest.capabilities.is_empty() {
+                    CoreEffectClass::Pure
+                } else {
+                    CoreEffectClass::Reversible
+                });
+            let is_pure_query_allowed = manifest.capabilities.is_empty()
+                && matches!(effective_declared_effect, CoreEffectClass::Pure);
+            let module_hash = canonical_module_hash(&wasm);
             let workflow_hash = canonical_workflow_hash(&manifest, &wasm);
             if let Some(raw) = expected_workflow_hash {
                 let expected = match validate_workflow_hash(&raw) {
@@ -395,9 +428,12 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                 RegisteredPlugin {
                     wasm,
                     manifest,
+                    module_hash,
                     workflow_hash,
                     dependency_lock_hash,
                     policy_version,
+                    declared_effect: effective_declared_effect,
+                    is_pure_query_allowed,
                 },
             );
             let mut broker = CapabilityBroker::new(
@@ -445,6 +481,22 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                     message: format!("plugin is not registered: {plugin_id}"),
                 };
             };
+            if !plugin.manifest.capabilities.is_empty() || !plugin.is_pure_query_allowed {
+                let workflow_hash = plugin.workflow_hash.clone();
+                let message = format!(
+                    "non-pure plugin `{plugin_id}` is denied on Query (only zero-capability pure plugins may run Query)"
+                );
+                append_audit(
+                    &mut state,
+                    "wasm.query.denied",
+                    serde_json::json!({
+                        "plugin_id": plugin_id,
+                        "workflow_hash": workflow_hash,
+                        "reason": message,
+                    }),
+                );
+                return HostReply::Error { message };
+            }
             let wasm = plugin.wasm.clone();
             let manifest = plugin.manifest.clone();
             let pool = state.pool.clone();
@@ -533,9 +585,11 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             };
             let wasm = plugin.wasm.clone();
             let manifest = plugin.manifest.clone();
+            let module_hash = plugin.module_hash.clone();
             let workflow_hash = plugin.workflow_hash.clone();
             let registered_lock_hash = plugin.dependency_lock_hash.clone();
             let registered_policy_version = plugin.policy_version.clone();
+            let registered_declared_effect = plugin.declared_effect;
             if let Some(raw) = expected_workflow_hash {
                 let expected = match validate_workflow_hash(&raw) {
                     Ok(validated) => validated,
@@ -631,16 +685,44 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             };
             let effective_policy_version = match policy_version {
                 Some(raw) => match validate_policy_version(&raw) {
-                    Ok(validated) => validated,
+                    Ok(validated) => {
+                        if validated != registered_policy_version {
+                            let message = "policy_version mismatch".to_owned();
+                            append_invoke_denied(
+                                &mut state,
+                                &plugin_id,
+                                &request.capability,
+                                &workflow_hash,
+                                &message,
+                            );
+                            return HostReply::Error { message };
+                        }
+                        validated
+                    }
                     Err(message) => return HostReply::Error { message },
                 },
                 None => registered_policy_version,
             };
+            if effect_rank(effect) < effect_rank(registered_declared_effect) {
+                let message =
+                    "effect cannot be downgraded below registered declared_effect".to_owned();
+                append_invoke_denied(
+                    &mut state,
+                    &plugin_id,
+                    &request.capability,
+                    &workflow_hash,
+                    &message,
+                );
+                return HostReply::Error { message };
+            }
+            let effective_sensitive = sensitive
+                || claim_sensitive
+                || is_inherently_sensitive_capability(&capability.name);
             let authorization = AuthorizationRequest {
                 capability,
                 resource: resolved_resource,
                 effect,
-                sensitive: sensitive || claim_sensitive,
+                sensitive: effective_sensitive,
                 batch,
                 cross_boundary_write,
                 workflow_hash: workflow_hash.clone(),
@@ -648,6 +730,12 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                 signer: manifest.signer.clone(),
                 policy_version: effective_policy_version,
             };
+            let requires_user_approved =
+                is_inherently_sensitive_capability(&authorization.capability.name)
+                    || !matches!(authorization.effect, CoreEffectClass::Pure)
+                    || authorization.sensitive
+                    || authorization.batch
+                    || authorization.cross_boundary_write;
             let now_ms = unix_now_ms();
             let mut ephemeral_grant_id: Option<String> = None;
             if !approved_grants.is_empty() {
@@ -685,14 +773,31 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                     &declared_params,
                     &request.parameters,
                 );
-                let verification_context = GrantVerificationContext {
-                    workflow_id: &manifest.id,
-                    workflow_hash: &workflow_hash,
-                    capability: &authorization.capability.name,
-                    expected_params_digest: &expected_params_digest,
-                    now_unix_ms: now_ms,
-                };
                 for token in &approved_grants {
+                    let required_approval_source = if requires_user_approved
+                        || token.approval_source == APPROVAL_SOURCE_USER_APPROVED
+                    {
+                        APPROVAL_SOURCE_USER_APPROVED
+                    } else {
+                        APPROVAL_SOURCE_STATIC_ALLOWED
+                    };
+                    let verification_context = ExpectedGrantContext {
+                        workflow_id: &manifest.id,
+                        module_hash: &module_hash,
+                        workflow_hash: &workflow_hash,
+                        dependency_lock_hash: &authorization.dependency_lock_hash,
+                        policy_version: &authorization.policy_version,
+                        signer: &authorization.signer,
+                        capability: &authorization.capability.name,
+                        expected_params_digest: &expected_params_digest,
+                        resource_scope: &authorization.resource,
+                        effect: effect_class_name(authorization.effect),
+                        sensitive: authorization.sensitive,
+                        batch: authorization.batch,
+                        cross_boundary_write: authorization.cross_boundary_write,
+                        approval_source: required_approval_source,
+                        now_unix_ms: now_ms,
+                    };
                     if let Err(error) =
                         verify_approved_grant_token(&session_secret, token, &verification_context)
                     {
@@ -729,7 +834,7 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                 };
                 let nonces = approved_grants
                     .iter()
-                    .map(|token| (token.nonce.clone(), token.expires_at_unix_ms))
+                    .map(|token| (token.nonce.clone(), token.expires_at_ms))
                     .collect::<Vec<_>>();
                 if let Err(error) = state
                     .grant_replay_cache

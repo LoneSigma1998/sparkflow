@@ -5,8 +5,10 @@ use sparkflow_plugin_sdk::{
     CapabilityClaim, ExecutionEvent, ExecutionRequest, PluginManifest, QueryRequest, ResourceQuota,
 };
 use sparkflow_wasm_host::{
-    ApprovedGrantPayload, ApprovedGrantToken, CapabilityAuthorization, WasmHostClient,
-    canonical_workflow_hash, compute_canonical_params_digest, generate_grant_nonce,
+    APPROVAL_SOURCE_USER_APPROVED, APPROVED_GRANT_TOKEN_VERSION, ApprovedGrantPayload,
+    ApprovedGrantToken, CapabilityAuthorization, DEFAULT_POLICY_VERSION, WasmHostClient,
+    canonical_dependency_lock_hash, canonical_module_hash, canonical_workflow_hash,
+    compute_canonical_params_digest, generate_grant_nonce,
 };
 use std::io;
 use std::os::unix::process::CommandExt;
@@ -97,20 +99,43 @@ fn real_binary_runs_seatbelt_host_end_to_end() {
     let mut client = WasmHostClient::connect(&socket, &token).expect("connect host");
     let wasm = plugin_wasm();
     let plugin_manifest = manifest();
+    let module_hash = canonical_module_hash(&wasm);
     let workflow_hash = canonical_workflow_hash(&plugin_manifest, &wasm);
+    let lock_hash = canonical_dependency_lock_hash(&plugin_manifest, &wasm);
     client
-        .register("binary-demo", wasm, plugin_manifest.clone())
+        .register("binary-demo", wasm.clone(), plugin_manifest.clone())
         .expect("register plugin");
+    // Non-pure plugin (`binary-demo` declares `binary.run`) must be rejected on Query (`P1-1`).
+    assert!(
+        client
+            .query(
+                "binary-demo",
+                QueryRequest {
+                    sequence: 0,
+                    text: "binary query".to_owned(),
+                    limit: 4,
+                },
+            )
+            .is_err(),
+        "non-pure capability-bearing plugin must fail closed on Query"
+    );
+    // Pure zero-capability plugin succeeds on Query.
+    let mut pure_manifest = plugin_manifest.clone();
+    pure_manifest.id = "binary-pure".to_owned();
+    pure_manifest.capabilities.clear();
+    client
+        .register("binary-pure", wasm, pure_manifest)
+        .expect("register pure plugin");
     let items = client
         .query(
-            "binary-demo",
+            "binary-pure",
             QueryRequest {
                 sequence: 0,
                 text: "binary query".to_owned(),
                 limit: 4,
             },
         )
-        .expect("query plugin");
+        .expect("query pure plugin");
     assert_eq!(items.first().map(|item| item.score), Some(42.0));
     let exec_req = ExecutionRequest {
         request_id: "binary-request".to_owned(),
@@ -135,14 +160,25 @@ fn real_binary_runs_seatbelt_host_end_to_end() {
     let grant = ApprovedGrantToken::sign(
         &token,
         ApprovedGrantPayload {
+            token_version: APPROVED_GRANT_TOKEN_VERSION,
             grant_id: "binary-grant-1".to_owned(),
             nonce: generate_grant_nonce().expect("nonce"),
             workflow_id: plugin_manifest.id,
+            module_hash,
             workflow_hash,
+            dependency_lock_hash: lock_hash,
+            policy_version: DEFAULT_POLICY_VERSION.to_owned(),
+            signer: plugin_manifest.signer,
             capability: "binary.run".to_owned(),
             canonical_params_digest: params_digest,
-            issued_at_unix_ms: now_ms,
-            expires_at_unix_ms: now_ms + 30_000,
+            resource_scope: "plugin://binary-demo/binary.run".to_owned(),
+            effect: "reversible".to_owned(),
+            sensitive: false,
+            batch: false,
+            cross_boundary_write: false,
+            approval_source: APPROVAL_SOURCE_USER_APPROVED.to_owned(),
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms + 30_000,
         },
     );
     let events = client
