@@ -14,6 +14,7 @@ pub const MAX_CLI_HOTKEYS: usize = 16;
 pub enum HelperCliAction {
     Help,
     Version,
+    SelfTest(HelperCliOptions),
     Run(HelperCliOptions),
 }
 
@@ -28,6 +29,14 @@ pub struct HelperCliOptions {
     pub session_token_env: String,
     /// Optional maximum IPC frame size override (bounded by `1..=DEFAULT_MAX_FRAME_BYTES`).
     pub max_frame_bytes: Option<usize>,
+    /// Optional explicit JSON file containing user-defined snippets.
+    pub snippets_file: Option<PathBuf>,
+    /// Optional Sparkflow data directory (`<data-dir>/snippets.json` auto-loaded if present).
+    pub data_dir: Option<PathBuf>,
+    /// Emit JSON output (used by `--self-test`).
+    pub json: bool,
+    /// Fail `--self-test` if macOS Accessibility TCC is not granted.
+    pub require_accessibility: bool,
 }
 
 impl Default for HelperCliOptions {
@@ -37,6 +46,10 @@ impl Default for HelperCliOptions {
             hotkeys: Vec::new(),
             session_token_env: DEFAULT_SESSION_TOKEN_ENV.to_owned(),
             max_frame_bytes: None,
+            snippets_file: None,
+            data_dir: None,
+            json: false,
+            require_accessibility: false,
         }
     }
 }
@@ -55,6 +68,7 @@ impl HelperCliOptions {
         S: Into<String>,
     {
         let mut options = Self::default();
+        let mut self_test = false;
         let mut iter = args.into_iter().map(Into::into);
         while let Some(arg) = iter.next() {
             if arg == "--help" || arg == "-h" {
@@ -62,6 +76,19 @@ impl HelperCliOptions {
             }
             if arg == "--version" || arg == "-V" {
                 return Ok(HelperCliAction::Version);
+            }
+            if arg == "--self-test" {
+                self_test = true;
+                options.json = true;
+                continue;
+            }
+            if arg == "--json" {
+                options.json = true;
+                continue;
+            }
+            if arg == "--require-accessibility" {
+                options.require_accessibility = true;
+                continue;
             }
             if arg == "--socket" {
                 let value = iter
@@ -72,6 +99,28 @@ impl HelperCliOptions {
             }
             if let Some(value) = arg.strip_prefix("--socket=") {
                 set_socket(&mut options, value)?;
+                continue;
+            }
+            if arg == "--snippets-file" {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--snippets-file requires a JSON file path".to_owned())?;
+                set_snippets_file(&mut options, &value)?;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--snippets-file=") {
+                set_snippets_file(&mut options, value)?;
+                continue;
+            }
+            if arg == "--data-dir" {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--data-dir requires a directory path".to_owned())?;
+                set_data_dir(&mut options, &value)?;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--data-dir=") {
+                set_data_dir(&mut options, value)?;
                 continue;
             }
             if arg == "--hotkey" {
@@ -111,6 +160,9 @@ impl HelperCliOptions {
                 "unknown option `{arg}` (run with --help to see supported options)"
             ));
         }
+        if self_test {
+            return Ok(HelperCliAction::SelfTest(options));
+        }
         Ok(HelperCliAction::Run(options))
     }
 }
@@ -121,6 +173,24 @@ fn set_socket(options: &mut HelperCliOptions, raw: &str) -> Result<(), String> {
         return Err("--socket path cannot be empty or contain null bytes".to_owned());
     }
     options.socket = Some(PathBuf::from(trimmed));
+    Ok(())
+}
+
+fn set_snippets_file(options: &mut HelperCliOptions, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("--snippets-file path cannot be empty or contain null bytes".to_owned());
+    }
+    options.snippets_file = Some(PathBuf::from(trimmed));
+    Ok(())
+}
+
+fn set_data_dir(options: &mut HelperCliOptions, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("--data-dir path cannot be empty or contain null bytes".to_owned());
+    }
+    options.data_dir = Some(PathBuf::from(trimmed));
     Ok(())
 }
 
@@ -178,7 +248,12 @@ USAGE:
 OPTIONS:
     -h, --help                     Print help information and exit
     -V, --version                  Print version information and exit
+        --self-test                Run offline deterministic snippet/Secure-Input/TCC verification and print JSON
+        --json                     Emit JSON output (default for --self-test)
+        --require-accessibility    Fail --self-test if macOS Accessibility TCC is not granted
         --socket <PATH>            Local IPC socket path (overrides SPARKFLOW_HELPER_SOCKET)
+        --snippets-file <PATH>     Load user-defined snippets from a JSON file
+        --data-dir <DIR>           Sparkflow data directory (auto-loads <DIR>/snippets.json if present)
         --hotkey <COMBO>           Pre-register a global hotkey chord (e.g. opt+space, cmd+shift+p)
         --session-token-env <VAR>  Env var holding one-time session token (default: SPARKFLOW_HELPER_SESSION_TOKEN)
         --max-frame-bytes <BYTES>  Maximum IPC frame size in bytes (1..=4194304)
@@ -273,5 +348,27 @@ mod tests {
                 "expected error for args: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_self_test_snippets_file_and_data_dir_flags() {
+        let action = HelperCliOptions::parse([
+            "--self-test",
+            "--snippets-file",
+            "/tmp/snippets.json",
+            "--data-dir=/tmp/sparkflow-data",
+            "--require-accessibility",
+        ])
+        .expect("valid self-test options");
+        let HelperCliAction::SelfTest(options) = action else {
+            panic!("expected SelfTest action");
+        };
+        assert_eq!(
+            options.snippets_file,
+            Some(PathBuf::from("/tmp/snippets.json"))
+        );
+        assert_eq!(options.data_dir, Some(PathBuf::from("/tmp/sparkflow-data")));
+        assert!(options.json);
+        assert!(options.require_accessibility);
     }
 }

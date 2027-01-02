@@ -4,7 +4,11 @@
 //! buffer is cleared and no key is retained, which covers password fields and
 //! terminals running `sudo` even if the state changes while a stream is live.
 
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -13,7 +17,8 @@ use thiserror::Error;
 pub const MAX_BUFFER_CHARS: usize = 64;
 const MAX_SNIPPETS: usize = 1_024;
 const MAX_TEMPLATE_BYTES: usize = 16 * 1024;
-const MAX_EXPANSION_BYTES: usize = 64 * 1024;
+pub const MAX_EXPANSION_BYTES: usize = 64 * 1024;
+pub const MAX_SNIPPETS_FILE_BYTES: usize = 1024 * 1024;
 
 /// Shared secure-input state. Production adapters can update this from the
 /// platform event tap, while tests can toggle it deterministically.
@@ -106,6 +111,61 @@ pub enum SnippetError {
     TooManySnippets,
     #[error("expanded snippet exceeds {MAX_EXPANSION_BYTES} bytes")]
     ExpansionTooLarge,
+    #[error("snippets file is a symlink and was rejected")]
+    SymlinkRejected,
+    #[error("snippets file exceeds {MAX_SNIPPETS_FILE_BYTES} bytes")]
+    FileTooLarge,
+    #[error("failed to read snippets file: {0}")]
+    Io(String),
+    #[error("invalid snippets JSON: {0}")]
+    InvalidJson(String),
+}
+
+/// Detailed result of a triggered snippet expansion including backspace and cursor positioning.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetExpansion {
+    pub trigger: String,
+    pub text: String,
+    /// Number of character deletions needed to remove the typed trigger before inserting `text`.
+    pub backspace_count: usize,
+    /// Character index (0-based Unicode scalar offset) where the caret should land inside `text`.
+    pub cursor_offset: usize,
+    /// Number of Left-Arrow key presses from the end of `text` to reach `cursor_offset`.
+    pub cursor_back_steps: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnippetFileEntry {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    trigger: Option<String>,
+    #[serde(default)]
+    keyword: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    template: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    auto_expand: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnippetFileWrapper {
+    #[serde(default)]
+    schema_version: Option<u32>,
+    snippets: Vec<SnippetFileEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SnippetFilePayload {
+    List(Vec<SnippetFileEntry>),
+    Wrapped(SnippetFileWrapper),
+    Map(HashMap<String, String>),
 }
 
 /// Values used for the four supported dynamic placeholders.
@@ -142,13 +202,15 @@ impl PlaceholderContext {
     }
 }
 
-/// Expands only the placeholders owned by the helper. Unknown placeholders are
-/// preserved literally so user-authored snippets remain forwards compatible.
-pub fn expand_placeholders(
+/// Expands placeholders and computes `(expanded_text, cursor_offset_chars, cursor_back_steps)`.
+///
+/// Unknown placeholders are preserved literally so user-authored snippets remain forwards compatible.
+pub fn expand_placeholders_detailed(
     template: &str,
     context: &PlaceholderContext,
-) -> Result<String, SnippetError> {
+) -> Result<(String, usize, usize), SnippetError> {
     let mut output = String::with_capacity(template.len());
+    let mut cursor_char_offset: Option<usize> = None;
     let mut cursor = 0;
     while let Some(relative_open) = template[cursor..].find('{') {
         let open = cursor + relative_open;
@@ -174,7 +236,10 @@ pub fn expand_placeholders(
             "date" => Some(context.date.as_str()),
             "time" => Some(context.time.as_str()),
             "clipboard" => Some(context.clipboard.as_str()),
-            "cursor" => Some(context.cursor.as_str()),
+            "cursor" => {
+                cursor_char_offset.get_or_insert_with(|| output.chars().count());
+                Some(context.cursor.as_str())
+            }
             _ => None,
         };
         if let Some(value) = replacement {
@@ -195,7 +260,19 @@ pub fn expand_placeholders(
     if output.len() > MAX_EXPANSION_BYTES {
         return Err(SnippetError::ExpansionTooLarge);
     }
-    Ok(output)
+    let total_chars = output.chars().count();
+    let resolved_offset = cursor_char_offset.unwrap_or(total_chars).min(total_chars);
+    let back_steps = total_chars.saturating_sub(resolved_offset);
+    Ok((output, resolved_offset, back_steps))
+}
+
+/// Expands only the placeholders owned by the helper. Unknown placeholders are
+/// preserved literally so user-authored snippets remain forwards compatible.
+pub fn expand_placeholders(
+    template: &str,
+    context: &PlaceholderContext,
+) -> Result<String, SnippetError> {
+    expand_placeholders_detailed(template, context).map(|(text, _, _)| text)
 }
 
 /// A bounded trigger recognizer and snippet table.
@@ -278,6 +355,103 @@ impl SnippetExpander {
         self.snippets.remove(trigger).is_some()
     }
 
+    #[must_use]
+    pub fn snippet_count(&self) -> usize {
+        self.snippets.len()
+    }
+
+    /// Loads user-defined snippets from a bounded JSON string.
+    ///
+    /// Accepts:
+    /// - A JSON array of snippet objects (`[{"trigger": ":sig", "template": "..."}]` or `keyword`)
+    /// - A wrapped object (`{"snippets": [...]}`)
+    /// - A trigger-to-template object (`{":sig": "Best,\n{cursor}"}`)
+    pub fn load_from_json_str(&mut self, raw: &str) -> Result<usize, SnippetError> {
+        if raw.len() > MAX_SNIPPETS_FILE_BYTES {
+            return Err(SnippetError::FileTooLarge);
+        }
+        let payload: SnippetFilePayload = serde_json::from_str(raw)
+            .map_err(|error| SnippetError::InvalidJson(error.to_string()))?;
+        let mut loaded = 0usize;
+        match payload {
+            SnippetFilePayload::List(entries) => {
+                loaded += self.register_entries(entries)?;
+            }
+            SnippetFilePayload::Wrapped(wrapper) => {
+                let _ = wrapper.schema_version;
+                loaded += self.register_entries(wrapper.snippets)?;
+            }
+            SnippetFilePayload::Map(map) => {
+                let mut pairs: Vec<(String, String)> = map.into_iter().collect();
+                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                for (trigger, template) in pairs {
+                    self.register(trigger, template)?;
+                    loaded += 1;
+                }
+            }
+        }
+        Ok(loaded)
+    }
+
+    fn register_entries(&mut self, entries: Vec<SnippetFileEntry>) -> Result<usize, SnippetError> {
+        let mut loaded = 0usize;
+        for entry in entries {
+            let _ = (&entry.id, &entry.group);
+            if entry.enabled == Some(false) || entry.auto_expand == Some(false) {
+                continue;
+            }
+            let trigger = entry.trigger.or(entry.keyword).ok_or_else(|| {
+                SnippetError::InvalidJson("snippet entry missing trigger/keyword".into())
+            })?;
+            self.register(trigger, entry.template)?;
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
+    /// Loads snippets from a regular JSON file with strict symlink and size checks.
+    pub fn load_from_file(&mut self, path: &Path) -> Result<usize, SnippetError> {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|error| SnippetError::Io(format!("{}: {error}", path.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(SnippetError::SymlinkRejected);
+        }
+        if !meta.is_file() {
+            return Err(SnippetError::Io(format!(
+                "{}: expected a regular file",
+                path.display()
+            )));
+        }
+        if meta.len() > MAX_SNIPPETS_FILE_BYTES as u64 {
+            return Err(SnippetError::FileTooLarge);
+        }
+        let file = fs::File::open(path)
+            .map_err(|error| SnippetError::Io(format!("{}: {error}", path.display())))?;
+        let mut buf = Vec::new();
+        file.take((MAX_SNIPPETS_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|error| SnippetError::Io(format!("{}: {error}", path.display())))?;
+        if buf.len() > MAX_SNIPPETS_FILE_BYTES {
+            return Err(SnippetError::FileTooLarge);
+        }
+        let text = String::from_utf8(buf)
+            .map_err(|error| SnippetError::InvalidJson(format!("non-UTF-8 file: {error}")))?;
+        self.load_from_json_str(&text)
+    }
+
+    /// Loads `<data_dir>/snippets.json` when present; returns `Ok(0)` when absent.
+    pub fn load_from_data_dir(&mut self, data_dir: &Path) -> Result<usize, SnippetError> {
+        let candidate = data_dir.join("snippets.json");
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => self.load_from_file(&candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(SnippetError::Io(format!(
+                "{}: {error}",
+                candidate.display()
+            ))),
+        }
+    }
+
     pub fn clear(&mut self) {
         self.buffer.clear();
     }
@@ -310,25 +484,42 @@ impl SnippetExpander {
         &self.context
     }
 
+    pub fn expand_detailed(
+        &self,
+        trigger: &str,
+        context: &PlaceholderContext,
+    ) -> Result<SnippetExpansion, SnippetError> {
+        let template = self
+            .snippets
+            .get(trigger)
+            .ok_or(SnippetError::EmptyTrigger)?;
+        let (text, cursor_offset, cursor_back_steps) =
+            expand_placeholders_detailed(template, context)?;
+        Ok(SnippetExpansion {
+            trigger: trigger.to_owned(),
+            text,
+            backspace_count: trigger.chars().count(),
+            cursor_offset,
+            cursor_back_steps,
+        })
+    }
+
     pub fn expand(
         &self,
         trigger: &str,
         context: &PlaceholderContext,
     ) -> Result<String, SnippetError> {
-        let template = self
-            .snippets
-            .get(trigger)
-            .ok_or(SnippetError::EmptyTrigger)?;
-        expand_placeholders(template, context)
+        self.expand_detailed(trigger, context)
+            .map(|expansion| expansion.text)
     }
 
     pub fn expand_registered(&self, trigger: &str) -> Result<String, SnippetError> {
         self.expand(trigger, &self.context)
     }
 
-    /// Feeds one key and returns expanded text when a registered trigger is
-    /// recognized. Secure Input causes the key to be discarded immediately.
-    pub fn feed_key(&mut self, key: char) -> Option<String> {
+    /// Feeds one key and returns detailed expansion info (text, backspace count, cursor offset)
+    /// when a registered trigger is recognized. Secure Input causes the key to be discarded immediately.
+    pub fn feed_key_detailed(&mut self, key: char) -> Option<SnippetExpansion> {
         if self.secure_input.is_enabled() {
             self.buffer.clear();
             return None;
@@ -357,13 +548,18 @@ impl SnippetExpander {
             .max_by_key(|candidate| candidate.chars().count())
             .cloned();
         let trigger = trigger?;
-        let template = self.snippets.get(&trigger)?;
-        let expanded = expand_placeholders(template, &self.context).ok()?;
-        let trigger_len = trigger.chars().count();
+        let expansion = self.expand_detailed(&trigger, &self.context).ok()?;
+        let trigger_len = expansion.backspace_count;
         for _ in 0..trigger_len {
             self.buffer.pop_back();
         }
-        Some(expanded)
+        Some(expansion)
+    }
+
+    /// Feeds one key and returns expanded text when a registered trigger is
+    /// recognized. Secure Input causes the key to be discarded immediately.
+    pub fn feed_key(&mut self, key: char) -> Option<String> {
+        self.feed_key_detailed(key).map(|expansion| expansion.text)
     }
 
     pub fn feed_char(&mut self, key: char) -> Option<String> {
@@ -491,5 +687,98 @@ mod tests {
         expander.feed_key('a');
         expander.reset_for_window_change();
         assert_eq!(expander.buffer_len(), 0);
+    }
+
+    #[test]
+    fn detailed_expansion_computes_exact_backspace_and_cursor_back_steps() {
+        let mut expander = SnippetExpander::new();
+        expander.set_context(PlaceholderContext {
+            date: "2027-01-02".into(),
+            time: "08:00:00".into(),
+            clipboard: "clip".into(),
+            cursor: String::new(),
+        });
+        expander
+            .register(":sig", "Best,\n{cursor}\n-- {date}")
+            .expect("register");
+        let mut expansion = None;
+        for ch in ":sig".chars() {
+            expansion = expander.feed_key_detailed(ch);
+        }
+        let expansion = expansion.expect("expanded");
+        assert_eq!(expansion.trigger, ":sig");
+        assert_eq!(expansion.backspace_count, 4);
+        assert_eq!(expansion.text, "Best,\n\n-- 2027-01-02");
+        assert_eq!(expansion.cursor_offset, 6);
+        assert_eq!(expansion.cursor_back_steps, 14);
+    }
+
+    #[test]
+    fn loads_snippets_from_array_wrapped_and_map_json_and_rejects_unknown_fields() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("snippets.json");
+        std::fs::write(
+            &file,
+            r#"{
+              "schema_version": 1,
+              "snippets": [
+                {"id": "s1", "keyword": ":hi", "group": "work", "template": "Hello {cursor}!"},
+                {"trigger": ":off", "template": "disabled", "enabled": false}
+              ]
+            }"#,
+        )
+        .expect("write snippets");
+
+        let mut expander = SnippetExpander::new();
+        assert_eq!(expander.load_from_data_dir(tmp.path()).expect("load"), 1);
+        assert_eq!(expander.snippet_count(), 1);
+        let detail = expander
+            .expand_detailed(":hi", &PlaceholderContext::default())
+            .expect("expand");
+        assert_eq!(detail.text, "Hello !");
+        assert_eq!(detail.backspace_count, 3);
+        assert_eq!(detail.cursor_offset, 6);
+        assert_eq!(detail.cursor_back_steps, 1);
+
+        // Simple map format works too
+        assert_eq!(
+            expander
+                .load_from_json_str(r#"{":dt": "{date}"}"#)
+                .expect("load map"),
+            1
+        );
+        assert_eq!(expander.snippet_count(), 2);
+
+        // Unknown fields on structured entries fail closed
+        assert!(
+            expander
+                .load_from_json_str(r#"[{"trigger":":bad","template":"x","rogue":1}]"#)
+                .is_err()
+        );
+
+        // Absent snippets.json in data_dir is Ok(0)
+        let empty_dir = tempfile::tempdir().expect("empty dir");
+        assert_eq!(
+            expander
+                .load_from_data_dir(empty_dir.path())
+                .expect("missing ok"),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_file_rejects_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("real.json");
+        let link = tmp.path().join("link.json");
+        std::fs::write(&target, r#"{":a":"b"}"#).expect("write target");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let mut expander = SnippetExpander::new();
+        assert_eq!(
+            expander.load_from_file(&link),
+            Err(SnippetError::SymlinkRejected)
+        );
     }
 }

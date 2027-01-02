@@ -9,10 +9,12 @@ use crate::focus_and_selection::{
     MacOsAccessibilityBridge, SelectionSnapshot, WindowMetadata,
 };
 use crate::hotkey::{Hotkey, HotkeyError, HotkeyEvent, OsHotkeyBackend};
-use crate::snippet_expander::SecureInputDetector;
+use crate::snippet_expander::{MAX_EXPANSION_BYTES, SecureInputDetector, SnippetExpansion};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use thiserror::Error;
 
 #[cfg(target_os = "macos")]
 #[link(name = "Carbon", kind = "framework")]
@@ -34,6 +36,300 @@ unsafe extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventCreateKeyboardEvent(
+        source: *const std::ffi::c_void,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> *mut std::ffi::c_void;
+    fn CGEventKeyboardSetUnicodeString(
+        event: *mut std::ffi::c_void,
+        string_length: usize,
+        unicode_string: *const u16,
+    );
+    fn CGEventPost(tap: u32, event: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+/// macOS TCC & Secure Input capability report suitable for diagnostics and E2E probes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacOsTccReport {
+    pub platform: String,
+    pub accessibility_trusted: bool,
+    pub accessibility_permission: String,
+    pub secure_input_enabled: bool,
+    pub event_tap_available: bool,
+    pub note: String,
+}
+
+/// Inspects native macOS Accessibility TCC trust and Secure Input status without side effects.
+#[must_use]
+pub fn inspect_macos_tcc_status() -> MacOsTccReport {
+    let permission = accessibility_permission();
+    let secure = secure_input_enabled();
+    let accessibility_trusted = permission == AccessibilityPermission::Granted;
+    let permission_label = match permission {
+        AccessibilityPermission::Granted => "granted",
+        AccessibilityPermission::Denied => "denied",
+        AccessibilityPermission::Unknown => "unknown",
+    };
+    let event_tap_available = accessibility_trusted && !secure;
+    let note = if !cfg!(target_os = "macos") {
+        "non-macOS host; native TCC APIs inactive".to_owned()
+    } else if !accessibility_trusted {
+        "macOS Accessibility TCC not granted; enable Sparkflow in System Settings -> Privacy & Security -> Accessibility".to_owned()
+    } else if secure {
+        "macOS Secure Event Input is currently active; snippet monitoring and expansion are paused"
+            .to_owned()
+    } else {
+        "macOS Accessibility TCC granted and Secure Event Input inactive".to_owned()
+    };
+    MacOsTccReport {
+        platform: std::env::consts::OS.to_owned(),
+        accessibility_trusted,
+        accessibility_permission: permission_label.to_owned(),
+        secure_input_enabled: secure,
+        event_tap_available,
+        note,
+    }
+}
+
+/// Reads plain clipboard text safely on macOS, refusing when Secure Input is active.
+#[must_use]
+pub fn read_clipboard_text(secure_input: &dyn SecureInputDetector) -> Option<String> {
+    if secure_input.is_secure_input_enabled() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/usr/bin/pbpaste").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut bounded = text.as_ref();
+        if bounded.len() > MAX_EXPANSION_BYTES {
+            let mut end = MAX_EXPANSION_BYTES;
+            while end > 0 && !bounded.is_char_boundary(end) {
+                end -= 1;
+            }
+            bounded = &bounded[..end];
+        }
+        Some(bounded.to_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = MAX_EXPANSION_BYTES;
+        None
+    }
+}
+
+/// Errors returned when delivering a snippet expansion via synthetic keyboard events.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SnippetInjectError {
+    #[error("secure event input is active; refusing snippet expansion")]
+    SecureInputActive,
+    #[error("macOS Accessibility permission is required for snippet injection")]
+    PermissionDenied,
+    #[error("snippet injection is unsupported on this platform")]
+    Unsupported,
+    #[error("CoreGraphics keyboard event creation failed")]
+    EventCreationFailed,
+}
+
+/// Deterministic delivery plan derived from a [`SnippetExpansion`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnippetDeliveryPlan {
+    pub backspace_count: usize,
+    pub text: String,
+    pub cursor_back_steps: usize,
+    pub utf16_chunks: usize,
+}
+
+const MAX_UNICODE_CHUNK_UTF16: usize = 20;
+
+/// Splits text into CoreGraphics-safe UTF-16 chunks without breaking surrogate pairs.
+#[must_use]
+pub fn chunk_utf16_for_cgevent(text: &str) -> Vec<Vec<u16>> {
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    for ch in text.chars() {
+        let mut buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut buf);
+        if !current.is_empty() && current.len() + encoded.len() > MAX_UNICODE_CHUNK_UTF16 {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.extend_from_slice(encoded);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Builds a delivery plan describing exact backspaces, text chunks, and Left-Arrow steps.
+#[must_use]
+pub fn plan_snippet_delivery(expansion: &SnippetExpansion) -> SnippetDeliveryPlan {
+    let chunks = chunk_utf16_for_cgevent(&expansion.text);
+    SnippetDeliveryPlan {
+        backspace_count: expansion.backspace_count,
+        text: expansion.text.clone(),
+        cursor_back_steps: expansion.cursor_back_steps,
+        utf16_chunks: chunks.len(),
+    }
+}
+
+/// Trait abstracting synthetic keyboard injection for snippet auto-expansion.
+pub trait SnippetInjector {
+    fn inject(
+        &mut self,
+        expansion: &SnippetExpansion,
+        secure_input: &dyn SecureInputDetector,
+    ) -> Result<SnippetDeliveryPlan, SnippetInjectError>;
+}
+
+/// Native macOS CoreGraphics snippet injector that enforces Secure Input & TCC before every phase.
+#[derive(Debug, Default)]
+pub struct MacOsSnippetInjector;
+
+impl MacOsSnippetInjector {
+    #[cfg(target_os = "macos")]
+    fn post_virtual_key(virtual_key: u16) -> Result<(), SnippetInjectError> {
+        const K_CG_HID_EVENT_TAP: u32 = 0;
+        for key_down in [true, false] {
+            let event =
+                unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), virtual_key, key_down) };
+            if event.is_null() {
+                return Err(SnippetInjectError::EventCreationFailed);
+            }
+            unsafe {
+                CGEventPost(K_CG_HID_EVENT_TAP, event);
+                CFRelease(event.cast_const());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn post_unicode_chunk(units: &[u16]) -> Result<(), SnippetInjectError> {
+        const K_CG_HID_EVENT_TAP: u32 = 0;
+        for key_down in [true, false] {
+            let event = unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), 0, key_down) };
+            if event.is_null() {
+                return Err(SnippetInjectError::EventCreationFailed);
+            }
+            unsafe {
+                CGEventKeyboardSetUnicodeString(event, units.len(), units.as_ptr());
+                CGEventPost(K_CG_HID_EVENT_TAP, event);
+                CFRelease(event.cast_const());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SnippetInjector for MacOsSnippetInjector {
+    fn inject(
+        &mut self,
+        expansion: &SnippetExpansion,
+        secure_input: &dyn SecureInputDetector,
+    ) -> Result<SnippetDeliveryPlan, SnippetInjectError> {
+        if secure_input.is_secure_input_enabled() {
+            return Err(SnippetInjectError::SecureInputActive);
+        }
+        match accessibility_permission() {
+            AccessibilityPermission::Granted => {}
+            AccessibilityPermission::Denied => return Err(SnippetInjectError::PermissionDenied),
+            AccessibilityPermission::Unknown => return Err(SnippetInjectError::Unsupported),
+        }
+        let plan = plan_snippet_delivery(expansion);
+        #[cfg(target_os = "macos")]
+        {
+            const K_VK_DELETE: u16 = 0x33;
+            const K_VK_RETURN: u16 = 0x24;
+            const K_VK_LEFT_ARROW: u16 = 0x7B;
+
+            for _ in 0..plan.backspace_count {
+                if secure_input.is_secure_input_enabled() {
+                    return Err(SnippetInjectError::SecureInputActive);
+                }
+                Self::post_virtual_key(K_VK_DELETE)?;
+            }
+
+            for (line_idx, segment) in plan.text.split('\n').enumerate() {
+                if line_idx > 0 {
+                    if secure_input.is_secure_input_enabled() {
+                        return Err(SnippetInjectError::SecureInputActive);
+                    }
+                    Self::post_virtual_key(K_VK_RETURN)?;
+                }
+                for chunk in chunk_utf16_for_cgevent(segment) {
+                    if secure_input.is_secure_input_enabled() {
+                        return Err(SnippetInjectError::SecureInputActive);
+                    }
+                    Self::post_unicode_chunk(&chunk)?;
+                }
+            }
+
+            for _ in 0..plan.cursor_back_steps {
+                if secure_input.is_secure_input_enabled() {
+                    return Err(SnippetInjectError::SecureInputActive);
+                }
+                Self::post_virtual_key(K_VK_LEFT_ARROW)?;
+            }
+
+            Ok(plan)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = plan;
+            Err(SnippetInjectError::Unsupported)
+        }
+    }
+}
+
+/// Deterministic mock injector used in unit tests and `--self-test` offline verification.
+#[derive(Debug, Default)]
+pub struct MockSnippetInjector {
+    pub permission_granted: bool,
+    pub delivered: Vec<SnippetDeliveryPlan>,
+}
+
+impl MockSnippetInjector {
+    #[must_use]
+    pub fn new(permission_granted: bool) -> Self {
+        Self {
+            permission_granted,
+            delivered: Vec::new(),
+        }
+    }
+}
+
+impl SnippetInjector for MockSnippetInjector {
+    fn inject(
+        &mut self,
+        expansion: &SnippetExpansion,
+        secure_input: &dyn SecureInputDetector,
+    ) -> Result<SnippetDeliveryPlan, SnippetInjectError> {
+        if secure_input.is_secure_input_enabled() {
+            return Err(SnippetInjectError::SecureInputActive);
+        }
+        if !self.permission_granted {
+            return Err(SnippetInjectError::PermissionDenied);
+        }
+        let plan = plan_snippet_delivery(expansion);
+        self.delivered.push(plan.clone());
+        Ok(plan)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -475,5 +771,58 @@ mod tests {
             assert!(MacOsSystemFocusBridge::validate_bundle_id(value).is_err());
         }
         assert!(MacOsSystemFocusBridge::validate_bundle_id("com.example.App_1-2").is_ok());
+    }
+
+    #[test]
+    fn utf16_chunking_preserves_surrogate_pairs_and_bounds_chunk_size() {
+        let text = "a".repeat(19) + "🚀" + "中文测试";
+        let chunks = chunk_utf16_for_cgevent(&text);
+        assert!(chunks.len() >= 2);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.len() <= MAX_UNICODE_CHUNK_UTF16)
+        );
+        let reconstructed: String = chunks
+            .iter()
+            .map(|chunk| String::from_utf16(chunk).expect("valid utf-16 without split surrogate"))
+            .collect();
+        assert_eq!(reconstructed, text);
+    }
+
+    #[test]
+    fn snippet_injector_blocks_when_secure_input_active_or_permission_denied() {
+        let expansion = SnippetExpansion {
+            trigger: ":sig".into(),
+            text: "Best,\n-- 2027-01-02".into(),
+            backspace_count: 4,
+            cursor_offset: 6,
+            cursor_back_steps: 13,
+        };
+        let secure_on = crate::snippet_expander::SecureInputGuard::new(true);
+        let mut mock = MockSnippetInjector::new(true);
+        assert_eq!(
+            mock.inject(&expansion, &secure_on),
+            Err(SnippetInjectError::SecureInputActive)
+        );
+        assert!(mock.delivered.is_empty());
+
+        let secure_off = crate::snippet_expander::SecureInputGuard::new(false);
+        let mut denied = MockSnippetInjector::new(false);
+        assert_eq!(
+            denied.inject(&expansion, &secure_off),
+            Err(SnippetInjectError::PermissionDenied)
+        );
+
+        let plan = mock.inject(&expansion, &secure_off).expect("mock inject");
+        assert_eq!(plan.backspace_count, 4);
+        assert_eq!(plan.cursor_back_steps, 13);
+        assert_eq!(mock.delivered.len(), 1);
+    }
+
+    #[test]
+    fn read_clipboard_refuses_when_secure_input_is_active() {
+        let guard = crate::snippet_expander::SecureInputGuard::new(true);
+        assert_eq!(read_clipboard_text(&guard), None);
     }
 }

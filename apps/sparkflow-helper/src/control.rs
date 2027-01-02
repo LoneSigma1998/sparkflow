@@ -3,8 +3,10 @@
 use crate::focus_and_selection::{FocusBackend, FocusController};
 use crate::hotkey::{Hotkey, HotkeyLease, HotkeyLeaseRegistry, HotkeyScope, OsHotkeyBackend};
 use crate::ipc::{AuthenticatedConnection, IpcError};
-use crate::macos::CarbonHotkeyBackend;
-use crate::snippet_expander::{SecureInputDetector, SecureInputGuard, SnippetExpander};
+use crate::macos::{CarbonHotkeyBackend, inspect_macos_tcc_status};
+use crate::snippet_expander::{
+    SecureInputDetector, SecureInputGuard, SnippetError, SnippetExpander,
+};
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,6 +15,7 @@ use sparkflow_core_protocol::{
     decode_bounded_message,
 };
 use std::collections::HashMap;
+use std::path::Path;
 use thiserror::Error;
 
 const MAX_RPC_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -75,6 +78,19 @@ where
 
     pub fn set_secure_input_detector(&mut self, detector: Box<dyn SecureInputDetector>) {
         self.secure_input_detector = Some(detector);
+    }
+
+    pub fn load_snippets_file(&mut self, path: &Path) -> Result<usize, SnippetError> {
+        self.snippets.load_from_file(path)
+    }
+
+    pub fn load_snippets_from_data_dir(&mut self, data_dir: &Path) -> Result<usize, SnippetError> {
+        self.snippets.load_from_data_dir(data_dir)
+    }
+
+    #[must_use]
+    pub fn snippet_count(&self) -> usize {
+        self.snippets.snippet_count()
     }
 
     /// Registers a hotkey lease and installs it on the OS backend if this is the first lease.
@@ -211,16 +227,26 @@ where
                 if chars.next().is_some() {
                     return Err(ControlError::Request("key must be one character".into()));
                 }
-                let expanded = self.snippets.feed_key(character);
-                encode_json(
-                    &json!({"expanded": expanded, "buffer": self.snippets.buffer_contents()}),
-                )
+                let expansion = self.snippets.feed_key_detailed(character);
+                encode_json(&json!({
+                    "expanded": expansion.as_ref().map(|item| item.text.as_str()),
+                    "backspace_count": expansion.as_ref().map_or(0, |item| item.backspace_count),
+                    "cursor_offset": expansion.as_ref().map(|item| item.cursor_offset),
+                    "cursor_back_steps": expansion.as_ref().map_or(0, |item| item.cursor_back_steps),
+                    "buffer": self.snippets.buffer_contents(),
+                }))
             }
             "snippet.state" => {
                 self.refresh_secure_input();
-                encode_json(
-                    &json!({"buffer": self.snippets.buffer_contents(), "secure_input": self.snippets.secure_input_guard().is_secure_input_enabled()}),
-                )
+                encode_json(&json!({
+                    "buffer": self.snippets.buffer_contents(),
+                    "secure_input": self.snippets.secure_input_guard().is_secure_input_enabled(),
+                    "snippet_count": self.snippets.snippet_count(),
+                }))
+            }
+            "tcc.status" => {
+                let report = inspect_macos_tcc_status();
+                serde_json::to_vec(&report).map_err(|error| ControlError::Json(error.to_string()))
             }
             "focus.capture" => {
                 let snapshot = self
