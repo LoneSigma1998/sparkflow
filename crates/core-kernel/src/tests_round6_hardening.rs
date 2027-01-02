@@ -265,16 +265,10 @@ fn r6_p1_16_partial_stdin_write_fails_even_when_child_exits_zero() {
 
     #[cfg(windows)]
     let spec = CommandSpec {
-        program: crate::trusted_windows_system_exe(
-            r"System32\WindowsPowerShell\v1.0\powershell.exe",
-        ),
-        args: vec![
-            "-NoProfile".into(),
-            "-NonInteractive".into(),
-            "-Command".into(),
-            "$b = New-Object byte[] 4; [void][Console]::OpenStandardInput().Read($b,0,4); exit 0"
-                .into(),
-        ],
+        // `hostname.exe` is a native System32 binary that exits 0 immediately without
+        // draining the 256 KiB stdin pipe, guaranteeing a partial/broken stdin write.
+        program: crate::trusted_windows_system_exe(r"System32\hostname.exe"),
+        args: Vec::new(),
         stdin: Some(large_payload.clone()),
         env: Vec::new(),
         current_dir: None,
