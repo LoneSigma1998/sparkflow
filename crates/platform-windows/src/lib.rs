@@ -12,6 +12,8 @@ pub mod contrast;
 pub mod keyboard;
 pub mod launcher;
 pub mod layout;
+pub mod media_cache;
+pub mod media_decode;
 pub mod os_services;
 pub mod preview;
 pub mod render_plan;
@@ -20,6 +22,7 @@ pub mod types;
 pub mod uia;
 pub mod viewport;
 
+mod clipboard_paste;
 mod clipboard_reaper;
 mod win32_clipboard;
 #[cfg(windows)]
@@ -257,6 +260,13 @@ mod win32_shell {
         Err("paste_to_previous_app is only supported on Windows".to_owned())
     }
 
+    /// Non-Windows compatibility stub for [`paste_to_previous_app_detailed`].
+    pub fn paste_to_previous_app_detailed(
+        _text: &str,
+    ) -> Result<crate::PasteDeliveryOutcome, String> {
+        Err("paste_to_previous_app_detailed is only supported on Windows".to_owned())
+    }
+
     /// Non-Windows compatibility stub for [`detect_system_dark_mode`].
     #[must_use]
     pub const fn detect_system_dark_mode() -> bool {
@@ -271,7 +281,10 @@ pub use button_targets::{
     classify_button_click_target, is_smart_clipboard_search_control_id,
     is_smart_clipboard_snapshot, search_control_icon_name, snapshot_has_dismissible_overlay,
 };
-pub use clipboard_reaper::ClipboardWorkerReaper;
+pub use clipboard_paste::PasteDeliveryOutcome;
+#[cfg(windows)]
+pub use clipboard_paste::{paste_to_previous_app, paste_to_previous_app_detailed};
+pub use clipboard_reaper::{ClipboardWorkerReaper, ReaperSlotReservation};
 pub use keyboard::{
     DateStepDirection, ExecutionModifier, KeyModifiers, SearchInputCursor, WindowsKeyCommand,
     WindowsKeyContext, WindowsKeyboardHint, map_windows_key, vk, windows_keyboard_hints,
@@ -287,6 +300,14 @@ pub use layout::{
     PrimitiveGeometry, SearchGeometry, compute_active_monitor_bounds,
     compute_active_monitor_bounds_for_size, select_monitor_work_area,
 };
+pub use media_cache::{
+    MAX_CACHED_BITMAPS, MAX_CACHED_BYTES, MEDIA_CACHE_QUEUE_CAPACITY, MEDIA_WORKER_THREAD_NAME,
+    MediaLookup, WinMediaCache, composite_render_plan_bgra,
+};
+pub use media_decode::{
+    DecodedBitmap, MAX_DECODED_PIXELS, MAX_MEDIA_FILE_BYTES, MAX_OUTPUT_DIM, MAX_SOURCE_DIM,
+    MediaDecodeError, decode_media_bytes, decode_media_file,
+};
 pub use os_services::{
     ClipboardFormat, ClipboardMonitorPolicy, DpapiEnvelope, DpapiError, DpapiProvider,
     EverythingPlugin, FileSearchBackend, FileSearchError, FileSearchPolicy, FileSearchStrategy,
@@ -299,9 +320,10 @@ pub use render_plan::{
     OBSIDIAN_DARK_ACCENT, OBSIDIAN_DARK_SURFACE, OBSIDIAN_DARK_SURFACE_SUBTLE, OBSIDIAN_DARK_TEXT,
     OBSIDIAN_DARK_TEXT_MUTED, RenderPlan, RenderPlanError, RenderPlanOptions, ResolvedTheme,
     SurfaceContrastTokens, ThemeMode, ValidatedMediaSource, WCAG_AA_NORMAL_TEXT_RATIO,
-    compile_render_plan, compile_render_plan_with_options, compile_render_plan_with_theme,
-    compile_render_plan_with_viewport, fit_media_rect, is_chip_active,
-    light_plain_surface_theme_tokens, obsidian_dark_theme_tokens, validate_media_preview_source,
+    compile_render_plan, compile_render_plan_with_media, compile_render_plan_with_options,
+    compile_render_plan_with_theme, compile_render_plan_with_viewport, fit_media_rect,
+    is_chip_active, light_plain_surface_theme_tokens, obsidian_dark_theme_tokens,
+    validate_media_preview_source,
 };
 pub use types::{
     ClipboardEventSink, DecisionSink, IntentSink, MAX_CLIPBOARD_TEXT_BYTES, NativeClipboardEvent,
@@ -314,12 +336,9 @@ pub use types::{
 pub use uia::{UiaControlType, UiaNode, UiaToggleState, UiaTree, build_uia_tree};
 pub use viewport::{
     DEFAULT_MAX_VISIBLE_ROWS, MAX_QUICK_SELECT_SLOTS, ShortcutBadge, ViewportWindow,
+    collect_snapshot_item_ids, resolve_quick_select_item_id,
 };
-#[cfg(windows)]
-pub use win32_clipboard::paste_to_previous_app;
 pub use win32_clipboard::{ClipboardTickSender, TickDispatch, WindowsClipboardWorker};
-#[cfg(not(windows))]
-pub use win32_shell::paste_to_previous_app;
 pub use win32_shell::{
     ImeCompositionState, ImeKey, Win32Shell, Win32ShellConfig, detect_system_dark_mode,
     measure_panel, run_panel, run_panel_with_theme, run_resident_panel,
@@ -328,6 +347,8 @@ pub use win32_shell::{
 pub use win32_shell::{
     SHELL_WINDOW_CLASS, VK_PROCESSKEY, WM_APP_REFRESH, query_process_working_set_bytes,
 };
+#[cfg(not(windows))]
+pub use win32_shell::{paste_to_previous_app, paste_to_previous_app_detailed};
 
 #[cfg(all(test, not(windows)))]
 mod stub_tests {
@@ -434,6 +455,7 @@ mod stub_tests {
         assert!(run_panel(&snapshot, RenderMode::List, None).is_err());
         assert!(measure_panel(&snapshot, RenderMode::List).is_err());
         assert!(paste_to_previous_app("hello").is_err());
+        assert!(paste_to_previous_app_detailed("hello").is_err());
         assert!(!detect_system_dark_mode());
     }
 }

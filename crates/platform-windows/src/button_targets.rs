@@ -402,9 +402,63 @@ pub(crate) struct CalendarStripLayout {
     pub commands: Vec<D2dDrawCommand>,
 }
 
+/// Returns the Gregorian weekday for `(year, month, day)` where `0 = Sunday .. 6 = Saturday`.
+#[must_use]
+pub const fn gregorian_weekday_sun0(year: i32, month: u8, day: u8) -> u8 {
+    const OFFSETS: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let m = if month < 1 {
+        1
+    } else if month > 12 {
+        12
+    } else {
+        month
+    };
+    let y = if m < 3 { year - 1 } else { year };
+    let w = (y + y / 4 - y / 100 + y / 400 + OFFSETS[(m - 1) as usize] + (day as i32)) % 7;
+    let normalized = if w < 0 { w + 7 } else { w };
+    normalized as u8
+}
+
+fn parse_iso_ymd(value: &str) -> Option<(i32, u8, u8)> {
+    let tail = value
+        .strip_prefix("sc:cal:day:")
+        .or_else(|| value.strip_prefix("sc-cal-day-"))
+        .unwrap_or(value);
+    let mut parts = tail.split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u8 = parts.next()?.parse().ok()?;
+    let day: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+fn parse_year_month_from_label(label: &str) -> Option<(i32, u8)> {
+    let mut nums = Vec::new();
+    let mut cur = String::new();
+    for ch in label.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            nums.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        nums.push(cur);
+    }
+    if nums.len() < 2 {
+        return None;
+    }
+    let year: i32 = nums[0].parse().ok()?;
+    let month: u8 = nums[1].parse().ok()?;
+    ((1..=12).contains(&month)).then_some((year, month))
+}
+
 /// Lays out the on-demand `sc-calendar` auxiliary strip (quick date presets,
-/// month navigation header, and 7-column day grid) inside `layout.right_content`
-/// so every preset, navigation button, and day button is visible and clickable.
+/// month navigation header, weekday header row `Sun..Sat`, and Gregorian
+/// weekday-aligned 7-column day grid) inside `layout.right_content` so every
+/// preset, navigation button, and day button is visible and clickable.
 pub(crate) fn layout_calendar_strip(
     node: &SemanticNode,
     snapshot: &UiStateSnapshot,
@@ -414,12 +468,13 @@ pub(crate) fn layout_calendar_strip(
     cursor_y: i32,
 ) -> CalendarStripLayout {
     let scale = |logical: i32| layout.dpi.logical_to_physical(logical);
-    let pad = scale(8).max(2);
+    let pad = scale(6).max(2);
     let gap_x = scale(4).max(1);
-    let gap_y = scale(4).max(1);
-    let preset_h = scale(24).max(14);
-    let header_h = scale(22).max(14);
-    let day_h = scale(22).max(14);
+    let gap_y = scale(3).max(1);
+    let preset_h = scale(22).max(14);
+    let header_h = scale(20).max(14);
+    let weekday_h = scale(14).max(10);
+    let day_h = scale(19).max(14);
     let nav_w = scale(28).max(16);
 
     let mut presets: Vec<(&str, &Button)> = Vec::new();
@@ -568,7 +623,7 @@ pub(crate) fn layout_calendar_strip(
             if !label_rect.is_empty() {
                 body_commands.push(D2dDrawCommand::DrawText {
                     rect: label_rect,
-                    text: month_label,
+                    text: month_label.clone(),
                     style: caption_style(tokens.text, true),
                 });
             }
@@ -576,14 +631,43 @@ pub(crate) fn layout_calendar_strip(
         y = y.saturating_add(header_h.saturating_add(gap_y));
     }
 
-    // Rows 3..: 7-column day grid.
+    // Rows 3..: Weekday header (`日`..`六`, 0=Sun..6=Sat) + Gregorian weekday-aligned 7-column day grid.
     if !day_btns.is_empty() {
         const COLS: i32 = 7;
+        const WEEKDAY_HEADERS: [&str; 7] = ["日", "一", "二", "三", "四", "五", "六"];
         let cell_w = ((inner_w.saturating_sub(gap_x.saturating_mul(COLS - 1))) / COLS).max(1);
-        let rows = (day_btns.len() as i32 + COLS - 1) / COLS;
+
+        let ym = day_btns
+            .iter()
+            .find_map(|(id, btn)| parse_iso_ymd(&btn.action).or_else(|| parse_iso_ymd(id)))
+            .map(|(y, m, _)| (y, m))
+            .or_else(|| parse_year_month_from_label(&month_label));
+        let first_weekday = ym
+            .map(|(year, month)| i32::from(gregorian_weekday_sun0(year, month, 1)))
+            .unwrap_or(0);
+
+        for (col, label) in WEEKDAY_HEADERS.iter().enumerate() {
+            let x = inner_x.saturating_add((col as i32).saturating_mul(cell_w + gap_x));
+            let hdr_rect = PixelRect::new(x, y, cell_w, weekday_h).intersect(clip_bounds);
+            if !hdr_rect.is_empty() {
+                body_commands.push(D2dDrawCommand::DrawText {
+                    rect: hdr_rect,
+                    text: (*label).to_owned(),
+                    style: caption_style(tokens.text_muted, false),
+                });
+            }
+        }
+        y = y.saturating_add(weekday_h.saturating_add(gap_y.min(2)));
+
+        let mut max_row = 0i32;
         for (idx, (id, button)) in day_btns.into_iter().enumerate() {
-            let col = (idx as i32) % COLS;
-            let row = (idx as i32) / COLS;
+            let day_1_based = parse_iso_ymd(&button.action)
+                .or_else(|| parse_iso_ymd(id))
+                .map_or((idx + 1) as i32, |(_, _, d)| i32::from(d));
+            let slot = first_weekday.saturating_add(day_1_based.saturating_sub(1));
+            let col = slot % COLS;
+            let row = slot / COLS;
+            max_row = max_row.max(row);
             let x = inner_x.saturating_add(col.saturating_mul(cell_w + gap_x));
             let cell_y = y.saturating_add(row.saturating_mul(day_h + gap_y));
             push_cal_button(
@@ -594,6 +678,7 @@ pub(crate) fn layout_calendar_strip(
                 &mut buttons,
             );
         }
+        let rows = max_row + 1;
         y = y.saturating_add(
             rows.saturating_mul(day_h)
                 .saturating_add((rows - 1).max(0).saturating_mul(gap_y)),
@@ -644,543 +729,5 @@ pub(crate) fn resolve_button_id<'a>(node: &'a SemanticNode, button: &'a Button) 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::contrast::ThemeMode;
-    use crate::layout::{LayoutInput, PlainSurfaceLayout};
-    use crate::render_plan::compile_render_plan_with_theme;
-    use sparkflow_ui_protocol::{
-        ActionCard, Chip, ChipTone, List, Notice, NoticeTone, PrimitiveCommon, RiskLevel,
-        SearchField, UiCapabilities,
-    };
-
-    fn make_button(id: &str, label: &str, action: &str, kind: ButtonKind) -> SemanticNode {
-        SemanticNode::new(
-            id,
-            label,
-            Component::Button(Button {
-                common: PrimitiveCommon::new(id, label),
-                label: label.into(),
-                action: action.into(),
-                kind,
-                disabled: false,
-            }),
-        )
-    }
-
-    fn smart_clipboard_snapshot(
-        filter_active: bool,
-        date_active: bool,
-        semantic_active: bool,
-        with_calendar: bool,
-    ) -> UiStateSnapshot {
-        let mut children = vec![
-            SemanticNode::new(
-                "query",
-                "Smart Clipboard 搜索",
-                Component::SearchField(SearchField {
-                    common: PrimitiveCommon::new("query", "Smart Clipboard 搜索"),
-                    placeholder: "搜索剪贴板历史…".into(),
-                    query: String::new(),
-                    shortcut: Some("⌘⇧V".into()),
-                }),
-            ),
-            make_button(
-                "sc-btn-filter",
-                "筛选",
-                "sc:toggle:filter",
-                if filter_active {
-                    ButtonKind::Primary
-                } else {
-                    ButtonKind::Secondary
-                },
-            ),
-            make_button(
-                "sc-btn-date",
-                "日期",
-                "sc:toggle:date",
-                if date_active {
-                    ButtonKind::Primary
-                } else {
-                    ButtonKind::Secondary
-                },
-            ),
-            make_button(
-                "sc-btn-semantic",
-                "语义",
-                "sc:toggle:semantic",
-                if semantic_active {
-                    ButtonKind::Primary
-                } else {
-                    ButtonKind::Secondary
-                },
-            ),
-        ];
-
-        if with_calendar {
-            let mut cal_children = vec![
-                make_button(
-                    "sc-date-preset-today",
-                    "今天",
-                    "sc:date:preset:today",
-                    ButtonKind::Primary,
-                ),
-                make_button(
-                    "sc-date-preset-last3d",
-                    "最近3天",
-                    "sc:date:preset:last3d",
-                    ButtonKind::Secondary,
-                ),
-                make_button(
-                    "sc-date-preset-last7d",
-                    "最近7天",
-                    "sc:date:preset:last7d",
-                    ButtonKind::Secondary,
-                ),
-                make_button(
-                    "sc-date-preset-month",
-                    "本月",
-                    "sc:date:preset:month",
-                    ButtonKind::Secondary,
-                ),
-                make_button(
-                    "sc-date-preset-all",
-                    "全部日期",
-                    "sc:date:preset:all",
-                    ButtonKind::Secondary,
-                ),
-                make_button(
-                    "sc-cal-prev",
-                    "◀",
-                    "sc:cal:prev-month",
-                    ButtonKind::Secondary,
-                ),
-                SemanticNode::new(
-                    "sc-cal-month",
-                    "当前月份 2027年01月",
-                    Component::Chip(Chip {
-                        common: PrimitiveCommon::new("sc-cal-month", "当前月份 2027年01月"),
-                        text: "2027年01月".into(),
-                        tone: ChipTone::Neutral,
-                        removable: false,
-                    }),
-                ),
-                make_button(
-                    "sc-cal-next",
-                    "▶",
-                    "sc:cal:next-month",
-                    ButtonKind::Secondary,
-                ),
-            ];
-            for day in 1..=31u8 {
-                let iso = format!("2027-01-{day:02}");
-                cal_children.push(make_button(
-                    &format!("sc-cal-day-{iso}"),
-                    &if day == 2 {
-                        format!("{day}•")
-                    } else {
-                        format!("{day}")
-                    },
-                    &format!("sc:cal:day:{iso}"),
-                    if day == 2 {
-                        ButtonKind::Primary
-                    } else {
-                        ButtonKind::Secondary
-                    },
-                ));
-            }
-            children.push(
-                SemanticNode::new(
-                    "sc-calendar",
-                    "月历筛选 2027年01月",
-                    Component::ActionCard(ActionCard {
-                        common: PrimitiveCommon::new("sc-calendar", "月历筛选 2027年01月"),
-                        title: "2027年01月".into(),
-                        summary: "快捷日期预设与月历筛选".into(),
-                        risk: RiskLevel::None,
-                    }),
-                )
-                .with_children(cal_children),
-            );
-        }
-
-        children.push(SemanticNode::new(
-            "results",
-            "Smart Clipboard 列表",
-            Component::List(List {
-                common: PrimitiveCommon::new("results", "Smart Clipboard 列表"),
-                items: vec!["Clip 1".into(), "Clip 2".into()],
-                selected_index: 0,
-                empty_label: "空".into(),
-            }),
-        ));
-
-        UiStateSnapshot {
-            protocol_version: sparkflow_ui_protocol::UI_PROTOCOL_VERSION,
-            sequence: 10,
-            keyboard: sparkflow_ui_protocol::KeyboardState::new(KeyboardMode::List, 2, 0),
-            capabilities: UiCapabilities::default(),
-            root: SemanticNode::new(
-                "root",
-                "Smart Clipboard",
-                Component::List(List {
-                    common: PrimitiveCommon::new("root", "Smart Clipboard"),
-                    items: vec!["Smart Clipboard".into()],
-                    selected_index: 0,
-                    empty_label: String::new(),
-                }),
-            )
-            .with_children(children),
-            execution: None,
-        }
-    }
-
-    fn center_of(rect: PixelRect) -> (i32, i32) {
-        (rect.x + rect.width / 2, rect.y + rect.height / 2)
-    }
-
-    #[test]
-    fn smart_clipboard_search_row_controls_are_28x28_quiet_and_non_overlapping() {
-        let layout = PlainSurfaceLayout::compute(LayoutInput {
-            width: PlainSurfaceLayout::DEFAULT_PANEL_WIDTH,
-            height: PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT,
-            dpi_percent: 100,
-            row_count: 7,
-            focused: true,
-        })
-        .expect("layout");
-
-        // Inactive default state: all 3 controls have opacity 0.55.
-        let inactive_snap = smart_clipboard_snapshot(false, false, false, false);
-        let plan =
-            compile_render_plan_with_theme(&inactive_snap, &layout, 0, ThemeMode::Dark, true)
-                .expect("plan");
-
-        let search_btns: Vec<&ButtonHitTarget> = plan
-            .buttons
-            .iter()
-            .filter(|b| b.role == ButtonSurfaceRole::SearchRowIcon)
-            .collect();
-        assert_eq!(search_btns.len(), 3);
-        assert_eq!(search_btns[0].id, "sc-btn-filter");
-        assert_eq!(search_btns[1].id, "sc-btn-date");
-        assert_eq!(search_btns[2].id, "sc-btn-semantic");
-
-        for (i, btn) in search_btns.iter().enumerate() {
-            assert_eq!(btn.rect.width, 28, "{} width", btn.id);
-            assert_eq!(btn.rect.height, 28, "{} height", btn.id);
-            assert!(
-                (btn.opacity - 0.55).abs() < f32::EPSILON,
-                "expected inactive opacity 0.55, got {}",
-                btn.opacity
-            );
-            assert!(layout.search.box_rect.contains(btn.rect));
-            assert!(
-                plan.search_edit_rect.right() <= btn.rect.x,
-                "search Edit rect {:?} overlapped button {:?}",
-                plan.search_edit_rect,
-                btn.rect
-            );
-            if i > 0 {
-                assert!(search_btns[i - 1].rect.right() < btn.rect.x);
-            }
-        }
-
-        // Native Edit control sync uses the shrunk edit rect with zero overlap.
-        let edit_ctrl = plan
-            .native_controls
-            .iter()
-            .find(|c| c.id == "query")
-            .expect("query edit control");
-        assert_eq!(edit_ctrl.rect, plan.search_edit_rect);
-        assert!(edit_ctrl.rect.right() <= search_btns[0].rect.x);
-        assert!(plan.calendar_rect.is_none());
-
-        // Active state: active button switches to opacity 1.0 while inactive stay 0.55.
-        let active_snap = smart_clipboard_snapshot(true, false, true, false);
-        let active_plan =
-            compile_render_plan_with_theme(&active_snap, &layout, 0, ThemeMode::Light, false)
-                .expect("active plan");
-        let filter_btn = active_plan
-            .buttons
-            .iter()
-            .find(|b| b.id == "sc-btn-filter")
-            .expect("filter");
-        let date_btn = active_plan
-            .buttons
-            .iter()
-            .find(|b| b.id == "sc-btn-date")
-            .expect("date");
-        let semantic_btn = active_plan
-            .buttons
-            .iter()
-            .find(|b| b.id == "sc-btn-semantic")
-            .expect("semantic");
-        assert!((filter_btn.opacity - 1.0).abs() < f32::EPSILON);
-        assert!((date_btn.opacity - 0.55).abs() < f32::EPSILON);
-        assert!((semantic_btn.opacity - 1.0).abs() < f32::EPSILON);
-
-        // Verify DrawIcon stroke reflects opacity=0.55 quiet blend vs opacity=1.0 active contrast.
-        let expected_quiet_stroke = blend_with_opacity(
-            active_plan.surface_tokens.text,
-            active_plan.surface_tokens.search_background,
-            0.55,
-        );
-        let date_icon_stroke = active_plan.commands.iter().find_map(|cmd| match cmd {
-            D2dDrawCommand::DrawIcon { name, stroke, .. } if name == "sc-date" => Some(*stroke),
-            _ => None,
-        });
-        let filter_icon_stroke = active_plan.commands.iter().find_map(|cmd| match cmd {
-            D2dDrawCommand::DrawIcon { name, stroke, .. } if name == "sc-filter" => Some(*stroke),
-            _ => None,
-        });
-        assert_eq!(date_icon_stroke, Some(expected_quiet_stroke));
-        assert_eq!(
-            filter_icon_stroke,
-            Some(active_plan.surface_tokens.primary_button_text)
-        );
-
-        // Verify 150% DPI scales the 28x28 DIP buttons cleanly without overlapping the Edit rect.
-        let layout_150 = PlainSurfaceLayout::compute(LayoutInput {
-            width: PlainSurfaceLayout::DEFAULT_PANEL_WIDTH * 3 / 2,
-            height: PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT * 3 / 2,
-            dpi_percent: 150,
-            row_count: 7,
-            focused: true,
-        })
-        .expect("150% layout");
-        let plan_150 =
-            compile_render_plan_with_theme(&inactive_snap, &layout_150, 0, ThemeMode::Dark, true)
-                .expect("150% plan");
-        let btns_150: Vec<&ButtonHitTarget> = plan_150
-            .buttons
-            .iter()
-            .filter(|b| b.role == ButtonSurfaceRole::SearchRowIcon)
-            .collect();
-        assert_eq!(btns_150.len(), 3);
-        for btn in &btns_150 {
-            assert_eq!(btn.rect.width, 42);
-            assert_eq!(btn.rect.height, 42);
-            assert!(plan_150.search_edit_rect.right() <= btn.rect.x);
-        }
-    }
-
-    #[test]
-    fn smart_clipboard_and_calendar_clicks_route_to_execute_never_permission_decision() {
-        let layout = PlainSurfaceLayout::compute(LayoutInput {
-            width: PlainSurfaceLayout::DEFAULT_PANEL_WIDTH,
-            height: PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT,
-            dpi_percent: 100,
-            row_count: 7,
-            focused: true,
-        })
-        .expect("layout");
-        let snap = smart_clipboard_snapshot(false, true, false, true);
-        let plan =
-            compile_render_plan_with_theme(&snap, &layout, 0, ThemeMode::Dark, true).expect("plan");
-
-        // Month chip inside sc-calendar must not pollute the top filter chip bar.
-        assert!(plan.chips.is_empty());
-        assert!(plan.calendar_rect.is_some());
-
-        let expected_actions = [
-            ("sc-btn-filter", "sc:toggle:filter"),
-            ("sc-btn-date", "sc:toggle:date"),
-            ("sc-btn-semantic", "sc:toggle:semantic"),
-            ("sc-date-preset-today", "sc:date:preset:today"),
-            ("sc-date-preset-last7d", "sc:date:preset:last7d"),
-            ("sc-date-preset-all", "sc:date:preset:all"),
-            ("sc-cal-prev", "sc:cal:prev-month"),
-            ("sc-cal-next", "sc:cal:next-month"),
-            ("sc-cal-day-2027-01-01", "sc:cal:day:2027-01-01"),
-            ("sc-cal-day-2027-01-02", "sc:cal:day:2027-01-02"),
-            ("sc-cal-day-2027-01-31", "sc:cal:day:2027-01-31"),
-        ];
-
-        for (btn_id, expected_action) in expected_actions {
-            let btn = plan
-                .buttons
-                .iter()
-                .find(|b| b.id == btn_id)
-                .unwrap_or_else(|| panic!("missing button {btn_id}"));
-            let (cx, cy) = center_of(btn.rect);
-            let hit = plan
-                .hit_button(cx, cy)
-                .unwrap_or_else(|| panic!("hit test failed for {btn_id} at ({cx},{cy})"));
-            assert_eq!(hit.id, btn_id);
-            assert_eq!(
-                hit.target,
-                ButtonClickTarget::ExecuteAction(expected_action.to_owned())
-            );
-            assert_eq!(
-                hit.target.to_dispatch(),
-                ButtonClickDispatch::Intent(UiIntentKind::Execute {
-                    workflow_id: expected_action.to_owned(),
-                })
-            );
-        }
-
-        // Verify NO button in List mode ever produces PermissionDecision.
-        assert!(
-            plan.buttons
-                .iter()
-                .all(|b| matches!(b.target, ButtonClickTarget::ExecuteAction(_)))
-        );
-    }
-
-    #[test]
-    fn permission_confirm_buttons_resolve_to_permission_decision_only_in_confirm_mode() {
-        let confirm_buttons = vec![
-            make_button("b0", "仅此一次", "approve_once", ButtonKind::Primary),
-            make_button("b1", "本次会话", "approve_session", ButtonKind::Secondary),
-            make_button("b2", "始终允许", "approve_always", ButtonKind::Secondary),
-            make_button("b3", "拒绝", "deny", ButtonKind::Destructive),
-            make_button("b4", "帮助", "help:permissions", ButtonKind::Secondary),
-        ];
-
-        let confirm_snap = UiStateSnapshot {
-            protocol_version: sparkflow_ui_protocol::UI_PROTOCOL_VERSION,
-            sequence: 42,
-            keyboard: sparkflow_ui_protocol::KeyboardState::permission_confirm(0),
-            capabilities: UiCapabilities::default(),
-            root: SemanticNode::new(
-                "query",
-                "Search",
-                Component::SearchField(SearchField {
-                    common: PrimitiveCommon::new("query", "Search"),
-                    placeholder: "Search".into(),
-                    query: String::new(),
-                    shortcut: None,
-                }),
-            )
-            .with_children(confirm_buttons.clone()),
-            execution: None,
-        };
-        let layout = PlainSurfaceLayout::compute(LayoutInput::default()).expect("layout");
-        let plan =
-            compile_render_plan_with_theme(&confirm_snap, &layout, 0, ThemeMode::Light, false)
-                .expect("confirm plan");
-
-        let expected = [
-            (
-                "b0",
-                ButtonClickTarget::PermissionDecision(PermissionDecision::ApproveOnce),
-            ),
-            (
-                "b1",
-                ButtonClickTarget::PermissionDecision(PermissionDecision::ApproveSession),
-            ),
-            (
-                "b2",
-                ButtonClickTarget::PermissionDecision(PermissionDecision::ApproveAlways),
-            ),
-            (
-                "b3",
-                ButtonClickTarget::PermissionDecision(PermissionDecision::Deny),
-            ),
-            (
-                "b4",
-                ButtonClickTarget::ExecuteAction("help:permissions".into()),
-            ),
-        ];
-
-        for (id, expected_target) in expected {
-            let btn = plan.buttons.iter().find(|b| b.id == id).expect("btn");
-            let (cx, cy) = center_of(btn.rect);
-            let hit = plan.hit_button(cx, cy).expect("hit");
-            assert_eq!(hit.id, id);
-            assert_eq!(hit.target, expected_target);
-        }
-
-        // Same 4 action names outside PermissionConfirm mode MUST resolve to ExecuteAction!
-        let list_snap = UiStateSnapshot {
-            keyboard: sparkflow_ui_protocol::KeyboardState::new(KeyboardMode::List, 1, 0),
-            ..confirm_snap
-        };
-        let list_plan =
-            compile_render_plan_with_theme(&list_snap, &layout, 0, ThemeMode::Light, false)
-                .expect("list plan");
-        for btn in &list_plan.buttons {
-            assert_eq!(
-                btn.target,
-                ButtonClickTarget::ExecuteAction(btn.action.clone()),
-                "button {} must never become PermissionDecision outside PermissionConfirm",
-                btn.id
-            );
-        }
-
-        // Verify kernel wire aliases (`permission:AllowOnce` .. `permission:Reject`) also map.
-        assert_eq!(
-            classify_button_click_target(KeyboardMode::PermissionConfirm, "permission:AllowOnce"),
-            ButtonClickTarget::PermissionDecision(PermissionDecision::ApproveOnce)
-        );
-        assert_eq!(
-            classify_button_click_target(KeyboardMode::PermissionConfirm, "permission:SessionTTL"),
-            ButtonClickTarget::PermissionDecision(PermissionDecision::ApproveSession)
-        );
-        assert_eq!(
-            classify_button_click_target(KeyboardMode::PermissionConfirm, "permission:ScopedTrust"),
-            ButtonClickTarget::PermissionDecision(PermissionDecision::ApproveAlways)
-        );
-        assert_eq!(
-            classify_button_click_target(KeyboardMode::PermissionConfirm, "permission:Reject"),
-            ButtonClickTarget::PermissionDecision(PermissionDecision::Deny)
-        );
-    }
-
-    #[test]
-    fn dismissible_overlay_detection_matches_calendar_and_filter_bar_only() {
-        let plain = smart_clipboard_snapshot(false, false, false, false);
-        assert!(!snapshot_has_dismissible_overlay(&plain));
-
-        let with_calendar = smart_clipboard_snapshot(false, true, false, true);
-        assert!(snapshot_has_dismissible_overlay(&with_calendar));
-
-        let mut with_filter_bar = smart_clipboard_snapshot(true, false, false, false);
-        with_filter_bar.root.children.push(SemanticNode::new(
-            "sc-filter-all",
-            "分类筛选 全部",
-            Component::Chip(Chip {
-                common: PrimitiveCommon::new("sc-filter-all", "分类筛选 全部"),
-                text: "全部".into(),
-                tone: ChipTone::Accent,
-                removable: false,
-            }),
-        ));
-        assert!(snapshot_has_dismissible_overlay(&with_filter_bar));
-    }
-
-    #[test]
-    fn dismissible_overlay_detection_matches_largetype_overlay_and_ignores_normal_list() {
-        let notice = |node_id: &str, common_id: &str| {
-            SemanticNode::new(
-                node_id,
-                "Large Type",
-                Component::Notice(Notice {
-                    common: PrimitiveCommon::new(common_id, "Large Type"),
-                    tone: NoticeTone::Info,
-                    title: "Large Type".into(),
-                    body: "Preview".into(),
-                }),
-            )
-        };
-        let mut snap = smart_clipboard_snapshot(false, false, false, false);
-        snap.root.children.clear();
-        assert!(!is_smart_clipboard_snapshot(&snap.root));
-        assert!(!snapshot_has_dismissible_overlay(&snap));
-
-        snap.root.children = vec![notice("status-notice", "status-notice")];
-        assert!(!snapshot_has_dismissible_overlay(&snap));
-
-        snap.root.children = vec![notice("largetype-overlay", "notice-inner")];
-        assert!(snapshot_has_dismissible_overlay(&snap));
-
-        snap.root.children = vec![notice("overlay-wrapper", "largetype-overlay")];
-        assert!(snapshot_has_dismissible_overlay(&snap));
-
-        let mut other = make_button("largetype-overlay", "LT", "noop", ButtonKind::Secondary);
-        other.id = "button-wrapper".into();
-        snap.root.children = vec![other];
-        assert!(snapshot_has_dismissible_overlay(&snap));
-    }
-}
+#[path = "button_targets_tests.rs"]
+mod tests;

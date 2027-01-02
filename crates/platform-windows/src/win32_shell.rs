@@ -15,13 +15,16 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU, VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetForegroundWindow, GetMessageW, IsWindow, MSG, SW_HIDE, SWP_NOACTIVATE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WM_APP,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 
+use crate::clipboard_paste::record_previous_foreground;
 use crate::contrast::{ResolvedTheme, ThemeMode};
 use crate::keyboard::{KeyModifiers, WindowsKeyCommand, WindowsKeyContext, map_windows_key};
 use crate::layout::{PixelRect, PlainSurfaceLayout, compute_active_monitor_bounds_for_size};
@@ -30,7 +33,6 @@ use crate::types::{
     DecisionSink, IntentSink, RenderMetrics, RenderMode, ResidentOptions, ScreenshotResult,
     SnapshotSource,
 };
-use crate::win32_clipboard::record_previous_foreground;
 use crate::win32_paint::{render_plan_to_png_bytes, to_wide_null};
 use crate::win32_window::{PanelWindowGuard, compile_snapshot_plan};
 
@@ -283,13 +285,23 @@ impl Win32Shell {
         map_windows_key(virtual_key, modifiers, context)
     }
 
-    /// Queries the current Ctrl/Alt/Shift modifier key state from Win32.
+    /// Queries the current Ctrl/Alt/Shift modifier key state from Win32 while
+    /// preserving the Windows AltGr (`VK_LCONTROL` + `VK_RMENU`) distinction.
     #[must_use]
     pub fn current_modifiers() -> KeyModifiers {
+        let lctrl = unsafe { GetKeyState(i32::from(VK_LCONTROL)) } < 0;
+        let rctrl = unsafe { GetKeyState(i32::from(VK_RCONTROL)) } < 0;
+        let lalt = unsafe { GetKeyState(i32::from(VK_LMENU)) } < 0;
+        let ralt = unsafe { GetKeyState(i32::from(VK_RMENU)) } < 0;
+        let ctrl = lctrl || rctrl || unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0;
+        let alt = lalt || ralt || unsafe { GetKeyState(i32::from(VK_MENU)) } < 0;
+        let shift = unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0;
+        let alt_gr = lctrl && ralt && !lalt && !rctrl;
         KeyModifiers {
-            ctrl: unsafe { GetKeyState(i32::from(VK_CONTROL)) } < 0,
-            alt: unsafe { GetKeyState(i32::from(VK_MENU)) } < 0,
-            shift: unsafe { GetKeyState(i32::from(VK_SHIFT)) } < 0,
+            ctrl,
+            alt,
+            shift,
+            alt_gr,
         }
     }
 
@@ -912,13 +924,17 @@ mod tests {
         );
         reset_internal_clipboard_sequence();
 
-        // Closing the window MUST shut down and join the background worker cleanly.
+        // Closing the window hands the background worker to the reaper without blocking UI.
         unsafe {
             let _ = SendMessageW(hwnd, WM_CLOSE, 0, 0);
             let mut msg: MSG = std::mem::zeroed();
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {}
         }
         guard.close_and_destroy();
+        assert!(
+            crate::clipboard_reaper::ClipboardWorkerReaper::global()
+                .wait_until_idle(Duration::from_secs(2))
+        );
         assert!(worker_exited.load(Ordering::Acquire));
     }
 }

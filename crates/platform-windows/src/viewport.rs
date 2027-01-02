@@ -5,6 +5,7 @@
 //! quick-select slot mapping).
 
 use serde::{Deserialize, Serialize};
+use sparkflow_ui_protocol::{Component, SemanticNode, UiStateSnapshot};
 use std::ops::Range;
 
 /// Maximum number of list rows visible in a single Plain Surface viewport.
@@ -23,7 +24,8 @@ pub struct ShortcutBadge {
     pub item_index: usize,
     /// Primary Windows badge label shown on the row (e.g. `"Alt+1"`).
     pub label: String,
-    /// Secondary quick-select label supported by Windows keyboard mapping (e.g. `"Ctrl+1"`).
+    /// Optional secondary badge label (empty by default so `Ctrl+1..5` remains
+    /// dedicated to Smart Clipboard category tabs).
     pub alternate_label: String,
     /// Whether this row is currently selected.
     pub selected: bool,
@@ -168,12 +170,68 @@ impl ViewportWindow {
                 slot,
                 item_index,
                 label: format!("Alt+{slot}"),
-                alternate_label: format!("Ctrl+{slot}"),
+                alternate_label: String::new(),
                 selected: item_index == self.selected_index,
             });
         }
         badges
     }
+}
+
+/// Extracts the ordered stable `item_id`s from a snapshot's result list
+/// (`"results"` subtree first, falling back to walking `snapshot.root`).
+#[must_use]
+pub fn collect_snapshot_item_ids(snapshot: &UiStateSnapshot) -> Vec<String> {
+    fn walk(node: &SemanticNode, out: &mut Vec<String>) {
+        if matches!(node.component, Component::ListItem(_)) {
+            out.push(node.id.clone());
+        }
+        for child in &node.children {
+            walk(child, out);
+        }
+    }
+
+    let mut ids = Vec::new();
+    if let Some(results) = snapshot
+        .root
+        .children
+        .iter()
+        .find(|child| child.id == "results")
+    {
+        walk(results, &mut ids);
+    }
+    if ids.is_empty() {
+        walk(&snapshot.root, &mut ids);
+    }
+    ids
+}
+
+/// Resolves a 1-based visible viewport quick-select slot (`Alt+1`..`Alt+9`) to
+/// the exact stable `item_id` at `viewport.offset + (slot - 1)`.
+///
+/// Fails closed (`None`) when:
+/// - `plan_sequence != snapshot.sequence` (stale rendered plan),
+/// - `viewport` is missing or `slot_1_based` is out of visible bounds, or
+/// - the snapshot's result item list length does not match `viewport.total_items`.
+#[must_use]
+pub fn resolve_quick_select_item_id(
+    snapshot: &UiStateSnapshot,
+    viewport: Option<ViewportWindow>,
+    plan_sequence: u64,
+    slot_1_based: u8,
+) -> Option<String> {
+    if plan_sequence != snapshot.sequence {
+        return None;
+    }
+    let viewport = viewport?;
+    let abs_index = viewport.resolve_quick_select(slot_1_based)?;
+    let ids = collect_snapshot_item_ids(snapshot);
+    if ids.len() != viewport.total_items {
+        return None;
+    }
+    ids.get(abs_index)
+        .filter(|id| !id.trim().is_empty())
+        .cloned()
 }
 
 #[cfg(test)]
@@ -249,12 +307,98 @@ mod tests {
         let badges = window.shortcut_badges();
         assert_eq!(badges.len(), 9);
         assert_eq!(badges[0].label, "Alt+1");
-        assert_eq!(badges[0].alternate_label, "Ctrl+1");
+        assert!(badges[0].alternate_label.is_empty());
         assert_eq!(badges[0].item_index, 5);
         assert_eq!(badges[8].label, "Alt+9");
         assert_eq!(badges[8].item_index, 13);
         assert_eq!(window.resolve_quick_select(0), None);
         assert_eq!(window.resolve_quick_select(9), Some(13));
         assert_eq!(window.resolve_quick_select(10), None);
+    }
+
+    #[test]
+    fn scrolled_alt_1_resolves_exact_stable_item_id_and_rejects_stale_or_oob() {
+        use sparkflow_ui_protocol::{
+            KeyboardMode, KeyboardState, List, ListItem, PrimitiveCommon, UiCapabilities,
+        };
+
+        let items: Vec<String> = (1..=12).map(|n| format!("Result #{n}")).collect();
+        let list_items: Vec<SemanticNode> = (1..=12)
+            .map(|n| {
+                let id = format!("workflow:stable-item-{n}");
+                let title = format!("Result #{n}");
+                SemanticNode::new(
+                    id.clone(),
+                    title.clone(),
+                    Component::ListItem(ListItem {
+                        common: PrimitiveCommon::new(id, title.clone()),
+                        title,
+                        subtitle: None,
+                        status: None,
+                    }),
+                )
+            })
+            .collect();
+
+        let snapshot = UiStateSnapshot {
+            protocol_version: 1,
+            sequence: 77,
+            keyboard: KeyboardState::new(KeyboardMode::List, 12, 9),
+            capabilities: UiCapabilities::default(),
+            root: SemanticNode::new(
+                "root",
+                "Root",
+                Component::List(List {
+                    common: PrimitiveCommon::new("root", "Root"),
+                    items: vec!["Root".into()],
+                    selected_index: 0,
+                    empty_label: String::new(),
+                }),
+            )
+            .with_children(vec![
+                SemanticNode::new(
+                    "results",
+                    "Results",
+                    Component::List(List {
+                        common: PrimitiveCommon::new("results", "Results"),
+                        items,
+                        selected_index: 9,
+                        empty_label: String::new(),
+                    }),
+                )
+                .with_children(list_items),
+            ]),
+            execution: None,
+        };
+
+        // Scrolled viewport starting at index 3 (item #4 is visible row 0 -> Alt+1).
+        let scrolled = ViewportWindow::compute(12, 9, 3, DEFAULT_MAX_VISIBLE_ROWS);
+        assert_eq!(scrolled.offset, 3);
+        assert_eq!(scrolled.visible_range(), 3..10);
+
+        assert_eq!(
+            resolve_quick_select_item_id(&snapshot, Some(scrolled), 77, 1).as_deref(),
+            Some("workflow:stable-item-4")
+        );
+        assert_eq!(
+            resolve_quick_select_item_id(&snapshot, Some(scrolled), 77, 7).as_deref(),
+            Some("workflow:stable-item-10")
+        );
+        // Out-of-bounds slots fail closed.
+        assert_eq!(
+            resolve_quick_select_item_id(&snapshot, Some(scrolled), 77, 0),
+            None
+        );
+        assert_eq!(
+            resolve_quick_select_item_id(&snapshot, Some(scrolled), 77, 8),
+            None
+        );
+        // Stale sequence fails closed.
+        assert_eq!(
+            resolve_quick_select_item_id(&snapshot, Some(scrolled), 76, 1),
+            None
+        );
+        // Missing viewport fails closed.
+        assert_eq!(resolve_quick_select_item_id(&snapshot, None, 77, 1), None);
     }
 }

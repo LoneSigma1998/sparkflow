@@ -1,13 +1,16 @@
 //! Structured filter-chip bar layout and safe right-pane `MediaPreview`
 //! validation + graceful missing-file fallback planning.
 
+use std::sync::Arc;
+
 use crate::contrast::{Color, SurfaceContrastTokens};
 use crate::layout::{LayoutGeometry, PixelRect};
+use crate::media_cache::MediaLookup;
+use crate::media_decode::DecodedBitmap;
 use serde::{Deserialize, Serialize};
 use sparkflow_ui_protocol::{
     Chip, ChipTone, Component, MediaPreview, SemanticNode, UiStateSnapshot,
 };
-use std::path::Path;
 
 /// Structured layout and WCAG AA color plan for a single filter chip pill.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,13 +39,15 @@ pub(crate) struct ChipBarLayout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaPreviewStatus {
-    /// Safe local filesystem image that exists on disk.
+    /// Decoded bitmap is ready in memory from the off-UI-thread media cache.
     Ready,
+    /// Validated local filesystem image currently queued or decoding off-thread.
+    Loading,
     /// Built-in `asset:` media identifier.
     Asset,
     /// Validated inline `data:image/*` payload.
     InlineData,
-    /// Safe local filesystem path whose backing file is missing (graceful fallback).
+    /// Safe local filesystem path whose backing file is missing or failed decode.
     MissingFile,
     /// Unsafe, malformed, or out-of-policy media source rejected fail-closed.
     Rejected,
@@ -345,9 +350,9 @@ pub fn fit_media_rect(bounds: PixelRect, intrinsic_width: u32, intrinsic_height:
     .intersect(bounds)
 }
 
-/// Resolves a right-pane `MediaPreview` into its structured [`MediaPreviewPlan`],
-/// checking source safety fail-closed and falling back gracefully if a local
-/// file does not exist.
+/// Resolves a right-pane `MediaPreview` into its structured [`MediaPreviewPlan`]
+/// and optional decoded BGRA bitmap using strictly non-blocking in-memory
+/// lookups (ZERO filesystem I/O on the UI thread).
 pub(crate) fn plan_media_preview(
     node_id: &str,
     preview: &MediaPreview,
@@ -355,7 +360,8 @@ pub(crate) fn plan_media_preview(
     caption_height: i32,
     padding: i32,
     max_image_pixels: u64,
-) -> MediaPreviewPlan {
+    media_lookup: &mut dyn FnMut(&str) -> MediaLookup,
+) -> (MediaPreviewPlan, Option<Arc<DecodedBitmap>>) {
     let caption_h = caption_height.clamp(0, container_rect.height);
     let caption_rect = PixelRect::new(
         container_rect.x.saturating_add(padding),
@@ -376,7 +382,7 @@ pub(crate) fn plan_media_preview(
     )
     .intersect(container_rect);
 
-    let image_rect = fit_media_rect(image_area, preview.width, preview.height);
+    let mut image_rect = fit_media_rect(image_area, preview.width, preview.height);
     let id = if preview.common.id.trim().is_empty() {
         node_id.to_owned()
     } else {
@@ -388,57 +394,71 @@ pub(crate) fn plan_media_preview(
         preview.alt_text.trim()
     };
 
-    let (status, resolved_path, rejection, fallback_label) = match validate_media_preview_source(
-        &preview.source,
-        &preview.mime_type,
-        preview.width,
-        preview.height,
-        max_image_pixels,
-    ) {
-        Ok(ValidatedMediaSource::Asset(asset_name)) => (
-            MediaPreviewStatus::Asset,
-            Some(format!("asset:{asset_name}")),
-            None,
-            None,
-        ),
-        Ok(ValidatedMediaSource::InlineData { .. }) => {
-            (MediaPreviewStatus::InlineData, None, None, None)
-        }
-        Ok(ValidatedMediaSource::LocalFile { path }) => {
-            if Path::new(&path).is_file() {
-                (MediaPreviewStatus::Ready, Some(path), None, None)
-            } else {
-                (
+    let (status, resolved_path, rejection, fallback_label, decoded_bitmap) =
+        match validate_media_preview_source(
+            &preview.source,
+            &preview.mime_type,
+            preview.width,
+            preview.height,
+            max_image_pixels,
+        ) {
+            Ok(ValidatedMediaSource::Asset(asset_name)) => (
+                MediaPreviewStatus::Asset,
+                Some(format!("asset:{asset_name}")),
+                None,
+                None,
+                None,
+            ),
+            Ok(ValidatedMediaSource::InlineData { .. }) => {
+                (MediaPreviewStatus::InlineData, None, None, None, None)
+            }
+            Ok(ValidatedMediaSource::LocalFile { path }) => match media_lookup(&path) {
+                MediaLookup::Ready(bitmap) => {
+                    image_rect = fit_media_rect(image_area, bitmap.width, bitmap.height);
+                    (
+                        MediaPreviewStatus::Ready,
+                        Some(path),
+                        None,
+                        None,
+                        Some(bitmap),
+                    )
+                }
+                MediaLookup::Loading => (MediaPreviewStatus::Loading, Some(path), None, None, None),
+                MediaLookup::Failed => (
                     MediaPreviewStatus::MissingFile,
                     Some(path),
                     None,
                     Some(format!("{display_alt}（预览文件不可用）")),
-                )
-            }
-        }
-        Err(reason) => (
-            MediaPreviewStatus::Rejected,
-            None,
-            Some(reason),
-            Some(format!("{display_alt}（不安全预览路径已拦截）")),
-        ),
-    };
+                    None,
+                ),
+            },
+            Err(reason) => (
+                MediaPreviewStatus::Rejected,
+                None,
+                Some(reason),
+                Some(format!("{display_alt}（不安全预览路径已拦截）")),
+                None,
+            ),
+        };
 
-    MediaPreviewPlan {
-        id,
-        source: preview.source.clone(),
-        resolved_path,
-        alt_text: preview.alt_text.clone(),
-        mime_type: preview.mime_type.clone(),
-        intrinsic_width: preview.width,
-        intrinsic_height: preview.height,
-        container_rect,
-        image_rect,
-        caption_rect,
-        status,
-        rejection,
-        fallback_label,
-    }
+    (
+        MediaPreviewPlan {
+            id,
+            source: preview.source.clone(),
+            resolved_path,
+            alt_text: preview.alt_text.clone(),
+            mime_type: preview.mime_type.clone(),
+            intrinsic_width: preview.width,
+            intrinsic_height: preview.height,
+            container_rect,
+            image_rect,
+            caption_rect,
+            status,
+            rejection,
+            fallback_label,
+        },
+        decoded_bitmap,
+    )
 }
 
 fn validate_local_media_path(input: &str) -> Result<String, MediaPreviewRejection> {
@@ -481,7 +501,7 @@ fn validate_local_media_path(input: &str) -> Result<String, MediaPreviewRejectio
 fn is_allowed_image_mime(mime: &str) -> bool {
     matches!(
         mime.trim().to_ascii_lowercase().as_str(),
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/x-ms-bmp"
     )
 }
 
@@ -615,22 +635,44 @@ mod tests {
     }
 
     #[test]
-    fn media_preview_gracefully_falls_back_on_missing_file_and_succeeds_on_existing_file() {
+    fn media_preview_resolves_loading_failed_and_ready_strictly_from_in_memory_lookup() {
         let missing_path = std::env::temp_dir()
             .join("sparkflow-definitely-missing-preview-9c438144.png")
             .to_string_lossy()
             .into_owned();
         let preview = MediaPreview {
             common: PrimitiveCommon::new("preview-1", "截图预览"),
-            source: missing_path.clone(),
+            source: missing_path,
             alt_text: "剪贴板截图".into(),
             width: 320,
             height: 180,
             mime_type: "image/png".into(),
         };
         let container = PixelRect::new(320, 24, 520, 160);
-        let missing_plan = plan_media_preview("preview-1", &preview, container, 22, 8, 20_000_000);
+
+        let (loading_plan, loading_bmp) = plan_media_preview(
+            "preview-0",
+            &preview,
+            container,
+            22,
+            8,
+            20_000_000,
+            &mut |_| MediaLookup::Loading,
+        );
+        assert_eq!(loading_plan.status, MediaPreviewStatus::Loading);
+        assert!(loading_bmp.is_none());
+
+        let (missing_plan, missing_bmp) = plan_media_preview(
+            "preview-1",
+            &preview,
+            container,
+            22,
+            8,
+            20_000_000,
+            &mut |_| MediaLookup::Failed,
+        );
         assert_eq!(missing_plan.status, MediaPreviewStatus::MissingFile);
+        assert!(missing_bmp.is_none());
         assert!(missing_plan.rejection.is_none());
         assert!(
             missing_plan
@@ -641,20 +683,21 @@ mod tests {
         assert!(container.contains(missing_plan.image_rect));
         assert!(container.contains(missing_plan.caption_rect));
 
-        // Create an actual temp file and verify Ready status.
-        let temp_file = std::env::temp_dir().join(format!(
-            "sparkflow-existing-preview-{}.png",
-            std::process::id()
-        ));
-        std::fs::write(&temp_file, b"\x89PNG\r\n\x1a\n").expect("write temp preview fixture");
-        let existing_preview = MediaPreview {
-            source: temp_file.to_string_lossy().into_owned(),
-            ..preview
-        };
-        let ready_plan =
-            plan_media_preview("preview-2", &existing_preview, container, 22, 8, 20_000_000);
-        let _ = std::fs::remove_file(&temp_file);
+        let bitmap = Arc::new(
+            DecodedBitmap::from_bgra(16, 9, vec![0xAA; 16 * 9 * 4]).expect("valid bitmap"),
+        );
+        let ready_bmp_clone = Arc::clone(&bitmap);
+        let (ready_plan, ready_bmp) = plan_media_preview(
+            "preview-2",
+            &preview,
+            container,
+            22,
+            8,
+            20_000_000,
+            &mut move |_| MediaLookup::Ready(Arc::clone(&ready_bmp_clone)),
+        );
         assert_eq!(ready_plan.status, MediaPreviewStatus::Ready);
+        assert_eq!(ready_bmp, Some(bitmap));
         assert!(ready_plan.fallback_label.is_none());
         assert_eq!(ready_plan.intrinsic_width, 320);
         assert_eq!(ready_plan.intrinsic_height, 180);
@@ -764,16 +807,19 @@ mod tests {
     }
 
     #[test]
-    fn render_plan_media_preview_emits_graceful_fallback_for_missing_file_and_ready_for_existing() {
+    fn render_plan_media_preview_emits_draw_bitmap_for_ready_and_fallback_for_missing() {
         use crate::contrast::{
             OBSIDIAN_DARK_ACCENT, OBSIDIAN_DARK_SURFACE, OBSIDIAN_DARK_SURFACE_SUBTLE,
             OBSIDIAN_DARK_TEXT, OBSIDIAN_DARK_TEXT_MUTED, ResolvedTheme, ThemeMode,
         };
         use crate::layout::{LayoutInput, PlainSurfaceLayout};
+        use crate::media_cache::WinMediaCache;
         use crate::render_plan::{
-            D2dDrawCommand, RenderPlanOptions, compile_render_plan_with_options,
+            D2dDrawCommand, RenderPlanOptions, compile_render_plan_with_media,
         };
+        use crate::types::encode_rgba_png;
         use sparkflow_ui_protocol::{KeyboardMode, KeyboardState, SearchField, UiCapabilities};
+        use std::time::Duration;
 
         let missing = std::env::temp_dir()
             .join("sparkflow-missing-render-plan-preview-9c438144.png")
@@ -783,7 +829,16 @@ mod tests {
             "sparkflow-ready-render-plan-preview-{}.png",
             std::process::id()
         ));
-        std::fs::write(&existing_path, b"\x89PNG\r\n\x1a\n").expect("write temp png");
+        let valid_png = encode_rgba_png(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ],
+        )
+        .expect("encode png");
+        std::fs::write(&existing_path, &valid_png).expect("write temp png");
+        let existing_str = existing_path.to_string_lossy().into_owned();
 
         let root = SemanticNode::new(
             "query",
@@ -801,7 +856,7 @@ mod tests {
                 "缺失截图",
                 Component::MediaPreview(MediaPreview {
                     common: PrimitiveCommon::new("missing-img", "缺失截图"),
-                    source: missing,
+                    source: missing.clone(),
                     alt_text: "旧剪贴板截图".into(),
                     width: 400,
                     height: 200,
@@ -813,7 +868,7 @@ mod tests {
                 "真实截图",
                 Component::MediaPreview(MediaPreview {
                     common: PrimitiveCommon::new("ready-img", "真实截图"),
-                    source: existing_path.to_string_lossy().into_owned(),
+                    source: existing_str.clone(),
                     alt_text: "本地截图".into(),
                     width: 320,
                     height: 180,
@@ -831,16 +886,41 @@ mod tests {
             execution: None,
         };
         let layout = PlainSurfaceLayout::compute(LayoutInput::default()).expect("layout");
-        let plan = compile_render_plan_with_options(
-            &snapshot,
-            &layout,
-            RenderPlanOptions {
-                previous_viewport_offset: 0,
-                theme_mode: ThemeMode::Dark,
-                system_dark: false,
-            },
-        )
-        .expect("plan");
+        let cache = WinMediaCache::new().expect("media cache");
+        let opts = RenderPlanOptions {
+            previous_viewport_offset: 0,
+            theme_mode: ThemeMode::Dark,
+            system_dark: false,
+        };
+
+        // First compile never touches disk synchronously -> both are Loading.
+        let initial_plan = compile_render_plan_with_media(&snapshot, &layout, opts, |p| {
+            cache.lookup_or_enqueue(p, None)
+        })
+        .expect("initial plan");
+        assert_eq!(
+            initial_plan.media_previews[0].status,
+            MediaPreviewStatus::Loading
+        );
+        assert_eq!(
+            initial_plan.media_previews[1].status,
+            MediaPreviewStatus::Loading
+        );
+
+        // Wait for background worker to settle both paths.
+        assert_eq!(
+            cache.wait_until_settled(&missing, Duration::from_secs(2)),
+            MediaLookup::Failed
+        );
+        assert!(matches!(
+            cache.wait_until_settled(&existing_str, Duration::from_secs(2)),
+            MediaLookup::Ready(_)
+        ));
+
+        let plan = compile_render_plan_with_media(&snapshot, &layout, opts, |p| {
+            cache.lookup_or_enqueue(p, None)
+        })
+        .expect("settled plan");
         let _ = std::fs::remove_file(&existing_path);
 
         assert_eq!(plan.resolved_theme, ResolvedTheme::Dark);
@@ -872,7 +952,7 @@ mod tests {
         )));
         assert!(plan.commands.iter().any(|cmd| matches!(
             cmd,
-            D2dDrawCommand::DrawIcon { name, .. } if name == "media-preview"
+            D2dDrawCommand::DrawBitmap { bitmap, .. } if bitmap.width == 2 && bitmap.height == 2
         )));
     }
 }
