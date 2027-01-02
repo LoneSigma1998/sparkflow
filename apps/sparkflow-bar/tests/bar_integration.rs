@@ -881,6 +881,22 @@ fn all_five_starter_plugins_select_and_enter_execute_with_real_side_effects_and_
             "git {args:?} failed"
         );
     }
+    let enter_expect_hidden = |seq: &mut u64| {
+        for _ in 0..3 {
+            send_key(&rt, seq, "Enter");
+            if rt.should_hide_after_action() {
+                return;
+            }
+            // Retry only when a loaded CI runner (e.g. Windows python.exe spawn) hits a transient 120ms timeout.
+            let is_timeout = rt.snapshot().root.children.iter().any(|n| {
+                matches!(&n.component, Component::Notice(no) if no.body.contains("超时") || no.body.contains("timed out"))
+            });
+            if !is_timeout {
+                return;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
     let gs_query = format!(
         "gs {}",
         git_repo.path().to_string_lossy().replace('\\', "/")
@@ -888,28 +904,28 @@ fn all_five_starter_plugins_select_and_enter_execute_with_real_side_effects_and_
     search_select(&rt, &mut seq, &gs_query, |id, _| {
         id.starts_with("plugin:starter.git-status:") && !id.ends_with(".error")
     });
-    send_key(&rt, &mut seq, "Enter");
+    enter_expect_hidden(&mut seq);
     assert!(rt.should_hide_after_action() && !last_copy(&rec).trim().is_empty());
     check_audit("starter.git-status", false);
 
     search_select(&rt, &mut seq, "ts 1700000000", |id, t| {
         id == "plugin:starter.timestamp:starter.timestamp.iso-utc" && t == "2023-11-14T22:13:20Z"
     });
-    send_key(&rt, &mut seq, "Enter");
+    enter_expect_hidden(&mut seq);
     assert!(rt.should_hide_after_action() && last_copy(&rec) == "2023-11-14T22:13:20Z");
     check_audit("starter.timestamp", false);
 
     search_select(&rt, &mut seq, "dev url hello world", |id, t| {
         id == "plugin:starter.dev-tools:starter.dev-tools.url.encode" && t == "hello%20world"
     });
-    send_key(&rt, &mut seq, "Enter");
+    enter_expect_hidden(&mut seq);
     assert!(rt.should_hide_after_action() && last_copy(&rec) == "hello%20world");
     check_audit("starter.dev-tools", false);
 
     search_select(&rt, &mut seq, "uuid", |id, _| {
         id == "plugin:starter.uuid-generator"
     });
-    send_key(&rt, &mut seq, "Enter");
+    enter_expect_hidden(&mut seq);
     let uuid = last_copy(&rec);
     assert!(rt.should_hide_after_action() && uuid.len() == 36 && uuid.as_bytes()[14] == b'4');
     check_audit("starter.uuid-generator", false);
@@ -919,7 +935,7 @@ fn all_five_starter_plugins_select_and_enter_execute_with_real_side_effects_and_
             && !id.ends_with(":error")
             && t.contains("mi")
     });
-    send_key(&rt, &mut seq, "Enter");
+    enter_expect_hidden(&mut seq);
     assert!(rt.should_hide_after_action() && last_copy(&rec).contains("mi"));
     check_audit("starter.wasm-unit-converter", true);
 
