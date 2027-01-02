@@ -194,6 +194,9 @@ pub fn classify_media_preview_syntax(source: &str, mime_type: &str) -> MediaPrev
     {
         return MediaPreviewSyntax::FallbackPlaceholder;
     }
+    if is_blocked_special_path(path) {
+        return MediaPreviewSyntax::FallbackPlaceholder;
+    }
 
     let is_image_mime = mime_lower.starts_with("image/");
     let is_image_ext = has_image_extension(path);
@@ -237,7 +240,7 @@ pub fn validate_local_image_source_with_limit(
     };
     let path = Path::new(&expanded);
 
-    if has_disallowed_symlink(path) {
+    if is_blocked_special_path(path) || has_disallowed_symlink(path) {
         return MediaPreviewTarget::FallbackPlaceholder;
     }
 
@@ -252,8 +255,10 @@ pub fn validate_local_image_source_with_limit(
     }
 
     match fs::canonicalize(path) {
-        Ok(canonical) => MediaPreviewTarget::LocalImage(canonical),
-        Err(_) => MediaPreviewTarget::FallbackPlaceholder,
+        Ok(canonical) if !is_blocked_special_path(&canonical) => {
+            MediaPreviewTarget::LocalImage(canonical)
+        }
+        _ => MediaPreviewTarget::FallbackPlaceholder,
     }
 }
 
@@ -266,6 +271,39 @@ fn has_image_extension(path: &Path) -> bool {
                 "png" | "jpg" | "jpeg" | "gif" | "webp" | "tiff" | "tif" | "bmp" | "heic" | "icns"
             )
         })
+}
+
+/// Returns `true` when `path` targets macOS automounter roots (`/net`,
+/// `/Network`) or device nodes (`/dev`) where `lstat`/`open` can hang on
+/// network mounts or open unbounded special devices.
+#[must_use]
+pub(crate) fn is_blocked_special_path(path: &Path) -> bool {
+    if let Some(raw) = path.to_str()
+        && raw.starts_with('/')
+    {
+        let first = raw
+            .trim_start_matches('/')
+            .split(['/', '\\'])
+            .next()
+            .unwrap_or_default();
+        if matches!(
+            first.to_ascii_lowercase().as_str(),
+            "net" | "network" | "dev"
+        ) {
+            return true;
+        }
+    }
+    let mut components = path.components();
+    if matches!(components.next(), Some(PathComponent::RootDir))
+        && let Some(PathComponent::Normal(first)) = components.next()
+        && let Some(segment) = first.to_str()
+    {
+        return matches!(
+            segment.to_ascii_lowercase().as_str(),
+            "net" | "network" | "dev"
+        );
+    }
+    false
 }
 
 pub(crate) fn has_disallowed_symlink(path: &Path) -> bool {
@@ -353,6 +391,28 @@ mod tests {
             validate_local_image_source("/tmp/clip.mp4", "video/mp4"),
             MediaPreviewTarget::VideoPlaceholder
         );
+        for blocked in [
+            "/net",
+            "/net/host/img.png",
+            "/Network",
+            "/Network/Servers/a.png",
+            "/dev",
+            "/dev/zero",
+            "//net/host/img.png",
+        ] {
+            assert_eq!(
+                classify_media_preview_syntax(blocked, "image/png"),
+                MediaPreviewSyntax::FallbackPlaceholder,
+                "expected syntax rejection for blocked path '{blocked}'"
+            );
+            assert_eq!(
+                validate_local_image_source(blocked, "image/png"),
+                MediaPreviewTarget::FallbackPlaceholder,
+                "expected validation rejection for blocked path '{blocked}'"
+            );
+        }
+        assert!(!is_blocked_special_path(Path::new("/Users/dev/img.png")));
+        assert!(!is_blocked_special_path(Path::new("/netflix/img.png")));
     }
 
     #[test]

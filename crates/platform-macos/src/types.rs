@@ -5,7 +5,7 @@
 //! the same public API surface.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use sparkflow_ui_protocol::{UiIntent, UiStateSnapshot};
 
@@ -42,6 +42,91 @@ pub type ShouldHideHook = Arc<dyn Fn() -> bool + Send + Sync + 'static>;
 /// Callback invoked when the live macOS `NSPasteboard` observer captures a change.
 pub type ClipboardEventSink = Arc<dyn Fn(NativeClipboardEvent) + Send + Sync + 'static>;
 
+#[derive(Clone)]
+struct PanelRefreshCallbacks {
+    refresh: RefreshCallback,
+    show_and_refresh: RefreshCallback,
+}
+
+/// Thread-safe handle allowing background callbacks (such as async paste
+/// delivery reporting `CopiedOnlyForegroundLost` after the panel hid) to
+/// refresh or re-show the resident macOS panel on the AppKit main thread.
+#[derive(Clone, Default)]
+pub struct PanelRefreshHandle {
+    inner: Arc<Mutex<Option<PanelRefreshCallbacks>>>,
+}
+
+impl PanelRefreshHandle {
+    /// Creates an unbound handle that can be cloned into callbacks before
+    /// passing it to [`ResidentOptions::with_refresh_handle`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests a main-thread repaint of the panel from `SnapshotSource`.
+    /// Safe no-op if the panel is not yet running or has already exited.
+    pub fn refresh(&self) {
+        let callback = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|cbs| Arc::clone(&cbs.refresh));
+        if let Some(cb) = callback {
+            cb();
+        }
+    }
+
+    /// Re-shows the resident panel and refreshes it from `SnapshotSource` on
+    /// the AppKit main thread (used when an async background delivery failure
+    /// needs to present an honest copy-only notice after the panel hid).
+    pub fn show_and_refresh(&self) {
+        let callback = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|cbs| Arc::clone(&cbs.show_and_refresh));
+        if let Some(cb) = callback {
+            cb();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn bind(&self, refresh: RefreshCallback, show_and_refresh: RefreshCallback) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PanelRefreshCallbacks {
+            refresh,
+            show_and_refresh,
+        });
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn unbind(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+    }
+}
+
+impl fmt::Debug for PanelRefreshHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bound = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        formatter
+            .debug_struct("PanelRefreshHandle")
+            .field("bound", &bound)
+            .finish()
+    }
+}
+
 /// Configuration for running Sparkflow as a resident macOS launcher with a
 /// monochrome menu bar icon, dual global hotkeys, adaptive Dark/Light theming,
 /// and live clipboard monitoring.
@@ -64,6 +149,10 @@ pub struct ResidentOptions {
     /// Optional live `NSPasteboard` observer sink pushed to the runtime when
     /// clipboard `changeCount` advances.
     pub on_clipboard_event: Option<ClipboardEventSink>,
+    /// Optional thread-safe handle bound by [`crate::run_resident_panel`] so
+    /// background tasks (e.g. async paste delivery fallback) can refresh or
+    /// re-show the panel on the AppKit main thread.
+    pub refresh_handle: Option<PanelRefreshHandle>,
 }
 
 impl Default for ResidentOptions {
@@ -76,6 +165,7 @@ impl Default for ResidentOptions {
             open_studio: None,
             should_hide_hook: None,
             on_clipboard_event: None,
+            refresh_handle: None,
         }
     }
 }
@@ -122,6 +212,12 @@ impl ResidentOptions {
         self.on_clipboard_event = Some(sink);
         self
     }
+
+    #[must_use]
+    pub fn with_refresh_handle(mut self, handle: PanelRefreshHandle) -> Self {
+        self.refresh_handle = Some(handle);
+        self
+    }
 }
 
 impl fmt::Debug for ResidentOptions {
@@ -135,6 +231,7 @@ impl fmt::Debug for ResidentOptions {
             .field("open_studio", &self.open_studio.is_some())
             .field("should_hide_hook", &self.should_hide_hook.is_some())
             .field("on_clipboard_event", &self.on_clipboard_event.is_some())
+            .field("refresh_handle", &self.refresh_handle.is_some())
             .finish()
     }
 }
@@ -172,5 +269,40 @@ mod tests {
         assert!(options.open_studio.is_some());
         assert!(options.should_hide_hook.as_ref().is_some_and(|hook| hook()));
         assert!(options.on_clipboard_event.is_some());
+    }
+
+    #[test]
+    fn panel_refresh_handle_invokes_bound_callbacks_and_unbinds_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let handle = PanelRefreshHandle::new();
+        // Safe no-op before binding.
+        handle.refresh();
+        handle.show_and_refresh();
+
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let show_hits = Arc::new(AtomicUsize::new(0));
+        let r_cb = Arc::clone(&refresh_hits);
+        let s_cb = Arc::clone(&show_hits);
+        handle.bind(
+            Arc::new(move || {
+                r_cb.fetch_add(1, Ordering::AcqRel);
+            }),
+            Arc::new(move || {
+                s_cb.fetch_add(1, Ordering::AcqRel);
+            }),
+        );
+
+        let cloned = handle.clone();
+        cloned.refresh();
+        cloned.show_and_refresh();
+        assert_eq!(refresh_hits.load(Ordering::Acquire), 1);
+        assert_eq!(show_hits.load(Ordering::Acquire), 1);
+
+        handle.unbind();
+        cloned.refresh();
+        cloned.show_and_refresh();
+        assert_eq!(refresh_hits.load(Ordering::Acquire), 1);
+        assert_eq!(show_hits.load(Ordering::Acquire), 1);
     }
 }

@@ -4,18 +4,17 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
-    NSBackingStoreType, NSColor, NSImage, NSImageScaling, NSImageView, NSRunningApplication,
-    NSStatusItem, NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask, NSWorkspace,
+    NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
+    NSImage, NSImageScaling, NSImageView, NSStatusItem, NSTextAlignment, NSTextField, NSView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
@@ -23,12 +22,11 @@ use sparkflow_ui_protocol::{
 };
 
 use crate::asset_loader::{MAX_CACHED_PREVIEWS, MacAssetLoader, RedrawCallback};
-use crate::clipboard_monitor::{
-    ClipboardMonitor, DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS, record_previous_app_pid,
-};
+use crate::clipboard_monitor::{ClipboardMonitor, DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS};
 use crate::controls::{PanelWindowDelegate, SearchDelegate, SparkflowPanel, StatusMenuTarget};
 use crate::events::{
-    EventMonitor, dismiss_intent, install_keyboard_monitor, open_studio_intent, search_intent,
+    EventMonitor, FocusTracker, RefreshSink, dismiss_intent, install_keyboard_monitor,
+    make_coalesced_redraw, make_main_refresh, open_studio_intent, search_intent,
 };
 use crate::hotkey::GlobalHotKey;
 use crate::icons::{BoundedIconCache, native::NativeIconResolver};
@@ -47,8 +45,8 @@ use crate::smart_controls::{
 use crate::smart_controls_macos::{render_right, render_search_row_controls};
 use crate::theme::{PlainSurfaceTheme, ThemeMode};
 pub use crate::types::{
-    ClipboardEventSink, DecisionSink, IntentSink, OpenStudioCallback, RefreshCallback, RenderMode,
-    ResidentOptions, ScreenshotResult, ShouldHideHook, SnapshotSource,
+    ClipboardEventSink, DecisionSink, IntentSink, OpenStudioCallback, PanelRefreshHandle,
+    RefreshCallback, RenderMode, ResidentOptions, ScreenshotResult, ShouldHideHook, SnapshotSource,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,8 +56,6 @@ pub enum PanelAction {
     Chip(usize),
     Button(usize),
 }
-
-type RefreshSink = Rc<dyn Fn()>;
 
 pub(crate) struct RenderState {
     pub(crate) content: Retained<NSView>,
@@ -79,7 +75,7 @@ pub(crate) struct RenderState {
     pub(crate) icons: RefCell<NativeIconResolver>,
     pub(crate) asset_loader: Arc<MacAssetLoader>,
     pub(crate) preview_images: RefCell<BoundedIconCache<Retained<NSImage>>>,
-    pub(crate) asset_redraw: RefCell<RedrawCallback>,
+    pub(crate) asset_redraw: RefCell<Option<RedrawCallback>>,
     pub(crate) button_targets: Rc<RefCell<ButtonTargetRegistry>>,
 }
 
@@ -89,35 +85,20 @@ pub(crate) struct PanelSession {
     pub(crate) delegate: Option<Retained<SearchDelegate>>,
     pub(crate) window_delegate: Option<Retained<PanelWindowDelegate>>,
     pub(crate) monitor: Option<EventMonitor>,
+    pub(crate) refresh_slot: Rc<RefCell<Option<RefreshCallback>>>,
 }
 
-struct FocusTracker {
-    previous_app: RefCell<Option<Retained<NSRunningApplication>>>,
-}
-
-impl FocusTracker {
-    fn new() -> Self {
-        Self {
-            previous_app: RefCell::new(None),
+impl Drop for PanelSession {
+    fn drop(&mut self) {
+        self.monitor.take();
+        self.panel.setDelegate(None);
+        unsafe {
+            self.state.search.setDelegate(None);
         }
-    }
-
-    fn capture_frontmost(&self) {
-        let workspace = NSWorkspace::sharedWorkspace();
-        let current_pid = NSRunningApplication::currentApplication().processIdentifier();
-        if let Some(frontmost) = workspace.frontmostApplication()
-            && frontmost.processIdentifier() != current_pid
-        {
-            record_previous_app_pid(frontmost.processIdentifier());
-            *self.previous_app.borrow_mut() = Some(frontmost);
-        }
-    }
-
-    fn restore_previous(&self) {
-        if let Some(previous) = self.previous_app.borrow_mut().take() {
-            let _ = previous
-                .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
-        }
+        self.delegate.take();
+        self.window_delegate.take();
+        *self.state.asset_redraw.borrow_mut() = None;
+        *self.refresh_slot.borrow_mut() = None;
     }
 }
 
@@ -137,6 +118,8 @@ pub fn measure_panel(
         mtm,
         Rc::new(|_| {}),
         Rc::new(RefCell::new(ButtonTargetRegistry::new())),
+        Rc::new(RefCell::new(None)),
+        true,
     )?;
     session.panel.center();
     session.panel.makeKeyAndOrderFront(None);
@@ -216,6 +199,8 @@ fn run_panel_inner(
             mtm,
             Rc::new(|_| {}),
             Rc::new(RefCell::new(ButtonTargetRegistry::new())),
+            Rc::new(RefCell::new(None)),
+            true,
         )?;
         session.panel.center();
         session.panel.makeKeyAndOrderFront(None);
@@ -406,9 +391,41 @@ pub fn run_resident_panel(
             }
         });
 
+    let bound_refresh_handle = options.refresh_handle.clone();
+    if let Some(handle) = &bound_refresh_handle {
+        let state_weak_r = Rc::downgrade(&session.state);
+        let source_r = Arc::clone(&source);
+        let refresh_only = make_main_refresh(
+            Rc::new(move || {
+                if let Some(state) = state_weak_r.upgrade() {
+                    refresh_session(&state, &source_r(), mode, mtm);
+                }
+            }),
+            mtm,
+        );
+        let state_weak_s = Rc::downgrade(&session.state);
+        let source_s = Arc::clone(&source);
+        let show_and_refresh = make_main_refresh(
+            Rc::new(move || {
+                if let Some(state) = state_weak_s.upgrade() {
+                    refresh_session(&state, &source_s(), mode, mtm);
+                    if let Some(window) = state.content.window() {
+                        window.makeKeyAndOrderFront(None);
+                        window.displayIfNeeded();
+                    }
+                }
+            }),
+            mtm,
+        );
+        handle.bind(refresh_only, show_and_refresh);
+    }
+
     // Show the panel immediately on initial resident launch positioned on the active cursor screen.
     toggle_panel();
     app.run();
+    if let Some(handle) = &bound_refresh_handle {
+        handle.unbind();
+    }
     drop(_clipboard_monitor);
     drop(_hotkey_guard);
     drop(_status_item);
@@ -518,16 +535,27 @@ fn build_interactive_session(
         }
     });
 
-    let mut session = make_session(snapshot, mode, theme_mode, mtm, action, button_targets)?;
+    let mut session = make_session(
+        snapshot,
+        mode,
+        theme_mode,
+        mtm,
+        action,
+        button_targets,
+        Rc::clone(&refresh_slot),
+        false,
+    )?;
 
-    let panel_for_resign = session.panel.clone();
-    let state_for_resign = Rc::clone(&session.state);
+    let state_weak_for_resign: Weak<RenderState> = Rc::downgrade(&session.state);
     let window_delegate = PanelWindowDelegate::new(
         mtm,
         Rc::new(move || {
-            if panel_for_resign.isVisible() {
-                panel_for_resign.orderOut(None);
-                state_for_resign.search_focused.set(false);
+            if let Some(state) = state_weak_for_resign.upgrade()
+                && let Some(window) = state.content.window()
+                && window.isVisible()
+            {
+                window.orderOut(None);
+                state.search_focused.set(false);
             }
         }),
     );
@@ -537,29 +565,38 @@ fn build_interactive_session(
     session.window_delegate = Some(window_delegate);
 
     if let (Some(source), Some(sink)) = (source, sink) {
-        let state = Rc::clone(&session.state);
+        let state_weak: Weak<RenderState> = Rc::downgrade(&session.state);
         let source_for_refresh = Arc::clone(&source);
-        let panel_for_hide = session.panel.clone();
         let focus_for_hide = Rc::clone(&focus);
         let pending_for_refresh = Rc::clone(&pending_hide_check);
         let hide_hook_for_refresh = should_hide_hook.clone();
         let refresh: RefreshSink = Rc::new(move || {
+            let Some(state) = state_weak.upgrade() else {
+                return;
+            };
             let latest = source_for_refresh();
             refresh_session(&state, &latest, mode, mtm);
             if pending_for_refresh.replace(false)
-                && panel_for_hide.isVisible()
+                && let Some(window) = state.content.window()
+                && window.isVisible()
                 && latest.keyboard.mode == KeyboardMode::List
-                && hide_hook_for_refresh.as_ref().is_some_and(|hook| hook())
+                && let Some(hook) = hide_hook_for_refresh.as_ref()
             {
-                panel_for_hide.orderOut(None);
-                state.search_focused.set(false);
-                focus_for_hide.restore_previous();
+                if hook() {
+                    window.orderOut(None);
+                    state.search_focused.set(false);
+                    focus_for_hide.restore_previous();
+                } else {
+                    let after_hook = source_for_refresh();
+                    refresh_session(&state, &after_hook, mode, mtm);
+                }
             }
         });
         let completion = make_main_refresh(Rc::clone(&refresh), mtm);
         *refresh_slot.borrow_mut() = Some(Arc::clone(&completion));
         let asset_redraw = make_coalesced_redraw(Arc::clone(&completion));
-        *session.state.asset_redraw.borrow_mut() = asset_redraw;
+        *session.state.asset_redraw.borrow_mut() = Some(asset_redraw);
+        refresh_session(&session.state, snapshot, mode, mtm);
 
         let source_for_context = Arc::clone(&source);
         let current_key_context: Rc<dyn Fn() -> (KeyboardMode, bool)> = Rc::new(move || {
@@ -567,11 +604,7 @@ fn build_interactive_session(
             (snap.keyboard.mode, snapshot_has_dismissible_overlay(&snap))
         });
 
-        let panel_for_keys = session.panel.clone();
-        let state_for_keys = Rc::clone(&session.state);
-        let search_for_keys = session.state.search.clone();
-        let focused_for_keys = Rc::clone(&session.state.search_focused);
-        let hint_for_keys = session.state.hint.clone();
+        let state_weak_for_keys: Weak<RenderState> = Rc::downgrade(&session.state);
         let source_for_keys = Arc::clone(&source);
         let sink_for_keys = Arc::clone(&sink);
         let seq_for_keys = Arc::clone(&event_sequence);
@@ -580,6 +613,9 @@ fn build_interactive_session(
         let focus_for_keys = Rc::clone(&focus);
 
         let on_key_action: Rc<dyn Fn(KeyAction)> = Rc::new(move |key_action| {
+            let Some(state) = state_weak_for_keys.upgrade() else {
+                return;
+            };
             let next = || {
                 seq_for_keys
                     .fetch_add(1, Ordering::AcqRel)
@@ -590,8 +626,8 @@ fn build_interactive_session(
                 KeyAction::KeyPress(key) => {
                     if let Some(digit) = quick_select_digit_from_key(key) {
                         let latest = source_for_keys();
-                        let viewport = *state_for_keys.viewport.borrow();
-                        let rendered_seq = state_for_keys.rendered_sequence.get();
+                        let viewport = *state.viewport.borrow();
+                        let rendered_seq = state.rendered_sequence.get();
                         match resolve_viewport_quick_select(
                             &latest,
                             Some(rendered_seq),
@@ -667,16 +703,18 @@ fn build_interactive_session(
                     );
                 }
                 KeyAction::ClearSearch => {
-                    search_for_keys.setStringValue(&NSString::from_str(""));
-                    hint_for_keys.setHidden(focused_for_keys.get());
+                    state.search.setStringValue(&NSString::from_str(""));
+                    state.hint.setHidden(state.search_focused.get());
                     sink_for_keys(
                         search_intent(next(), String::new()),
                         Arc::clone(&completion_for_keys),
                     );
                 }
                 KeyAction::HidePanel => {
-                    panel_for_keys.orderOut(None);
-                    focused_for_keys.set(false);
+                    if let Some(window) = state.content.window() {
+                        window.orderOut(None);
+                    }
+                    state.search_focused.set(false);
                     focus_for_keys.restore_previous();
                     sink_for_keys(dismiss_intent(next()), Arc::clone(&completion_for_keys));
                 }
@@ -713,40 +751,14 @@ fn build_interactive_session(
             current_key_context,
             on_key_action,
         );
+    } else {
+        refresh_session(&session.state, snapshot, mode, mtm);
     }
 
     Ok(session)
 }
 
-fn make_main_refresh(refresh: RefreshSink, mtm: MainThreadMarker) -> RefreshCallback {
-    let bound = Arc::new(dispatch2::MainThreadBound::new(refresh, mtm));
-    Arc::new(move || {
-        let bound = Arc::clone(&bound);
-        dispatch2::DispatchQueue::main().exec_async(move || {
-            let mtm = MainThreadMarker::new().expect("main queue must run on the main thread");
-            (bound.get(mtm))();
-        });
-    })
-}
-
-fn make_coalesced_redraw(refresh: RefreshCallback) -> RedrawCallback {
-    let pending = Arc::new(AtomicBool::new(false));
-    Arc::new(move || {
-        if pending
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let pending_clear = Arc::clone(&pending);
-        let refresh = Arc::clone(&refresh);
-        dispatch2::DispatchQueue::main().exec_async(move || {
-            pending_clear.store(false, Ordering::Release);
-            refresh();
-        });
-    })
-}
-
+#[allow(clippy::too_many_arguments)]
 fn make_session(
     snapshot: &UiStateSnapshot,
     mode: RenderMode,
@@ -754,6 +766,8 @@ fn make_session(
     mtm: MainThreadMarker,
     action: Rc<dyn Fn(PanelAction)>,
     button_targets: Rc<RefCell<ButtonTargetRegistry>>,
+    refresh_slot: Rc<RefCell<Option<RefreshCallback>>>,
+    initial_refresh: bool,
 ) -> Result<PanelSession, String> {
     let layout = PanelLayout::plain_surface();
     let panel = SparkflowPanel::new(
@@ -834,16 +848,19 @@ fn make_session(
         icons: RefCell::new(NativeIconResolver::new()),
         asset_loader: Arc::new(MacAssetLoader::new()),
         preview_images: RefCell::new(BoundedIconCache::new(MAX_CACHED_PREVIEWS)),
-        asset_redraw: RefCell::new(Arc::new(|| {})),
+        asset_redraw: RefCell::new(None),
         button_targets,
     });
-    refresh_session(&state, snapshot, mode, mtm);
+    if initial_refresh {
+        refresh_session(&state, snapshot, mode, mtm);
+    }
     Ok(PanelSession {
         panel,
         state,
         delegate: None,
         window_delegate: None,
         monitor: None,
+        refresh_slot,
     })
 }
 
@@ -906,7 +923,12 @@ pub(crate) fn refresh_session(
         target_obj,
         mtm,
     );
-    let redraw_cb = Arc::clone(&state.asset_redraw.borrow());
+    let redraw_cb = state
+        .asset_redraw
+        .borrow()
+        .as_ref()
+        .map(Arc::clone)
+        .unwrap_or_else(|| Arc::new(|| {}));
     render_list(state, snapshot, theme, &redraw_cb, mtm);
     let mut preview_images = state.preview_images.borrow_mut();
     render_right(
@@ -1065,7 +1087,9 @@ fn render_list(
             style_view(&dot, tint, tint, 3.0, false);
             dot.setAccessibilityLabel(Some(&NSString::from_str("工作流状态")));
             container.addSubview(&dot);
-        } else if let Some(badge) = ViewportWindow::shortcut_badge(visible_row) {
+        } else if snapshot.keyboard.mode == KeyboardMode::List
+            && let Some(badge) = ViewportWindow::shortcut_badge(visible_row)
+        {
             let badge_view = label(
                 badge,
                 NSRect::new(

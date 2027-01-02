@@ -5,22 +5,90 @@
 //! marked-text and cursor positions before delegating shortcut arbitration to
 //! the pure Rust `shortcuts::classify_key_event` engine.
 
-use std::cell::Cell;
+#![allow(deprecated)]
+
+use std::cell::{Cell, RefCell};
 use std::ptr::{NonNull, null_mut};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use block2::RcBlock;
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSEvent, NSEventMask, NSEventModifierFlags, NSTextField, NSTextInputClient, NSTextView,
-    NSWindow,
+    NSApplicationActivationOptions, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSRunningApplication, NSTextField, NSTextInputClient, NSTextView, NSWindow, NSWorkspace,
 };
 use sparkflow_ui_protocol::{KeyboardMode, UiIntent, UiIntentKind};
 
+use crate::asset_loader::RedrawCallback;
+use crate::clipboard_monitor::record_previous_app_pid;
 use crate::shortcuts::{CursorState, KeyAction, KeyModifiers, classify_key_event};
 
 pub use crate::types::{IntentSink, RefreshCallback};
+
+pub(crate) type RefreshSink = Rc<dyn Fn()>;
+
+pub(crate) struct FocusTracker {
+    previous_app: RefCell<Option<Retained<NSRunningApplication>>>,
+}
+
+impl FocusTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            previous_app: RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn capture_frontmost(&self) {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let current_pid = NSRunningApplication::currentApplication().processIdentifier();
+        if let Some(frontmost) = workspace.frontmostApplication()
+            && frontmost.processIdentifier() != current_pid
+        {
+            record_previous_app_pid(frontmost.processIdentifier());
+            *self.previous_app.borrow_mut() = Some(frontmost);
+        }
+    }
+
+    pub(crate) fn restore_previous(&self) {
+        if let Some(previous) = self.previous_app.borrow_mut().take() {
+            let _ = previous
+                .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+        }
+    }
+}
+
+pub(crate) fn make_main_refresh(refresh: RefreshSink, mtm: MainThreadMarker) -> RefreshCallback {
+    let bound = Arc::new(dispatch2::MainThreadBound::new(refresh, mtm));
+    Arc::new(move || {
+        let bound = Arc::clone(&bound);
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue must run on the main thread");
+            (bound.get(mtm))();
+        });
+    })
+}
+
+pub(crate) fn make_coalesced_redraw(refresh: RefreshCallback) -> RedrawCallback {
+    let pending = Arc::new(AtomicBool::new(false));
+    Arc::new(move || {
+        if pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let pending_clear = Arc::clone(&pending);
+        let refresh = Arc::clone(&refresh);
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            pending_clear.store(false, Ordering::Release);
+            refresh();
+        });
+    })
+}
 
 /// A local monitor token that unregisters itself when the panel closes.
 #[must_use]

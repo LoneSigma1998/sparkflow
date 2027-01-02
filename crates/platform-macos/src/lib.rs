@@ -24,7 +24,7 @@ pub mod types;
 
 pub use asset_loader::{
     AssetKey, AssetLookup, LoadedAsset, MAX_ASSET_IMAGE_BYTES, MAX_CACHED_ICONS,
-    MAX_CACHED_PREVIEWS, MAX_PENDING_ASSETS, MacAssetLoader, RedrawCallback,
+    MAX_CACHED_PREVIEWS, MAX_CALLBACKS_PER_KEY, MAX_PENDING_ASSETS, MacAssetLoader, RedrawCallback,
 };
 #[cfg(target_os = "macos")]
 pub use clipboard_monitor::ClipboardMonitor;
@@ -42,6 +42,7 @@ pub use layout::{
     panel_origin_for_screen, select_screen_for_cursor,
 };
 pub use metrics::{MemorySample, RenderMetrics, measure_render, sample_memory};
+pub use paste_delivery::is_accessibility_trusted;
 #[cfg(target_os = "macos")]
 pub use paste_delivery::paste_to_previous_app_async;
 pub use preview::{
@@ -70,8 +71,8 @@ pub use theme::{
     resolve_theme_with_system,
 };
 pub use types::{
-    ClipboardEventSink, DecisionSink, IntentSink, OpenStudioCallback, RefreshCallback, RenderMode,
-    ResidentOptions, ScreenshotResult, ShouldHideHook, SnapshotSource,
+    ClipboardEventSink, DecisionSink, IntentSink, OpenStudioCallback, PanelRefreshHandle,
+    RefreshCallback, RenderMode, ResidentOptions, ScreenshotResult, ShouldHideHook, SnapshotSource,
 };
 
 #[cfg(target_os = "macos")]

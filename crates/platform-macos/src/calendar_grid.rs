@@ -167,6 +167,12 @@ pub fn layout_calendar_card(
                 }
             }
             Component::Button(button) => {
+                if button.disabled
+                    || button.common.id.starts_with("sc-cal-day-pad-")
+                    || button.action == "sc:cal:noop"
+                {
+                    continue;
+                }
                 if button.common.id == "sc-cal-prev" || button.action == "sc:cal:prev-month" {
                     prev_btn = Some(button);
                 } else if button.common.id == "sc-cal-next" || button.action == "sc:cal:next-month"
@@ -490,6 +496,89 @@ mod tests {
         assert_eq!(day31.column, 0);
         assert_eq!(day31.row, 5);
         assert!(day31.rect.y >= card.card_rect.y);
+    }
+
+    #[test]
+    fn calendar_layout_skips_pad_and_noop_buttons_without_overlapping_jan_1_to_5() {
+        let mut children = Vec::new();
+        for pad in 0..5 {
+            let id = format!("sc-cal-day-pad-{pad}");
+            children.push(SemanticNode::new(
+                id.clone(),
+                "占位",
+                Component::Button(Button {
+                    common: PrimitiveCommon::new(id, "占位"),
+                    label: String::new(),
+                    action: "sc:cal:noop".to_owned(),
+                    kind: ButtonKind::Secondary,
+                    disabled: true,
+                }),
+            ));
+        }
+        for day in 1..=31 {
+            children.push(day_button(2027, 1, day));
+        }
+        let calendar = SemanticNode::new(
+            "sc-calendar",
+            "月历筛选 2027-01",
+            Component::ActionCard(ActionCard {
+                common: PrimitiveCommon::new("sc-calendar", "月历筛选 2027-01"),
+                title: "2027-01".into(),
+                summary: "月历筛选".into(),
+                risk: RiskLevel::None,
+            }),
+        )
+        .with_children(children);
+
+        let card = layout_calendar_card(
+            &calendar,
+            24.0,
+            372.0,
+            PanelLayout::plain_surface().right_width() - 48.0,
+        );
+
+        assert_eq!(card.buttons.len(), 31);
+        assert!(
+            card.buttons
+                .iter()
+                .all(|b| !b.id.starts_with("sc-cal-day-pad-") && b.action != "sc:cal:noop"),
+            "zero pad or noop buttons may appear in laid-out calendar buttons"
+        );
+
+        let expected = [
+            ("sc-cal-day-2027-01-01", 5usize, 0usize),
+            ("sc-cal-day-2027-01-02", 6, 0),
+            ("sc-cal-day-2027-01-03", 0, 1),
+            ("sc-cal-day-2027-01-04", 1, 1),
+            ("sc-cal-day-2027-01-05", 2, 1),
+        ];
+        for (id, col, row) in expected {
+            let btn = card
+                .buttons
+                .iter()
+                .find(|b| b.id == id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!((btn.column, btn.row), (col, row), "wrong slot for {id}");
+            assert!((btn.rect.x - card.weekday_headers[col].rect.x).abs() < 1e-6);
+        }
+
+        // Verify zero pairwise overlapping rectangles across all day buttons.
+        for (i, a) in card.buttons.iter().enumerate() {
+            for b in card.buttons.iter().skip(i + 1) {
+                let overlap_x =
+                    a.rect.x < b.rect.x + b.rect.width && a.rect.x + a.rect.width > b.rect.x;
+                let overlap_y =
+                    a.rect.y < b.rect.y + b.rect.height && a.rect.y + a.rect.height > b.rect.y;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "overlapping calendar buttons {} ({:?}) and {} ({:?})",
+                    a.id,
+                    a.rect,
+                    b.id,
+                    b.rect
+                );
+            }
+        }
     }
 
     #[test]
