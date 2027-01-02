@@ -47,13 +47,72 @@ pub struct Policy {
     pub sensitive_capabilities: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EffectClass {
     Pure,
     Reversible,
     Compensable,
     Irreversible,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantApprovalSource {
+    StaticAllowed,
+    UserApproved,
+}
+
+fn capability_matches_scope(normalized: &str, root: &str) -> bool {
+    normalized == root
+        || normalized
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Classifies capability names that are inherently privileged/sensitive
+/// regardless of a workflow or plugin manifest's self-reported `sensitive` flag.
+pub fn is_inherently_sensitive_capability(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    const SENSITIVE_ROOTS: &[&str] = &[
+        "fs.write",
+        "fs.delete",
+        "net.http",
+        "net.socket",
+        "process.exec",
+        "shell.exec",
+        "clipboard.write",
+        "keychain",
+        "system",
+    ];
+    SENSITIVE_ROOTS
+        .iter()
+        .any(|root| capability_matches_scope(&normalized, root))
+}
+
+/// Returns the non-overridable minimum [`EffectClass`] floor for a capability name.
+///
+/// - `fs.delete`, `net.http`, `net.socket` (exact or `.` sub-scope) -> `Irreversible`
+/// - `fs.write`, `process.exec`, `shell.exec`, `clipboard.write`, `keychain`, `system`
+///   (exact or `.` sub-scope) -> `Reversible`
+/// - empty or `pure.compute` -> `Pure`
+/// - any other non-empty capability -> `Reversible` (fail-closed floor)
+pub fn capability_floor_effect(name: &str) -> EffectClass {
+    let normalized = name.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "pure.compute" {
+        return EffectClass::Pure;
+    }
+    const IRREVERSIBLE_ROOTS: &[&str] = &["fs.delete", "net.http", "net.socket"];
+    if IRREVERSIBLE_ROOTS
+        .iter()
+        .any(|root| capability_matches_scope(&normalized, root))
+    {
+        return EffectClass::Irreversible;
+    }
+    EffectClass::Reversible
 }
 
 impl EffectClass {
@@ -343,5 +402,93 @@ fn canonicalize(value: serde_json::Value) -> serde_json::Value {
             serde_json::Value::Array(values.into_iter().map(canonicalize).collect())
         }
         primitive => primitive,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_sensitivity_and_effect_floor_are_case_insensitive_and_scoped() {
+        for sensitive in [
+            "fs.write",
+            "FS.WRITE",
+            "fs.write.append",
+            "fs.delete",
+            "fs.delete.recursive",
+            "net.http",
+            "NET.HTTP.POST",
+            "net.socket",
+            "net.socket.tcp",
+            "process.exec",
+            "process.exec.spawn",
+            "shell.exec",
+            "shell.exec.bash",
+            "clipboard.write",
+            "clipboard.write.html",
+            "keychain",
+            "keychain.read",
+            "system",
+            "system.shutdown",
+        ] {
+            assert!(
+                is_inherently_sensitive_capability(sensitive),
+                "expected inherently sensitive: {sensitive}"
+            );
+        }
+
+        for non_sensitive in [
+            "",
+            "   ",
+            "pure.compute",
+            "fs.read",
+            "clipboard.read",
+            "fs.writer",
+            "systemic",
+            "keychain_backup",
+        ] {
+            assert!(
+                !is_inherently_sensitive_capability(non_sensitive),
+                "must NOT match non-sensitive or non-dot prefix: {non_sensitive}"
+            );
+        }
+
+        for irrev in [
+            "fs.delete",
+            "FS.DELETE.TREE",
+            "net.http",
+            "net.http.post",
+            "net.socket",
+            "net.socket.udp",
+        ] {
+            assert_eq!(capability_floor_effect(irrev), EffectClass::Irreversible);
+        }
+
+        for rev in [
+            "fs.write",
+            "process.exec",
+            "shell.exec",
+            "clipboard.write",
+            "keychain.get",
+            "system.lock",
+            "unknown.custom",
+            "fs.read",
+        ] {
+            assert_eq!(capability_floor_effect(rev), EffectClass::Reversible);
+        }
+
+        assert_eq!(capability_floor_effect(""), EffectClass::Pure);
+        assert_eq!(capability_floor_effect("  "), EffectClass::Pure);
+        assert_eq!(capability_floor_effect("pure.compute"), EffectClass::Pure);
+        assert_eq!(capability_floor_effect("PURE.COMPUTE"), EffectClass::Pure);
+
+        assert!(EffectClass::Pure < EffectClass::Reversible);
+        assert!(EffectClass::Reversible < EffectClass::Compensable);
+        assert!(EffectClass::Compensable < EffectClass::Irreversible);
+
+        let encoded = serde_json::to_string(&GrantApprovalSource::UserApproved).expect("serialize");
+        let decoded: GrantApprovalSource = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, GrantApprovalSource::UserApproved);
     }
 }

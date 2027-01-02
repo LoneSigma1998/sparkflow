@@ -37,8 +37,10 @@ pub(crate) const PIPE_DRAIN_INITIAL_GRACE: Duration = Duration::from_millis(50);
 pub(crate) const PIPE_TEARDOWN_TOTAL_BUDGET: Duration = Duration::from_millis(250);
 const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const KILLER_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const DETACHED_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const KILLER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const MAX_PENDING_PIPE_TEARDOWNS: usize = 256;
+pub(crate) const MAX_PENDING_DETACHED_WAIT: usize = 256;
 
 /// Result reported by the chunked stdin writer thread so callers can strictly
 /// verify full-payload delivery (R6-P1-16).
@@ -68,6 +70,7 @@ struct PendingProcessKill {
 struct QueueInner {
     pipe_queue: VecDeque<PendingPipeTeardown>,
     kill_queue: VecDeque<PendingProcessKill>,
+    detached_wait_queue: VecDeque<Child>,
     reserved_slots: usize,
     joining_slots: usize,
 }
@@ -77,6 +80,7 @@ impl QueueInner {
         Self {
             pipe_queue: VecDeque::with_capacity(16),
             kill_queue: VecDeque::with_capacity(8),
+            detached_wait_queue: VecDeque::with_capacity(16),
             reserved_slots: 0,
             joining_slots: 0,
         }
@@ -100,8 +104,10 @@ struct ReaperState {
     killer_worker_alive: AtomicBool,
     occupied_slots: AtomicUsize,
     pending: AtomicUsize,
+    detached_pending: AtomicUsize,
     enqueued_total: AtomicU64,
     joined_total: AtomicU64,
+    detached_reaped_total: AtomicU64,
     last_reaped_pid: AtomicU32,
 }
 
@@ -116,8 +122,10 @@ impl ReaperState {
             killer_worker_alive: AtomicBool::new(false),
             occupied_slots: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
+            detached_pending: AtomicUsize::new(0),
             enqueued_total: AtomicU64::new(0),
             joined_total: AtomicU64::new(0),
+            detached_reaped_total: AtomicU64::new(0),
             last_reaped_pid: AtomicU32::new(0),
         }
     }
@@ -127,6 +135,8 @@ impl ReaperState {
             .store(inner.occupied(), Ordering::Release);
         self.pending
             .store(inner.active_teardowns(), Ordering::Release);
+        self.detached_pending
+            .store(inner.detached_wait_queue.len(), Ordering::Release);
     }
 
     fn finish_ready_pipe_batch(&self, ready: Vec<PendingPipeTeardown>) {
@@ -478,6 +488,46 @@ impl PipeTeardownReaper {
         self.state.killer_cvar.notify_one();
     }
 
+    /// Hands a detached desktop child (`open`, `qlmanage`, `xdg-open`) to the
+    /// bounded wait-only reaper queue so exited children are reaped via
+    /// non-blocking `try_wait()` with zero zombies and without EVER killing
+    /// still-running desktop apps (`P1-7`).
+    pub(crate) fn enqueue_detached_wait_only(&self, mut child: Child) {
+        if !matches!(child.try_wait(), Ok(None)) {
+            self.state
+                .detached_reaped_total
+                .fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        let mut guard = self
+            .state
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut reaped = 0_u64;
+        let mut idx = 0;
+        while idx < guard.detached_wait_queue.len() {
+            if matches!(guard.detached_wait_queue[idx].try_wait(), Ok(None)) {
+                idx += 1;
+            } else {
+                let _ = guard.detached_wait_queue.remove(idx);
+                reaped += 1;
+            }
+        }
+        let cap = self.max_pending.clamp(1, MAX_PENDING_DETACHED_WAIT);
+        while guard.detached_wait_queue.len() >= cap {
+            let _ = guard.detached_wait_queue.pop_front();
+        }
+        guard.detached_wait_queue.push_back(child);
+        if reaped > 0 {
+            self.state
+                .detached_reaped_total
+                .fetch_add(reaped, Ordering::AcqRel);
+        }
+        self.state.sync_counters_locked(&guard);
+        self.state.killer_cvar.notify_one();
+    }
+
     #[cfg(test)]
     pub(crate) fn pending_count(&self) -> usize {
         self.state.pending.load(Ordering::Acquire)
@@ -497,6 +547,24 @@ impl PipeTeardownReaper {
     pub(crate) fn joined_count(&self) -> u64 {
         self.state.joined_total.load(Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    pub(crate) fn detached_pending_count(&self) -> usize {
+        self.state.detached_pending.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detached_reaped_count(&self) -> u64 {
+        self.state.detached_reaped_total.load(Ordering::Acquire)
+    }
+}
+
+/// Enqueues a running detached child process onto the global bounded wait-only
+/// reaper queue so it is cleanly reaped upon exit without ever being killed.
+pub(crate) fn enqueue_detached_wait_only(child: Child) -> Result<(), ActionError> {
+    let reaper = PipeTeardownReaper::global()?;
+    reaper.enqueue_detached_wait_only(child);
+    Ok(())
 }
 
 impl Drop for PipeTeardownReaper {
@@ -567,12 +635,12 @@ fn reaper_loop(state: Arc<ReaperState>) {
 
 fn process_killer_loop(state: Arc<ReaperState>) {
     loop {
-        let batch: Vec<PendingProcessKill> = {
+        let (batch, detached_batch): (Vec<PendingProcessKill>, Vec<Child>) = {
             let mut guard = state
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            while guard.kill_queue.is_empty() {
+            while guard.kill_queue.is_empty() && guard.detached_wait_queue.is_empty() {
                 if state.shutdown.load(Ordering::Acquire) {
                     return;
                 }
@@ -582,9 +650,10 @@ fn process_killer_loop(state: Arc<ReaperState>) {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
             let drained: Vec<PendingProcessKill> = guard.kill_queue.drain(..).collect();
+            let detached: Vec<Child> = guard.detached_wait_queue.drain(..).collect();
             guard.joining_slots = guard.joining_slots.saturating_add(drained.len());
             state.sync_counters_locked(&guard);
-            drained
+            (drained, detached)
         };
 
         let batch_len = batch.len();
@@ -619,24 +688,54 @@ fn process_killer_loop(state: Arc<ReaperState>) {
             }
         }
 
+        // Wait-only reaping for detached desktop commands: NEVER kill still-running apps.
+        let mut still_running_detached = Vec::new();
+        let mut detached_reaped = 0_u64;
+        for mut child in detached_batch {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    detached_reaped += 1;
+                }
+                Ok(None) => {
+                    still_running_detached.push(child);
+                }
+            }
+        }
+
         let mut guard = state
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.joining_slots = guard.joining_slots.saturating_sub(batch_len);
-        let had_new_arrivals = !guard.kill_queue.is_empty();
+        let had_new_arrivals =
+            !guard.kill_queue.is_empty() || !guard.detached_wait_queue.is_empty();
         for item in still_alive {
             guard.kill_queue.push_back(item);
+        }
+        for child in still_running_detached {
+            guard.detached_wait_queue.push_back(child);
         }
         if completed > 0 {
             state.joined_total.fetch_add(completed, Ordering::AcqRel);
         }
+        if detached_reaped > 0 {
+            state
+                .detached_reaped_total
+                .fetch_add(detached_reaped, Ordering::AcqRel);
+        }
         state.sync_counters_locked(&guard);
-        if !guard.kill_queue.is_empty() && !had_new_arrivals {
-            let _ = state
-                .killer_cvar
-                .wait_timeout(guard, KILLER_POLL_INTERVAL)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !had_new_arrivals {
+            if !guard.kill_queue.is_empty() {
+                let _ = state
+                    .killer_cvar
+                    .wait_timeout(guard, KILLER_POLL_INTERVAL)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            } else if !guard.detached_wait_queue.is_empty() {
+                let _ = state
+                    .killer_cvar
+                    .wait_timeout(guard, DETACHED_WAIT_POLL_INTERVAL)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
         }
     }
 }

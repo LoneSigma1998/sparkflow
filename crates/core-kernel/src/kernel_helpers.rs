@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sparkflow_core_capability::{
     AuthorizationRequest, Capability, EffectClass, ResourceScope, TrustBinding,
+    capability_floor_effect, is_inherently_sensitive_capability,
 };
 use sparkflow_core_search::SearchItem;
 use sparkflow_ui_protocol::{Key, KeyboardState, ThemeTokens, UiStateSnapshot};
@@ -37,6 +38,10 @@ pub struct WorkflowTrustMetadata {
     pub batch: bool,
     #[serde(default)]
     pub cross_boundary_write: bool,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub verified_signature: bool,
 }
 
 impl WorkflowTrustMetadata {
@@ -61,6 +66,8 @@ impl WorkflowTrustMetadata {
             sensitive: false,
             batch: false,
             cross_boundary_write: false,
+            capabilities: Vec::new(),
+            verified_signature: true,
         }
     }
 
@@ -78,6 +85,8 @@ impl WorkflowTrustMetadata {
             sensitive: false,
             batch: false,
             cross_boundary_write: false,
+            capabilities: Vec::new(),
+            verified_signature: false,
         }
     }
 
@@ -93,6 +102,19 @@ impl WorkflowTrustMetadata {
 
     pub fn with_cross_boundary_write(mut self, cross_boundary_write: bool) -> Self {
         self.cross_boundary_write = cross_boundary_write;
+        self
+    }
+
+    pub fn with_capabilities(
+        mut self,
+        capabilities: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.capabilities = capabilities.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_verified_signature(mut self, verified_signature: bool) -> Self {
+        self.verified_signature = verified_signature;
         self
     }
 
@@ -163,6 +185,60 @@ pub(crate) fn canonical_sha256(value: serde_json::Value) -> Result<String, Kerne
     Ok(sha256_bytes(&bytes))
 }
 
+pub(crate) fn effective_external_signer(signer: &str, verified_signature: bool) -> String {
+    let trimmed = signer.trim();
+    if verified_signature || trimmed.starts_with("unverified:") {
+        trimmed.to_owned()
+    } else {
+        format!("unverified:{trimmed}")
+    }
+}
+
+pub(crate) const fn execution_effect_from_class(effect: EffectClass) -> ExecutionEffect {
+    match effect {
+        EffectClass::Pure => ExecutionEffect::Pure,
+        EffectClass::Reversible => ExecutionEffect::Reversible,
+        EffectClass::Compensable => ExecutionEffect::Compensable,
+        EffectClass::Irreversible => ExecutionEffect::Irreversible,
+    }
+}
+
+fn collect_external_capabilities(
+    trust: &WorkflowTrustMetadata,
+    raw_parameters: &serde_json::Value,
+) -> Vec<String> {
+    let mut caps = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !caps
+                .iter()
+                .any(|c: &String| c.eq_ignore_ascii_case(trimmed))
+        {
+            caps.push(trimmed.to_owned());
+        }
+    };
+    for cap in &trust.capabilities {
+        push_unique(cap);
+    }
+    if let Some(obj) = raw_parameters.as_object() {
+        if let Some(list) = obj.get("capabilities").and_then(|v| v.as_array()) {
+            for item in list {
+                if let Some(name) = item
+                    .as_str()
+                    .or_else(|| item.get("name").and_then(|v| v.as_str()))
+                {
+                    push_unique(name);
+                }
+            }
+        }
+        if let Some(single) = obj.get("capability").and_then(|v| v.as_str()) {
+            push_unique(single);
+        }
+    }
+    caps
+}
+
 pub(crate) fn validate_external_trust_metadata(
     workflow_id: &str,
     trust: &WorkflowTrustMetadata,
@@ -179,10 +255,22 @@ pub(crate) fn validate_external_trust_metadata(
             "missing signer in external trust metadata".into(),
         ));
     }
-    if signer == BUILTIN_SIGNER {
+    if signer == BUILTIN_SIGNER || signer.strip_prefix("unverified:") == Some(BUILTIN_SIGNER) {
         return Err(KernelError::Snapshot(
             "external workflow must not use builtin signer".into(),
         ));
+    }
+    if let Some(rest) = signer.strip_prefix("unverified:") {
+        if rest.trim().is_empty() {
+            return Err(KernelError::Snapshot(
+                "missing signer identity after unverified: prefix".into(),
+            ));
+        }
+        if trust.verified_signature {
+            return Err(KernelError::Snapshot(
+                "verified external workflow must not use unverified: signer prefix".into(),
+            ));
+        }
     }
     if trust.policy_version.trim().is_empty() {
         return Err(KernelError::Snapshot(
@@ -213,12 +301,32 @@ pub(crate) fn external_authorization_request(
     ResourceScope::exact([trimmed_resource])
         .map_err(|error| KernelError::Snapshot(format!("invalid resource_scope: {error:?}")))?;
 
-    let effect_class = match effect {
+    let declared_capabilities = collect_external_capabilities(trust, &raw_parameters);
+    let mut effect_class = match effect {
         ExecutionEffect::Pure => EffectClass::Pure,
         ExecutionEffect::Reversible => EffectClass::Reversible,
         ExecutionEffect::Compensable => EffectClass::Compensable,
         ExecutionEffect::Irreversible => EffectClass::Irreversible,
     };
+    let mut effective_sensitive = trust.sensitive;
+    let mut has_non_pure_capability = false;
+    for cap in &declared_capabilities {
+        let floor = capability_floor_effect(cap);
+        effect_class = effect_class.max(floor);
+        if floor != EffectClass::Pure {
+            has_non_pure_capability = true;
+        }
+        if is_inherently_sensitive_capability(cap) {
+            effective_sensitive = true;
+        }
+    }
+    // P1-19: Unverified local packages must never silently auto-approve non-pure or
+    // capability-bearing executions via a self-declared manifest signer string.
+    if !trust.verified_signature && (effect_class != EffectClass::Pure || has_non_pure_capability) {
+        effective_sensitive = true;
+    }
+
+    let effective_signer = effective_external_signer(&trust.signer, trust.verified_signature);
 
     let normalized_params = canonicalize_json(serde_json::json!({
         "origin": "external",
@@ -240,12 +348,12 @@ pub(crate) fn external_authorization_request(
         },
         resource: trimmed_resource.to_owned(),
         effect: effect_class,
-        sensitive: trust.sensitive,
+        sensitive: effective_sensitive,
         batch: trust.batch,
         cross_boundary_write: trust.cross_boundary_write,
         workflow_hash,
         dependency_lock_hash,
-        signer: trust.signer.trim().to_owned(),
+        signer: effective_signer,
         policy_version: trust.policy_version.trim().to_owned(),
     };
     validate_authorization_request(&request)?;

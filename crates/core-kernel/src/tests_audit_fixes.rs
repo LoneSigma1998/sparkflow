@@ -871,7 +871,8 @@ fn r2_p1_4_and_p0_1_external_workflow_authorization_trust_and_plugin_fail_closed
         "v1",
         b"wasm-manifest-v1".to_vec(),
         serde_json::json!({ "plugin": "acme.deploy", "lock_sha256": "aaa111" }),
-    );
+    )
+    .with_verified_signature(true);
     let pure_auth = kernel
         .authorize_external_workflow(
             1,
@@ -884,8 +885,11 @@ fn r2_p1_4_and_p0_1_external_workflow_authorization_trust_and_plugin_fail_closed
         .expect("pure authorizes");
     assert!(matches!(
         pure_auth,
-        ExternalAuthorization::Authorized { ref grant_id, ref audit_event_id }
-            if !grant_id.is_empty() && !audit_event_id.is_empty()
+        ExternalAuthorization::Authorized {
+            ref grant_id,
+            ref audit_event_id,
+            approval_source: GrantApprovalSource::StaticAllowed,
+        } if !grant_id.is_empty() && !audit_event_id.is_empty()
     ));
     let rev_auth = kernel
         .authorize_external_workflow(

@@ -324,7 +324,46 @@ impl ClipboardVault {
         self.storage_reads.fetch_add(1, Ordering::AcqRel);
         self.blob_reads.fetch_add(1, Ordering::AcqRel);
         let reference = self.reference(id)?;
-        let bytes = self.blobs.get(&reference)?;
+        if reference
+            .expires_at
+            .is_some_and(|expiry| expiry <= now_seconds())
+        {
+            let _ = self.blobs.destroy(&reference);
+            let _ = self.blobs.destroy(&sparkflow_core_index::BlobRef {
+                id: format!("{id}-thumb"),
+                kind: BlobKind::Thumbnail,
+                expires_at: reference.expires_at,
+            });
+            let _ = self.db.execute_write(
+                DatabaseKind::Clipboard,
+                "DELETE FROM clipboard_entries WHERE blob_ref = ?1 AND pinned = 0",
+                [WriteParameter::Text(id.to_owned())],
+            );
+            self.generation.fetch_add(1, Ordering::AcqRel);
+            return Err(ClipboardError::Blob(
+                sparkflow_core_index::BlobError::Expired,
+            ));
+        }
+        let bytes = match self.blobs.get(&reference) {
+            Ok(bytes) => bytes,
+            Err(
+                err @ (sparkflow_core_index::BlobError::Expired
+                | sparkflow_core_index::BlobError::NotFound
+                | sparkflow_core_index::BlobError::Encryption),
+            ) => {
+                let _ = self.db.execute_write(
+                    DatabaseKind::Clipboard,
+                    "DELETE FROM clipboard_entries WHERE blob_ref = ?1",
+                    [WriteParameter::Text(id.to_owned())],
+                );
+                if let Ok(mut pinned) = self.pinned.lock() {
+                    pinned.remove(id);
+                }
+                self.generation.fetch_add(1, Ordering::AcqRel);
+                return Err(ClipboardError::Blob(err));
+            }
+            Err(err) => return Err(ClipboardError::Blob(err)),
+        };
         String::from_utf8(bytes).map_err(|_| ClipboardError::NotFound)
     }
     pub fn destroy(&self, id: &str) -> Result<(), ClipboardError> {
@@ -361,10 +400,16 @@ impl ClipboardVault {
         if expires_at.is_none() {
             return Err(ClipboardError::NotFound);
         }
-        let pinned = rows
+        let db_pinned = rows
             .first()
             .and_then(|row| row.get(1))
             .is_some_and(|value| value != "0");
+        let mem_pinned = self
+            .pinned
+            .lock()
+            .map_err(|_| ClipboardError::Poisoned)?
+            .contains(id);
+        let pinned = db_pinned || mem_pinned;
         Ok(sparkflow_core_index::BlobRef {
             id: id.to_owned(),
             kind: BlobKind::Original,

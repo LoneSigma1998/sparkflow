@@ -244,15 +244,26 @@ impl SparkflowKernel {
             }
             Key::Enter => {
                 if mutable.smart_clipboard.calendar_visible {
+                    let Some((year, month, day)) =
+                        mutable.smart_clipboard.valid_visible_focused_day()
+                    else {
+                        mutable.smart_clipboard.notice = Some(SmartClipboardNotice {
+                            title: "无法选择日期".into(),
+                            body: "当前展示月份没有可选择的有效日期，请先切换到有效月份或日期"
+                                .into(),
+                            is_warning: true,
+                        });
+                        mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                            false,
+                            "当前展示月份没有可选择的有效日期",
+                        ));
+                        return Ok("smart_clipboard:cal_day_invalid".into());
+                    };
                     let snippets = self
                         .snippets
                         .lock()
                         .map_err(|_| KernelError::Poisoned)?
                         .clone();
-                    let (year, month, day) = mutable
-                        .smart_clipboard
-                        .calendar_focused_day
-                        .unwrap_or_else(|| mutable.smart_clipboard.local_today_ymd());
                     mutable.smart_clipboard.date_filter =
                         ClipboardDateFilter::CustomDay { year, month, day };
                     mutable.smart_clipboard.calendar_year = year;
@@ -424,10 +435,18 @@ impl SparkflowKernel {
                         Some(ExecutionOutcome::keep_open(false, "无可选剪贴板条目"));
                     return Ok("smart_clipboard:copy_empty".into());
                 };
+                let Some(payload) = self.resolve_live_entry_payload_locked(
+                    mutable,
+                    &entry,
+                    &snippets,
+                    selected_index,
+                ) else {
+                    return Ok("smart_clipboard:copy_expired".into());
+                };
                 let request = ActionRequest {
                     workflow_id: entry.id.clone(),
                     kind: ActionKind::CopyText {
-                        text: entry.copy_payload.clone(),
+                        text: payload,
                         label: "剪贴板条目".into(),
                     },
                     effect: ExecutionEffect::Pure,
@@ -538,12 +557,16 @@ impl SparkflowKernel {
         mutable.smart_clipboard.calendar_visible = !mutable.smart_clipboard.calendar_visible;
         if mutable.smart_clipboard.calendar_visible {
             mutable.smart_clipboard.ensure_calendar_initialized();
-            mutable.smart_clipboard.calendar_focused_day = Some(
+            if let Some(sel) = mutable.smart_clipboard.selected_calendar_day()
+                && sel.0 == mutable.smart_clipboard.calendar_year
+                && sel.1 == mutable.smart_clipboard.calendar_month
+            {
+                mutable.smart_clipboard.calendar_focused_day = Some(sel);
+            } else {
                 mutable
                     .smart_clipboard
-                    .selected_calendar_day()
-                    .unwrap_or_else(|| mutable.smart_clipboard.local_today_ymd()),
-            );
+                    .sync_calendar_focus_to_visible_month();
+            }
         }
         mutable.smart_clipboard.notice = None;
         let msg = if mutable.smart_clipboard.calendar_visible {
@@ -553,6 +576,72 @@ impl SparkflowKernel {
         };
         mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, msg));
         "smart_clipboard:toggle_calendar".into()
+    }
+
+    /// Resolves the live, TTL-verified, blob-readable payload for a Smart Clipboard entry
+    /// at commit/copy/snippet-expansion time (`P1-12`). Never falls back to stale preview cache.
+    fn resolve_live_entry_payload_locked(
+        &self,
+        mutable: &mut MutableState,
+        entry: &SmartClipboardEntry,
+        snippets: &SnippetStore,
+        preferred_index: usize,
+    ) -> Option<String> {
+        if let Some(record_id) = entry.record_id.as_deref() {
+            match self.clipboard.paste_plain_text(record_id) {
+                Ok(payload) => return Some(payload),
+                Err(_) => {
+                    mutable.smart_clipboard.invalidate_record(record_id);
+                    self.sync_smart_clipboard_list_locked(mutable, snippets, preferred_index);
+                    mutable.smart_clipboard.notice = Some(SmartClipboardNotice {
+                        title: "剪贴板条目已过期或不可用".into(),
+                        body: "该条目的加密缓存已过期、被删除或无法读取，已从列表移除".into(),
+                        is_warning: true,
+                    });
+                    mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                        false,
+                        "剪贴板条目已过期或不可用，已拒绝复制/粘贴",
+                    ));
+                    self.clear_pending_paste_text();
+                    return None;
+                }
+            }
+        }
+        if entry.kind == ClipboardItemKind::Snippet {
+            let snippet_id = entry.id.strip_prefix("snippet:").unwrap_or_default();
+            let Some(snippet) = snippets.all().iter().find(|item| item.id == snippet_id) else {
+                self.sync_smart_clipboard_list_locked(mutable, snippets, preferred_index);
+                mutable.smart_clipboard.notice = Some(SmartClipboardNotice {
+                    title: "Snippet 不可用".into(),
+                    body: "未找到对应的 Snippet 定义".into(),
+                    is_warning: true,
+                });
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, "Snippet 不可用"));
+                self.clear_pending_paste_text();
+                return None;
+            };
+            if snippet.template.contains("{clipboard}") {
+                let Some(live_clip) = self.clipboard.latest_plain_text() else {
+                    mutable.smart_clipboard.invalidate_all_clipboard_cache();
+                    self.sync_smart_clipboard_list_locked(mutable, snippets, preferred_index);
+                    mutable.smart_clipboard.notice = Some(SmartClipboardNotice {
+                        title: "剪贴板内容已过期或不可用".into(),
+                        body: "无法展开包含 {clipboard} 的片段：最新剪贴板记录已过期或不可读取"
+                            .into(),
+                        is_warning: true,
+                    });
+                    mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                        false,
+                        "剪贴板内容已过期或不可用，已拒绝展开片段",
+                    ));
+                    self.clear_pending_paste_text();
+                    return None;
+                };
+                return Some(crate::snippets::expand_snippet(snippet, Some(&live_clip), None).text);
+            }
+            return Some(crate::snippets::expand_snippet(snippet, None, None).text);
+        }
+        Some(entry.copy_payload.clone())
     }
 
     fn paste_selected_smart_clipboard_locked(
@@ -571,18 +660,22 @@ impl SparkflowKernel {
         mutable: &mut MutableState,
         entry: &SmartClipboardEntry,
     ) -> Result<String, KernelError> {
+        let snippets = self
+            .snippets
+            .lock()
+            .map_err(|_| KernelError::Poisoned)?
+            .clone();
+        let selected_index = mutable.reducer.state().selected_index;
         let label = match entry.kind {
             ClipboardItemKind::Snippet => "Snippet",
             _ => "剪贴板条目",
         };
-        // R6-P1-11: read the exact committed record payload ONCE from ClipboardVault by its
-        // final record ID at commit time (zero reads during ↑/↓ navigation).
-        let payload = if let Some(record_id) = entry.record_id.as_deref() {
-            self.clipboard
-                .paste_plain_text(record_id)
-                .unwrap_or_else(|_| entry.copy_payload.clone())
-        } else {
-            entry.copy_payload.clone()
+        // R6-P1-11 & P1-12: verify live TTL, pin status, and real blob readability at commit
+        // time with zero fallback to stale preview cache (and zero reads during ↑/↓ navigation).
+        let Some(payload) =
+            self.resolve_live_entry_payload_locked(mutable, entry, &snippets, selected_index)
+        else {
+            return Ok("smart_clipboard:expired".into());
         };
         let request = ActionRequest {
             workflow_id: entry.id.clone(),
@@ -646,6 +739,9 @@ impl SparkflowKernel {
         mutable: &mut MutableState,
         workflow_id: &str,
     ) -> Result<Option<String>, KernelError> {
+        if crate::smart_clipboard::is_open_smart_clipboard_hotkey(workflow_id) {
+            return self.open_smart_clipboard_hotkey_locked(mutable).map(Some);
+        }
         if !mutable.smart_clipboard.is_active() {
             return Ok(None);
         }
@@ -662,7 +758,27 @@ impl SparkflowKernel {
                     .commit_smart_clipboard_entry_locked(mutable, &entry)
                     .map(Some);
             }
-            let payload = self.clipboard.paste_plain_text(record_id)?;
+            let Ok(payload) = self.clipboard.paste_plain_text(record_id) else {
+                let snippets = self
+                    .snippets
+                    .lock()
+                    .map_err(|_| KernelError::Poisoned)?
+                    .clone();
+                let selected_index = mutable.reducer.state().selected_index;
+                mutable.smart_clipboard.invalidate_record(record_id);
+                self.sync_smart_clipboard_list_locked(mutable, &snippets, selected_index);
+                mutable.smart_clipboard.notice = Some(SmartClipboardNotice {
+                    title: "剪贴板条目已过期或不可用".into(),
+                    body: "该条目的加密缓存已过期、被删除或无法读取，已从列表移除".into(),
+                    is_warning: true,
+                });
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                    false,
+                    "剪贴板条目已过期或不可用，已拒绝复制/粘贴",
+                ));
+                self.clear_pending_paste_text();
+                return Ok(Some("smart_clipboard:expired".into()));
+            };
             let request = ActionRequest {
                 workflow_id: workflow_id.to_owned(),
                 kind: ActionKind::CopyText {
@@ -737,14 +853,14 @@ impl SparkflowKernel {
                 mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, msg));
                 Ok(Some("smart_clipboard:toggle_semantic".into()))
             }
-            "sc:cal:prev-month" => {
+            "sc:cal:prev-month" | "sc:cal:prev" => {
                 mutable.smart_clipboard.calendar_visible = true;
                 mutable.smart_clipboard.step_calendar_month(-1);
                 mutable.smart_clipboard.notice = None;
                 mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, "已切换至上个月"));
                 Ok(Some("smart_clipboard:cal_prev_month".into()))
             }
-            "sc:cal:next-month" => {
+            "sc:cal:next-month" | "sc:cal:next" => {
                 mutable.smart_clipboard.calendar_visible = true;
                 mutable.smart_clipboard.step_calendar_month(1);
                 mutable.smart_clipboard.notice = None;
