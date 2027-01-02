@@ -11,7 +11,10 @@ pub use alfred::{
     AlfredLimits, AlfredMod, AlfredMods, AlfredResponse, AlfredText, ScriptEligibility,
     ScriptTrustState, SearchCandidate, parse_alfred_filter, parse_alfred_filter_bounded,
 };
-pub use env::{ScriptRuntimeError, default_controlled_path, try_default_controlled_path};
+pub use env::{
+    ScriptRuntimeError, allowed_plugin_runtime_env_keys, default_controlled_path,
+    is_allowed_plugin_runtime_env_key, try_default_controlled_path,
+};
 pub use file_identity::{
     FileIdentity, VerifiedFile, file_identity_from_handle, open_nofollow_readonly,
     open_verified_file, verify_path_matches_identity,
