@@ -7,11 +7,14 @@
 //! when this crate is built for macOS.
 
 pub mod clipboard_monitor;
+#[cfg(any(target_os = "macos", test))]
+mod clipboard_reaper;
 pub mod icons;
 pub mod layout;
 pub mod metrics;
 pub mod preview;
 pub mod shortcuts;
+pub mod smart_controls;
 pub mod theme;
 pub mod types;
 
@@ -39,6 +42,14 @@ pub use shortcuts::{
     CursorState, HotkeySpec, KeyAction, KeyModifiers, classify_escape, classify_key_event,
     extract_copy_text, format_hotkey_display, parse_hotkey,
 };
+pub use smart_controls::{
+    ButtonDispatchOutcome, ButtonTarget, ButtonTargetRegistry, CalendarButtonPlacement,
+    CalendarCardLayout, ControlRect, PermissionDecisionTarget, SEARCH_ROW_ACTIVE_ALPHA,
+    SEARCH_ROW_CONTROL_IDS, SEARCH_ROW_CONTROL_SIZE, SEARCH_ROW_INACTIVE_ALPHA, SearchControlKind,
+    SearchRowControlSpec, SearchRowLayout, collect_auxiliary_buttons, collect_confirm_buttons,
+    collect_left_rail_chips, dispatch_button_target, extract_search_row_controls,
+    find_calendar_node, layout_calendar_card, layout_search_row,
+};
 pub use theme::{
     PlainSurfaceTheme, RgbColor, ThemeMode, detect_system_dark_mode, resolve_theme,
     resolve_theme_with_system,
@@ -58,6 +69,8 @@ mod events;
 mod hotkey;
 #[cfg(target_os = "macos")]
 mod render_helpers;
+#[cfg(target_os = "macos")]
+mod smart_controls_macos;
 
 #[cfg(target_os = "macos")]
 pub use appkit::{

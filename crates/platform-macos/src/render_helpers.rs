@@ -16,15 +16,17 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
-    ButtonKind, Chip, ChipTone, Component, MediaPreview, Resource, RiskLevel, SemanticNode,
+    Button, ButtonKind, Chip, ChipTone, Component, MediaPreview, Resource, RiskLevel, SemanticNode,
     StatusState, ThemeTokens, UiStateSnapshot,
 };
 
-use crate::controls::StatusMenuTarget;
+use crate::controls::{CHIP_TAG_BASE, StatusMenuTarget};
 use crate::layout::{
     PanelLayout, ScreenPoint, ScreenRect, panel_origin_for_screen, select_screen_for_cursor,
 };
 use crate::preview::{ChipBarLayout, MediaPreviewTarget, validate_local_image_source};
+use crate::smart_controls::ButtonTargetRegistry;
+use crate::smart_controls_macos::render_auxiliary_action_button;
 use crate::theme::{
     PlainSurfaceTheme, RgbColor, ThemeMode, detect_system_dark_mode, resolve_theme_with_system,
 };
@@ -107,7 +109,7 @@ pub(crate) fn render_chip_bar(
         text.setAlignment(NSTextAlignment::Center);
         container.addSubview(&text);
 
-        let button = transparent_button(frame, 1000 + placement.index as isize, mtm);
+        let button = transparent_button(frame, CHIP_TAG_BASE + placement.index as isize, mtm);
         button.setAccessibilityLabel(Some(&NSString::from_str(&chip.common.accessibility_label)));
         container.addSubview(&button);
     }
@@ -311,10 +313,14 @@ fn build_media_caption(preview: &MediaPreview) -> String {
     parts.join(" · ")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_auxiliary_components(
     container: &NSView,
     components: &[&Component],
+    auxiliary_buttons: &[&Button],
     theme: PlainSurfaceTheme,
+    registry: &mut ButtonTargetRegistry,
+    target: Option<&AnyObject>,
     mtm: MainThreadMarker,
     show_metric_primary: bool,
     top: f64,
@@ -323,7 +329,9 @@ pub(crate) fn render_auxiliary_components(
     let mut entries = Vec::new();
     for component in components {
         let text = match component {
-            Component::ActionCard(card) => Some(format!("{} · {}", card.title, card.summary)),
+            Component::ActionCard(card) if card.common.id != "sc-calendar" => {
+                Some(format!("{} · {}", card.title, card.summary))
+            }
             Component::Notice(notice) => Some(format!("{} · {}", notice.title, notice.body)),
             Component::Form(form) => Some(format!("{} · {}", form.title, form.submit_label)),
             Component::Field(field) => Some(format!("{}: {}", field.label, field.value)),
@@ -344,6 +352,7 @@ pub(crate) fn render_auxiliary_components(
             entries.push(text);
         }
     }
+    let mut next_y = top;
     for (index, text) in entries.iter().enumerate() {
         let column = index % 2;
         let row = index / 2;
@@ -360,6 +369,32 @@ pub(crate) fn render_auxiliary_components(
             "语义组件",
             mtm,
         ));
+        next_y = y - 24.0;
+    }
+
+    if !auxiliary_buttons.is_empty() && next_y >= min_y {
+        let btn_h = 24.0;
+        let btn_w = 100.0;
+        let gap = 8.0;
+        let max_cols = 4usize;
+        for (index, button) in auxiliary_buttons.iter().enumerate() {
+            let col = index % max_cols;
+            let row = index / max_cols;
+            let x = 24.0 + (col as f64) * (btn_w + gap);
+            let y = next_y - (row as f64) * (btn_h + 6.0);
+            if y < min_y {
+                break;
+            }
+            render_auxiliary_action_button(
+                container,
+                button,
+                NSRect::new(NSPoint::new(x, y), NSSize::new(btn_w, btn_h)),
+                theme,
+                registry,
+                target,
+                mtm,
+            );
+        }
     }
 }
 
@@ -489,6 +524,7 @@ pub(crate) fn native_button(
     tag: isize,
     _kind: ButtonKind,
     focused: bool,
+    target: Option<&AnyObject>,
     mtm: MainThreadMarker,
 ) -> Retained<NSButton> {
     let button = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
@@ -504,8 +540,104 @@ pub(crate) fn native_button(
     }
     unsafe {
         button.setAction(Some(sel!(buttonPressed:)));
+        button.setTarget(target);
     }
     button
+}
+
+pub(crate) type SearchChrome = (
+    Retained<NSView>,
+    Retained<NSTextField>,
+    Retained<NSTextField>,
+    Option<Retained<NSImageView>>,
+    Retained<NSView>,
+);
+
+pub(crate) fn render_search_static(
+    content: &NSView,
+    snapshot: &UiStateSnapshot,
+    theme: PlainSurfaceTheme,
+    layout: PanelLayout,
+    mtm: MainThreadMarker,
+) -> SearchChrome {
+    let background = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(16.0, layout.height - 54.0),
+            NSSize::new(layout.left_width - 32.0, 38.0),
+        ),
+    );
+    style_view(&background, theme.surface_subtle, theme.border, 10.0, false);
+    background.setAccessibilityLabel(Some(&NSString::from_str("搜索框背景")));
+    content.addSubview(&background);
+    let search = NSTextField::initWithFrame(
+        NSTextField::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(42.0, layout.height - 46.0),
+            NSSize::new(layout.left_width - 88.0, 22.0),
+        ),
+    );
+    let placeholder =
+        find_search_placeholder(&snapshot.root).unwrap_or("搜索应用、文件、命令或工作流");
+    search.setPlaceholderString(Some(&NSString::from_str(placeholder)));
+    search.setStringValue(&NSString::from_str(search_query(snapshot)));
+    search.setFont(Some(&NSFont::systemFontOfSize(13.5)));
+    search.setTextColor(Some(&color(theme.text)));
+    search.setDrawsBackground(false);
+    search.setBezeled(false);
+    search.setBordered(false);
+    search.setEditable(true);
+    search.setSelectable(true);
+    search.setUsesSingleLineMode(true);
+    search.setAccessibilityLabel(Some(&NSString::from_str(placeholder)));
+    search.setAccessibilityHelp(Some(&NSString::from_str(
+        "原生输入框，支持 macOS 中文输入法",
+    )));
+    content.addSubview(&search);
+    let hint = label(
+        "⌘K",
+        NSRect::new(
+            NSPoint::new(layout.left_width - 44.0, layout.height - 44.0),
+            NSSize::new(26.0, 18.0),
+        ),
+        11.0,
+        theme.text_muted,
+        "搜索快捷键",
+        mtm,
+    );
+    hint.setAlignment(NSTextAlignment::Center);
+    hint.setHidden(!search_query(snapshot).is_empty());
+    content.addSubview(&hint);
+    let search_icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("magnifyingglass"),
+        Some(&NSString::from_str("搜索图标")),
+    )
+    .map(|image| {
+        let view = NSImageView::initWithFrame(
+            NSImageView::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(22.0, layout.height - 43.0),
+                NSSize::new(16.0, 16.0),
+            ),
+        );
+        view.setImage(Some(&image));
+        view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        view.setContentTintColor(Some(&color(theme.text_muted)));
+        view.setAccessibilityLabel(Some(&NSString::from_str("搜索图标")));
+        content.addSubview(&view);
+        view
+    });
+    let divider = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(layout.left_width, 0.0),
+            NSSize::new(1.0, layout.height),
+        ),
+    );
+    style_view(&divider, theme.divider, theme.divider, 0.0, false);
+    divider.setAccessibilityLabel(Some(&NSString::from_str("左栏与右栏分隔线")));
+    content.addSubview(&divider);
+    (background, search, hint, search_icon, divider)
 }
 
 pub(crate) fn transparent_button(

@@ -9,17 +9,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
-    NSBackingStoreType, NSColor, NSFont, NSImage, NSImageScaling, NSImageView,
-    NSRunningApplication, NSStatusItem, NSTextAlignment, NSTextField, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSBackingStoreType, NSColor, NSImageScaling, NSImageView, NSRunningApplication, NSStatusItem,
+    NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
-    Chip, Component, KeyboardMode, ListItem, StatusState, UiIntent, UiIntentKind, UiStateSnapshot,
+    Component, KeyboardMode, ListItem, StatusState, UiIntent, UiIntentKind, UiStateSnapshot,
 };
 
 use crate::clipboard_monitor::{
@@ -38,6 +38,11 @@ use crate::render_helpers::*;
 use crate::shortcuts::{
     KeyAction, extract_copy_text, format_hotkey_display, is_executable_key_action,
 };
+use crate::smart_controls::{
+    ButtonTarget, ButtonTargetRegistry, PermissionDecisionTarget, collect_left_rail_chips,
+    dispatch_button_target, layout_search_row,
+};
+use crate::smart_controls_macos::{render_right, render_search_row_controls};
 use crate::theme::{PlainSurfaceTheme, ThemeMode};
 pub use crate::types::{
     ClipboardEventSink, DecisionSink, IntentSink, OpenStudioCallback, RefreshCallback, RenderMode,
@@ -49,32 +54,35 @@ pub enum PanelAction {
     Row(usize),
     Decision(usize),
     Chip(usize),
+    Button(usize),
 }
 
 type RefreshSink = Rc<dyn Fn()>;
 
-struct RenderState {
-    content: Retained<NSView>,
-    left: Retained<NSView>,
-    right: Retained<NSView>,
-    footer: Retained<NSView>,
-    search_bg: Retained<NSView>,
-    search_icon: Option<Retained<NSImageView>>,
-    divider: Retained<NSView>,
-    search: Retained<NSTextField>,
-    hint: Retained<NSTextField>,
-    search_focused: Rc<Cell<bool>>,
-    theme_mode: ThemeMode,
-    viewport: RefCell<ViewportWindow>,
-    icons: RefCell<NativeIconResolver>,
+pub(crate) struct RenderState {
+    pub(crate) content: Retained<NSView>,
+    pub(crate) search_controls: Retained<NSView>,
+    pub(crate) left: Retained<NSView>,
+    pub(crate) right: Retained<NSView>,
+    pub(crate) footer: Retained<NSView>,
+    pub(crate) search_bg: Retained<NSView>,
+    pub(crate) search_icon: Option<Retained<NSImageView>>,
+    pub(crate) divider: Retained<NSView>,
+    pub(crate) search: Retained<NSTextField>,
+    pub(crate) hint: Retained<NSTextField>,
+    pub(crate) search_focused: Rc<Cell<bool>>,
+    pub(crate) theme_mode: ThemeMode,
+    pub(crate) viewport: RefCell<ViewportWindow>,
+    pub(crate) icons: RefCell<NativeIconResolver>,
+    pub(crate) button_targets: Rc<RefCell<ButtonTargetRegistry>>,
 }
 
-struct PanelSession {
-    panel: Retained<SparkflowPanel>,
-    state: Rc<RenderState>,
-    delegate: Option<Retained<SearchDelegate>>,
-    window_delegate: Option<Retained<PanelWindowDelegate>>,
-    monitor: Option<EventMonitor>,
+pub(crate) struct PanelSession {
+    pub(crate) panel: Retained<SparkflowPanel>,
+    pub(crate) state: Rc<RenderState>,
+    pub(crate) delegate: Option<Retained<SearchDelegate>>,
+    pub(crate) window_delegate: Option<Retained<PanelWindowDelegate>>,
+    pub(crate) monitor: Option<EventMonitor>,
 }
 
 struct FocusTracker {
@@ -116,7 +124,14 @@ pub fn measure_panel(
         MainThreadMarker::new().ok_or_else(|| "AppKit requires the main thread".to_owned())?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-    let session = make_session(snapshot, mode, ThemeMode::Auto, mtm, Rc::new(|_| {}))?;
+    let session = make_session(
+        snapshot,
+        mode,
+        ThemeMode::Auto,
+        mtm,
+        Rc::new(|_| {}),
+        Rc::new(RefCell::new(ButtonTargetRegistry::new())),
+    )?;
     session.panel.center();
     session.panel.makeKeyAndOrderFront(None);
     session.panel.displayIfNeeded();
@@ -188,7 +203,14 @@ fn run_panel_inner(
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     if let Some(path) = screenshot {
-        let session = make_session(snapshot, mode, theme_mode, mtm, Rc::new(|_| {}))?;
+        let session = make_session(
+            snapshot,
+            mode,
+            theme_mode,
+            mtm,
+            Rc::new(|_| {}),
+            Rc::new(RefCell::new(ButtonTargetRegistry::new())),
+        )?;
         session.panel.center();
         session.panel.makeKeyAndOrderFront(None);
         session.panel.displayIfNeeded();
@@ -403,11 +425,13 @@ fn build_interactive_session(
 ) -> Result<PanelSession, String> {
     let refresh_slot: Rc<RefCell<Option<RefreshCallback>>> = Rc::new(RefCell::new(None));
     let pending_hide_check = Rc::new(Cell::new(false));
+    let button_targets = Rc::new(RefCell::new(ButtonTargetRegistry::new()));
     let source_for_action = source.clone();
     let sink_for_action = sink.clone();
     let decisions_for_action = decisions.clone();
     let refresh_for_action = Rc::clone(&refresh_slot);
     let pending_for_action = Rc::clone(&pending_hide_check);
+    let targets_for_action = Rc::clone(&button_targets);
     let event_sequence = Arc::new(AtomicU64::new(snapshot.sequence));
     let action_sequence = Arc::clone(&event_sequence);
     let action = Rc::new(move |event: PanelAction| {
@@ -432,10 +456,7 @@ fn build_interactive_session(
                         .as_ref()
                         .and_then(|src| {
                             let snap = src();
-                            let chips = collect_components::<Chip>(&snap.root, |c| match c {
-                                Component::Chip(chip) => Some(chip),
-                                _ => None,
-                            });
+                            let chips = collect_left_rail_chips(&snap.root);
                             chips
                                 .get(index)
                                 .map(|chip| format!("chip:{}", chip.common.id))
@@ -447,26 +468,51 @@ fn build_interactive_session(
                     );
                 }
             }
-            PanelAction::Decision(index) => {
-                pending_for_action.set(true);
-                if let Some(decisions) = &decisions_for_action {
-                    decisions(index, Arc::clone(&completion));
-                } else if let Some(sink) = &sink_for_action {
-                    sink(
-                        UiIntent::new(
-                            sequence,
-                            UiIntentKind::PermissionDecision {
-                                allowed: index != 3,
-                            },
-                        ),
+            PanelAction::Button(slot) => {
+                let target = targets_for_action.borrow().get(slot).cloned();
+                if let Some(target) = target {
+                    let should_arm = match &target {
+                        ButtonTarget::PermissionDecision(_) => true,
+                        ButtonTarget::ExecuteAction(action) => {
+                            !action.trim().is_empty() && !action.starts_with("sc:")
+                        }
+                    };
+                    if should_arm {
+                        pending_for_action.set(true);
+                    }
+                    let outcome = dispatch_button_target(
+                        &target,
+                        sequence,
+                        sink_for_action.as_ref(),
+                        decisions_for_action.as_ref(),
                         completion,
                     );
+                    if !outcome.dispatched {
+                        pending_for_action.set(false);
+                    }
+                }
+            }
+            PanelAction::Decision(index) => {
+                pending_for_action.set(true);
+                let target = ButtonTarget::PermissionDecision(PermissionDecisionTarget {
+                    decision_index: index,
+                    allowed: index != 3,
+                });
+                let outcome = dispatch_button_target(
+                    &target,
+                    sequence,
+                    sink_for_action.as_ref(),
+                    decisions_for_action.as_ref(),
+                    completion,
+                );
+                if !outcome.dispatched {
+                    pending_for_action.set(false);
                 }
             }
         }
     });
 
-    let mut session = make_session(snapshot, mode, theme_mode, mtm, action)?;
+    let mut session = make_session(snapshot, mode, theme_mode, mtm, action, button_targets)?;
 
     let panel_for_resign = session.panel.clone();
     let state_for_resign = Rc::clone(&session.state);
@@ -629,6 +675,7 @@ fn make_session(
     theme_mode: ThemeMode,
     mtm: MainThreadMarker,
     action: Rc<dyn Fn(PanelAction)>,
+    button_targets: Rc<RefCell<ButtonTargetRegistry>>,
 ) -> Result<PanelSession, String> {
     let layout = PanelLayout::plain_surface();
     let panel = SparkflowPanel::new(
@@ -660,6 +707,13 @@ fn make_session(
     content.setAccessibilityLabel(Some(&NSString::from_str("Sparkflow 主面板")));
     let (search_bg, search, hint, search_icon, divider) =
         render_search_static(&content, snapshot, theme, layout, mtm);
+    let search_controls = transparent_container(
+        &content,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)),
+        mtm,
+        "搜索栏快捷控制按钮",
+    );
+    search_controls.setHidden(true);
     let left = transparent_container(
         &content,
         NSRect::new(
@@ -686,6 +740,7 @@ fn make_session(
     );
     let state = Rc::new(RenderState {
         content: content.clone(),
+        search_controls,
         left,
         right,
         footer,
@@ -698,6 +753,7 @@ fn make_session(
         theme_mode,
         viewport: RefCell::new(ViewportWindow::default_plain_surface()),
         icons: RefCell::new(NativeIconResolver::new()),
+        button_targets,
     });
     refresh_session(&state, snapshot, mode, mtm);
     Ok(PanelSession {
@@ -709,23 +765,36 @@ fn make_session(
     })
 }
 
-fn refresh_session(
+pub(crate) fn refresh_session(
     state: &RenderState,
     snapshot: &UiStateSnapshot,
     _mode: RenderMode,
     mtm: MainThreadMarker,
 ) {
+    let layout = PanelLayout::plain_surface();
+    let row_layout = layout_search_row(&snapshot.root, layout);
     let next_query = search_query(snapshot);
     if state.search.stringValue().to_string() != next_query {
         state.search.setStringValue(&NSString::from_str(next_query));
     }
+    let placeholder =
+        find_search_placeholder(&snapshot.root).unwrap_or("搜索应用、文件、命令或工作流");
     state
-        .hint
-        .setHidden(state.search_focused.get() || !next_query.is_empty());
+        .search
+        .setPlaceholderString(Some(&NSString::from_str(placeholder)));
+    state.search.setFrame(NSRect::new(
+        NSPoint::new(row_layout.search_x, row_layout.search_y),
+        NSSize::new(row_layout.search_width, row_layout.search_height),
+    ));
+    state.hint.setHidden(
+        row_layout.hide_shortcut_hint || state.search_focused.get() || !next_query.is_empty(),
+    );
     let theme = resolve_panel_theme(state.theme_mode, &snapshot.capabilities.theme, mtm);
-    if let Some(window) = state.content.window() {
-        apply_panel_appearance(&window, theme);
+    let window = state.content.window();
+    if let Some(window_ref) = &window {
+        apply_panel_appearance(window_ref, theme);
     }
+    let target_obj: Option<&AnyObject> = window.as_deref().map(AsRef::as_ref);
     style_view(&state.content, theme.surface, theme.border, 16.0, true);
     style_view(
         &state.search_bg,
@@ -741,108 +810,32 @@ fn refresh_session(
     }
     style_view(&state.divider, theme.divider, theme.divider, 0.0, false);
 
+    clear_container(&state.search_controls);
     clear_container(&state.left);
     clear_container(&state.right);
     clear_container(&state.footer);
-    render_list(state, snapshot, theme, mtm);
-    render_right(&state.right, snapshot, theme, mtm);
-    render_footer(&state.footer, snapshot, theme, mtm);
-    state.content.displayIfNeeded();
-}
-
-type SearchChrome = (
-    Retained<NSView>,
-    Retained<NSTextField>,
-    Retained<NSTextField>,
-    Option<Retained<NSImageView>>,
-    Retained<NSView>,
-);
-
-fn render_search_static(
-    content: &NSView,
-    snapshot: &UiStateSnapshot,
-    theme: PlainSurfaceTheme,
-    layout: PanelLayout,
-    mtm: MainThreadMarker,
-) -> SearchChrome {
-    let background = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        NSRect::new(
-            NSPoint::new(16.0, layout.height - 54.0),
-            NSSize::new(layout.left_width - 32.0, 38.0),
-        ),
-    );
-    style_view(&background, theme.surface_subtle, theme.border, 10.0, false);
-    background.setAccessibilityLabel(Some(&NSString::from_str("搜索框背景")));
-    content.addSubview(&background);
-    let search = NSTextField::initWithFrame(
-        NSTextField::alloc(mtm),
-        NSRect::new(
-            NSPoint::new(42.0, layout.height - 46.0),
-            NSSize::new(layout.left_width - 88.0, 22.0),
-        ),
-    );
-    let placeholder =
-        find_search_placeholder(&snapshot.root).unwrap_or("搜索应用、文件、命令或工作流");
-    search.setPlaceholderString(Some(&NSString::from_str(placeholder)));
-    search.setStringValue(&NSString::from_str(search_query(snapshot)));
-    search.setFont(Some(&NSFont::systemFontOfSize(13.5)));
-    search.setTextColor(Some(&color(theme.text)));
-    search.setDrawsBackground(false);
-    search.setBezeled(false);
-    search.setBordered(false);
-    search.setEditable(true);
-    search.setSelectable(true);
-    search.setUsesSingleLineMode(true);
-    search.setAccessibilityLabel(Some(&NSString::from_str(placeholder)));
-    search.setAccessibilityHelp(Some(&NSString::from_str(
-        "原生输入框，支持 macOS 中文输入法",
-    )));
-    content.addSubview(&search);
-    let hint = label(
-        "⌘K",
-        NSRect::new(
-            NSPoint::new(layout.left_width - 44.0, layout.height - 44.0),
-            NSSize::new(26.0, 18.0),
-        ),
-        11.0,
-        theme.text_muted,
-        "搜索快捷键",
+    let mut registry = state.button_targets.borrow_mut();
+    registry.clear();
+    render_search_row_controls(
+        &state.search_controls,
+        &row_layout,
+        theme,
+        &mut registry,
+        target_obj,
         mtm,
     );
-    hint.setAlignment(NSTextAlignment::Center);
-    hint.setHidden(!search_query(snapshot).is_empty());
-    content.addSubview(&hint);
-    let search_icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str("magnifyingglass"),
-        Some(&NSString::from_str("搜索图标")),
-    )
-    .map(|image| {
-        let view = NSImageView::initWithFrame(
-            NSImageView::alloc(mtm),
-            NSRect::new(
-                NSPoint::new(22.0, layout.height - 43.0),
-                NSSize::new(16.0, 16.0),
-            ),
-        );
-        view.setImage(Some(&image));
-        view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
-        view.setContentTintColor(Some(&color(theme.text_muted)));
-        view.setAccessibilityLabel(Some(&NSString::from_str("搜索图标")));
-        content.addSubview(&view);
-        view
-    });
-    let divider = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        NSRect::new(
-            NSPoint::new(layout.left_width, 0.0),
-            NSSize::new(1.0, layout.height),
-        ),
+    render_list(state, snapshot, theme, mtm);
+    render_right(
+        &state.right,
+        snapshot,
+        theme,
+        &mut registry,
+        target_obj,
+        mtm,
     );
-    style_view(&divider, theme.divider, theme.divider, 0.0, false);
-    divider.setAccessibilityLabel(Some(&NSString::from_str("左栏与右栏分隔线")));
-    content.addSubview(&divider);
-    (background, search, hint, search_icon, divider)
+    render_footer(&state.footer, snapshot, theme, mtm);
+    drop(registry);
+    state.content.displayIfNeeded();
 }
 
 fn render_list(
@@ -852,10 +845,7 @@ fn render_list(
     mtm: MainThreadMarker,
 ) {
     let container = &state.left;
-    let chips = collect_components::<Chip>(&snapshot.root, |component| match component {
-        Component::Chip(chip) => Some(chip),
-        _ => None,
-    });
+    let chips = collect_left_rail_chips(&snapshot.root);
     let chip_layout = layout_chip_bar(
         &chips,
         PanelLayout::plain_surface().left_width,
@@ -999,187 +989,34 @@ fn render_list(
     }
 }
 
-fn render_right(
-    container: &NSView,
+pub(crate) fn build_interactive_session_for_e2e(
     snapshot: &UiStateSnapshot,
-    theme: PlainSurfaceTheme,
+    source: SnapshotSource,
+    sink: IntentSink,
+    decisions: Option<DecisionSink>,
     mtm: MainThreadMarker,
-) {
-    let components = all_components(&snapshot.root);
-    let x = 24.0;
-    let width = PanelLayout::plain_surface().right_width() - 48.0;
-    let show_metric_primary = snapshot.keyboard.mode != KeyboardMode::PermissionConfirm
-        && components.iter().any(|component| {
-            matches!(component, Component::Metric(metric) if !metric.value.trim().is_empty())
-        });
-    let heading = (show_metric_primary
-        .then(|| {
-            components.iter().find_map(|component| match component {
-                Component::Metric(metric) => Some(metric.label.as_str()),
-                _ => None,
-            })
-        })
-        .flatten())
-    .or_else(|| {
-        components.iter().find_map(|component| match component {
-            Component::ActionCard(card) => Some(card.title.as_str()),
-            Component::Metric(metric) => Some(metric.label.as_str()),
-            _ => None,
-        })
-    })
-    .unwrap_or(snapshot.root.accessibility_label.as_str());
-    container.addSubview(&label(
-        heading,
-        NSRect::new(NSPoint::new(x, 384.0), NSSize::new(width - 82.0, 24.0)),
-        18.0,
-        theme.text,
-        "动作标题",
+) -> Result<PanelSession, String> {
+    build_interactive_session(
+        snapshot,
+        RenderMode::List,
+        ThemeMode::Light,
+        Some(source),
+        Some(sink),
+        decisions,
+        None,
+        Rc::new(FocusTracker::new()),
         mtm,
-    ));
-    if let Some(risk) = components.iter().find_map(|component| match component {
-        Component::RiskBadge(value) => Some(value),
-        _ => None,
-    }) {
-        render_badge(
-            container,
-            &risk.text,
-            risk.level,
-            x + width - 70.0,
-            382.0,
-            theme,
-            mtm,
-        );
-    }
-    if show_metric_primary
-        && let Some(metric) = components.iter().find_map(|component| match component {
-            Component::Metric(value) => Some(value),
-            _ => None,
-        })
-    {
-        container.addSubview(&label(
-            &metric.value,
-            NSRect::new(NSPoint::new(x, 300.0), NSSize::new(width, 48.0)),
-            34.0,
-            theme.text,
-            "计算结果",
-            mtm,
-        ));
-        if let Some(unit) = &metric.unit {
-            container.addSubview(&label(
-                unit,
-                NSRect::new(NSPoint::new(x, 278.0), NSSize::new(width, 18.0)),
-                12.0,
-                theme.text_muted,
-                "结果单位",
-                mtm,
-            ));
-        }
-    }
-    let is_confirm = snapshot.keyboard.mode == KeyboardMode::PermissionConfirm;
-    let min_y = if is_confirm { 88.0 } else { 14.0 };
-    let code_block = components.iter().find_map(|component| match component {
-        Component::CodeBlock(value) => Some(value),
-        _ => None,
-    });
-    let resource_list = components.iter().find_map(|component| match component {
-        Component::ResourceList(value) => Some(value),
-        _ => None,
-    });
-    let mut next_y = if show_metric_primary { 268.0 } else { 372.0 };
-    if let Some(preview) = components.iter().find_map(|component| match component {
-        Component::MediaPreview(value) => Some(value),
-        _ => None,
-    }) {
-        let compact = code_block.is_some() || resource_list.is_some() || is_confirm;
-        let box_height = if compact { 104.0 } else { 192.0 };
-        next_y = render_media_preview(container, preview, x, next_y, width, box_height, theme, mtm);
-    }
-    if let Some(code) = code_block {
-        let code_height = 48.0;
-        let code_y = next_y - code_height;
-        if code_y >= min_y {
-            let box_view = NSView::initWithFrame(
-                NSView::alloc(mtm),
-                NSRect::new(NSPoint::new(x, code_y), NSSize::new(width, code_height)),
-            );
-            style_view(&box_view, theme.surface_subtle, theme.border, 8.0, false);
-            box_view
-                .setAccessibilityLabel(Some(&NSString::from_str(&code.common.accessibility_label)));
-            container.addSubview(&box_view);
-            let text = label(
-                &code.code,
-                NSRect::new(
-                    NSPoint::new(x + 12.0, code_y + 15.0),
-                    NSSize::new(width - 24.0, 20.0),
-                ),
-                12.0,
-                theme.text,
-                "将执行的命令",
-                mtm,
-            );
-            text.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
-            container.addSubview(&text);
-            next_y = code_y - 12.0;
-        }
-    }
-    if let Some(resources) = resource_list {
-        let mut y = next_y - 18.0;
-        for resource in &resources.resources {
-            if y < min_y {
-                break;
-            }
-            render_resource(container, resource, x, y, width, theme, mtm);
-            y -= 22.0;
-        }
-        next_y = y + 10.0;
-    }
-    if is_confirm {
-        let buttons = components
-            .iter()
-            .filter_map(|component| match component {
-                Component::Button(value) => Some(value),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let total_width = buttons
-            .iter()
-            .enumerate()
-            .take(snapshot.keyboard.decision_count)
-            .map(|(index, _)| if index == 0 { 84.0 } else { 72.0 })
-            .sum::<f64>()
-            + 10.0 * snapshot.keyboard.decision_count.saturating_sub(1) as f64;
-        let mut x_button = (width - total_width).max(24.0);
-        for (index, button) in buttons
-            .iter()
-            .enumerate()
-            .take(snapshot.keyboard.decision_count)
-        {
-            let button_width = if index == 0 { 84.0 } else { 72.0 };
-            let view = native_button(
-                &button.label,
-                NSRect::new(
-                    NSPoint::new(x_button, 42.0),
-                    NSSize::new(button_width, 33.0),
-                ),
-                100 + index as isize,
-                button.kind,
-                index == snapshot.keyboard.decision_index,
-                mtm,
-            );
-            container.addSubview(&view);
-            x_button += button_width + 10.0;
-        }
-    }
-    let aux_top = next_y - 18.0;
-    if aux_top >= min_y {
-        render_auxiliary_components(
-            container,
-            &components,
-            theme,
-            mtm,
-            show_metric_primary,
-            aux_top,
-            min_y,
-        );
-    }
+    )
+}
+
+/// Runs the offscreen macOS AppKit Smart Clipboard controls & click-routing E2E
+/// check on the OS main thread.
+///
+/// ```
+/// #[cfg(target_os = "macos")]
+/// sparkflow_platform_macos::appkit::verify_native_smart_clipboard_e2e().unwrap();
+/// ```
+#[doc(hidden)]
+pub fn verify_native_smart_clipboard_e2e() -> Result<(), String> {
+    crate::smart_controls_macos::verify_native_smart_clipboard_controls_e2e()
 }
