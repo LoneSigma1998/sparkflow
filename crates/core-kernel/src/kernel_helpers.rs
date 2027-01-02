@@ -803,3 +803,11 @@ pub(super) fn unix_seconds() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+
+pub(super) fn format_directory_query(path: &str) -> String {
+    if path.ends_with('/') {
+        path.to_owned()
+    } else {
+        format!("{path}/")
+    }
+}

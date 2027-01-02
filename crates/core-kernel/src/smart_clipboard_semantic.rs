@@ -385,7 +385,7 @@ fn is_cjk(ch: char) -> bool {
 pub(crate) enum SmartClipboardShortcut {
     ToggleFilterBar,
     SelectCategory(ClipboardItemKind),
-    CycleDateFilter,
+    ToggleDateCalendar,
     StepDateDays(i64),
     ToggleSemantic,
     CopyKeepOpen,
@@ -435,7 +435,7 @@ pub(crate) fn parse_smart_clipboard_shortcut(
         lower.as_str(),
         "cmd+d" | "command+d" | "super+d" | "meta+d" | "ctrl+d" | "control+d" | "⌘d"
     ) {
-        return Some(SmartClipboardShortcut::CycleDateFilter);
+        return Some(SmartClipboardShortcut::ToggleDateCalendar);
     }
     if matches!(
         lower.as_str(),
@@ -462,6 +462,32 @@ pub(crate) fn parse_smart_clipboard_shortcut(
             | "⌥→"
     ) {
         return Some(SmartClipboardShortcut::StepDateDays(1));
+    }
+    if matches!(
+        lower.as_str(),
+        "alt+up"
+            | "option+up"
+            | "opt+up"
+            | "alt+arrowup"
+            | "option+arrowup"
+            | "opt+arrowup"
+            | "⌥up"
+            | "⌥↑"
+    ) {
+        return Some(SmartClipboardShortcut::StepDateDays(-7));
+    }
+    if matches!(
+        lower.as_str(),
+        "alt+down"
+            | "option+down"
+            | "opt+down"
+            | "alt+arrowdown"
+            | "option+arrowdown"
+            | "opt+arrowdown"
+            | "⌥down"
+            | "⌥↓"
+    ) {
+        return Some(SmartClipboardShortcut::StepDateDays(7));
     }
     if matches!(
         lower.as_str(),

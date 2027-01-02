@@ -18,13 +18,19 @@ use std::{
     sync::OnceLock,
 };
 
-const DEFAULT_WINDOWS_SYSTEM_ROOT: &str = r"C:\Windows";
+#[cfg(not(windows))]
+const NON_WINDOWS_MODELING_ROOT: &str = r"C:\Windows";
 #[cfg(any(windows, test))]
 const MIN_NTOSKRNL_BYTES: u64 = 1_048_576;
 #[cfg(any(windows, test))]
 const MIN_NTDLL_BYTES: u64 = 524_288;
 #[cfg(any(windows, test))]
 const MIN_KERNEL32_BYTES: u64 = 262_144;
+#[cfg(any(windows, test))]
+const WINDOWS_PROBE_DRIVES: [char; 26] = [
+    'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U',
+    'V', 'W', 'X', 'Y', 'Z', 'A', 'B',
+];
 
 static IMMUTABLE_WINDOWS_SYSTEM_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
@@ -65,21 +71,47 @@ pub fn set_verified_windows_system_root(root: PathBuf) -> Result<(), ActionError
     }
 }
 
+/// Returns the verified immutable OS Windows system root directory without ever
+/// reading `SystemRoot`, `SYSTEMROOT`, or `WINDIR` environment variables and
+/// without silently falling back to an unverified hardcoded `C:\Windows` path
+/// (R6-P1-7).
+pub fn verified_windows_system_root() -> Result<PathBuf, ActionError> {
+    if let Some(root) = IMMUTABLE_WINDOWS_SYSTEM_ROOT.get() {
+        return Ok(root.clone());
+    }
+    #[cfg(windows)]
+    {
+        let verified = windows_root::probe_windows_system_root()?;
+        let _ = IMMUTABLE_WINDOWS_SYSTEM_ROOT.set(verified.clone());
+        Ok(IMMUTABLE_WINDOWS_SYSTEM_ROOT
+            .get()
+            .cloned()
+            .unwrap_or(verified))
+    }
+    #[cfg(not(windows))]
+    {
+        Err(ActionError::ExecutionFailed(
+            "no verified Windows system root registered; refusing unverified fallback".into(),
+        ))
+    }
+}
+
 /// Returns the immutable OS Windows system root directory without ever reading
 /// `SystemRoot`, `SYSTEMROOT`, or `WINDIR` environment variables.
+///
+/// On Windows, fails closed with an empty `PathBuf` if no local Windows root
+/// passed verification (never returning an unverified hardcoded `C:\Windows`).
 pub fn immutable_windows_system_root() -> PathBuf {
     #[cfg(windows)]
     {
-        IMMUTABLE_WINDOWS_SYSTEM_ROOT
-            .get_or_init(windows_root::probe_windows_system_root)
-            .clone()
+        verified_windows_system_root().unwrap_or_default()
     }
     #[cfg(not(windows))]
     {
         IMMUTABLE_WINDOWS_SYSTEM_ROOT
             .get()
             .cloned()
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_WINDOWS_SYSTEM_ROOT))
+            .unwrap_or_else(|| PathBuf::from(NON_WINDOWS_MODELING_ROOT))
     }
 }
 
@@ -160,16 +192,75 @@ fn validate_windows_system_root_path(root: &Path) -> Result<PathBuf, ActionError
     )))
 }
 
-/// Resolves an absolute Windows system executable path anchored strictly under
-/// [`immutable_windows_system_root`] (ignoring `SystemRoot`/`WINDIR` env vars).
-pub fn trusted_windows_system_exe(rel_subpath: &str) -> String {
-    let root = immutable_windows_system_root();
+fn format_windows_system_exe(root: &Path, rel_subpath: &str) -> Result<String, ActionError> {
+    if rel_subpath.trim().is_empty() || rel_subpath.contains('\0') {
+        return Err(ActionError::InvalidPath(
+            "Windows system executable relative subpath cannot be empty or contain NUL".into(),
+        ));
+    }
+    if rel_subpath
+        .split(['\\', '/'])
+        .any(|segment| segment == "..")
+    {
+        return Err(ActionError::InvalidPath(format!(
+            "refusing Windows system executable subpath with parent traversal: {rel_subpath}"
+        )));
+    }
     let root_lossy = root.to_string_lossy();
     let trimmed_root = root_lossy.trim_end_matches(['\\', '/']);
+    if trimmed_root.is_empty() {
+        return Err(ActionError::ExecutionFailed(
+            "Windows system root is empty; refusing unverified system executable".into(),
+        ));
+    }
     let clean_subpath = rel_subpath
         .trim_start_matches(['\\', '/'])
         .replace('/', "\\");
-    format!("{trimmed_root}\\{clean_subpath}")
+    Ok(format!("{trimmed_root}\\{clean_subpath}"))
+}
+
+/// Fail-closed resolution of an absolute Windows system executable path
+/// anchored strictly under [`verified_windows_system_root`].
+pub fn try_trusted_windows_system_exe(rel_subpath: &str) -> Result<String, ActionError> {
+    let root = verified_windows_system_root()?;
+    format_windows_system_exe(&root, rel_subpath)
+}
+
+/// Resolves a Windows system executable path for command-spec construction:
+/// strictly fail-closed via [`try_trusted_windows_system_exe`] on Windows, and
+/// uses registered root (or synthetic modeling root) on non-Windows hosts where
+/// Windows binaries cannot execute.
+pub(crate) fn resolve_windows_system_exe_for_platform(
+    rel_subpath: &str,
+) -> Result<String, ActionError> {
+    #[cfg(windows)]
+    {
+        try_trusted_windows_system_exe(rel_subpath)
+    }
+    #[cfg(not(windows))]
+    {
+        let root = IMMUTABLE_WINDOWS_SYSTEM_ROOT
+            .get()
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from(NON_WINDOWS_MODELING_ROOT));
+        format_windows_system_exe(&root, rel_subpath)
+    }
+}
+
+/// Resolves an absolute Windows system executable path anchored strictly under
+/// [`immutable_windows_system_root`] (ignoring `SystemRoot`/`WINDIR` env vars).
+///
+/// On Windows, returns an empty string (rejected fail-closed by
+/// [`validate_windows_system_executable`]) when no system root could be verified.
+pub fn trusted_windows_system_exe(rel_subpath: &str) -> String {
+    #[cfg(windows)]
+    {
+        try_trusted_windows_system_exe(rel_subpath).unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_windows_system_exe_for_platform(rel_subpath).unwrap_or_default()
+    }
 }
 
 pub(crate) fn is_windows_absolute_path(path: &str) -> bool {
@@ -755,23 +846,29 @@ fn strip_extended_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn probe_windows_system_root_with<F>(mut probe_fn: F) -> Result<PathBuf, ActionError>
+where
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
+    for drive in WINDOWS_PROBE_DRIVES {
+        let candidate = PathBuf::from(format!("{drive}:\\Windows"));
+        if let Some(verified) = probe_fn(&candidate) {
+            return Ok(verified);
+        }
+    }
+    Err(ActionError::ExecutionFailed(
+        "unable to verify Windows system root on any local drive; refusing unverified C:\\Windows fallback".into(),
+    ))
+}
+
 #[cfg(windows)]
 mod windows_root {
-    use super::{DEFAULT_WINDOWS_SYSTEM_ROOT, verify_windows_root_candidate};
+    use super::{probe_windows_system_root_with, verify_windows_root_candidate};
+    use crate::executor::ActionError;
     use std::path::PathBuf;
 
-    const WINDOWS_PROBE_DRIVES: [char; 26] = [
-        'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T',
-        'U', 'V', 'W', 'X', 'Y', 'Z', 'A', 'B',
-    ];
-
-    pub(super) fn probe_windows_system_root() -> PathBuf {
-        for drive in WINDOWS_PROBE_DRIVES {
-            let candidate = PathBuf::from(format!("{drive}:\\Windows"));
-            if let Some(verified) = verify_windows_root_candidate(&candidate) {
-                return verified;
-            }
-        }
-        PathBuf::from(DEFAULT_WINDOWS_SYSTEM_ROOT)
+    pub(super) fn probe_windows_system_root() -> Result<PathBuf, ActionError> {
+        probe_windows_system_root_with(verify_windows_root_candidate)
     }
 }

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -16,16 +16,21 @@ use std::{
 use thiserror::Error;
 
 pub(crate) use crate::executor_reaper::{
-    MAX_PENDING_PIPE_TEARDOWNS, PipeTeardownReaper, finish_stderr_drainer, finish_stdin_writer,
+    PIPE_TEARDOWN_TOTAL_BUDGET, PipeTeardownReaper, StdinWriteReport,
+    finish_stderr_drainer_with_deadline, finish_stdin_writer_with_deadline,
+    handoff_async_command_teardown,
 };
+#[cfg(test)]
+pub(crate) use crate::executor_reaper::{finish_stderr_drainer, finish_stdin_writer};
 pub use crate::executor_validation::{validate_https_url, validate_path};
 #[cfg(any(windows, test))]
 pub(crate) use crate::executor_win_root::is_under_windows_system_root;
-use crate::executor_win_root::is_windows_absolute_path;
 pub use crate::executor_win_root::{
     immutable_windows_system_root, set_verified_windows_system_root, trusted_windows_system_exe,
-    validate_windows_system_executable,
+    try_trusted_windows_system_exe, validate_windows_system_executable,
+    verified_windows_system_root,
 };
+use crate::executor_win_root::{is_windows_absolute_path, resolve_windows_system_exe_for_platform};
 
 const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 const MAX_STDERR_BYTES: usize = 4_096;
@@ -342,7 +347,7 @@ pub fn build_command_spec_for_platform(
                         CommandSpec::detached(clean, Vec::new())
                     } else {
                         CommandSpec::detached(
-                            trusted_windows_system_exe(WINDOWS_EXPLORER_SUBPATH),
+                            resolve_windows_system_exe_for_platform(WINDOWS_EXPLORER_SUBPATH)?,
                             vec![clean],
                         )
                     }
@@ -356,7 +361,7 @@ pub fn build_command_spec_for_platform(
             let spec = match platform {
                 TargetPlatform::MacOs => CommandSpec::detached("open", vec![clean]),
                 TargetPlatform::Windows => CommandSpec::detached(
-                    trusted_windows_system_exe(WINDOWS_EXPLORER_SUBPATH),
+                    resolve_windows_system_exe_for_platform(WINDOWS_EXPLORER_SUBPATH)?,
                     vec![clean],
                 ),
                 TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
@@ -370,7 +375,7 @@ pub fn build_command_spec_for_platform(
                     CommandSpec::detached("qlmanage", vec!["-p".into(), clean])
                 }
                 TargetPlatform::Windows => CommandSpec::detached(
-                    trusted_windows_system_exe(WINDOWS_EXPLORER_SUBPATH),
+                    resolve_windows_system_exe_for_platform(WINDOWS_EXPLORER_SUBPATH)?,
                     vec![clean],
                 ),
                 TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
@@ -382,7 +387,7 @@ pub fn build_command_spec_for_platform(
             let spec = match platform {
                 TargetPlatform::MacOs => CommandSpec::detached("open", vec!["-R".into(), clean]),
                 TargetPlatform::Windows => CommandSpec::detached(
-                    trusted_windows_system_exe(WINDOWS_EXPLORER_SUBPATH),
+                    resolve_windows_system_exe_for_platform(WINDOWS_EXPLORER_SUBPATH)?,
                     vec![format!("/select,{clean}")],
                 ),
                 TargetPlatform::Linux => {
@@ -404,7 +409,7 @@ pub fn build_command_spec_for_platform(
                     CommandSpec::detached("open", vec!["-a".into(), "Terminal".into(), target_dir])
                 }
                 TargetPlatform::Windows => CommandSpec {
-                    program: trusted_windows_system_exe(WINDOWS_POWERSHELL_SUBPATH),
+                    program: resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
                     args: vec!["-NoLogo".into(), "-NoExit".into(), "-NoProfile".into()],
                     stdin: None,
                     env: Vec::new(),
@@ -427,7 +432,7 @@ pub fn build_command_spec_for_platform(
                     CommandSpec::sync("mv", vec!["-n".into(), "--".into(), clean, dest])
                 }
                 TargetPlatform::Windows => CommandSpec {
-                    program: trusted_windows_system_exe(WINDOWS_POWERSHELL_SUBPATH),
+                    program: resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
                     args: vec![
                         "-NoProfile".into(),
                         "-NonInteractive".into(),
@@ -454,7 +459,7 @@ pub fn build_command_spec_for_platform(
                 TargetPlatform::Windows => CommandSpec {
                     stdin: Some(text.clone()),
                     ..CommandSpec::sync(
-                        trusted_windows_system_exe(WINDOWS_CLIP_SUBPATH),
+                        resolve_windows_system_exe_for_platform(WINDOWS_CLIP_SUBPATH)?,
                         Vec::new(),
                     )
                 },
@@ -470,7 +475,7 @@ pub fn build_command_spec_for_platform(
             let spec = match platform {
                 TargetPlatform::MacOs => CommandSpec::detached("open", vec![clean]),
                 TargetPlatform::Windows => CommandSpec::detached(
-                    trusted_windows_system_exe(WINDOWS_EXPLORER_SUBPATH),
+                    resolve_windows_system_exe_for_platform(WINDOWS_EXPLORER_SUBPATH)?,
                     vec![clean],
                 ),
                 TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
@@ -505,7 +510,7 @@ fn build_system_command_spec(
             CommandSpec::sync("pmset", vec!["displaysleepnow".into()])
         }
         ("lock_screen", TargetPlatform::Windows) => CommandSpec::sync(
-            trusted_windows_system_exe(WINDOWS_RUNDLL32_SUBPATH),
+            resolve_windows_system_exe_for_platform(WINDOWS_RUNDLL32_SUBPATH)?,
             vec!["user32.dll,LockWorkStation".into()],
         ),
         ("lock_screen", TargetPlatform::Linux) => {
@@ -513,7 +518,7 @@ fn build_system_command_spec(
         }
         ("sleep", TargetPlatform::MacOs) => CommandSpec::sync("pmset", vec!["sleepnow".into()]),
         ("sleep", TargetPlatform::Windows) => CommandSpec::sync(
-            trusted_windows_system_exe(WINDOWS_RUNDLL32_SUBPATH),
+            resolve_windows_system_exe_for_platform(WINDOWS_RUNDLL32_SUBPATH)?,
             vec!["powrprof.dll,SetSuspendState".into(), "0,1,0".into()],
         ),
         ("sleep", TargetPlatform::Linux) => CommandSpec::sync("systemctl", vec!["suspend".into()]),
@@ -525,7 +530,7 @@ fn build_system_command_spec(
             ],
         ),
         ("toggle_mute", TargetPlatform::Windows) => CommandSpec::sync(
-            trusted_windows_system_exe(WINDOWS_POWERSHELL_SUBPATH),
+            resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
             vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
@@ -549,7 +554,7 @@ fn build_system_command_spec(
             ],
         ),
         ("empty_trash", TargetPlatform::Windows) => CommandSpec::sync(
-            trusted_windows_system_exe(WINDOWS_POWERSHELL_SUBPATH),
+            resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
             vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
@@ -570,7 +575,7 @@ fn build_system_command_spec(
             ],
         ),
         ("quit_application", TargetPlatform::Windows) => CommandSpec::sync(
-            trusted_windows_system_exe(WINDOWS_POWERSHELL_SUBPATH),
+            resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
             vec![
                 "-NoProfile".into(),
                 "-NonInteractive".into(),
@@ -614,8 +619,9 @@ pub(crate) fn kill_process_tree_by_pid(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let taskkill = trusted_windows_system_exe(WINDOWS_TASKKILL_SUBPATH);
-        if validate_windows_system_executable(Path::new(&taskkill)).is_ok() {
+        if let Ok(taskkill) = try_trusted_windows_system_exe(WINDOWS_TASKKILL_SUBPATH)
+            && validate_windows_system_executable(Path::new(&taskkill)).is_ok()
+        {
             let _ = Command::new(&taskkill)
                 .args(["/T", "/F", "/PID", &pid.to_string()])
                 .stdin(Stdio::null())
@@ -626,70 +632,106 @@ pub(crate) fn kill_process_tree_by_pid(pid: u32) {
     }
 }
 
-fn kill_command_process_tree(child: &mut Child) {
-    kill_process_tree_by_pid(child.id());
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 fn spawn_stdin_writer(
     mut stdin: std::process::ChildStdin,
     payload: Vec<u8>,
     deadline: Instant,
     cancel: &Arc<AtomicBool>,
-) -> Result<(mpsc::Receiver<std::io::Result<()>>, thread::JoinHandle<()>), std::io::Error> {
-    let (tx, rx) = mpsc::sync_channel::<std::io::Result<()>>(1);
+) -> Result<(mpsc::Receiver<StdinWriteReport>, thread::JoinHandle<()>), std::io::Error> {
+    let (tx, rx) = mpsc::sync_channel::<StdinWriteReport>(1);
     let cancel_flag = Arc::clone(cancel);
+    let expected_bytes = payload.len();
     let handle = thread::Builder::new()
         .name("sf-cmd-stdin".into())
         .spawn(move || {
-            let mut write_res = Ok(());
+            let mut bytes_written = 0_usize;
+            let mut cancelled_or_timed_out = false;
+            let mut io_result = Ok(());
             'chunks: for chunk in payload.chunks(STDIN_CHUNK_SIZE) {
                 let mut offset = 0;
                 while offset < chunk.len() {
                     if cancel_flag.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        cancelled_or_timed_out = true;
+                        io_result = Err(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            "stdin writer cancelled or deadline exceeded",
+                        ));
                         break 'chunks;
                     }
                     match stdin.write(&chunk[offset..]) {
                         Ok(0) => {
-                            write_res = Err(std::io::Error::new(
+                            io_result = Err(std::io::Error::new(
                                 ErrorKind::WriteZero,
                                 "failed to write stdin payload chunk",
                             ));
                             break 'chunks;
                         }
-                        Ok(n) => offset += n,
+                        Ok(n) => {
+                            offset += n;
+                            bytes_written += n;
+                        }
                         Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                         Err(err) => {
-                            write_res = Err(err);
+                            io_result = Err(err);
                             break 'chunks;
                         }
                     }
                 }
             }
+            if io_result.is_ok()
+                && !cancelled_or_timed_out
+                && let Err(err) = stdin.flush()
+            {
+                io_result = Err(err);
+            }
             drop(stdin);
-            let _ = tx.try_send(write_res);
+            let _ = tx.try_send(StdinWriteReport {
+                bytes_written,
+                expected_bytes,
+                cancelled_or_timed_out,
+                io_result,
+            });
         })?;
     Ok((rx, handle))
 }
 
-pub(crate) fn check_reaper_admission(reaper: &PipeTeardownReaper) -> Result<(), ActionError> {
-    let cap = reaper.max_pending().min(MAX_PENDING_PIPE_TEARDOWNS);
-    if reaper.pending_count() >= cap {
-        reaper.sweep_finished();
-        if reaper.pending_count() >= cap {
-            return Err(ActionError::ExecutionFailed(
-                "pipe teardown reaper at capacity; refusing new wait-with-timeout command".into(),
-            ));
-        }
-    }
-    Ok(())
+fn spawn_stderr_drainer(
+    mut stderr: std::process::ChildStderr,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(mpsc::Receiver<String>, thread::JoinHandle<()>), std::io::Error> {
+    let (tx, rx) = mpsc::sync_channel::<String>(1);
+    let cancel_flag = Arc::clone(cancel);
+    let handle = thread::Builder::new()
+        .name("sparkflow-cmd-stderr".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; STDERR_CHUNK_SIZE];
+            while !cancel_flag.load(Ordering::Acquire) {
+                match stderr.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if buf.len() < MAX_STDERR_BYTES {
+                            let remaining = MAX_STDERR_BYTES - buf.len();
+                            buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                        }
+                        if cancel_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            drop(stderr);
+            let _ = tx.try_send(String::from_utf8_lossy(&buf).trim().to_owned());
+        })?;
+    Ok((rx, handle))
 }
 
 fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
     #[cfg(windows)]
     {
-        let root = immutable_windows_system_root();
+        let root = verified_windows_system_root()?;
         let root_str = root.to_string_lossy();
         if is_under_windows_system_root(&spec.program, &root_str) {
             validate_windows_system_executable(Path::new(&spec.program))?;
@@ -706,7 +748,9 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
     }
     match spec.launch_mode {
         LaunchMode::WaitWithTimeout(timeout) => {
-            check_reaper_admission(PipeTeardownReaper::global())?;
+            let reaper = PipeTeardownReaper::global()?;
+            let required_slots = if spec.stdin.is_some() { 3 } else { 2 };
+            let mut reservation = reaper.reserve_slots(required_slots)?;
             let deadline = Instant::now() + timeout;
             #[cfg(unix)]
             {
@@ -722,71 +766,92 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
             let mut child = command.spawn()?;
             let child_pid = child.id();
             let cancel_stdin = Arc::new(AtomicBool::new(false));
+            let expected_stdin_bytes = spec.stdin.as_ref().map_or(0, String::len);
             let stdin_writer = if let Some(stdin_payload) = &spec.stdin {
-                if let Some(stdin) = child.stdin.take() {
-                    match spawn_stdin_writer(
-                        stdin,
-                        stdin_payload.as_bytes().to_vec(),
-                        deadline,
-                        &cancel_stdin,
-                    ) {
-                        Ok(pair) => Some(pair),
-                        Err(err) => {
-                            kill_command_process_tree(&mut child);
-                            return Err(err.into());
-                        }
+                let Some(stdin) = child.stdin.take() else {
+                    handoff_async_command_teardown(child, child_pid, None, None, &mut reservation);
+                    return Err(ActionError::ExecutionFailed(
+                        "failed to acquire child stdin pipe".into(),
+                    ));
+                };
+                match spawn_stdin_writer(
+                    stdin,
+                    stdin_payload.as_bytes().to_vec(),
+                    deadline,
+                    &cancel_stdin,
+                ) {
+                    Ok(pair) => Some(pair),
+                    Err(err) => {
+                        handoff_async_command_teardown(
+                            child,
+                            child_pid,
+                            None,
+                            None,
+                            &mut reservation,
+                        );
+                        return Err(err.into());
                     }
-                } else {
-                    None
                 }
             } else {
                 None
             };
-            // Drain stderr concurrently with bounded chunks and cancellation so neither
-            // a verbose child nor an escaped grandchild holding stderr can deadlock/hang.
-            let cancel = Arc::new(AtomicBool::new(false));
-            let stderr_drainer = child.stderr.take().and_then(|mut stderr| {
-                let (tx, rx) = mpsc::sync_channel::<String>(1);
-                let cancel_flag = Arc::clone(&cancel);
-                let handle = thread::Builder::new()
-                    .name("sparkflow-cmd-stderr".into())
-                    .spawn(move || {
-                        let mut buf = Vec::new();
-                        let mut chunk = [0_u8; STDERR_CHUNK_SIZE];
-                        while !cancel_flag.load(Ordering::Acquire) {
-                            match stderr.read(&mut chunk) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    if buf.len() < MAX_STDERR_BYTES {
-                                        let remaining = MAX_STDERR_BYTES - buf.len();
-                                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
-                                    }
-                                    if cancel_flag.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                }
-                                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                                Err(_) => break,
-                            }
-                        }
-                        drop(stderr);
-                        let _ = tx.try_send(String::from_utf8_lossy(&buf).trim().to_owned());
-                    })
-                    .ok()?;
-                Some((rx, handle))
-            });
+
+            let cancel_stderr = Arc::new(AtomicBool::new(false));
+            let stderr_drainer = if let Some(stderr) = child.stderr.take() {
+                match spawn_stderr_drainer(stderr, &cancel_stderr) {
+                    Ok(pair) => Some(pair),
+                    Err(err) => {
+                        handoff_async_command_teardown(
+                            child,
+                            child_pid,
+                            stdin_writer.map(|(_, h)| (&cancel_stdin, h)),
+                            None,
+                            &mut reservation,
+                        );
+                        return Err(err.into());
+                    }
+                }
+            } else {
+                None
+            };
+
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        let stdin_err = stdin_writer.and_then(|(rx, handle)| {
-                            finish_stdin_writer(&cancel_stdin, rx, handle, child_pid)
-                        });
+                        let teardown_deadline = Instant::now() + PIPE_TEARDOWN_TOTAL_BUDGET;
+                        let mut kill_dispatched = false;
+                        let stdin_result = if let Some((rx, handle)) = stdin_writer {
+                            Some(finish_stdin_writer_with_deadline(
+                                &cancel_stdin,
+                                rx,
+                                handle,
+                                child_pid,
+                                expected_stdin_bytes,
+                                teardown_deadline,
+                                &mut kill_dispatched,
+                                &mut reservation,
+                            ))
+                        } else {
+                            None
+                        };
                         let stderr_text = stderr_drainer
                             .map(|(rx, handle)| {
-                                finish_stderr_drainer(&cancel, rx, handle, child_pid)
+                                finish_stderr_drainer_with_deadline(
+                                    &cancel_stderr,
+                                    rx,
+                                    handle,
+                                    child_pid,
+                                    teardown_deadline,
+                                    &mut kill_dispatched,
+                                    &mut reservation,
+                                )
                             })
                             .unwrap_or_default();
+
                         if status.success() {
+                            if let Some(Err(stdin_err)) = stdin_result {
+                                return Err(stdin_err);
+                            }
                             return Ok(());
                         }
                         let mut detail = if stderr_text.is_empty() {
@@ -797,37 +862,31 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                                 spec.program, status, stderr_text
                             )
                         };
-                        if let Some(err) = stdin_err
-                            && err.kind() != ErrorKind::BrokenPipe
-                        {
-                            detail.push_str(&format!(" (stdin write error: {err})"));
+                        if let Some(Err(stdin_err)) = stdin_result {
+                            detail.push_str(&format!(" ({stdin_err})"));
                         }
                         return Err(ActionError::ExecutionFailed(detail));
                     }
                     Ok(None) => {}
                     Err(err) => {
-                        cancel_stdin.store(true, Ordering::Release);
-                        cancel.store(true, Ordering::Release);
-                        kill_command_process_tree(&mut child);
-                        if let Some((rx, handle)) = stdin_writer {
-                            let _ = finish_stdin_writer(&cancel_stdin, rx, handle, child_pid);
-                        }
-                        if let Some((rx, handle)) = stderr_drainer {
-                            let _ = finish_stderr_drainer(&cancel, rx, handle, child_pid);
-                        }
+                        handoff_async_command_teardown(
+                            child,
+                            child_pid,
+                            stdin_writer.map(|(_, h)| (&cancel_stdin, h)),
+                            stderr_drainer.map(|(_, h)| (&cancel_stderr, h)),
+                            &mut reservation,
+                        );
                         return Err(err.into());
                     }
                 }
                 if Instant::now() >= deadline {
-                    cancel_stdin.store(true, Ordering::Release);
-                    cancel.store(true, Ordering::Release);
-                    kill_command_process_tree(&mut child);
-                    if let Some((rx, handle)) = stdin_writer {
-                        let _ = finish_stdin_writer(&cancel_stdin, rx, handle, child_pid);
-                    }
-                    if let Some((rx, handle)) = stderr_drainer {
-                        let _ = finish_stderr_drainer(&cancel, rx, handle, child_pid);
-                    }
+                    handoff_async_command_teardown(
+                        child,
+                        child_pid,
+                        stdin_writer.map(|(_, h)| (&cancel_stdin, h)),
+                        stderr_drainer.map(|(_, h)| (&cancel_stderr, h)),
+                        &mut reservation,
+                    );
                     return Err(ActionError::ExecutionFailed(format!(
                         "{} timed out after {}ms",
                         spec.program,

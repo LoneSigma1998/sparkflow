@@ -20,6 +20,7 @@ mod search_modes;
 mod smart_clipboard;
 mod smart_clipboard_kernel;
 mod smart_clipboard_semantic;
+mod smart_clipboard_time;
 mod smart_clipboard_ui;
 mod snippets;
 mod ui;
@@ -32,6 +33,8 @@ mod tests_audit_fixes;
 mod tests_audit_r3;
 #[cfg(test)]
 mod tests_m6;
+#[cfg(test)]
+mod tests_round6_hardening;
 #[cfg(test)]
 mod tests_smart_clipboard;
 #[cfg(test)]
@@ -52,8 +55,8 @@ pub use executor::{
     ExecutionEffect, ExecutionOutcome, LaunchMode, NoopExecutor, OsActionExecutor, RecordedAction,
     RecordingExecutor, TargetPlatform, build_command_spec, build_command_spec_for_platform,
     execute_command_spec, immutable_windows_system_root, set_verified_windows_system_root,
-    trusted_windows_system_exe, validate_https_url, validate_path,
-    validate_windows_system_executable,
+    trusted_windows_system_exe, try_trusted_windows_system_exe, validate_https_url, validate_path,
+    validate_windows_system_executable, verified_windows_system_root,
 };
 pub use external_workflow::{ApprovedExternalExecution, ExternalAuthorization};
 pub use files::{

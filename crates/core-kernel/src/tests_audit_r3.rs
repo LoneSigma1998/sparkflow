@@ -4,8 +4,8 @@
 //! R3-P1-7 (exported `validate_windows_system_executable` helper), and
 //! R5-P1-8 (immutable Windows system root ignoring `SystemRoot`/`WINDIR` + handle-based validation).
 
-use crate::executor::{check_reaper_admission, finish_stderr_drainer, finish_stdin_writer};
-use crate::executor_reaper::{PendingPipeTeardown, PipeTeardownReaper};
+use crate::executor::{finish_stderr_drainer, finish_stdin_writer};
+use crate::executor_reaper::{PendingPipeTeardown, PipeTeardownReaper, StdinWriteReport};
 use crate::executor_win_root::verify_windows_root_candidate;
 #[cfg(unix)]
 use crate::{CommandSpec, LaunchMode, execute_command_spec};
@@ -245,17 +245,30 @@ fn r4_p1_6_stdin_write_respects_deadline_when_child_never_reads_stdin() {
 fn r4_p1_6_finish_stdin_writer_cancels_and_joins_cleanly() {
     let cancel = Arc::new(AtomicBool::new(false));
     let exited = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::sync_channel::<std::io::Result<()>>(1);
+    let (tx, rx) = mpsc::sync_channel::<StdinWriteReport>(1);
     let cancel_worker = Arc::clone(&cancel);
     let exited_worker = Arc::clone(&exited);
     let handle = thread::spawn(move || {
         while !cancel_worker.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(5));
         }
-        let _ = tx.try_send(Ok(()));
+        let _ = tx.try_send(StdinWriteReport {
+            bytes_written: 0,
+            expected_bytes: 16,
+            cancelled_or_timed_out: true,
+            io_result: Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "cancelled",
+            )),
+        });
         exited_worker.store(true, Ordering::Release);
     });
-    assert!(finish_stdin_writer(&cancel, rx, handle, 0).is_none());
+    let err = finish_stdin_writer(&cancel, rx, handle, 0, 16)
+        .expect_err("R6-P1-16: cancelled/incomplete stdin writer must return Err");
+    assert!(
+        err.to_string().contains("0/16") || err.to_string().contains("cancelled"),
+        "unexpected error: {err}"
+    );
     assert!(cancel.load(Ordering::Acquire));
     assert!(
         exited.load(Ordering::Acquire),
@@ -288,7 +301,7 @@ fn r3_p1_7_validate_windows_system_executable_enforces_regular_non_symlink_file(
 fn r5_p1_5_escaped_descendant_never_blocks_action_path_and_reaper_joins_handle() {
     let dir = tempdir().expect("tempdir");
     let done_file = dir.path().join("escaped-done.txt");
-    let reaper = PipeTeardownReaper::global();
+    let reaper = PipeTeardownReaper::global().expect("global reaper");
     let enqueued_before = reaper.enqueued_count();
     let joined_before = reaper.joined_count();
 
@@ -399,9 +412,9 @@ os.close(r)
 
 #[test]
 fn r5_p1_5_finish_drainer_and_stdin_writer_hand_off_blocked_threads_to_reaper() {
-    let reaper = PipeTeardownReaper::global();
+    let reaper = PipeTeardownReaper::global().expect("global reaper");
 
-    // 1. Simulated blocked stderr drainer staying open for 700ms (past 250ms bounded teardown).
+    // 1. Simulated blocked stderr drainer staying open for 1200ms (past 250ms bounded teardown).
     let enqueued_stderr_before = reaper.enqueued_count();
     let joined_stderr_before = reaper.joined_count();
     let cancel_stderr = Arc::new(AtomicBool::new(false));
@@ -436,31 +449,39 @@ fn r5_p1_5_finish_drainer_and_stdin_writer_hand_off_blocked_threads_to_reaper() 
         "reaper must retain pending ownership while blocked thread is still running"
     );
 
-    // 2. Simulated blocked stdin writer staying open for 700ms (past 250ms bounded teardown).
+    // 2. Simulated blocked stdin writer staying open for 1200ms (past 250ms bounded teardown).
     let enqueued_stdin_before = reaper.enqueued_count();
     let joined_stdin_before = reaper.joined_count();
     let cancel_stdin = Arc::new(AtomicBool::new(false));
     let exited_stdin = Arc::new(AtomicBool::new(false));
-    let (tx_stdin, rx_stdin) = mpsc::sync_channel::<std::io::Result<()>>(1);
+    let (tx_stdin, rx_stdin) = mpsc::sync_channel::<StdinWriteReport>(1);
     let exited_stdin_worker = Arc::clone(&exited_stdin);
     let handle_stdin = thread::spawn(move || {
         thread::sleep(Duration::from_millis(1200));
-        let _ = tx_stdin.try_send(Ok(()));
+        let _ = tx_stdin.try_send(StdinWriteReport {
+            bytes_written: 0,
+            expected_bytes: 64,
+            cancelled_or_timed_out: true,
+            io_result: Ok(()),
+        });
         exited_stdin_worker.store(true, Ordering::Release);
     });
 
     let start_stdin = Instant::now();
-    let stdin_err = finish_stdin_writer(&cancel_stdin, rx_stdin, handle_stdin, 0);
+    let stdin_res = finish_stdin_writer(&cancel_stdin, rx_stdin, handle_stdin, 0, 64);
     let elapsed_stdin = start_stdin.elapsed();
     assert!(
         elapsed_stdin < Duration::from_millis(900),
         "finish_stdin_writer must return promptly (<900ms), took {elapsed_stdin:?}"
     );
-    assert!(stdin_err.is_none());
+    assert!(
+        stdin_res.is_err(),
+        "R6-P1-16: timed-out/handed-off stdin writer must return Err"
+    );
     assert!(cancel_stdin.load(Ordering::Acquire));
     assert!(
         !exited_stdin.load(Ordering::Acquire),
-        "finish_stdin_writer must return before the 700ms blocked thread finishes"
+        "finish_stdin_writer must return before the 1200ms blocked thread finishes"
     );
     assert!(
         reaper.enqueued_count() > enqueued_stdin_before,
@@ -587,15 +608,15 @@ fn r5_p1_8_validate_windows_system_executable_rejects_relative_traversal_and_sym
 
 #[test]
 fn carbon_r6_p1_1_reaper_overflow_never_blocks_caller_or_detaches_and_admission_fails_closed() {
-    let reaper = PipeTeardownReaper::with_capacity(2);
+    let reaper = PipeTeardownReaper::with_capacity(2).expect("reaper spawns");
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let mut exited_flags = Vec::new();
 
-    check_reaper_admission(&reaper).expect("empty reaper admits commands");
-
-    // Enqueue 5 stalled handles into a cap-2 reaper (overflowing by 3) while all
-    // handles remain blocked (!is_finished()).
-    for idx in 0..5_u32 {
+    // Reserve and fill both slots atomically while handles remain blocked (!is_finished()).
+    for idx in 0..2_u32 {
+        let mut res = reaper
+            .reserve_slots(1)
+            .expect("slot below capacity reserves atomically");
         let gate_worker = Arc::clone(&gate);
         let exited = Arc::new(AtomicBool::new(false));
         let exited_worker = Arc::clone(&exited);
@@ -610,7 +631,7 @@ fn carbon_r6_p1_1_reaper_overflow_never_blocks_caller_or_detaches_and_admission_
         exited_flags.push(exited);
 
         let start = Instant::now();
-        reaper.enqueue(PendingPipeTeardown {
+        res.enqueue_pipe(PendingPipeTeardown {
             handle,
             child_pid: 1000 + idx,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -620,30 +641,29 @@ fn carbon_r6_p1_1_reaper_overflow_never_blocks_caller_or_detaches_and_admission_
             elapsed < Duration::from_millis(50),
             "CARBON-R6-P1-1: enqueue #{idx} must NEVER call unbounded join() on caller thread (<50ms), took {elapsed:?}"
         );
-
-        if idx == 0 {
-            check_reaper_admission(&reaper).expect("below capacity still admits");
-        } else {
-            let err = check_reaper_admission(&reaper)
-                .expect_err("reaper at/over capacity must fail closed");
-            assert!(
-                err.to_string().contains("pipe teardown reaper at capacity"),
-                "unexpected admission error: {err}"
-            );
-        }
     }
+
+    // At capacity (2/2), any additional reservation MUST fail closed immediately.
+    let err = reaper
+        .reserve_slots(1)
+        .err()
+        .expect("reaper at capacity must fail closed");
+    assert!(
+        err.to_string().contains("pipe teardown reaper at capacity"),
+        "unexpected admission error: {err}"
+    );
 
     assert_eq!(
         reaper.pending_count(),
-        5,
-        "CARBON-R6-P1-1: all 5 stalled handles must remain owned (zero detached JoinHandles)"
+        2,
+        "CARBON-R6-P1-1: all 2 stalled handles must remain owned (zero detached JoinHandles)"
     );
     assert_eq!(reaper.joined_count(), 0);
     assert!(
         exited_flags
             .iter()
             .all(|flag| !flag.load(Ordering::Acquire)),
-        "all 5 handles should still be stalled before gate release"
+        "both handles should still be stalled before gate release"
     );
 
     // Unblock all stalled handles and verify the reaper joins every single one cleanly.
@@ -655,23 +675,26 @@ fn carbon_r6_p1_1_reaper_overflow_never_blocks_caller_or_detaches_and_admission_
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if reaper.joined_count() == 5 && reaper.pending_count() == 0 {
+        if reaper.joined_count() == 2 && reaper.pending_count() == 0 {
             break;
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(reaper.joined_count(), 5, "all 5 handles must be joined");
+    assert_eq!(reaper.joined_count(), 2, "all 2 handles must be joined");
     assert_eq!(reaper.pending_count(), 0, "pending count must drain to 0");
     assert!(
         exited_flags.iter().all(|flag| flag.load(Ordering::Acquire)),
         "every worker must have exited cleanly"
     );
-    check_reaper_admission(&reaper).expect("drained reaper admits new commands again");
+    assert!(
+        reaper.reserve_slots(2).is_ok(),
+        "drained reaper admits new commands again"
+    );
 }
 
 #[test]
 fn carbon_r6_p1_1_reaper_has_head_of_line_immunity() {
-    let reaper = PipeTeardownReaper::with_capacity(4);
+    let reaper = PipeTeardownReaper::with_capacity(4).expect("reaper spawns");
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
 
     // Handle #1 stays stalled on `gate` at the front of the queue.
@@ -686,7 +709,8 @@ fn carbon_r6_p1_1_reaper_has_head_of_line_immunity() {
         }
         exited_first_worker.store(true, Ordering::Release);
     });
-    reaper.enqueue(PendingPipeTeardown {
+    let mut res = reaper.reserve_slots(2).expect("reserve 2 slots");
+    res.enqueue_pipe(PendingPipeTeardown {
         handle: handle_first,
         child_pid: 2001,
         cancel: Arc::new(AtomicBool::new(false)),
@@ -699,7 +723,7 @@ fn carbon_r6_p1_1_reaper_has_head_of_line_immunity() {
         thread::sleep(Duration::from_millis(15));
         exited_second_worker.store(true, Ordering::Release);
     });
-    reaper.enqueue(PendingPipeTeardown {
+    res.enqueue_pipe(PendingPipeTeardown {
         handle: handle_second,
         child_pid: 2002,
         cancel: Arc::new(AtomicBool::new(false)),

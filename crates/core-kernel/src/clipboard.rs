@@ -57,6 +57,7 @@ pub struct ClipboardVault {
     next_id: AtomicU64,
     generation: AtomicU64,
     storage_reads: AtomicU64,
+    blob_reads: AtomicU64,
 }
 impl ClipboardVault {
     pub fn new(
@@ -77,6 +78,7 @@ impl ClipboardVault {
             next_id: AtomicU64::new(now_seconds()),
             generation: AtomicU64::new(1),
             storage_reads: AtomicU64::new(0),
+            blob_reads: AtomicU64::new(0),
         })
     }
 
@@ -88,6 +90,11 @@ impl ClipboardVault {
     /// Number of SQLite/BlobStore read operations performed by this vault instance.
     pub fn storage_read_count(&self) -> u64 {
         self.storage_reads.load(Ordering::Acquire)
+    }
+
+    /// Number of encrypted blob/record payload reads performed by this vault instance (R6-P1-11).
+    pub fn blob_read_count(&self) -> u64 {
+        self.blob_reads.load(Ordering::Acquire)
     }
     pub fn capture_text(
         &self,
@@ -315,6 +322,7 @@ impl ClipboardVault {
     }
     pub fn paste_plain_text(&self, id: &str) -> Result<String, ClipboardError> {
         self.storage_reads.fetch_add(1, Ordering::AcqRel);
+        self.blob_reads.fetch_add(1, Ordering::AcqRel);
         let reference = self.reference(id)?;
         let bytes = self.blobs.get(&reference)?;
         String::from_utf8(bytes).map_err(|_| ClipboardError::NotFound)

@@ -11,6 +11,7 @@ use crate::{
         parse_iso_calendar_day, single_line_excerpt,
     },
     smart_clipboard_semantic::{SmartClipboardShortcut, parse_smart_clipboard_shortcut},
+    smart_clipboard_time::LocalTimezone,
     snippets::SnippetStore,
 };
 use sparkflow_ui_protocol::{
@@ -97,10 +98,43 @@ impl SparkflowKernel {
             .map(|guard| guard.smart_clipboard.filter_state())
     }
 
-    /// Configures the local UTC offset in seconds used for local calendar date-range bounds.
+    /// Returns and clears the one-shot paste text populated ONLY when a clipboard
+    /// or snippet item was actually committed (R6-P1-11).
+    pub fn take_pending_paste_text(&self) -> Option<String> {
+        self.pending_paste_text
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    }
+
+    /// Number of clipboard blob/record text reads performed through `ClipboardVault` (R6-P1-11).
+    pub fn clipboard_blob_read_count(&self) -> u64 {
+        self.clipboard.blob_read_count()
+    }
+
+    pub(crate) fn set_pending_paste_text(&self, text: String) {
+        if let Ok(mut guard) = self.pending_paste_text.lock() {
+            *guard = Some(text);
+        }
+    }
+
+    pub(crate) fn clear_pending_paste_text(&self) {
+        if let Ok(mut guard) = self.pending_paste_text.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Configures a fixed local UTC offset in seconds used for local calendar date-range bounds.
     pub fn set_smart_clipboard_tz_offset_secs(&self, offset_secs: i64) -> Result<(), KernelError> {
+        self.set_smart_clipboard_timezone(LocalTimezone::FixedOffset(offset_secs))
+    }
+
+    pub(crate) fn set_smart_clipboard_timezone(
+        &self,
+        timezone: LocalTimezone,
+    ) -> Result<(), KernelError> {
         let mut mutable = self.mutable.lock().map_err(|_| KernelError::Poisoned)?;
-        mutable.smart_clipboard.tz_offset_secs = offset_secs;
+        mutable.smart_clipboard.timezone = timezone;
         if mutable.smart_clipboard.is_active() {
             let snippets = self
                 .snippets
@@ -208,7 +242,36 @@ impl SparkflowKernel {
                 let action = mutable.reducer.dispatch(parsed);
                 Ok(format!("{action:?}"))
             }
-            Key::Enter => self.paste_selected_smart_clipboard_locked(mutable),
+            Key::Enter => {
+                if mutable.smart_clipboard.calendar_visible {
+                    let snippets = self
+                        .snippets
+                        .lock()
+                        .map_err(|_| KernelError::Poisoned)?
+                        .clone();
+                    let (year, month, day) = mutable
+                        .smart_clipboard
+                        .calendar_focused_day
+                        .unwrap_or_else(|| mutable.smart_clipboard.local_today_ymd());
+                    mutable.smart_clipboard.date_filter =
+                        ClipboardDateFilter::CustomDay { year, month, day };
+                    mutable.smart_clipboard.calendar_year = year;
+                    mutable.smart_clipboard.calendar_month = month;
+                    mutable.smart_clipboard.calendar_focused_day = Some((year, month, day));
+                    mutable.smart_clipboard.calendar_visible = false;
+                    mutable.smart_clipboard.notice = None;
+                    self.sync_smart_clipboard_list_locked(mutable, &snippets, 0);
+                    mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                        false,
+                        format!("已筛选日期：{year:04}-{month:02}-{day:02}"),
+                    ));
+                    Ok(format!(
+                        "smart_clipboard:cal_day:{year:04}-{month:02}-{day:02}"
+                    ))
+                } else {
+                    self.paste_selected_smart_clipboard_locked(mutable)
+                }
+            }
             Key::Right | Key::Tab => Ok(self.open_popover_locked(mutable)),
             Key::ShiftEnter => self.execute_locked(mutable, sequence, "studio:open"),
             Key::Escape => {
@@ -307,30 +370,32 @@ impl SparkflowKernel {
                 ));
                 Ok(format!("smart_clipboard:category:{}", kind.id_suffix()))
             }
-            SmartClipboardShortcut::CycleDateFilter => {
-                mutable.smart_clipboard.date_filter =
-                    mutable.smart_clipboard.date_filter.cycle_next();
-                mutable.smart_clipboard.calendar_visible =
-                    mutable.smart_clipboard.date_filter != ClipboardDateFilter::Off;
-                if mutable.smart_clipboard.calendar_visible {
-                    mutable.smart_clipboard.sync_calendar_to_active_date();
-                }
-                mutable.smart_clipboard.notice = None;
-                self.sync_smart_clipboard_list_locked(mutable, &snippets, 0);
-                mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, "已切换日期筛选"));
-                Ok("smart_clipboard:cycle_date".into())
+            SmartClipboardShortcut::ToggleDateCalendar => {
+                Ok(self.toggle_date_calendar_locked(mutable))
             }
             SmartClipboardShortcut::StepDateDays(delta) => {
+                if mutable.smart_clipboard.calendar_visible {
+                    let (year, month, day) = mutable.smart_clipboard.step_calendar_focus(delta);
+                    if mutable.smart_clipboard.date_filter != ClipboardDateFilter::Off {
+                        mutable.smart_clipboard.date_filter =
+                            ClipboardDateFilter::CustomDay { year, month, day };
+                        self.sync_smart_clipboard_list_locked(mutable, &snippets, 0);
+                    }
+                    mutable.smart_clipboard.notice = None;
+                    mutable.last_outcome =
+                        Some(ExecutionOutcome::keep_open(false, "已步进月历日期"));
+                    return Ok(format!("smart_clipboard:step_date:{delta}"));
+                }
                 let now = if mutable.smart_clipboard.refreshed_at_secs > 0 {
                     mutable.smart_clipboard.refreshed_at_secs
                 } else {
                     now_unix_secs()
                 };
-                let tz = mutable.smart_clipboard.tz_offset_secs;
+                let tz = mutable.smart_clipboard.timezone.clone();
                 mutable.smart_clipboard.date_filter = mutable
                     .smart_clipboard
                     .date_filter
-                    .step_days_at(delta, now, tz);
+                    .step_days_at_tz(delta, now, &tz);
                 mutable.smart_clipboard.sync_calendar_to_active_date();
                 mutable.smart_clipboard.notice = None;
                 self.sync_smart_clipboard_list_locked(mutable, &snippets, 0);
@@ -468,6 +533,27 @@ impl SparkflowKernel {
         }
     }
 
+    fn toggle_date_calendar_locked(&self, mutable: &mut MutableState) -> String {
+        mutable.smart_clipboard.calendar_visible = !mutable.smart_clipboard.calendar_visible;
+        if mutable.smart_clipboard.calendar_visible {
+            mutable.smart_clipboard.ensure_calendar_initialized();
+            mutable.smart_clipboard.calendar_focused_day = Some(
+                mutable
+                    .smart_clipboard
+                    .selected_calendar_day()
+                    .unwrap_or_else(|| mutable.smart_clipboard.local_today_ymd()),
+            );
+        }
+        mutable.smart_clipboard.notice = None;
+        let msg = if mutable.smart_clipboard.calendar_visible {
+            "已展开日期与月历筛选"
+        } else {
+            "已收起日期与月历筛选"
+        };
+        mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, msg));
+        "smart_clipboard:toggle_calendar".into()
+    }
+
     fn paste_selected_smart_clipboard_locked(
         &self,
         mutable: &mut MutableState,
@@ -476,19 +562,37 @@ impl SparkflowKernel {
         let Some(entry) = mutable.smart_clipboard.entries.get(selected_index).cloned() else {
             return Ok("execute:empty".into());
         };
+        self.commit_smart_clipboard_entry_locked(mutable, &entry)
+    }
+
+    fn commit_smart_clipboard_entry_locked(
+        &self,
+        mutable: &mut MutableState,
+        entry: &SmartClipboardEntry,
+    ) -> Result<String, KernelError> {
         let label = match entry.kind {
             ClipboardItemKind::Snippet => "Snippet",
             _ => "剪贴板条目",
         };
+        // R6-P1-11: read the exact committed record payload ONCE from ClipboardVault by its
+        // final record ID at commit time (zero reads during ↑/↓ navigation).
+        let payload = if let Some(record_id) = entry.record_id.as_deref() {
+            self.clipboard
+                .paste_plain_text(record_id)
+                .unwrap_or_else(|_| entry.copy_payload.clone())
+        } else {
+            entry.copy_payload.clone()
+        };
         let request = ActionRequest {
             workflow_id: entry.id.clone(),
             kind: ActionKind::CopyText {
-                text: entry.copy_payload,
+                text: payload.clone(),
                 label: label.into(),
             },
             effect: ExecutionEffect::Pure,
         };
         let _ = self.executor.execute(&request)?;
+        self.set_pending_paste_text(payload);
         self.audit.append_value(
             "kernel.execute",
             serde_json::json!({
@@ -541,7 +645,59 @@ impl SparkflowKernel {
         mutable: &mut MutableState,
         workflow_id: &str,
     ) -> Result<Option<String>, KernelError> {
-        if !mutable.smart_clipboard.is_active() || !workflow_id.starts_with("sc:") {
+        if !mutable.smart_clipboard.is_active() {
+            return Ok(None);
+        }
+        if workflow_id.starts_with("clipboard:") && !workflow_id.starts_with("clipboard:destroy:") {
+            let record_id = workflow_id.strip_prefix("clipboard:").unwrap_or_default();
+            if let Some(entry) = mutable
+                .smart_clipboard
+                .entries
+                .iter()
+                .find(|item| item.id == workflow_id)
+                .cloned()
+            {
+                return self
+                    .commit_smart_clipboard_entry_locked(mutable, &entry)
+                    .map(Some);
+            }
+            let payload = self.clipboard.paste_plain_text(record_id)?;
+            let request = ActionRequest {
+                workflow_id: workflow_id.to_owned(),
+                kind: ActionKind::CopyText {
+                    text: payload.clone(),
+                    label: "剪贴板条目".into(),
+                },
+                effect: ExecutionEffect::Pure,
+            };
+            let _ = self.executor.execute(&request)?;
+            self.set_pending_paste_text(payload.clone());
+            self.audit.append_value(
+                "kernel.execute",
+                serde_json::json!({
+                    "workflow_id": workflow_id,
+                    "mode": "smart_clipboard.paste"
+                }),
+            )?;
+            mutable.last_outcome = Some(ExecutionOutcome::hidden_and_paste(format!(
+                "已粘贴{}到前序应用",
+                single_line_excerpt(&payload, 48)
+            )));
+            return Ok(Some(format!("execute:{workflow_id}")));
+        }
+        if workflow_id.starts_with("snippet:")
+            && let Some(entry) = mutable
+                .smart_clipboard
+                .entries
+                .iter()
+                .find(|item| item.id == workflow_id)
+                .cloned()
+        {
+            return self
+                .commit_smart_clipboard_entry_locked(mutable, &entry)
+                .map(Some);
+        }
+        if !workflow_id.starts_with("sc:") {
             return Ok(None);
         }
         let snippets = self
@@ -562,20 +718,10 @@ impl SparkflowKernel {
                 mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, msg));
                 Ok(Some("smart_clipboard:toggle_filter_bar".into()))
             }
-            "sc:toggle:date" => {
-                mutable.smart_clipboard.calendar_visible =
-                    !mutable.smart_clipboard.calendar_visible;
-                if mutable.smart_clipboard.calendar_visible {
-                    mutable.smart_clipboard.ensure_calendar_initialized();
-                }
-                mutable.smart_clipboard.notice = None;
-                let msg = if mutable.smart_clipboard.calendar_visible {
-                    "已展开日期与月历筛选"
-                } else {
-                    "已收起日期与月历筛选"
-                };
-                mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, msg));
-                Ok(Some("smart_clipboard:toggle_calendar".into()))
+            "sc:toggle:date" => Ok(Some(self.toggle_date_calendar_locked(mutable))),
+            "sc:cal:noop" => {
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, ""));
+                Ok(Some("smart_clipboard:cal_noop".into()))
             }
             "sc:toggle:semantic" => {
                 mutable.smart_clipboard.semantic_enabled =
@@ -636,6 +782,7 @@ impl SparkflowKernel {
                         ClipboardDateFilter::CustomDay { year, month, day };
                     mutable.smart_clipboard.calendar_year = year;
                     mutable.smart_clipboard.calendar_month = month;
+                    mutable.smart_clipboard.calendar_focused_day = Some((year, month, day));
                     mutable.smart_clipboard.notice = None;
                     self.sync_smart_clipboard_list_locked(mutable, &snippets, 0);
                     mutable.last_outcome = Some(ExecutionOutcome::keep_open(

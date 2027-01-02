@@ -237,6 +237,9 @@ fn r4_p1_13_default_three_quiet_control_buttons_and_interactive_dispatch() {
 fn r4_p1_13_on_demand_month_calendar_presets_day_selection_and_alt_arrow_sync() {
     let dir = tempdir().expect("tempdir");
     let kernel = SparkflowKernel::open(long_ttl_config(dir.path())).expect("kernel opens");
+    kernel
+        .set_smart_clipboard_tz_offset_secs(0)
+        .expect("fixed UTC tz for deterministic seed timestamps");
     let limits = UiLimits::default();
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)

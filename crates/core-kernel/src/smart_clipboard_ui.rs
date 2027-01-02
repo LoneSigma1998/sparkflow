@@ -3,7 +3,7 @@
 
 use crate::smart_clipboard::{
     ClipboardDateFilter, ClipboardItemKind, SmartClipboardEntry, SmartClipboardSession,
-    days_in_month, truncate_utf8,
+    days_in_month, first_weekday_of_month, truncate_utf8,
 };
 use sparkflow_ui_protocol::{
     ActionCard, Button, ButtonKind, Chip, ChipTone, CodeBlock, Component, KeyboardHintPrimitive,
@@ -91,10 +91,10 @@ pub(crate) fn build_smart_clipboard_snapshot(
         }
     }
 
-    // Active Date Filter Chip (`⌘D` / `⌥←` / `⌥→` / calendar day).
+    // Active Date Filter Chip (`⌘D` / `⌥←` / `⌥→` / `⌥↑` / `⌥↓` / calendar day).
     if let Some(date_label) = session
         .date_filter
-        .chip_label(session.refreshed_at_secs, session.tz_offset_secs)
+        .chip_label_with_tz(session.refreshed_at_secs, &session.timezone)
     {
         children.push(SemanticNode::new(
             "sc-date-chip",
@@ -230,10 +230,12 @@ fn build_month_calendar_node(session: &SmartClipboardSession) -> SemanticNode {
     };
     let month_label = format!("{year:04}年{month:02}月");
     let selected_day = session.selected_calendar_day();
+    let focused_day = session.calendar_focused_day;
     let days_with_entries = session.days_with_entries_in_month(year, month);
     let total_days = days_in_month(year, month);
+    let first_weekday = first_weekday_of_month(year, month);
 
-    let mut cal_children = Vec::with_capacity(8 + total_days as usize);
+    let mut cal_children = Vec::with_capacity(9 + usize::from(first_weekday) + total_days as usize);
 
     // Quick date presets.
     let presets = [
@@ -324,6 +326,39 @@ fn build_month_calendar_node(session: &SmartClipboardSession) -> SemanticNode {
         }),
     ));
 
+    // Weekday column header metadata (Sunday=0 .. Saturday=6) so shells and a11y know the
+    // exact first-of-month column offset (`first_weekday`).
+    let weekday_meta = format!("first_weekday={first_weekday};week_start=sunday");
+    cal_children.push(SemanticNode::new(
+        "sc-cal-weekdays",
+        "星期表头 日 一 二 三 四 五 六",
+        Component::Chip(Chip {
+            common: PrimitiveCommon::new("sc-cal-weekdays", "星期表头 日 一 二 三 四 五 六")
+                .with_description(weekday_meta),
+            text: "日 一 二 三 四 五 六".into(),
+            tone: ChipTone::Neutral,
+            removable: false,
+        }),
+    ));
+
+    // Leading disabled blank cells (0..first_weekday) so day 1 aligns with its real weekday
+    // column in any 7-column calendar grid (Sunday=0 .. Saturday=6).
+    for pad_idx in 0..first_weekday {
+        let id = format!("sc-cal-day-pad-{pad_idx}");
+        let a11y = format!("空白日期占位 {}", pad_idx + 1);
+        cal_children.push(SemanticNode::new(
+            id.clone(),
+            a11y.clone(),
+            Component::Button(Button {
+                common: PrimitiveCommon::new(id, a11y),
+                label: String::new(),
+                action: "sc:cal:noop".into(),
+                kind: ButtonKind::Secondary,
+                disabled: true,
+            }),
+        ));
+    }
+
     // Valid day buttons 1..=days_in_month(year, month).
     for day in 1..=total_days {
         let iso = format!("{year:04}-{month:02}-{day:02}");
@@ -331,6 +366,7 @@ fn build_month_calendar_node(session: &SmartClipboardSession) -> SemanticNode {
         let action = format!("sc:cal:day:{iso}");
         let is_today = year == today_year && month == today_month && day == today_day;
         let is_selected = selected_day == Some((year, month, day));
+        let is_focused = selected_day.is_none() && focused_day == Some((year, month, day));
         let has_entries = days_with_entries.contains(&day);
 
         let mut tags = Vec::new();
@@ -339,6 +375,8 @@ fn build_month_calendar_node(session: &SmartClipboardSession) -> SemanticNode {
         }
         if is_selected {
             tags.push("已选中");
+        } else if is_focused {
+            tags.push("已聚焦");
         }
         if has_entries {
             tags.push("有记录");
@@ -360,7 +398,7 @@ fn build_month_calendar_node(session: &SmartClipboardSession) -> SemanticNode {
                 common: PrimitiveCommon::new(id, a11y.clone()).with_description(a11y),
                 label,
                 action,
-                kind: if is_selected {
+                kind: if is_selected || is_focused {
                     ButtonKind::Primary
                 } else {
                     ButtonKind::Secondary
@@ -375,9 +413,11 @@ fn build_month_calendar_node(session: &SmartClipboardSession) -> SemanticNode {
         format!("月历筛选 {month_label}"),
         Component::ActionCard(ActionCard {
             common: PrimitiveCommon::new("sc-calendar", format!("月历筛选 {month_label}"))
-                .with_description("按 Esc 收起月历，或点击具体日期筛选"),
+                .with_description(format!(
+                    "first_weekday={first_weekday};按 ⌥←/→/↑/↓ 步进，Enter 确认，Esc 收起"
+                )),
             title: month_label,
-            summary: "快捷日期预设与月历筛选（⌥←/⌥→ 步进，Esc 收起）".into(),
+            summary: "快捷日期预设与月历筛选（⌥←/→/↑/↓ 步进，Enter 确认，Esc 收起）".into(),
             risk: RiskLevel::None,
         }),
     )

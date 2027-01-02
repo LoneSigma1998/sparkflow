@@ -346,6 +346,9 @@ fn date_filter_cycling_and_alt_arrow_day_stepping_use_exact_half_open_intervals(
 
     let dir = tempdir().expect("tempdir");
     let kernel = SparkflowKernel::open(long_ttl_config(dir.path())).expect("kernel opens");
+    kernel
+        .set_smart_clipboard_tz_offset_secs(0)
+        .expect("fixed UTC tz for deterministic seed timestamps");
     let limits = UiLimits::default();
     let now = SystemTime::now();
     let now_secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -382,7 +385,7 @@ fn date_filter_cycling_and_alt_arrow_day_stepping_use_exact_half_open_intervals(
         .expect("sc opens smart clipboard");
     assert_eq!(list_row_ids(&kernel.snapshot()).len(), 5);
 
-    // `cmd+d` -> 今天 (1 entry) + Date Chip.
+    // R6-P1-14: `cmd+d` toggles calendar open WITHOUT prematurely mutating `date_filter`!
     kernel
         .dispatch(UiIntent::new(
             2,
@@ -390,42 +393,47 @@ fn date_filter_cycling_and_alt_arrow_day_stepping_use_exact_half_open_intervals(
                 key: "cmd+d".into(),
             },
         ))
-        .expect("cmd+d today");
+        .expect("cmd+d opens calendar");
     let snap = kernel.snapshot();
-    validate_snapshot(&snap, &limits).expect("today valid");
-    assert_eq!(list_row_ids(&snap).len(), 1);
+    validate_snapshot(&snap, &limits).expect("calendar open valid");
     assert!(
-        find_chips(&snap)
-            .iter()
-            .any(|(id, chip)| *id == "sc-date-chip" && chip.text.contains("今天"))
+        kernel
+            .smart_clipboard_state()
+            .expect("state")
+            .calendar_visible
     );
+    assert_eq!(
+        kernel.smart_clipboard_state().expect("state").date_filter,
+        ClipboardDateFilter::Off
+    );
+    assert_eq!(list_row_ids(&snap).len(), 5);
 
-    // `cmd+d` -> 昨天 (1 entry).
+    // Confirming focused calendar day (today) via Enter applies CustomDay and closes calendar!
     kernel
         .dispatch(UiIntent::new(
             3,
             UiIntentKind::KeyPress {
-                key: "cmd+d".into(),
+                key: "Enter".into(),
             },
         ))
-        .expect("cmd+d yesterday");
-    let snap = kernel.snapshot();
-    assert_eq!(list_row_ids(&snap).len(), 1);
+        .expect("enter confirms today");
+    assert_eq!(list_row_ids(&kernel.snapshot()).len(), 1);
     assert!(
-        find_chips(&snap)
-            .iter()
-            .any(|(id, chip)| *id == "sc-date-chip" && chip.text.contains("昨天"))
+        !kernel
+            .smart_clipboard_state()
+            .expect("state")
+            .calendar_visible
     );
 
-    // `cmd+d` -> 近7天 (4 entries: today, yesterday, 2 days ago, 5 days ago).
+    // Quick preset `last7d` -> 4 entries.
     kernel
         .dispatch(UiIntent::new(
             4,
-            UiIntentKind::KeyPress {
-                key: "cmd+d".into(),
+            UiIntentKind::Execute {
+                workflow_id: "sc:date:preset:last7d".into(),
             },
         ))
-        .expect("cmd+d last 7 days");
+        .expect("preset last7d");
     let snap = kernel.snapshot();
     assert_eq!(list_row_ids(&snap).len(), 4);
     assert!(
@@ -434,30 +442,30 @@ fn date_filter_cycling_and_alt_arrow_day_stepping_use_exact_half_open_intervals(
             .any(|(id, chip)| *id == "sc-date-chip" && chip.text.contains("近7天"))
     );
 
-    // `cmd+d` -> 本月.
+    // Quick preset `month` -> ThisMonth.
     kernel
         .dispatch(UiIntent::new(
             5,
-            UiIntentKind::KeyPress {
-                key: "cmd+d".into(),
+            UiIntentKind::Execute {
+                workflow_id: "sc:date:preset:month".into(),
             },
         ))
-        .expect("cmd+d this month");
+        .expect("preset month");
     assert!(
         find_chips(&kernel.snapshot())
             .iter()
             .any(|(id, chip)| *id == "sc-date-chip" && chip.text.contains("本月"))
     );
 
-    // `cmd+d` -> Off (all 5 entries, no Date Chip).
+    // Quick preset `all` -> Off (all 5 entries, no Date Chip).
     kernel
         .dispatch(UiIntent::new(
             6,
-            UiIntentKind::KeyPress {
-                key: "cmd+d".into(),
+            UiIntentKind::Execute {
+                workflow_id: "sc:date:preset:all".into(),
             },
         ))
-        .expect("cmd+d off");
+        .expect("preset all");
     let snap = kernel.snapshot();
     assert_eq!(list_row_ids(&snap).len(), 5);
     assert!(find_chips(&snap).is_empty());

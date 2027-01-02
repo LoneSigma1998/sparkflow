@@ -189,6 +189,7 @@ pub struct SparkflowKernel {
     pub(crate) search: Arc<SearchEngine>,
     pub(crate) files: Arc<FileManager>,
     pub(crate) clipboard: ClipboardVault,
+    pub(crate) pending_paste_text: Mutex<Option<String>>,
     pub(crate) snippets: Mutex<SnippetStore>,
     pub(crate) web_search: Mutex<WebSearch>,
     pub(crate) actions: Mutex<ActionCatalog>,
@@ -295,6 +296,7 @@ impl SparkflowKernel {
             search: Arc::clone(&search),
             files: Arc::clone(&files),
             clipboard,
+            pending_paste_text: Mutex::new(None),
             snippets: Mutex::new(SnippetStore::default()),
             web_search: Mutex::new(WebSearch::default()),
             actions: Mutex::new(crate::universal_actions::built_in_actions()),
@@ -493,6 +495,7 @@ impl SparkflowKernel {
         }
         let sequence = intent.sequence;
         mutable.last_outcome = None;
+        self.clear_pending_paste_text();
         let action = match &intent.kind {
             UiIntentKind::SearchChanged { query } => {
                 self.apply_search_locked(&mut mutable, query)?;
@@ -713,7 +716,7 @@ impl SparkflowKernel {
             && let Some(path) = item.id.strip_prefix("file:")
             && (item.source == "directory" || Path::new(path).is_dir())
         {
-            let next_query = format_directory_query(path);
+            let next_query = crate::kernel_helpers::format_directory_query(path);
             self.apply_search_locked(mutable, &next_query)?;
             mutable.last_outcome = Some(ExecutionOutcome::keep_open(
                 true,
@@ -742,7 +745,7 @@ impl SparkflowKernel {
         if item.source != "directory" && !Path::new(path).is_dir() {
             return Ok(false);
         }
-        let completed = format_directory_query(path);
+        let completed = crate::kernel_helpers::format_directory_query(path);
         self.apply_search_locked(mutable, &completed)?;
         mutable.last_outcome = Some(ExecutionOutcome::keep_open(
             false,
@@ -960,6 +963,12 @@ impl SparkflowKernel {
             );
         }
         let outcome = self.executor.execute(&action_request)?;
+        if workflow_id.starts_with("clipboard:")
+            && !workflow_id.starts_with("clipboard:destroy:")
+            && let ActionKind::CopyText { text, .. } = &action_request.kind
+        {
+            self.set_pending_paste_text(text.clone());
+        }
         mutable.last_outcome = Some(outcome);
         self.record_frecency_locked(mutable, workflow_id);
         Ok(())
@@ -1186,13 +1195,5 @@ impl SparkflowKernel {
             .map_err(|error| KernelError::Snapshot(error.to_string()))?;
         self.state.store(Arc::new(snapshot));
         Ok(KernelEvent::Accepted { sequence, action })
-    }
-}
-
-fn format_directory_query(path: &str) -> String {
-    if path.ends_with('/') {
-        path.to_owned()
-    } else {
-        format!("{path}/")
     }
 }
