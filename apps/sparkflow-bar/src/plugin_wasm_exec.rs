@@ -49,9 +49,7 @@ const TOK_ENV: &str = "SPARKFLOW_WASM_HOST_SESSION_TOKEN";
 #[cfg(windows)]
 static NONCE: AtomicU64 = AtomicU64::new(1);
 
-/// Evicts a timed-out/broken `WasmHostSession`: closes/cancels the stream immediately
-/// in O(1) and transfers ownership to `plugin_reaper::submit_cleanup` so the 120ms caller
-/// never executes blocking kill/wait/rm and never drops an unkilled `Child`.
+/// Evicts a timed-out/broken `WasmHostSession` asynchronously via `submit_cleanup`.
 fn evict_wasm_session_async(slot: &mut Option<WasmHostSession>) {
     if let Some(mut session) = slot.take() {
         close_stream(&mut session.stream);
@@ -73,9 +71,9 @@ fn reap_connect_child_async(
 ) {
     submit_cleanup(move || {
         kill_process_tree(&mut child);
+        drop(pid_guard);
         #[cfg(unix)]
         let _ = std::fs::remove_dir_all(&socket_dir);
-        drop(pid_guard);
     });
 }
 
@@ -356,9 +354,7 @@ fn set_deadline_or_close(stream: &mut WasmStream, deadline: Instant) -> Result<(
     Ok(())
 }
 
-/// Performs one length-prefixed JSON RPC strictly bounded by `deadline`.
-/// Sets read/write timeouts BEFORE every framed write and read on both Unix and Windows,
-/// and immediately cancels/closes the stream on ANY timeout or error.
+/// Performs one deadline-bounded length-prefixed JSON RPC, closing the stream on error.
 fn rpc(stream: &mut WasmStream, req: &Value, deadline: Instant) -> Result<Value, WasmErr> {
     let data = serde_json::to_vec(req).map_err(|e| WasmErr::Transport(e.to_string()))?;
     if data.len() > MAX_FRAME || data.len() > u32::MAX as usize {
@@ -437,16 +433,23 @@ impl WasmHostSession {
             remove_dir_async(socket_dir.clone());
             tr(e.to_string())
         })?;
-        let mut child = cmd.spawn().map_err(|e| {
+        let child = cmd.spawn().map_err(|e| {
             #[cfg(unix)]
             remove_dir_async(socket_dir.clone());
             tr(e.to_string())
         })?;
-        let pid_guard = core.bind_child_slot(reservation, &mut child).map_err(|e| {
-            #[cfg(unix)]
-            remove_dir_async(socket_dir.clone());
-            tr(e.to_string())
-        })?;
+        #[cfg(unix)]
+        let on_reaped: Option<Box<dyn FnOnce() + Send + 'static>> = {
+            let dir = socket_dir.clone();
+            Some(Box::new(move || {
+                let _ = std::fs::remove_dir_all(&dir);
+            }))
+        };
+        #[cfg(not(unix))]
+        let on_reaped = None;
+        let (mut child, pid_guard) = core
+            .bind_child_slot(reservation, child, on_reaped)
+            .map_err(|e| tr(e.to_string()))?;
         let mut stream = loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if core.is_shutting_down() || rem.is_zero() {
@@ -1007,11 +1010,11 @@ mod tests {
             .expect_err("hanging WASM invoke must time out within 120ms");
         assert!(
             matches!(hang_err, PluginError::TimedOut { timeout_ms } if timeout_ms <= 120),
-            "expected <= 120ms timeout, got {hang_err:?}"
+            "{hang_err:?}"
         );
         assert!(
             t_hang.elapsed() < Duration::from_millis(400),
-            "hanging WASM invoke took {:?}",
+            "{:?}",
             t_hang.elapsed()
         );
         let t0 = Instant::now();
@@ -1075,11 +1078,7 @@ mod tests {
         thread::sleep(Duration::from_millis(20));
         let drop_start = Instant::now();
         drop(b);
-        assert!(
-            drop_start.elapsed() < Duration::from_millis(500),
-            "drop hung {:?}",
-            drop_start.elapsed()
-        );
+        assert!(drop_start.elapsed() < Duration::from_millis(500));
     }
 
     #[cfg(unix)]

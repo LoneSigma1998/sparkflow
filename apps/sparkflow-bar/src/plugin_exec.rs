@@ -20,8 +20,6 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 #[cfg(any(unix, test))]
 use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
 use sparkflow_core_protocol::decode_bounded_json;
 use sparkflow_core_search::SearchItem;
 
@@ -29,7 +27,8 @@ pub(crate) use plugin_script_exec::invoke_script_plugin;
 #[cfg(unix)]
 use plugin_script_exec::read_bounded_line;
 use plugin_script_exec::{
-    ScriptHostSession, kill_pid_tree, read_bounded_stdout, run_script_direct, try_script_host,
+    ScriptHostSession, kill_pid_tree, kill_process_tree, read_bounded_stdout, run_script_direct,
+    try_script_host,
 };
 pub(crate) use plugin_wasm_exec::invoke_wasm_plugin;
 use plugin_wasm_exec::{WasmHostSession, run_wasm_plugin};
@@ -80,35 +79,30 @@ pub(crate) struct WorkflowToml {
     pub nodes: Vec<WfNode>,
     pub edges: Vec<WfEdge>,
 }
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct WfMeta {
     pub author: Option<String>,
     pub tags: Vec<String>,
 }
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct WfTrigger {
     pub kind: String,
     pub value: Option<String>,
 }
-
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum WfCap {
     Name(String),
     Obj(WfCapObj),
 }
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct WfCapObj {
     pub name: String,
     pub parameters: BTreeMap<String, String>,
 }
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct WfRes {
@@ -116,7 +110,6 @@ pub(crate) struct WfRes {
     pub resource: String,
     pub operation: Option<String>,
 }
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct WfNodeCfg {
@@ -131,7 +124,6 @@ pub(crate) struct WfNodeCfg {
     pub max_duration_ms: Option<u64>,
     pub path: Option<String>,
 }
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct WfNode {
@@ -145,7 +137,6 @@ pub(crate) struct WfNode {
     pub resources: Vec<WfRes>,
     pub parameters: BTreeMap<String, toml::Value>,
 }
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct WfEdge {
@@ -202,14 +193,13 @@ pub(super) fn extract_workflow_script(
     }
     for node in &wf.nodes {
         let Some(c) = &node.config else { continue };
-        let is_script = node.node_type.eq_ignore_ascii_case("script")
+        let is_sc = node.node_type.eq_ignore_ascii_case("script")
             || (c.script.is_some() && c.interpreter.is_some());
-        if is_script
-            && let (Some(sc), Some(ip)) = (
-                non_empty(c.script.as_deref()),
-                non_empty(c.interpreter.as_deref()),
-            )
-        {
+        if let (true, Some(sc), Some(ip)) = (
+            is_sc,
+            non_empty(c.script.as_deref()),
+            non_empty(c.interpreter.as_deref()),
+        ) {
             let ms = c.timeout_ms.or(c.max_duration_ms).or(wf.timeout_ms);
             return validate_script_spec(dir, ip, sc, c.args.clone(), ms).map(Some);
         }
@@ -234,12 +224,14 @@ pub(super) struct ActiveChildRegistry {
 }
 
 impl ActiveChildRegistry {
+    fn lock_pids(&self) -> Result<MutexGuard<'_, BTreeMap<u64, Option<u32>>>, PluginError> {
+        self.pids
+            .lock()
+            .map_err(|_| PluginError::Execution("active child registry lock poisoned".into()))
+    }
     pub(super) fn try_reserve(&self) -> Result<ChildSlotReservation, PluginError> {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        let mut map = self
-            .pids
-            .lock()
-            .map_err(|_| PluginError::Execution("active child registry lock poisoned".into()))?;
+        let mut map = self.lock_pids()?;
         if map.len() >= MAX_ACTIVE_CHILDREN {
             return Err(PluginError::Execution(
                 "active child process registry capacity reached".into(),
@@ -252,22 +244,16 @@ impl ActiveChildRegistry {
             registry: self.clone(),
         })
     }
-
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn register(&self, pid: u32) -> Result<ChildPidGuard, PluginError> {
-        if pid == 0 {
-            return Err(PluginError::Execution("invalid child process id".into()));
-        }
         self.try_reserve()?.bind(pid)
     }
-
     pub(super) fn active_pids(&self) -> Vec<u32> {
         self.pids
             .lock()
             .map(|m| m.values().filter_map(|p| *p).collect())
             .unwrap_or_default()
     }
-
     pub(super) fn kill_all(&self) {
         self.active_pids().into_iter().for_each(kill_pid_tree);
     }
@@ -278,17 +264,12 @@ pub(super) struct ChildSlotReservation {
     bound: bool,
     registry: ActiveChildRegistry,
 }
-
 impl ChildSlotReservation {
     pub(super) fn bind(mut self, pid: u32) -> Result<ChildPidGuard, PluginError> {
         if pid == 0 {
             return Err(PluginError::Execution("invalid child process id".into()));
         }
-        self.registry
-            .pids
-            .lock()
-            .map_err(|_| PluginError::Execution("active child registry lock poisoned".into()))?
-            .insert(self.token, Some(pid));
+        self.registry.lock_pids()?.insert(self.token, Some(pid));
         self.bound = true;
         Ok(ChildPidGuard {
             token: self.token,
@@ -401,7 +382,8 @@ pub(super) fn build_bridge_channels(
         },
     );
     let workers = spawn_pool("sf-wrk", n, exec_rx, None, move |t: ExecTask| {
-        let b = if wc.is_shutting_down() || wc.is_stale(t.2) || Instant::now() >= t.3 {
+        let stale = wc.is_shutting_down() || wc.is_stale(t.2) || Instant::now() >= t.3;
+        let b = if stale {
             Default::default()
         } else {
             wc.execute_task(&t, &wo)
@@ -483,13 +465,13 @@ pub(super) fn join_bounded(handles: &mut Vec<JoinHandle<()>>, budget: Duration) 
         }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            for h in rest {
+            rest.into_iter().for_each(|h| {
                 if h.is_finished() {
-                    let _ = h.join();
+                    drop(h.join())
                 } else {
-                    plugin_reaper::submit_join_handle(h);
+                    plugin_reaper::submit_join_handle(h)
                 }
-            }
+            });
             return;
         }
         pending = rest;
@@ -552,15 +534,6 @@ fn get_or_insert_slot<K: Ord + Clone, S: Send + 'static>(
     Some(slot)
 }
 
-fn take_session_slots<K, S>(map_lock: &SessionMap<K, S>, deadline: Instant) -> Vec<SessionSlot<S>> {
-    let Some(mut map) = try_lock_until(map_lock, deadline, || false) else {
-        return Vec::new();
-    };
-    let slots = map.values().cloned().collect();
-    map.clear();
-    slots
-}
-
 fn try_take_slot<S>(slot: &SessionSlot<S>) -> Option<Option<S>> {
     match slot.try_lock() {
         Ok(mut g) => Some(g.take()),
@@ -569,15 +542,26 @@ fn try_take_slot<S>(slot: &SessionSlot<S>) -> Option<Option<S>> {
     }
 }
 
-fn clear_idle_slots<S: Send + 'static>(slots: Vec<SessionSlot<S>>) -> Vec<SessionSlot<S>> {
-    let mut busy = Vec::new();
-    for slot in slots {
-        match try_take_slot(&slot) {
-            Some(session) => submit_evicted_session(session, slot),
-            None => busy.push(slot),
-        }
-    }
-    busy
+fn take_and_clear_idle_slots<K, S: Send + 'static>(
+    map_lock: &SessionMap<K, S>,
+    deadline: Instant,
+) -> Vec<SessionSlot<S>> {
+    let Some(mut map) = try_lock_until(map_lock, deadline, || false) else {
+        return Vec::new();
+    };
+    let slots: Vec<_> = map.values().cloned().collect();
+    map.clear();
+    drop(map);
+    slots
+        .into_iter()
+        .filter(|slot| match try_take_slot(slot) {
+            Some(session) => {
+                submit_evicted_session(session, Arc::clone(slot));
+                false
+            }
+            None => true,
+        })
+        .collect()
 }
 
 fn clear_busy_slots_until<S: Send + 'static>(slots: Vec<SessionSlot<S>>, deadline: Instant) {
@@ -606,7 +590,6 @@ impl BridgeCore {
     pub(super) fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire)
     }
-
     pub(super) fn reserve_child_slot(&self) -> Result<ChildSlotReservation, PluginError> {
         if self.is_shutting_down() {
             return Err(PluginError::Execution("plugin bridge shutting down".into()));
@@ -618,35 +601,44 @@ impl BridgeCore {
         }
         self.active_children.try_reserve()
     }
-
     pub(super) fn bind_child_slot(
         &self,
         reservation: ChildSlotReservation,
-        child: &mut Child,
-    ) -> Result<ChildPidGuard, PluginError> {
-        let pid = child.id();
-        let guard = match reservation.bind(pid) {
-            Ok(g) => g,
-            Err(err) => {
-                let _ = child.kill();
-                if pid != 0 {
-                    plugin_reaper::submit_cleanup(move || kill_pid_tree(pid));
-                }
-                return Err(err);
+        child: Child,
+        on_reaped: Option<Box<dyn FnOnce() + Send + 'static>>,
+    ) -> Result<(Child, ChildPidGuard), PluginError> {
+        self.bind_child_slot_with(reservation, child, on_reaped, |cb| {
+            if let Some(f) = cb {
+                f();
             }
-        };
-        if self.is_shutting_down() {
-            let _ = child.kill();
-            plugin_reaper::submit_cleanup(move || kill_pid_tree(pid));
-            return Err(PluginError::Execution("plugin bridge shutting down".into()));
-        }
-        Ok(guard)
+        })
+        .map(|(c, g, _)| (c, g))
     }
-
+    pub(super) fn bind_child_slot_with<R: Send + 'static>(
+        &self,
+        reservation: ChildSlotReservation,
+        mut child: Child,
+        resource: R,
+        on_reaped: impl FnOnce(R) + Send + 'static,
+    ) -> Result<(Child, ChildPidGuard, R), PluginError> {
+        let (guard, err) = match reservation.bind(child.id()) {
+            Ok(guard) if !self.is_shutting_down() => return Ok((child, guard, resource)),
+            Ok(guard) => (
+                Some(guard),
+                PluginError::Execution("plugin bridge shutting down".into()),
+            ),
+            Err(err) => (None, err),
+        };
+        plugin_reaper::submit_cleanup(move || {
+            kill_process_tree(&mut child);
+            drop(guard);
+            on_reaped(resource);
+        });
+        Err(err)
+    }
     pub(super) fn kill_active_children(&self) {
         self.active_children.kill_all();
     }
-
     fn session_slot<K: Ord + Clone, S: Send + 'static>(
         &self,
         map_lock: &SessionMap<K, S>,
@@ -667,38 +659,32 @@ impl BridgeCore {
         }
         Some(slot)
     }
-
     #[cfg(unix)]
     fn script_session_slot(&self, plugin_id: &str) -> Option<ScriptSessionSlot> {
         self.session_slot(&self.script_host_sessions, plugin_id.to_owned())
     }
-
     fn wasm_session_slot(&self, bin: &Path, plugin_id: &str) -> Option<WasmSessionSlot> {
         self.session_slot(
             &self.wasm_host_sessions,
             (bin.to_path_buf(), plugin_id.to_owned()),
         )
     }
-
     pub(super) fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.latest_sequence.fetch_add(1, Ordering::AcqRel);
     }
-
     pub(super) fn shutdown_hosts_bounded(&self, budget: Duration) {
         self.begin_shutdown();
         self.kill_active_children();
         let dl = Instant::now() + budget;
-        let busy_script = clear_idle_slots(take_session_slots(&self.script_host_sessions, dl));
-        let busy_wasm = clear_idle_slots(take_session_slots(&self.wasm_host_sessions, dl));
+        let busy_script = take_and_clear_idle_slots(&self.script_host_sessions, dl);
+        let busy_wasm = take_and_clear_idle_slots(&self.wasm_host_sessions, dl);
         clear_busy_slots_until(busy_script, dl);
         clear_busy_slots_until(busy_wasm, dl);
     }
-
     pub(super) fn item_meta(&self, id: &str) -> Option<PluginItemMeta> {
         self.meta_cache.lock().ok().and_then(|c| c.get(id).cloned())
     }
-
     fn cache_batch_metas(&self, batch: &PluginQueryBatch) {
         if let Ok(mut cache) = self.meta_cache.lock() {
             cache.clear();
@@ -803,11 +789,8 @@ pub(super) fn simple_rich_item(
     valid: bool,
     variables: BTreeMap<String, String>,
 ) -> PluginRichItem {
-    let mut search_item = SearchItem::new(
-        item_id.clone(),
-        title.clone(),
-        subtitle.clone().unwrap_or_default(),
-    );
+    let sub_str = subtitle.clone().unwrap_or_default();
+    let mut search_item = SearchItem::new(item_id.clone(), title.clone(), sub_str);
     search_item.source = format!("plugin:{}", p.id);
     search_item.last_used_unix_ms = 0;
     let meta = PluginItemMeta {
@@ -823,7 +806,6 @@ pub(super) fn simple_rich_item(
     };
     PluginRichItem { search_item, meta }
 }
-
 pub(super) fn workflow_rich_item(p: &InstalledPlugin) -> PluginRichItem {
     let text = match &p.kind {
         _ if !p.description.is_empty() => p.description.clone(),
@@ -834,15 +816,8 @@ pub(super) fn workflow_rich_item(p: &InstalledPlugin) -> PluginRichItem {
         _ => p.keyword.clone(),
     };
     let sub = non_empty(Some(&text)).map(str::to_owned);
-    simple_rich_item(
-        p,
-        format!("plugin:{}", p.id),
-        p.name.clone(),
-        sub,
-        Some(PluginArg::Single(text)),
-        true,
-        BTreeMap::new(),
-    )
+    let (id, arg) = (format!("plugin:{}", p.id), Some(PluginArg::Single(text)));
+    simple_rich_item(p, id, p.name.clone(), sub, arg, true, BTreeMap::new())
 }
 
 #[cfg(unix)]
@@ -877,7 +852,6 @@ pub(crate) struct WasmCapabilityRaw {
     pub parameters: Vec<(String, String)>,
     pub sensitive: bool,
 }
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct WasmQuotaRaw {
@@ -892,7 +866,6 @@ pub(crate) struct WasmQuotaRaw {
     #[serde(alias = "max-concurrent-requests")]
     pub max_concurrent_requests: Option<u32>,
 }
-
 impl WasmQuotaRaw {
     pub(crate) fn to_resolved(self) -> Result<ResolvedWasmQuota, PluginError> {
         let q = |raw: Option<u64>, max: u64| match raw {
@@ -909,7 +882,6 @@ impl WasmQuotaRaw {
         })
     }
 }
-
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct WasmManifestRaw {
@@ -924,7 +896,6 @@ pub(crate) struct WasmManifestRaw {
     pub capabilities: Vec<WasmCapabilityRaw>,
     pub quota: Option<WasmQuotaRaw>,
 }
-
 /// Strictly parses a WASM `manifest.json` (fail-closed on unknown fields or zero quotas).
 pub(crate) fn parse_wasm_manifest(bytes: &[u8]) -> Result<WasmManifestRaw, PluginError> {
     let m: WasmManifestRaw = decode_bounded_json(bytes, MAX_MANIFEST_BYTES)
@@ -937,7 +908,6 @@ pub(crate) fn parse_wasm_manifest(bytes: &[u8]) -> Result<WasmManifestRaw, Plugi
     }
     Ok(m)
 }
-
 pub(super) fn load_wasm_manifest_raw(
     p: &InstalledPlugin,
     mp: &Path,
@@ -951,34 +921,20 @@ pub(super) fn load_wasm_manifest_raw(
         .unwrap_or("manifest.json");
     parse_wasm_manifest(&read_bounded(&p.root_dir, name, MAX_MANIFEST_BYTES)?)
 }
-
 #[cfg(test)]
 pub(crate) fn build_wasm_register_manifest(
     p: &InstalledPlugin,
-    mp: &Path,
+    _mp: &Path,
 ) -> Result<Value, PluginError> {
-    if let Some(ref frozen) = p.trust.integrity.wasm_package {
-        return Ok(build_wasm_wire_manifest_and_hash(
-            &p.id,
-            &p.trust.signer,
-            &frozen.manifest_bytes,
-            &frozen.wasm_bytes,
-        )?
-        .0);
-    }
-    let m = load_wasm_manifest_raw(p, mp)?;
-    let r = m.quota.unwrap_or_default().to_resolved()?;
-    let quota = json!({
-        "max_memory_bytes": r.max_memory_bytes, "max_fuel": r.max_fuel,
-        "max_output_bytes": r.max_output_bytes, "max_duration_ms": r.max_duration_ms,
-        "max_concurrent_requests": r.max_concurrent_requests,
-    });
-    let caps: Vec<WasmCapabilityRaw> = m.capabilities.into_iter().take(128).collect();
-    let ver = non_empty(m.version.as_deref()).unwrap_or("0.1.0");
-    let sig = non_empty(Some(&p.trust.signer)).unwrap_or("sparkflow.local.wasm");
-    Ok(json!({ "id": p.id, "version": ver, "signer": sig, "capabilities": caps, "quota": quota }))
+    let f = p
+        .trust
+        .integrity
+        .wasm_package
+        .as_ref()
+        .ok_or_else(|| PluginError::InvalidManifest("missing frozen wasm package".into()))?;
+    let (id, sig) = (&p.id, &p.trust.signer);
+    Ok(build_wasm_wire_manifest_and_hash(id, sig, &f.manifest_bytes, &f.wasm_bytes)?.0)
 }
-
 pub(super) fn default_async_timeout() -> Duration {
     Duration::from_millis(DEFAULT_SCRIPT_TIMEOUT_MS.min(MAX_SCRIPT_TIMEOUT_MS))
 }
@@ -987,10 +943,16 @@ pub(super) fn default_async_timeout() -> Duration {
 mod tests {
     use super::*;
 
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+    fn flag(v: bool) -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(v))
+    }
     fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
         let dl = Instant::now() + timeout;
         while !pred() && Instant::now() < dl {
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(ms(5));
         }
         pred()
     }
@@ -1004,7 +966,7 @@ mod tests {
     }
     impl Drop for SlowDropSession {
         fn drop(&mut self) {
-            let _ = wait_until(Duration::from_secs(2), || self.0.load(Ordering::Acquire));
+            let _ = wait_until(ms(2000), || self.0.load(Ordering::Acquire));
             *self.1.1.lock().unwrap() = Some(thread::current().id());
             self.1.0.store(true, Ordering::Release);
         }
@@ -1013,31 +975,32 @@ mod tests {
         let r = Arc::clone(rel);
         thread::spawn(move || {
             while !r.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(ms(5));
             }
         })
+    }
+    fn fill_slots<S: Send + 'static>(map: &SessionMap<String, S>) -> Vec<SessionSlot<S>> {
+        (0..MAX_SESSION_SLOTS)
+            .map(|i| get_or_insert_slot(map, format!("slot-{i:02}")).unwrap())
+            .collect()
     }
 
     #[test]
     fn active_child_registry_fails_closed_at_capacity_without_evicting_existing_pids() {
         let reg = ActiveChildRegistry::default();
         let mut guards: Vec<_> = (1..=(MAX_ACTIVE_CHILDREN as u32))
-            .map(|i| reg.register(10_000 + i).expect("register"))
+            .map(|i| reg.register(10_000 + i).unwrap())
             .collect();
-        let err = reg.register(99_999).err().expect("must fail closed");
-        assert!(err.to_string().contains("capacity reached"), "{err}");
+        let err = reg.register(99_999).err().expect("fail closed");
         let tracked = reg.active_pids();
-        assert!(
-            tracked.len() == MAX_ACTIVE_CHILDREN
-                && tracked.contains(&10_001)
-                && tracked.contains(&(10_000 + MAX_ACTIVE_CHILDREN as u32))
-                && !tracked.contains(&99_999)
-        );
+        assert!(err.to_string().contains("capacity reached"));
+        assert_eq!(tracked.len(), MAX_ACTIVE_CHILDREN);
+        assert!(tracked.contains(&10_001) && !tracked.contains(&99_999));
+        assert!(tracked.contains(&(10_000 + MAX_ACTIVE_CHILDREN as u32)));
         drop(guards.remove(0));
         let extra = reg.register(88_888).expect("released slot");
-        assert!(
-            reg.active_pids().len() == MAX_ACTIVE_CHILDREN && reg.active_pids().contains(&88_888)
-        );
+        assert_eq!(reg.active_pids().len(), MAX_ACTIVE_CHILDREN);
+        assert!(reg.active_pids().contains(&88_888));
         drop((extra, guards));
         assert!(reg.active_pids().is_empty());
     }
@@ -1045,31 +1008,24 @@ mod tests {
     #[test]
     fn session_slot_pool_fails_closed_when_all_slots_are_busy_without_evicting_locked_slot() {
         let map_lock: SessionMap<String, u32> = Mutex::new(BTreeMap::new());
-        let slots: Vec<_> = (0..MAX_SESSION_SLOTS)
-            .map(|i| get_or_insert_slot(&map_lock, format!("slot-{i:02}")).expect("insert"))
-            .collect();
+        let slots = fill_slots(&map_lock);
         let mut guards: Vec<_> = slots.iter().map(|s| s.lock().unwrap()).collect();
-        guards
-            .iter_mut()
-            .enumerate()
-            .for_each(|(i, g)| **g = Some(i as u32));
+        for (i, g) in guards.iter_mut().enumerate() {
+            **g = Some(i as u32);
+        }
         assert!(get_or_insert_slot(&map_lock, "overflow".into()).is_none());
         let check = |skip: usize| {
             let map = map_lock.lock().unwrap();
             assert_eq!(map.len(), MAX_SESSION_SLOTS);
             for (i, orig) in slots.iter().enumerate().skip(skip) {
-                assert!(Arc::ptr_eq(orig, map.get(&format!("slot-{i:02}")).unwrap()));
+                assert!(Arc::ptr_eq(orig, &map[&format!("slot-{i:02}")]));
             }
             map
         };
         assert!(!check(0).contains_key("overflow"));
         drop(guards.remove(0));
-        assert!(
-            get_or_insert_slot(&map_lock, "overflow".into())
-                .expect("evict idle")
-                .try_lock()
-                .is_ok()
-        );
+        let ov = get_or_insert_slot(&map_lock, "overflow".into()).unwrap();
+        assert!(ov.try_lock().is_ok());
         let map = check(1);
         assert!(!map.contains_key("slot-00") && map.contains_key("overflow"));
         drop((map, guards));
@@ -1077,57 +1033,51 @@ mod tests {
 
     #[test]
     fn join_bounded_hands_unfinished_handle_to_reaper_without_detaching() {
-        let (rel, exited) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
+        let (rel, exited) = (flag(false), flag(false));
         let (r, e) = (Arc::clone(&rel), Arc::clone(&exited));
         let slow = thread::spawn(move || {
             while !r.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(2));
+                thread::sleep(ms(2));
             }
             e.store(true, Ordering::Release);
         });
         let (mut handles, t0) = (vec![thread::spawn(|| {}), slow], Instant::now());
-        join_bounded(&mut handles, Duration::from_millis(25));
-        assert!(handles.is_empty() && t0.elapsed() < Duration::from_millis(120));
+        join_bounded(&mut handles, ms(25));
+        assert!(handles.is_empty() && t0.elapsed() < ms(120));
         assert!(!exited.load(Ordering::Acquire) && plugin_reaper::pending_cleanup_count() >= 1);
         rel.store(true, Ordering::Release);
-        assert!(wait_until(Duration::from_secs(2), || exited.load(Ordering::Acquire)));
+        assert!(wait_until(ms(2000), || exited.load(Ordering::Acquire)));
     }
 
     #[test]
     fn eviction_and_shutdown_handoff_slow_drop_sessions_asynchronously() {
-        let (caller_tid, gate) = (thread::current().id(), Arc::new(AtomicBool::new(false)));
+        let (caller_tid, gate) = (thread::current().id(), flag(false));
         let map_lock: SessionMap<String, SlowDropSession> = Mutex::new(BTreeMap::new());
-        let slots: Vec<_> = (0..MAX_SESSION_SLOTS)
-            .map(|i| get_or_insert_slot(&map_lock, format!("slot-{i:02}")).expect("insert"))
-            .collect();
+        let slots = fill_slots(&map_lock);
         let (s0, r0) = SlowDropSession::new(&gate);
         *slots[0].lock().unwrap() = Some(s0);
         let guards: Vec<_> = slots.iter().skip(1).map(|s| s.lock().unwrap()).collect();
         let t0 = Instant::now();
         assert!(get_or_insert_slot(&map_lock, "overflow".into()).is_some());
-        assert!(t0.elapsed() < Duration::from_millis(100) && !r0.0.load(Ordering::Acquire));
+        assert!(t0.elapsed() < ms(100) && !r0.0.load(Ordering::Acquire));
         drop(guards);
-
         let ((s1, r1), (s2, r2)) = (SlowDropSession::new(&gate), SlowDropSession::new(&gate));
         (*slots[1].lock().unwrap(), *slots[2].lock().unwrap()) = (Some(s1), Some(s2));
-        let (busy_slot, (acq_tx, acq_rx)) = (Arc::clone(&slots[2]), mpsc::channel());
+        let (busy, (acq_tx, acq_rx)) = (Arc::clone(&slots[2]), mpsc::channel());
         let holder = thread::spawn(move || {
-            let _g = busy_slot.lock().unwrap();
+            let _g = busy.lock().unwrap();
             acq_tx.send(()).unwrap();
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(ms(15));
         });
         acq_rx.recv().unwrap();
-        let (t1, dl) = (Instant::now(), Instant::now() + Duration::from_millis(80));
-        clear_busy_slots_until(clear_idle_slots(take_session_slots(&map_lock, dl)), dl);
-        assert!(t1.elapsed() < Duration::from_millis(200));
+        let (t1, dl) = (Instant::now(), Instant::now() + ms(80));
+        clear_busy_slots_until(take_and_clear_idle_slots(&map_lock, dl), dl);
+        assert!(t1.elapsed() < ms(200));
         drop(slots);
         holder.join().unwrap();
         gate.store(true, Ordering::Release);
         let recs = [&r0, &r1, &r2];
-        assert!(wait_until(Duration::from_secs(2), || recs
+        assert!(wait_until(ms(2000), || recs
             .iter()
             .all(|r| r.0.load(Ordering::Acquire))));
         recs.iter()
@@ -1137,12 +1087,8 @@ mod tests {
     #[test]
     fn shutdown_hosts_bounded_never_blocks_on_locked_slot() {
         let core = BridgeCore::default();
-        let locked = get_or_insert_slot(&core.script_host_sessions, "busy.script".into()).unwrap();
-        let _idle = get_or_insert_slot(
-            &core.wasm_host_sessions,
-            (PathBuf::from("wasm-host"), "idle.wasm".into()),
-        )
-        .unwrap();
+        let locked = get_or_insert_slot(&core.script_host_sessions, "busy".into()).unwrap();
+        let _idle = get_or_insert_slot(&core.wasm_host_sessions, (PathBuf::from("w"), "i".into()));
         let ((acq_tx, acq_rx), (rel_tx, rel_rx)) = (mpsc::channel(), mpsc::channel());
         let holder = thread::spawn(move || {
             let _g = locked.lock().unwrap();
@@ -1150,27 +1096,21 @@ mod tests {
             let _ = rel_rx.recv();
         });
         acq_rx.recv().unwrap();
-        let start = Instant::now();
-        core.shutdown_hosts_bounded(Duration::from_millis(40));
-        let elapsed = start.elapsed();
+        let t0 = Instant::now();
+        core.shutdown_hosts_bounded(ms(40));
+        let elapsed = t0.elapsed();
         let _ = rel_tx.send(());
         holder.join().unwrap();
-        assert!(elapsed < Duration::from_millis(120), "blocked: {elapsed:?}");
-        assert!(
-            core.is_shutting_down()
-                && core.script_host_sessions.lock().unwrap().is_empty()
-                && core.wasm_host_sessions.lock().unwrap().is_empty()
-        );
+        assert!(elapsed < ms(120) && core.is_shutting_down());
+        assert!(core.script_host_sessions.lock().unwrap().is_empty());
+        assert!(core.wasm_host_sessions.lock().unwrap().is_empty());
     }
 
     #[test]
     fn clear_busy_slots_and_join_bounded_never_starve_cleanup_workers() {
-        let (rel, gate) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
+        let (rel, gate) = (flag(false), flag(false));
         let mut handles: Vec<_> = (0..4).map(|_| spawn_gated(&rel)).collect();
-        join_bounded(&mut handles, Duration::from_millis(10));
+        join_bounded(&mut handles, ms(10));
         let (mut recs, mut slots) = (Vec::new(), Vec::new());
         for _ in 0..4 {
             let (sess, rec) = SlowDropSession::new(&gate);
@@ -1178,20 +1118,76 @@ mod tests {
             slots.push(Arc::new(Mutex::new(Some(sess))));
         }
         let guards: Vec<_> = slots.iter().map(|s| s.lock().unwrap()).collect();
-        clear_busy_slots_until(slots.clone(), Instant::now() + Duration::from_millis(5));
+        clear_busy_slots_until(slots.clone(), Instant::now() + ms(5));
         let ((done_tx, done_rx), t0) = (mpsc::sync_channel(1), Instant::now());
         plugin_reaper::submit_cleanup(move || {
             let _ = done_tx.send(());
         });
-        done_rx
-            .recv_timeout(Duration::from_millis(100))
-            .expect("submit_cleanup starved by wedged busy slots/handles");
-        assert!(t0.elapsed() < Duration::from_millis(100));
+        done_rx.recv_timeout(ms(100)).expect("cleanup starved");
+        assert!(t0.elapsed() < ms(100));
         rel.store(true, Ordering::Release);
         drop(guards);
         gate.store(true, Ordering::Release);
-        assert!(wait_until(Duration::from_secs(2), || recs
+        assert!(wait_until(ms(2000), || recs
             .iter()
             .all(|r| r.0.load(Ordering::Acquire))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_child_slot_shutdown_race_reaps_child_holds_guard_and_runs_cleanup_after_exit() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let pid_alive = |pid: u32| {
+            Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_dir = tmp.path().join("sock");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let core = BridgeCore::default();
+        let res = core.reserve_child_slot().unwrap();
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        core.begin_shutdown();
+        let st = Arc::new([
+            AtomicBool::new(false),
+            AtomicBool::new(true),
+            AtomicBool::new(true),
+        ]);
+        let (s, c, d, t0) = (
+            Arc::clone(&st),
+            core.clone(),
+            sock_dir.clone(),
+            Instant::now(),
+        );
+        let cb: Box<dyn FnOnce() + Send> = Box::new(move || {
+            s[1].store(pid_alive(pid), Ordering::Release);
+            s[2].store(
+                c.active_children.active_pids().contains(&pid),
+                Ordering::Release,
+            );
+            let _ = std::fs::remove_dir_all(&d);
+            s[0].store(true, Ordering::Release);
+        });
+        let err = core.bind_child_slot(res, child, Some(cb)).err().unwrap();
+        assert!(err.to_string().contains("shutting down") && t0.elapsed() < ms(100));
+        assert!(core.active_children.active_pids().contains(&pid) || !pid_alive(pid));
+        assert!(wait_until(ms(3000), || st[0].load(Ordering::Acquire)));
+        assert!(!st[1].load(Ordering::Acquire) && !st[2].load(Ordering::Acquire));
+        assert!(
+            !pid_alive(pid) && !sock_dir.exists() && core.active_children.active_pids().is_empty()
+        );
     }
 }
