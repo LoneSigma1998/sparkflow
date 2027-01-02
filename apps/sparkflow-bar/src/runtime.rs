@@ -97,7 +97,15 @@ pub struct KernelRuntime {
 impl Drop for KernelRuntime {
     fn drop(&mut self) {
         self.shared.rerun_generation.fetch_add(1, Ordering::AcqRel);
-        self.shared.notify_shutdown();
+        let cb = {
+            let _q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.notify_shutdown();
+            self.last_refresh_callback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        };
+        drop(cb);
         if let Some(handle) = self.worker_handle.take()
             && handle.thread().id() != thread::current().id()
         {
@@ -1156,14 +1164,9 @@ mod tests {
         );
 
         // Succeeds only when discovery, registration, and verification all pass.
+        let win = || PathBuf::from(r"C:\Windows");
         assert!(
-            verify_windows_system_root_with(
-                true,
-                || Some(PathBuf::from(r"C:\Windows")),
-                |_| Ok(()),
-                || Ok(PathBuf::from(r"C:\Windows")),
-            )
-            .is_ok()
+            verify_windows_system_root_with(true, || Some(win()), |_| Ok(()), || Ok(win())).is_ok()
         );
 
         // Non-OS-action test mode logs but does not fail closed.

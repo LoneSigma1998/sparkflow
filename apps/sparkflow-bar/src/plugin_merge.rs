@@ -7,6 +7,7 @@ use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sparkflow_core_protocol::decode_bounded_json;
 use sparkflow_core_search::SearchItem;
 use sparkflow_ui_protocol::{
@@ -231,7 +232,9 @@ pub fn validate_quicklook_target(raw: &str) -> Option<String> {
 
 /// Strictly validates an Alfred v2 `quicklookurl`, delegating to [`validate_quicklook_target`].
 pub fn validate_quicklook_url(raw: &str) -> Result<String, PluginError> {
-    validate_quicklook_target(raw).ok_or_else(|| PluginError::UnsafePath(raw.to_owned()))
+    let h = || hex::encode(Sha256::digest(raw.as_bytes()));
+    validate_quicklook_target(raw)
+        .ok_or_else(|| PluginError::UnsafePath(format!("sha256={} len={}", h(), raw.len())))
 }
 
 /// Resolves a QuickLook target safely against `plugin_root`, rejecting any symlink on every
@@ -275,8 +278,9 @@ pub fn validate_variables(vars: &BTreeMap<String, String>) -> Result<(), PluginE
             return Err(bad_json(format!("invalid variable key `{k}`")));
         }
         if v.len() > MAX_ALFRED_VARIABLE_VALUE_BYTES || v.contains('\0') {
-            let m = format!("variable `{k}` exceeds {MAX_ALFRED_VARIABLE_VALUE_BYTES}B or NUL");
-            return Err(bad_json(m));
+            return Err(bad_json(format!(
+                "variable `{k}` exceeds {MAX_ALFRED_VARIABLE_VALUE_BYTES}B or NUL"
+            )));
         }
     }
     Ok(())
@@ -838,20 +842,19 @@ pub fn parse_alfred_batch(plugin_id: &str, bytes: &[u8]) -> Result<PluginQueryBa
         decode_bounded_json(bytes, MAX_STDOUT_BYTES).map_err(|e| bad_json(e.to_string()))?;
     let obj = as_obj(&root, "root must be object")?;
     let resp_vars = parse_vars(obj.get("variables"))?;
-    let rerun_secs = match obj.get("rerun").filter(|v| !v.is_null()) {
-        Some(v) => {
-            let n = v
-                .as_f64()
+    let rerun_secs = obj
+        .get("rerun")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_f64()
                 .filter(|n| n.is_finite())
-                .ok_or_else(|| bad_json("rerun must be finite"))?;
-            Some(n.clamp(MIN_RERUN_SECS, MAX_RERUN_SECS))
-        }
-        None => None,
+                .map(|n| n.clamp(MIN_RERUN_SECS, MAX_RERUN_SECS))
+                .ok_or_else(|| bad_json("rerun must be finite"))
+        })
+        .transpose()?;
+    let Some(raw_items) = obj.get("items").and_then(Value::as_array) else {
+        return Err(bad_json("missing items"));
     };
-    let raw_items = obj
-        .get("items")
-        .and_then(Value::as_array)
-        .ok_or_else(|| bad_json("missing items"))?;
     let source = format!("plugin:{plugin_id}");
     let (mut warnings, mut items) = (Vec::new(), Vec::new());
     for (idx, raw) in raw_items.iter().take(MAX_ALFRED_ITEMS).enumerate() {
@@ -864,17 +867,19 @@ pub fn parse_alfred_batch(plugin_id: &str, bytes: &[u8]) -> Result<PluginQueryBa
         let subtitle = opt_str(it.get("subtitle"));
         let arg = parse_arg(it.get("arg"))?;
         let autocomplete = opt_str(it.get("autocomplete"));
-        let valid = match it.get("valid").filter(|v| !v.is_null()) {
-            Some(v) => v.as_bool().ok_or_else(|| bad_json("valid must be bool"))?,
-            None => true,
-        };
+        let valid = it
+            .get("valid")
+            .filter(|v| !v.is_null())
+            .map_or(Ok(true), |v| {
+                v.as_bool().ok_or_else(|| bad_json("valid must be bool"))
+            })?;
         let mut merged_vars = resp_vars.clone();
         merged_vars.extend(parse_vars(it.get("variables"))?);
         validate_variables(&merged_vars)?;
         let icon = opt_icon(it.get("icon"), &item_id, "icon", &mut warnings);
         let quicklook_url = opt_str(it.get("quicklookurl")).and_then(|u| {
-            let r = validate_quicklook_url(&u);
-            r.map_err(|e| warnings.push(format!("{item_id}: rejected quicklookurl: {e}")))
+            validate_quicklook_url(&u)
+                .map_err(|e| warnings.push(format!("{item_id}: rejected quicklookurl: {e}")))
                 .ok()
         });
         let mut mods = BTreeMap::new();
@@ -1152,19 +1157,15 @@ mod tests {
         assert!(ic("../../etc/passwd", None).is_err() && ic("icons/a\0b.png", None).is_err());
         assert!(ic("file:///etc/passwd", Some("fileicon")).is_err());
         assert!(ic("../evil", Some("filetype")).is_err());
-        assert!(
-            matches!(ic("public.jpeg", Some("filetype")), Ok(i) if i.kind == PluginIconKind::FileType)
-        );
-        assert!(
-            matches!(ic("/Applications/Safari.app", Some("fileicon")), Ok(i) if i.kind == PluginIconKind::FileIcon)
-        );
+        let (ft, fi) = (PluginIconKind::FileType, PluginIconKind::FileIcon);
+        assert!(matches!(ic("public.jpeg", Some("filetype")), Ok(i) if i.kind == ft));
+        assert!(matches!(ic("/Applications/Safari.app", Some("fileicon")), Ok(i) if i.kind == fi));
 
         let raw = br#"{"items":[{"uid":"x","title":"Evil","quicklookurl":"/etc/passwd","icon":{"path":"../../etc/passwd"}}]}"#;
         let batch = parse_alfred_batch("evil.plugin", raw).unwrap();
         let m = &batch.items[0].meta;
         assert!(m.quicklook_url.is_none() && resolve_plugin_quicklook(m).is_none());
         assert!(m.icon.is_none() && batch.warnings.len() == 2);
-
         let many: BTreeMap<_, _> = (0..=MAX_ALFRED_VARIABLES)
             .map(|i| (format!("k{i}"), "v"))
             .collect();
@@ -1173,11 +1174,8 @@ mod tests {
             serde_json::json!({ "variables": many, "items": [] }),
             serde_json::json!({ "variables": { "big": big }, "items": [] }),
         ] {
-            let b = serde_json::to_vec(&v).unwrap();
-            assert!(matches!(
-                parse_alfred_batch("p", &b),
-                Err(PluginError::InvalidAlfredJson(_))
-            ));
+            let err = parse_alfred_batch("p", &serde_json::to_vec(&v).unwrap());
+            assert!(matches!(err, Err(PluginError::InvalidAlfredJson(_))));
         }
 
         let mut fb = PluginItemMeta {
