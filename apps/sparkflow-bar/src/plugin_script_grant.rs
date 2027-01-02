@@ -241,12 +241,20 @@ pub(crate) fn mint_core_grant_token(
         &serde_json::to_vec(&workflow_doc).map_err(|e| PluginError::Execution(e.to_string()))?,
     );
     let dependency_lock_hash = normalized_lock_hex(plugin)?;
+    let trimmed_script = script_path_str.trim();
+    let without_verbatim = trimmed_script
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed_script.strip_prefix(r"\\?\unc\"))
+        .map(|rest| format!("unc/{rest}"))
+        .unwrap_or_else(|| {
+            trimmed_script
+                .strip_prefix(r"\\?\")
+                .unwrap_or(trimmed_script)
+                .to_owned()
+        });
     let resource = format!(
         "script://{}",
-        script_path_str
-            .trim()
-            .replace('\\', "/")
-            .trim_start_matches('/')
+        without_verbatim.replace('\\', "/").trim_start_matches('/')
     );
     let claims = CoreGrantClaims {
         grant_id: grant_id.to_owned(),

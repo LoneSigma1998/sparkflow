@@ -307,6 +307,7 @@ pub(super) struct ChildSlotReservation {
     registry: ActiveChildRegistry,
 }
 impl ChildSlotReservation {
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn take_cleanup_slot(&mut self) -> Option<CleanupSlotReservation> {
         self.cleanup_slot.take()
     }

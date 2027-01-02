@@ -303,7 +303,6 @@ pub(super) fn invoke_via_script_host(
         return ScriptHostOutcome::ProtocolError("unexpected script-host invoke reply".into());
     };
     if res.pointer("/output/timed_out") == Some(&Value::Bool(true)) {
-        evict_script_session_async(&mut guard, Some(req_id));
         return ScriptHostOutcome::TimedOut;
     }
     let status = res.pointer("/output/status").and_then(Value::as_i64);
@@ -465,7 +464,6 @@ pub(crate) fn try_script_host(
         return ScriptHostOutcome::ProtocolError("unexpected script-host query reply".into());
     };
     if res.pointer("/output/timed_out") == Some(&Value::Bool(true)) {
-        evict_script_session_async(&mut guard, Some(req_id));
         return ScriptHostOutcome::TimedOut;
     }
     let status = res.pointer("/output/status").and_then(Value::as_i64);

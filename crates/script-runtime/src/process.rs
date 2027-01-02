@@ -686,7 +686,14 @@ fn spawn_supervised_child(
             return Ok(SupervisedChild::new_restricted(restricted, job, held));
         }
         let _ = (original_program, controlled_path);
-        let mut command = Command::new(spawn_program);
+        let raw_program = spawn_program.to_string_lossy();
+        let clean_program = raw_program
+            .strip_prefix(r"\\?\")
+            .filter(|rest| {
+                rest.len() >= 3 && rest.as_bytes()[1] == b':' && rest.as_bytes()[2] == b'\\'
+            })
+            .unwrap_or(raw_program.as_ref());
+        let mut command = Command::new(clean_program);
         command
             .args(effective_args)
             .stdin(Stdio::null())

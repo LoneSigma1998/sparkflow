@@ -11,16 +11,19 @@
 //!   `Enter` refusal.
 //! - `P1-20`: $O(n)$ structured redaction + precomputed semantic docs (256 × 4,096 B `< 50ms`).
 
+#[cfg(unix)]
 use crate::executor_reaper::PipeTeardownReaper;
 use crate::smart_clipboard::SmartClipboardSession;
 use crate::smart_clipboard_time::days_from_civil;
 use crate::{
     ActionError, ActionKind, ActionRequest, ClipboardCapture, ClipboardDateFilter,
-    ClipboardItemKind, ClipboardOutcome, CommandSpec, ExecutionEffect, ExternalAuthorization,
-    GrantApprovalSource, KernelConfig, LaunchMode, PermissionChoice, RecordingExecutor, Snippet,
+    ClipboardItemKind, ClipboardOutcome, ExecutionEffect, ExternalAuthorization,
+    GrantApprovalSource, KernelConfig, PermissionChoice, RecordingExecutor, Snippet,
     SparkflowKernel, TargetPlatform, WorkflowTrustMetadata, build_command_spec_for_platform,
-    classify_clipboard_kind, execute_command_spec, redact_sensitive_text,
+    classify_clipboard_kind, redact_sensitive_text,
 };
+#[cfg(unix)]
+use crate::{CommandSpec, LaunchMode, execute_command_spec};
 use sparkflow_core_index::ClipboardSourceFlags;
 use sparkflow_ui_protocol::{
     Button, Component, SemanticNode, UiIntent, UiIntentKind, UiLimits, validate_snapshot,

@@ -141,11 +141,24 @@ pub(super) fn unique_suffix() -> u128 {
 }
 
 pub(super) fn script_resource(program: &str) -> Result<String, HostError> {
-    let normalized = program.trim().replace('\\', "/");
-    if normalized.is_empty() || normalized.contains('\0') {
+    let trimmed = program.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(HostError::CapabilityDenied("invalid script path".into()));
     }
-    Ok(format!("script://{}", normalized.trim_start_matches('/')))
+    // Strip Windows verbatim prefix (`\\?\` / `\\?\UNC\`) before normalizing to
+    // a `script://` URI so `ResourceScope::exact` does not reject canonical
+    // Windows paths as `?` globs while still rejecting literal `?` elsewhere.
+    let without_verbatim = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+        .map(|rest| format!("unc/{rest}"))
+        .unwrap_or_else(|| trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed).to_owned());
+    let normalized = without_verbatim.replace('\\', "/");
+    let body = normalized.trim_start_matches('/');
+    if body.is_empty() {
+        return Err(HostError::CapabilityDenied("invalid script path".into()));
+    }
+    Ok(format!("script://{body}"))
 }
 
 pub(crate) fn build_process_spec(
@@ -246,4 +259,33 @@ pub(super) fn execute(
         status: output.status.and_then(|status| status.code()),
         timed_out: output.timed_out,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::script_resource;
+    use sparkflow_core_capability::ResourceScope;
+
+    #[test]
+    fn script_resource_strips_windows_verbatim_prefix_and_passes_exact_scope() {
+        let win = script_resource(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\sf-sc-1\run.py")
+            .expect("win verbatim");
+        assert_eq!(
+            win,
+            "script://C:/Users/runneradmin/AppData/Local/Temp/sf-sc-1/run.py"
+        );
+        ResourceScope::exact([win.as_str()]).expect("windows verbatim path passes ResourceScope");
+
+        let unc = script_resource(r"\\?\UNC\server\share\run.py").expect("win unc");
+        assert_eq!(unc, "script://unc/server/share/run.py");
+        ResourceScope::exact([unc.as_str()]).expect("windows UNC path passes ResourceScope");
+
+        let unix = script_resource("/tmp/sf-sc-1/run.py").expect("unix");
+        assert_eq!(unix, "script://tmp/sf-sc-1/run.py");
+        ResourceScope::exact([unix.as_str()]).expect("unix path passes ResourceScope");
+
+        // Literal `?` outside the `\\?\` prefix MUST still be rejected as a glob!
+        let bad = script_resource("/tmp/evil?.py").expect("literal glob string");
+        assert!(ResourceScope::exact([bad.as_str()]).is_err());
+    }
 }

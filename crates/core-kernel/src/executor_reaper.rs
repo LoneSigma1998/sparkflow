@@ -548,12 +548,12 @@ impl PipeTeardownReaper {
         self.state.joined_total.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn detached_pending_count(&self) -> usize {
         self.state.detached_pending.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn detached_reaped_count(&self) -> u64 {
         self.state.detached_reaped_total.load(Ordering::Acquire)
     }

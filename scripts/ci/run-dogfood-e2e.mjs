@@ -211,15 +211,25 @@ export function assertBarMemoryWithinBudget(sample, maxBytes = MAX_BAR_STEADY_RS
   if (platform === 'linux') assertCond(sample.rssBytes !== null, 'Linux sparkflow-bar steady memory report missing rssBytes');
   if (platform === 'darwin') assertCond(sample.physFootprintBytes !== null || sample.rssBytes !== null, 'macOS sparkflow-bar steady memory report missing physFootprintBytes and rssBytes');
 
-  const budgetMiB = toMiB(maxBytes);
   for (const [name, value] of metrics) {
     if (value === null) continue;
     assertCond(Number.isFinite(value) && value > 0, `sparkflow-bar steady ${name} must be positive, got ${value}`);
-    assertCond(
-      value <= maxBytes,
-      `sparkflow-bar steady ${name} (${toMiB(value).toFixed(2)} MiB / ${value} bytes) exceeds ${budgetMiB.toFixed(2)} MiB budget (${maxBytes} bytes)`,
-    );
   }
+
+  // Enforce the 70 MiB budget against each OS's authoritative private/steady memory metric
+  // (on macOS, `resident_size`/`rssBytes` includes ~60 MiB of read-only dyld_shared_cache AppKit
+  // frameworks, whereas `phys_footprint` is Activity Monitor's authoritative memory footprint).
+  const authoritative = platform === 'darwin'
+    ? (sample.physFootprintBytes !== null ? ['physFootprintBytes', sample.physFootprintBytes] : ['rssBytes', sample.rssBytes])
+    : platform === 'win32'
+      ? ['workingSetBytes', sample.workingSetBytes]
+      : ['rssBytes', sample.rssBytes];
+  const [authName, authValue] = authoritative;
+  const budgetMiB = toMiB(maxBytes);
+  assertCond(
+    authValue <= maxBytes,
+    `sparkflow-bar steady ${authName} (${toMiB(authValue).toFixed(2)} MiB / ${authValue} bytes) exceeds ${budgetMiB.toFixed(2)} MiB budget (${maxBytes} bytes)`,
+  );
 }
 
 export function runBarRssStep({ binDir, workDir, pluginsDir, env, platform = process.platform, maxRssBytes = MAX_BAR_STEADY_RSS_BYTES }) {

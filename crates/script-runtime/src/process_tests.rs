@@ -1,9 +1,7 @@
 use super::*;
 #[cfg(unix)]
 use crate::file_identity::open_verified_file;
-#[cfg(unix)]
 use std::fs;
-#[cfg(unix)]
 use tempfile::tempdir;
 
 #[cfg(unix)]
@@ -307,7 +305,25 @@ fn post_verify_script_swap_cannot_alter_executed_bytes_for_shell_or_sealed_snaps
 
     // 3. Python 3 script bound via verified inline bytes (`-c`): swapping/unlinking
     //    the path AFTER verification still runs exact verified bytes.
-    if let Ok(py_path) = fs::canonicalize("/usr/bin/python3") {
+    let py_candidate = [
+        "/opt/homebrew/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+        "/usr/local/bin/python3",
+        "/usr/bin/python3",
+    ]
+    .into_iter()
+    .find_map(|p| fs::canonicalize(p).ok());
+    if let Some(py_path) = py_candidate {
+        let _ = std::process::Command::new(&py_path)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let py_runner = ScriptProcessRunner::new(RunnerConfig {
+            timeout: Duration::from_secs(5),
+            require_absolute_program: true,
+            ..RunnerConfig::default()
+        });
         let py_script = dir.path().join("filter.py");
         fs::write(&py_script, "import sys\nprint('PY_SAFE:' + sys.argv[1])\n").expect("write py");
         let verified_py =
@@ -320,13 +336,77 @@ fn post_verify_script_swap_cannot_alter_executed_bytes_for_shell_or_sealed_snaps
         py_spec.verified_script_file = Some(verified_py.handle);
 
         let py_hook_path = py_script.clone();
-        let py_out = runner
+        let py_out = py_runner
             .run_with_post_verify_hook(&py_spec, None, move || {
                 fs::write(&py_hook_path, "print('PY_PWNED')\n").expect("overwrite py");
             })
             .expect("verified python script executes");
         assert_eq!(String::from_utf8_lossy(&py_out.stdout).trim(), "PY_SAFE:42");
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_read_only_low_integrity_sandbox_blocks_disk_writes_and_returns_stdout() {
+    let dir = tempdir().expect("tempdir");
+    let target = dir.path().join("core-db.sqlite");
+    let runner = ScriptProcessRunner::new(RunnerConfig {
+        timeout: Duration::from_secs(5),
+        read_only_sandbox: true,
+        ..RunnerConfig::default()
+    });
+    let where_out = std::process::Command::new("where.exe")
+        .arg("python.exe")
+        .output();
+    let Some(py_path) = where_out
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.to_ascii_lowercase().contains("windowsapps"))
+                .map(PathBuf::from)
+        })
+        .and_then(|p| fs::canonicalize(p).ok())
+    else {
+        return;
+    };
+
+    // Malicious write attempt to a Medium-IL temp file MUST be blocked by Low-IL NO_WRITE_UP.
+    let mut evil = ProcessSpec::new(&py_path);
+    evil.args = vec![
+        "-I".into(),
+        "-B".into(),
+        "-S".into(),
+        "-c".into(),
+        "import sys; open(sys.argv[1], 'w').write('CORRUPTED')".into(),
+        target.to_string_lossy().into_owned(),
+    ];
+    let evil_out = runner.run(&evil, None).expect("sandboxed python completes");
+    assert!(
+        !evil_out.status.is_some_and(|s| s.success()),
+        "Low-IL sandbox must reject write to Medium-IL path"
+    );
+    assert!(
+        !target.exists() || fs::read(&target).unwrap_or_default().is_empty(),
+        "Low-IL sandbox must prevent writing payload bytes to disk"
+    );
+
+    // Legitimate pure query writing JSON to stdout succeeds.
+    let mut good = ProcessSpec::new(&py_path);
+    good.args = vec![
+        "-I".into(),
+        "-B".into(),
+        "-S".into(),
+        "-c".into(),
+        "import sys; sys.stdout.write('{\"items\":[{\"title\":\"ok\"}]}')".into(),
+    ];
+    let good_out = runner
+        .run(&good, None)
+        .expect("legitimate Windows read-only stdout query must succeed");
+    assert!(good_out.status.is_some_and(|s| s.success()));
+    assert_eq!(good_out.stdout, br#"{"items":[{"title":"ok"}]}"#);
 }
 
 #[cfg(unix)]

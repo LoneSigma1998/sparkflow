@@ -9,6 +9,7 @@ mod plugin_wasm_auth;
 use std::collections::{BTreeMap, HashSet};
 #[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::net::Shutdown;
@@ -448,6 +449,7 @@ impl WasmHostSession {
             return Err(WasmErr::TimedOut);
         }
         // P1-6: Reserve child + reaper slots UPFRONT BEFORE creating OS resources!
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut reservation = core.reserve_child_slot().map_err(|e| tr(e.to_string()))?;
         let (tok_hex, _) = SessionToken::generate().map_err(|e| tr(e.to_string()))?;
         let tok = decode_hex_32(&tok_hex).ok_or_else(|| tr("bad token".into()))?;

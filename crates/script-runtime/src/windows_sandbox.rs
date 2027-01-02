@@ -107,9 +107,10 @@ mod imp {
         },
         Security::{
             AllocateAndInitializeSid, CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, FreeSid,
-            SANDBOX_INERT, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SID_IDENTIFIER_AUTHORITY,
-            SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-            TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+            GetLengthSid, SANDBOX_INERT, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+            SID_IDENTIFIER_AUTHORITY, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+            TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+            TokenIntegrityLevel,
         },
         Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING},
         System::Threading::{
@@ -282,19 +283,33 @@ mod imp {
             return Err(io::Error::last_os_error());
         }
 
-        let mut tml = TOKEN_MANDATORY_LABEL {
-            Label: SID_AND_ATTRIBUTES {
-                Sid: low_sid,
-                Attributes: SE_GROUP_INTEGRITY,
-            },
-        };
+        let sid_len = unsafe { GetLengthSid(low_sid) } as usize;
+        let hdr_len = std::mem::size_of::<TOKEN_MANDATORY_LABEL>();
+        let total_len = hdr_len.saturating_add(sid_len);
+        // Pack `TOKEN_MANDATORY_LABEL` and the SID bytes contiguously in an 8-byte
+        // aligned buffer so `SetTokenInformation(TokenIntegrityLevel)` receives the
+        // full required `sizeof(TOKEN_MANDATORY_LABEL) + GetLengthSid(low_sid)`.
+        let mut tml_words = vec![0u64; total_len.div_ceil(std::mem::size_of::<u64>())];
+        let buf_ptr = tml_words.as_mut_ptr().cast::<u8>();
+        let sid_dst = unsafe { buf_ptr.add(hdr_len) };
+        // SAFETY: `low_sid` is valid for `sid_len` bytes and `sid_dst` is within `tml_words`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(low_sid.cast::<u8>(), sid_dst, sid_len);
+            let tml = TOKEN_MANDATORY_LABEL {
+                Label: SID_AND_ATTRIBUTES {
+                    Sid: sid_dst.cast(),
+                    Attributes: SE_GROUP_INTEGRITY,
+                },
+            };
+            std::ptr::write(buf_ptr.cast::<TOKEN_MANDATORY_LABEL>(), tml);
+        }
         // SAFETY: sets TokenIntegrityLevel to Low IL so NO_WRITE_UP blocks Medium/High writes.
         let set_ok = unsafe {
             SetTokenInformation(
                 restricted.raw(),
                 TokenIntegrityLevel,
-                (&mut tml as *mut TOKEN_MANDATORY_LABEL).cast(),
-                std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32,
+                buf_ptr.cast(),
+                total_len as u32,
             )
         };
         unsafe { FreeSid(low_sid) };
@@ -359,15 +374,23 @@ mod imp {
         let (stdout_read, stdout_write) = create_child_pipe()?;
         let (stderr_read, stderr_write) = create_child_pipe()?;
 
-        let wide_program: Vec<u16> = program
-            .to_string_lossy()
+        let strip_drive_verbatim = |p: &Path| -> String {
+            let raw = p.to_string_lossy();
+            raw.strip_prefix(r"\\?\")
+                .filter(|rest| {
+                    rest.len() >= 3 && rest.as_bytes()[1] == b':' && rest.as_bytes()[2] == b'\\'
+                })
+                .unwrap_or(raw.as_ref())
+                .to_owned()
+        };
+        let wide_program: Vec<u16> = strip_drive_verbatim(program)
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
         let mut wide_cmdline = build_windows_command_line(program, args);
         let wide_env = build_windows_environment_block(env);
         let wide_cwd: Option<Vec<u16>> = current_dir.map(|dir| {
-            dir.to_string_lossy()
+            strip_drive_verbatim(dir)
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect()

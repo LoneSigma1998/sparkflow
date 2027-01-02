@@ -1048,8 +1048,10 @@ test('parseBarRssOutput, assertBarMemoryWithinBudget, and runBarRssStep enforce 
   assert.throws(() => parseBarRssOutput('working_set_bytes=0 render_ms=1.0', 'win32'), /unparseable RSS output/);
   assert.throws(() => parseBarRssOutput('phys_footprint=0 resident_size=44040192 rss_kb=43008', 'darwin'), /unparseable RSS output/);
 
-  // Hard 70 MiB ceiling fails closed for rssBytes, physFootprintBytes, and workingSetBytes
+  // Hard 70 MiB ceiling fails closed for each platform's authoritative metric, while macOS
+  // keeps reporting `rssBytes` (which includes dyld_shared_cache AppKit) distinctly without false failure.
   const over70MiB = MAX_BAR_STEADY_RSS_BYTES + 1024;
+  assertBarMemoryWithinBudget({ rssBytes: 76 * 1024 * 1024, physFootprintBytes: 42 * 1024 * 1024, workingSetBytes: null }, MAX_BAR_STEADY_RSS_BYTES, 'darwin');
   assert.throws(() => assertBarMemoryWithinBudget({ rssBytes: over70MiB, physFootprintBytes: null, workingSetBytes: null }, MAX_BAR_STEADY_RSS_BYTES, 'linux'), /rssBytes.*exceeds 70\.00 MiB budget/);
   assert.throws(() => assertBarMemoryWithinBudget({ rssBytes: 40 * 1024 * 1024, physFootprintBytes: over70MiB, workingSetBytes: null }, MAX_BAR_STEADY_RSS_BYTES, 'darwin'), /physFootprintBytes.*exceeds 70\.00 MiB budget/);
   assert.throws(() => assertBarMemoryWithinBudget({ rssBytes: null, physFootprintBytes: null, workingSetBytes: over70MiB }, MAX_BAR_STEADY_RSS_BYTES, 'win32'), /workingSetBytes.*exceeds 70\.00 MiB budget/);

@@ -785,7 +785,7 @@ impl WarmPluginBridge {
 
     /// Test-only helper explicitly enabling direct OS-process execution ONLY for
     /// unit tests exercising direct-exec internals (`FrozenScriptFile` / `sanitized_env`).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     #[must_use]
     pub(crate) fn with_direct_exec_fallback_for_test(
         registry: PluginRegistry,

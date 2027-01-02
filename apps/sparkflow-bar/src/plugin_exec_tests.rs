@@ -33,6 +33,7 @@ fn wait_pid_dead(pid_str: &str, timeout: Duration) -> bool {
     !pid_is_alive(pid_str)
 }
 
+#[cfg(unix)]
 fn locate_built_script_host_binary() -> std::path::PathBuf {
     let name = format!(
         "sparkflow-script-host{}",
@@ -211,8 +212,9 @@ fn starter_uuid_generator_workflow_is_static_on_query_and_executes_only_with_gra
 
     // Granted invoke executes `run.py` and yields fresh UUID v4!
     let mut r1 = None;
+    let mut last_err1 = None;
     for _ in 0..8 {
-        if let Ok(r) = b.invoke_plugin(
+        match b.invoke_plugin(
             &p,
             &PluginInvokeRequest {
                 query: "sparkflow".into(),
@@ -221,26 +223,33 @@ fn starter_uuid_generator_workflow_is_static_on_query_and_executes_only_with_gra
             Some("grant-uuid-1"),
             Duration::from_millis(120),
         ) {
-            r1 = Some(r);
-            break;
+            Ok(r) => {
+                r1 = Some(r);
+                break;
+            }
+            Err(e) => last_err1 = Some(e),
         }
         thread::sleep(Duration::from_millis(25));
     }
-    let r1 = r1.expect("granted uuid invoke 1");
+    let r1 = r1.unwrap_or_else(|| panic!("granted uuid invoke 1 failed: {last_err1:?}"));
     let mut r2 = None;
+    let mut last_err2 = None;
     for _ in 0..8 {
-        if let Ok(r) = b.invoke_plugin(
+        match b.invoke_plugin(
             &p,
             &PluginInvokeRequest::default(),
             Some("grant-uuid-2"),
             Duration::from_millis(120),
         ) {
-            r2 = Some(r);
-            break;
+            Ok(r) => {
+                r2 = Some(r);
+                break;
+            }
+            Err(e) => last_err2 = Some(e),
         }
         thread::sleep(Duration::from_millis(25));
     }
-    let r2 = r2.expect("granted uuid invoke 2");
+    let r2 = r2.unwrap_or_else(|| panic!("granted uuid invoke 2 failed: {last_err2:?}"));
     assert_eq!(r1.output_text.len(), 36);
     assert_eq!(r1.output_text.as_bytes()[14], b'4');
     assert_ne!(r1.output_text, r2.output_text);
