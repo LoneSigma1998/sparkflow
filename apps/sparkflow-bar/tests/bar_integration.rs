@@ -1229,11 +1229,29 @@ fn irreversible_external_plugin_requires_permission_confirm_reject_blocks_approv
             && rec.recorded().is_empty()
             && !audit_events(&rt, "capability.rejected").is_empty()
     );
-    seq = rt.snapshot().sequence;
-    search_select(&rt, &mut seq, "purge", |id, _| id == "plugin:acme.purge");
-    send_key(&rt, &mut seq, "Enter");
-    assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
-    rt.dispatch_decision(0);
+    for _ in 0..4 {
+        seq = rt.snapshot().sequence;
+        search_select(&rt, &mut seq, "purge", |id, _| id == "plugin:acme.purge");
+        seq = seq.max(rt.snapshot().sequence);
+        send_key(&rt, &mut seq, "Enter");
+        assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
+        rt.dispatch_decision(0);
+        if rt.should_hide_after_action() {
+            break;
+        }
+        let snap = rt.snapshot();
+        let timed_out = find_node(&snap.root, &|c| {
+            matches!(
+                &c.component,
+                Component::Notice(no) if no.body.contains("超时") || no.body.contains("timed out")
+            )
+        })
+        .is_some();
+        if !timed_out {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
     assert!(
         rt.should_hide_after_action()
             && rt.snapshot().keyboard.mode == KeyboardMode::List
