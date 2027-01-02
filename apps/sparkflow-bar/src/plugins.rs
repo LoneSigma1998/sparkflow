@@ -7,6 +7,8 @@ mod plugin_exec;
 mod plugin_integrity;
 #[path = "plugin_invoke.rs"]
 mod plugin_invoke;
+#[path = "plugin_reaper.rs"]
+pub(crate) mod plugin_reaper;
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read};

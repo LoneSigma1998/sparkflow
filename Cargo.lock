@@ -1785,6 +1785,7 @@ name = "sparkflow-bar"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "rustix",
  "serde",
  "serde_json",
  "sparkflow-core-control-plane",

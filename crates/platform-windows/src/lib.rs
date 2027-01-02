@@ -14,6 +14,7 @@ pub mod layout;
 pub mod os_services;
 pub mod preview;
 pub mod render_plan;
+pub mod trusted_roots;
 pub mod types;
 pub mod uia;
 pub mod viewport;
