@@ -1,9 +1,12 @@
 //! Isolated Unix-domain-socket host for external scripts.
 //!
 //! The transport authenticates once per connection with a one-time token and
-//! uses bounded length-prefixed JSON frames. Script execution is deliberately
-//! kept behind this process boundary. On Unix the fallback executor places the
-//! complete child tree in its own process group and kills that group on timeout.
+//! uses bounded length-prefixed JSON frames. Script execution is strictly
+//! separated into read-only pure queries (`QueryAlfredFilter` / explicit
+//! `effect = "pure"` + `request_mode = "query"`) and explicitly authorized
+//! non-pure executions requiring a valid pre-registered grant or HMAC-signed
+//! Core grant token. Request deadlines start at request receipt before trust
+//! verification, hashing, and spawn.
 
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -11,9 +14,8 @@ use serde_json::Value;
 #[cfg(unix)]
 use sparkflow_core_audit::AuditLog;
 #[cfg(unix)]
-use sparkflow_core_capability::{
-    AuthorizationDecision, AuthorizationRequest, CapabilityBroker, GrantBinding, TrustBinding,
-};
+use sparkflow_core_capability::CapabilityBroker;
+use sparkflow_core_capability::EffectClass;
 #[cfg(unix)]
 use sparkflow_core_protocol::SessionToken;
 use sparkflow_script_runtime::default_controlled_path;
@@ -29,7 +31,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(unix)]
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,14 +39,26 @@ use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+#[cfg(unix)]
+mod auth;
 mod client;
+mod grant_token;
 #[cfg(unix)]
 mod helpers;
 #[cfg(unix)]
 mod sha256;
 #[cfg(unix)]
 mod trust;
+
 pub use client::ScriptHostClient;
+#[cfg(unix)]
+pub use grant_token::build_core_grant_claims;
+#[cfg(unix)]
+use grant_token::verify_core_grant_token;
+pub use grant_token::{
+    CoreGrantClaims, CoreGrantToken, MAX_CORE_GRANT_TTL_MS, derive_grant_mac_key,
+    sign_core_grant_token,
+};
 #[cfg(unix)]
 use helpers::{
     execute, now_ms, read_frame, read_request_frame, remove_stale_socket, unique_suffix,
@@ -58,7 +72,9 @@ pub use trust::{
     build_script_trust_binding, resolve_controlled_program,
 };
 #[cfg(unix)]
-use trust::{broker_for_binding, trust_binding_from_request};
+use trust::{
+    broker_for_binding, build_authorized_execution_spec_for_effect, trust_binding_from_request,
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -69,6 +85,8 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const QUERY_TIMEOUT: Duration = Duration::from_millis(120);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const AUTHORIZATION_DENIED_CODE: &str = "authorization_denied";
+pub const TIMEOUT_ERROR_CODE: &str = "timeout";
 #[cfg(unix)]
 const MAX_ACTIVE_REQUESTS: usize = 8;
 #[cfg(unix)]
@@ -102,6 +120,13 @@ pub enum HostError {
     Audit(String),
     #[error("script execution failed: {0}")]
     Execution(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestMode {
+    Query,
+    Execute,
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +176,18 @@ pub struct ScriptSpec {
     pub policy_version: Option<String>,
     #[serde(default)]
     pub grant_id: Option<String>,
+    #[serde(default)]
+    pub effect: Option<EffectClass>,
+    #[serde(default)]
+    pub request_mode: Option<RequestMode>,
+    #[serde(default)]
+    pub sensitive: bool,
+    #[serde(default)]
+    pub batch: bool,
+    #[serde(default)]
+    pub cross_boundary_write: bool,
+    #[serde(default)]
+    pub grant_token: Option<CoreGrantToken>,
 }
 
 fn default_enabled() -> bool {
@@ -172,6 +209,12 @@ impl ScriptSpec {
             signer: None,
             policy_version: None,
             grant_id: None,
+            effect: None,
+            request_mode: None,
+            sensitive: false,
+            batch: false,
+            cross_boundary_write: false,
+            grant_token: None,
         }
     }
 }
@@ -183,6 +226,14 @@ pub struct ScriptOutput {
     pub stderr: Vec<u8>,
     pub status: Option<i32>,
     pub timed_out: bool,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndpointKind {
+    AlfredQuery,
+    PersistentWorker,
+    OneshotExecute,
 }
 
 #[cfg(unix)]
@@ -231,7 +282,50 @@ enum Response {
     Error {
         request_id: Option<String>,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default)]
+        denied: bool,
     },
+}
+
+#[cfg(unix)]
+impl Response {
+    fn error(request_id: Option<String>, message: impl Into<String>) -> Self {
+        Self::Error {
+            request_id,
+            message: message.into(),
+            code: None,
+            denied: false,
+        }
+    }
+
+    fn authorization_denied(request_id: Option<String>, message: impl Into<String>) -> Self {
+        Self::Error {
+            request_id,
+            message: message.into(),
+            code: Some(AUTHORIZATION_DENIED_CODE.to_owned()),
+            denied: true,
+        }
+    }
+
+    fn timeout(request_id: Option<String>, message: impl Into<String>) -> Self {
+        Self::Error {
+            request_id,
+            message: message.into(),
+            code: Some(TIMEOUT_ERROR_CODE.to_owned()),
+            denied: false,
+        }
+    }
+
+    fn from_host_error(request_id: Option<String>, error: HostError) -> Self {
+        match error {
+            HostError::CapabilityDenied(_) => {
+                Self::authorization_denied(request_id, error.to_string())
+            }
+            other => Self::error(request_id, other.to_string()),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -244,9 +338,20 @@ struct WorkerEntry {
 #[cfg(unix)]
 struct HostState {
     grant_brokers: BTreeMap<String, CapabilityBroker>,
+    used_nonces: BTreeMap<String, u64>,
     audit: AuditLog,
     workers: BTreeMap<String, WorkerEntry>,
     active_requests: BTreeMap<String, CancellationToken>,
+}
+
+#[cfg(unix)]
+struct CancelAllGuard<'a>(&'a ScriptHostServer);
+
+#[cfg(unix)]
+impl Drop for CancelAllGuard<'_> {
+    fn drop(&mut self) {
+        self.0.cancel_all();
+    }
 }
 
 pub struct ScriptHostServer {
@@ -256,11 +361,15 @@ pub struct ScriptHostServer {
     #[cfg(unix)]
     token: SessionToken,
     #[cfg(unix)]
+    grant_mac_key: [u8; 32],
+    #[cfg(unix)]
     config: HostConfig,
     #[cfg(unix)]
     state: Arc<Mutex<HostState>>,
     #[cfg(unix)]
     active_slots: AtomicU64,
+    #[cfg(unix)]
+    shutdown: Arc<AtomicBool>,
 }
 
 impl ScriptHostServer {
@@ -294,7 +403,6 @@ impl ScriptHostServer {
                     "socket parent must be a real directory".into(),
                 ));
             }
-            #[cfg(unix)]
             // SAFETY: geteuid only reads the current process credentials.
             if metadata.uid() != unsafe { libc::geteuid() } {
                 return Err(HostError::Protocol("socket parent owner mismatch".into()));
@@ -308,6 +416,7 @@ impl ScriptHostServer {
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
         let (token_text, token) = SessionToken::generate()
             .map_err(|error| HostError::Authentication(error.to_string()))?;
+        let grant_mac_key = derive_grant_mac_key(&token_text)?;
         let audit =
             AuditLog::open_in_memory().map_err(|error| HostError::Audit(error.to_string()))?;
         Ok((
@@ -315,14 +424,17 @@ impl ScriptHostServer {
                 listener,
                 socket_path,
                 token,
+                grant_mac_key,
                 config,
                 state: Arc::new(Mutex::new(HostState {
                     grant_brokers: BTreeMap::new(),
+                    used_nonces: BTreeMap::new(),
                     audit,
                     workers: BTreeMap::new(),
                     active_requests: BTreeMap::new(),
                 })),
                 active_slots: AtomicU64::new(0),
+                shutdown: Arc::new(AtomicBool::new(false)),
             },
             token_text,
         ))
@@ -340,24 +452,44 @@ impl ScriptHostServer {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
-    /// Accepts authenticated clients until the listener is closed. Invalid
+
+    /// Signals the host to stop accepting requests, immediately cancels every
+    /// active child process group and persistent worker, and wakes `serve()`.
+    #[cfg(unix)]
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.cancel_all();
+        // Wake a blocking `listener.accept()` cleanly if running.
+        let _ = UnixStream::connect(&self.socket_path);
+    }
+
+    /// Accepts authenticated clients until shutdown or listener error. Invalid
     /// probes are dropped and the loop continues, preventing one bad client
     /// from becoming a denial of service for the real client.
     #[cfg(unix)]
     pub fn serve(&self) -> Result<(), HostError> {
-        loop {
+        while !self.shutdown.load(Ordering::Acquire) {
             let (stream, _) = self.listener.accept()?;
+            if self.shutdown.load(Ordering::Acquire) {
+                break;
+            }
             if let Err(error) = self.handle_connection(stream)
                 && matches!(error, HostError::Authentication(_))
             {
                 continue;
             }
         }
+        self.cancel_all();
+        Ok(())
     }
 
     #[cfg(unix)]
     pub fn serve_once(&self) -> Result<(), HostError> {
         let (stream, _) = self.listener.accept()?;
+        if self.shutdown.load(Ordering::Acquire) {
+            self.cancel_all();
+            return Ok(());
+        }
         self.handle_connection(stream)
     }
 
@@ -385,8 +517,14 @@ impl ScriptHostServer {
         stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let writer = Arc::new(Mutex::new(stream.try_clone()?));
         std::thread::scope(|scope| -> Result<(), HostError> {
-            while let Some(request) = read_request_frame(&mut stream, self.config.max_frame_bytes)?
+            // Dropped when the read loop exits (EOF, reset, shutdown, or error),
+            // BEFORE `std::thread::scope` joins worker threads, so active child
+            // process groups are immediately SIGKILLed and reaped before exit.
+            let _cancel_on_exit = CancelAllGuard(self);
+            while let Some(request) =
+                read_request_frame(&mut stream, self.config.max_frame_bytes, &self.shutdown)?
             {
+                let request_started = Instant::now();
                 if let Request::Cancel { request_id } = request {
                     let _ = self.cancel(request_id);
                     continue;
@@ -400,10 +538,7 @@ impl ScriptHostServer {
                         }
                         Request::Ping | Request::Handshake { .. } | Request::Cancel { .. } => None,
                     };
-                    let response = Response::Error {
-                        request_id,
-                        message: "active request limit reached".into(),
-                    };
+                    let response = Response::error(request_id, "active request limit reached");
                     let mut output = writer
                         .lock()
                         .map_err(|_| HostError::Protocol("response writer lock poisoned".into()))?;
@@ -413,7 +548,7 @@ impl ScriptHostServer {
                 let writer = Arc::clone(&writer);
                 let max_frame = self.config.max_frame_bytes;
                 scope.spawn(move || {
-                    let response = self.dispatch(request);
+                    let response = self.dispatch(request, request_started);
                     if let Ok(mut output) = writer.lock() {
                         let _ = write_frame(&mut *output, max_frame, &response);
                     }
@@ -422,7 +557,6 @@ impl ScriptHostServer {
             }
             Ok(())
         })?;
-        self.cancel_all();
         Ok(())
     }
 
@@ -449,41 +583,69 @@ impl ScriptHostServer {
     }
 
     #[cfg(unix)]
-    fn dispatch(&self, request: Request) -> Response {
+    fn dispatch(&self, request: Request, request_started: Instant) -> Response {
         match request {
             Request::Ping => Response::Pong,
-            Request::Handshake { .. } => Response::Error {
-                request_id: None,
-                message: "handshake already completed".into(),
-            },
+            Request::Handshake { .. } => Response::error(None, "handshake already completed"),
             Request::Cancel { request_id } => self.cancel(request_id),
-            Request::RunOneshot { request_id, spec } => self.run(request_id, spec, false),
-            Request::QueryAlfredFilter { request_id, spec } => self.run(request_id, spec, true),
+            Request::RunOneshot { request_id, spec } => self.run(
+                request_id,
+                spec,
+                EndpointKind::OneshotExecute,
+                request_started,
+            ),
+            Request::QueryAlfredFilter { request_id, spec } => {
+                self.run(request_id, spec, EndpointKind::AlfredQuery, request_started)
+            }
             Request::QueryPersistentWorker {
                 request_id,
                 worker_id,
                 spec,
-            } => self.run_persistent(request_id, worker_id, spec),
+            } => self.run_persistent(request_id, worker_id, spec, request_started),
         }
     }
 
     #[cfg(unix)]
-    fn run(&self, request_id: String, spec: ScriptSpec, alfred: bool) -> Response {
-        if request_id.trim().is_empty() {
-            return Response::Error {
-                request_id: Some(request_id),
-                message: "request id is required".into(),
-            };
+    fn compute_deadline(&self, spec: &ScriptSpec, request_started: Instant) -> Option<Instant> {
+        let budget = spec
+            .timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(self.config.timeout)
+            .min(self.config.timeout);
+        if budget.is_zero() {
+            return None;
         }
-        let authorized = match self.authorize(&spec) {
-            Ok(authorized) => authorized,
-            Err(error) => {
-                return Response::Error {
-                    request_id: Some(request_id),
-                    message: error.to_string(),
-                };
-            }
+        let deadline = request_started + budget;
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return None;
+        }
+        Some(deadline)
+    }
+
+    #[cfg(unix)]
+    fn run(
+        &self,
+        request_id: String,
+        spec: ScriptSpec,
+        endpoint: EndpointKind,
+        request_started: Instant,
+    ) -> Response {
+        if request_id.trim().is_empty() {
+            return Response::error(Some(request_id), "request id is required");
+        }
+        let Some(deadline) = self.compute_deadline(&spec, request_started) else {
+            return Response::timeout(Some(request_id), "script timed out before authorization");
         };
+        let authorized = match self.authorize_for_endpoint(&spec, endpoint) {
+            Ok(authorized) => authorized,
+            Err(error) => return Response::from_host_error(Some(request_id), error),
+        };
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Response::timeout(
+                Some(request_id),
+                "script timed out during verification/authorization",
+            );
+        }
         let token = match self.begin_request(&request_id) {
             Ok(token) => token,
             Err(response) => return response,
@@ -491,7 +653,7 @@ impl ScriptHostServer {
         let output = match execute(
             &spec,
             &authorized,
-            self.config.timeout,
+            deadline,
             self.config.max_output_bytes,
             &self.config.controlled_path,
             Some(&token),
@@ -499,22 +661,14 @@ impl ScriptHostServer {
             Ok(output) => output,
             Err(error) => {
                 self.end_request(&request_id);
-                return Response::Error {
-                    request_id: Some(request_id),
-                    message: error.to_string(),
-                };
+                return Response::from_host_error(Some(request_id), error);
             }
         };
         self.end_request(&request_id);
-        let parsed = if alfred {
+        let parsed = if endpoint == EndpointKind::AlfredQuery {
             match parse_alfred_filter(&output.stdout, AlfredLimits::default()) {
                 Ok(response) => serde_json::to_value(response).ok(),
-                Err(error) => {
-                    return Response::Error {
-                        request_id: Some(request_id),
-                        message: error.to_string(),
-                    };
-                }
+                Err(error) => return Response::error(Some(request_id), error.to_string()),
             }
         } else {
             None
@@ -522,6 +676,9 @@ impl ScriptHostServer {
         let audit_payload = serde_json::json!({
             "request_id": request_id,
             "program": authorized.resolved_program.to_string_lossy(),
+            "program_identity": authorized.program_identity,
+            "script_identity": authorized.script_identity,
+            "effect": authorized.request.effect,
             "workflow_hash": authorized.request.workflow_hash,
             "dependency_lock_hash": authorized.request.dependency_lock_hash,
             "signer": authorized.request.signer,
@@ -541,22 +698,32 @@ impl ScriptHostServer {
     }
 
     #[cfg(unix)]
-    fn run_persistent(&self, request_id: String, worker_id: String, spec: ScriptSpec) -> Response {
+    fn run_persistent(
+        &self,
+        request_id: String,
+        worker_id: String,
+        spec: ScriptSpec,
+        request_started: Instant,
+    ) -> Response {
         if request_id.trim().is_empty() || worker_id.trim().is_empty() {
-            return Response::Error {
-                request_id: Some(request_id),
-                message: "request and worker ids are required".into(),
-            };
+            return Response::error(Some(request_id), "request and worker ids are required");
         }
-        let authorized = match self.authorize(&spec) {
-            Ok(authorized) => authorized,
-            Err(error) => {
-                return Response::Error {
-                    request_id: Some(request_id),
-                    message: error.to_string(),
-                };
-            }
+        let Some(deadline) = self.compute_deadline(&spec, request_started) else {
+            return Response::timeout(
+                Some(request_id),
+                "script worker timed out before authorization",
+            );
         };
+        let authorized = match self.authorize_for_endpoint(&spec, EndpointKind::PersistentWorker) {
+            Ok(authorized) => authorized,
+            Err(error) => return Response::from_host_error(Some(request_id), error),
+        };
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Response::timeout(
+                Some(request_id),
+                "script worker timed out during authorization",
+            );
+        }
         let token = match self.begin_request(&request_id) {
             Ok(token) => token,
             Err(response) => return response,
@@ -567,6 +734,8 @@ impl ScriptHostServer {
         let resolved_program_str = authorized.resolved_program.to_string_lossy().into_owned();
         let fingerprint = match serde_json::to_string(&(
             &resolved_program_str,
+            authorized.program_identity,
+            &authorized.program_digest,
             &spec.args,
             &spec.env,
             binding_digest,
@@ -574,10 +743,7 @@ impl ScriptHostServer {
             Ok(value) => value,
             Err(error) => {
                 self.end_request(&request_id);
-                return Response::Error {
-                    request_id: Some(request_id),
-                    message: error.to_string(),
-                };
+                return Response::error(Some(request_id), error.to_string());
             }
         };
         let worker = match self.take_worker(&worker_id, &fingerprint) {
@@ -590,31 +756,34 @@ impl ScriptHostServer {
                     max_frame_bytes: self.config.max_frame_bytes,
                     controlled_path: self.config.controlled_path.clone(),
                     require_absolute_program: true,
+                    expected_program_identity: Some(authorized.program_identity),
+                    expected_program_sha256: Some(authorized.program_digest.clone()),
+                    verified_program_file: Some(Arc::clone(&authorized.verified_program_file)),
                 };
                 match PersistentJsonRpcWorker::spawn_config_with_env(worker_config, &spec.env) {
                     Ok(worker) => worker,
                     Err(error) => {
                         self.end_request(&request_id);
-                        return Response::Error {
-                            request_id: Some(request_id),
-                            message: error.to_string(),
-                        };
+                        return Response::error(Some(request_id), error.to_string());
                     }
                 }
             }
             Err(error) => {
                 self.end_request(&request_id);
-                return Response::Error {
-                    request_id: Some(request_id),
-                    message: error,
-                };
+                return Response::error(Some(request_id), error);
             }
         };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            worker.terminate();
+            self.end_request(&request_id);
+            return Response::timeout(Some(request_id), "script worker timed out before query");
+        }
         let params = serde_json::json!({ "query": spec.query, "args": spec.args });
         let result = worker.query_with_cancellation::<Value, Value>(
             "query",
             params,
-            self.config.timeout,
+            remaining,
             Some(&token),
         );
         self.end_request(&request_id);
@@ -622,20 +791,12 @@ impl ScriptHostServer {
             Ok(value) => value,
             Err(error) => {
                 worker.terminate();
-                return Response::Error {
-                    request_id: Some(request_id),
-                    message: error.to_string(),
-                };
+                return Response::error(Some(request_id), error.to_string());
             }
         };
         let stdout = match serde_json::to_vec(&value) {
             Ok(bytes) => bytes,
-            Err(error) => {
-                return Response::Error {
-                    request_id: Some(request_id),
-                    message: error.to_string(),
-                };
-            }
+            Err(error) => return Response::error(Some(request_id), error.to_string()),
         };
         self.return_worker(worker_id.clone(), fingerprint, worker);
         if let Ok(state) = self.state.lock() {
@@ -643,6 +804,7 @@ impl ScriptHostServer {
                 "request_id": request_id,
                 "worker_id": worker_id,
                 "program": resolved_program_str,
+                "program_identity": authorized.program_identity,
             });
             let _ = state.audit.append("script_worker_query", &audit_payload);
         }
@@ -706,224 +868,17 @@ impl ScriptHostServer {
     }
 
     #[cfg(unix)]
-    pub fn build_authorized_execution(
-        &self,
-        spec: &ScriptSpec,
-    ) -> Result<AuthorizedExecutionSpec, HostError> {
-        build_authorized_execution_spec_with_path(
-            spec,
-            self.config.timeout,
-            &self.config.controlled_path,
-        )
-    }
-
-    #[cfg(unix)]
-    pub fn build_authorization_request(
-        &self,
-        spec: &ScriptSpec,
-    ) -> Result<AuthorizationRequest, HostError> {
-        self.build_authorized_execution(spec)
-            .map(|authorized| authorized.request)
-    }
-
-    #[cfg(unix)]
-    pub fn grant_scoped_trust(
-        &self,
-        grant_id: impl Into<String>,
-        spec: &ScriptSpec,
-    ) -> Result<TrustBinding, HostError> {
-        Self::reject_client_trust_claims(spec)?;
-        let grant_id = Self::validate_grant_id(grant_id.into())?;
-        let request = self.build_authorization_request(spec)?;
-        let binding = trust_binding_from_request(&request)?;
-        Self::require_active_policy(&binding.policy_version)?;
-        let mut broker = broker_for_binding(&binding, DEFAULT_POLICY_VERSION);
-        broker
-            .grant_scoped_trust(grant_id.clone(), binding.clone())
-            .map_err(|error| HostError::CapabilityDenied(error.to_string()))?;
-        self.insert_grant_broker(grant_id, broker)?;
-        Ok(binding)
-    }
-
-    #[cfg(unix)]
-    pub fn grant_session_ttl(
-        &self,
-        grant_id: impl Into<String>,
-        spec: &ScriptSpec,
-        ttl: Duration,
-    ) -> Result<GrantBinding, HostError> {
-        Self::reject_client_trust_claims(spec)?;
-        let grant_id = Self::validate_grant_id(grant_id.into())?;
-        let ttl_ms = ttl.as_millis().min(u64::MAX as u128) as u64;
-        if ttl_ms == 0 {
-            return Err(HostError::CapabilityDenied(
-                "session grant TTL must be positive".into(),
-            ));
-        }
-        let now = now_ms();
-        let expires_at = now.saturating_add(ttl_ms);
-        let request = self.build_authorization_request(spec)?;
-        let trust = trust_binding_from_request(&request)?;
-        Self::require_active_policy(&trust.policy_version)?;
-        let binding = trust
-            .grant_binding()
-            .map_err(|error| HostError::CapabilityDenied(format!("{error:?}")))?;
-        let mut broker = broker_for_binding(&trust, DEFAULT_POLICY_VERSION);
-        broker
-            .grant_session_ttl_bound(grant_id.clone(), expires_at, now, binding.clone())
-            .map_err(|error| HostError::CapabilityDenied(error.to_string()))?;
-        self.insert_grant_broker(grant_id, broker)?;
-        Ok(binding)
-    }
-
-    #[cfg(unix)]
-    pub fn grant_allow_once(
-        &self,
-        grant_id: impl Into<String>,
-        spec: &ScriptSpec,
-    ) -> Result<GrantBinding, HostError> {
-        Self::reject_client_trust_claims(spec)?;
-        let grant_id = Self::validate_grant_id(grant_id.into())?;
-        let request = self.build_authorization_request(spec)?;
-        let trust = trust_binding_from_request(&request)?;
-        Self::require_active_policy(&trust.policy_version)?;
-        let binding = trust
-            .grant_binding()
-            .map_err(|error| HostError::CapabilityDenied(format!("{error:?}")))?;
-        let mut broker = broker_for_binding(&trust, DEFAULT_POLICY_VERSION);
-        broker
-            .grant_allow_once_bound(grant_id.clone(), binding.clone())
-            .map_err(|error| HostError::CapabilityDenied(error.to_string()))?;
-        self.insert_grant_broker(grant_id, broker)?;
-        Ok(binding)
-    }
-
-    #[cfg(unix)]
-    pub fn revoke_grant(&self, grant_id: &str) -> Result<(), HostError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| HostError::Protocol("host state lock poisoned".into()))?;
-        if state.grant_brokers.remove(grant_id).is_none() {
-            return Err(HostError::CapabilityDenied("unknown grant".into()));
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    pub fn authorize_spec(&self, spec: &ScriptSpec) -> Result<AuthorizedExecutionSpec, HostError> {
-        Self::reject_client_trust_claims(spec)?;
-        let authorized = self.build_authorized_execution(spec)?;
-        let request = &authorized.request;
-        if let Some(raw_grant_id) = spec.grant_id.as_deref() {
-            let grant_id = Self::validate_grant_id(raw_grant_id.to_owned())?;
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| HostError::Protocol("host state lock poisoned".into()))?;
-            let decision = {
-                let Some(broker) = state.grant_brokers.get_mut(&grant_id) else {
-                    return Err(HostError::CapabilityDenied("unknown grant".into()));
-                };
-                let decision = broker.authorize(&grant_id, request, now_ms());
-                if broker.list_grants().is_empty() {
-                    state.grant_brokers.remove(&grant_id);
-                }
-                decision
-            };
-            return match decision {
-                AuthorizationDecision::Allowed => Ok(authorized),
-                other => Err(HostError::CapabilityDenied(format!("{other:?}"))),
-            };
-        }
-
-        let binding = trust_binding_from_request(request)?;
-        let grant_id = format!("oneshot:{}", binding.digest());
-        let mut broker = broker_for_binding(&binding, DEFAULT_POLICY_VERSION);
-        broker
-            .grant_allow_once_for(grant_id.clone(), request)
-            .map_err(|error| HostError::CapabilityDenied(error.to_string()))?;
-        match broker.authorize(&grant_id, request, now_ms()) {
-            AuthorizationDecision::Allowed => Ok(authorized),
-            decision => Err(HostError::CapabilityDenied(format!("{decision:?}"))),
-        }
-    }
-
-    #[cfg(unix)]
-    fn reject_client_trust_claims(spec: &ScriptSpec) -> Result<(), HostError> {
-        if spec.quarantined || !spec.enabled || spec.explicitly_allowed {
-            return Err(HostError::CapabilityDenied(
-                "client trust claims cannot change host policy".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    fn require_active_policy(policy_version: &str) -> Result<(), HostError> {
-        if policy_version != DEFAULT_POLICY_VERSION {
-            return Err(HostError::CapabilityDenied(format!(
-                "policy_version `{policy_version}` does not match active host policy `{DEFAULT_POLICY_VERSION}`"
-            )));
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    fn validate_grant_id(grant_id: String) -> Result<String, HostError> {
-        if grant_id.is_empty()
-            || grant_id != grant_id.trim()
-            || grant_id.chars().any(char::is_control)
-        {
-            return Err(HostError::CapabilityDenied(
-                "grant_id must be a non-empty trimmed identifier".into(),
-            ));
-        }
-        Ok(grant_id)
-    }
-
-    #[cfg(unix)]
-    fn insert_grant_broker(
-        &self,
-        grant_id: String,
-        broker: CapabilityBroker,
-    ) -> Result<(), HostError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| HostError::Protocol("host state lock poisoned".into()))?;
-        if state.grant_brokers.contains_key(&grant_id) {
-            return Err(HostError::CapabilityDenied(
-                "grant id already exists".into(),
-            ));
-        }
-        if state.grant_brokers.len() >= MAX_GRANTS {
-            return Err(HostError::CapabilityDenied(
-                "grant table limit reached".into(),
-            ));
-        }
-        state.grant_brokers.insert(grant_id, broker);
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    fn authorize(&self, spec: &ScriptSpec) -> Result<AuthorizedExecutionSpec, HostError> {
-        self.authorize_spec(spec)
-    }
-
-    #[cfg(unix)]
     fn begin_request(&self, request_id: &str) -> Result<CancellationToken, Response> {
-        let mut state = self.state.lock().map_err(|_| Response::Error {
-            request_id: Some(request_id.to_owned()),
-            message: "host state lock poisoned".into(),
+        let mut state = self.state.lock().map_err(|_| {
+            Response::error(Some(request_id.to_owned()), "host state lock poisoned")
         })?;
         if state.active_requests.len() >= MAX_ACTIVE_REQUESTS
             || state.active_requests.contains_key(request_id)
         {
-            return Err(Response::Error {
-                request_id: Some(request_id.to_owned()),
-                message: "active request limit reached or duplicate request id".into(),
-            });
+            return Err(Response::error(
+                Some(request_id.to_owned()),
+                "active request limit reached or duplicate request id",
+            ));
         }
         let token = CancellationToken::new();
         state
@@ -959,9 +914,12 @@ impl ScriptHostServer {
 
     #[cfg(unix)]
     fn cancel_all(&self) {
-        if let Ok(state) = self.state.lock() {
+        if let Ok(mut state) = self.state.lock() {
             for token in state.active_requests.values() {
                 token.cancel();
+            }
+            for (_, entry) in std::mem::take(&mut state.workers) {
+                entry.worker.terminate();
             }
         }
     }
@@ -970,6 +928,7 @@ impl ScriptHostServer {
 #[cfg(unix)]
 impl Drop for ScriptHostServer {
     fn drop(&mut self) {
+        self.cancel_all();
         let _ = fs::remove_file(&self.socket_path);
         if self
             .socket_path
