@@ -13,6 +13,13 @@ import subprocess
 import sys
 
 
+def emit_json(payload) -> None:
+    sys.stdout.buffer.write(
+        (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    )
+    sys.stdout.buffer.flush()
+
+
 def emit_error(title: str, subtitle: str) -> None:
     payload = {
         "items": [
@@ -27,7 +34,7 @@ def emit_error(title: str, subtitle: str) -> None:
         ],
         "variables": {"plugin": "starter.git-status", "error": "true"},
     }
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    emit_json(payload)
     sys.exit(0)
 
 
@@ -46,19 +53,29 @@ def resolve_git_binary():
     return shutil.which("git")
 
 
-def run_git(git_bin, target_dir, args):
-    try:
-        res = subprocess.run(
-            [git_bin, "-C", target_dir, "--no-optional-locks", *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        return res.stdout if res.returncode == 0 else ""
-    except OSError:
-        return ""
+def run_git_parallel(git_bin, target_dir):
+    def start(args):
+        try:
+            return subprocess.Popen(
+                [git_bin, "-C", target_dir, "--no-optional-locks", *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return None
+
+    def finish(proc):
+        if proc is None:
+            return ""
+        try:
+            out, _ = proc.communicate()
+            return out.decode("utf-8", errors="replace") if proc.returncode == 0 else ""
+        except OSError:
+            return ""
+
+    p_status = start(["status", "--porcelain=v1", "-b"])
+    p_log = start(["log", "-1", "--format=%h\t%H\t%s"])
+    return finish(p_status), finish(p_log)
 
 
 def main() -> None:
@@ -94,8 +111,7 @@ def main() -> None:
     if not git_bin:
         emit_error("Git not found", "Install git or ensure it is available on PATH")
 
-    status_out = run_git(git_bin, target_dir, ["status", "--porcelain=v1", "-b"])
-    log_out = run_git(git_bin, target_dir, ["log", "-1", "--format=%h\t%H\t%s"])
+    status_out, log_out = run_git_parallel(git_bin, target_dir)
 
     branch = ""
     tracking = ""
@@ -277,7 +293,7 @@ def main() -> None:
             "target": target_dir,
         },
     }
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    emit_json(payload)
 
 
 if __name__ == "__main__":

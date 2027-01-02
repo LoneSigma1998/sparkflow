@@ -140,6 +140,9 @@ fn stale_sequence_results_are_dropped_in_sync_and_async_queries() {
     let py = "import json, sys\nq = sys.argv[1] if len(sys.argv) > 1 else ''\nprint(json.dumps({'items':[{'uid':'s','title':f'Query {q}'}]}))\n";
     add_script(tmp.path(), "seq.plugin", "sq", sh, py, Some(120));
     let (b, d) = (bridge_for(tmp.path()), Duration::from_millis(120));
+    if cfg!(windows) {
+        let _ = b.query_sync_bounded("sq warmup", 1, d);
+    }
     assert_eq!(b.query_sync_bounded("sq newest", 5, d).len(), 1);
     assert!(b.query_sync_bounded("sq older", 4, d).is_empty());
     let out = Arc::new(Mutex::new(Vec::<(u64, Vec<SearchItem>)>::new()));
@@ -199,8 +202,11 @@ fn env_leak_probe_inner() {
     let sh = "#!/bin/sh\nprintf '{\"items\":[{\"uid\":\"e\",\"title\":\"Env\",\"subtitle\":\"key=%s|id=%s|q=%s\"}]}' \"${OPENAI_API_KEY:-NONE}\" \"${SPARKFLOW_PLUGIN_ID:-NONE}\" \"${SPARKFLOW_QUERY:-NONE}\"\n";
     let py = "import json, os\nk = os.environ.get('OPENAI_API_KEY', 'NONE')\npid = os.environ.get('SPARKFLOW_PLUGIN_ID', 'NONE')\nq = os.environ.get('SPARKFLOW_QUERY', 'NONE')\nprint(json.dumps({'items':[{'uid':'e','title':'Env','subtitle':f'key={k}|id={pid}|q={q}'}]}))\n";
     add_script(tmp.path(), "env.check", "ec", sh, py, Some(120));
-    let items =
-        bridge_for(tmp.path()).query_sync_bounded("ec check", 1, Duration::from_millis(120));
+    let bridge = bridge_for(tmp.path());
+    if cfg!(windows) {
+        let _ = bridge.query_sync_bounded("ec warmup", 1, Duration::from_millis(120));
+    }
+    let items = bridge.query_sync_bounded("ec check", 2, Duration::from_millis(120));
     let c = &items[0].content;
     assert!(
         items.len() == 1

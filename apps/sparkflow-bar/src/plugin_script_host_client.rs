@@ -233,7 +233,13 @@ pub(super) fn invoke_via_script_host(
     };
     s.seq = s.seq.saturating_add(1);
     let req_id = format!("bar-invoke-{}", s.seq);
-    let ms = rem.as_millis().clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
+    // Reserve a small framing margin below `deadline` so normal slow-script
+    // timeouts return a well-framed host `timeout` error without evicting the
+    // warm `sparkflow-script-host` session (client still enforces hard `deadline`).
+    let ms = rem
+        .saturating_sub(Duration::from_millis(8))
+        .as_millis()
+        .clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
     let is_pure_query_mode = !requires_core_grant(plugin) && grant_token.is_none();
     let request_mode = if is_pure_query_mode {
         "query"
@@ -400,7 +406,10 @@ pub(crate) fn try_script_host(
     };
     s.seq = s.seq.saturating_add(1);
     let req_id = format!("bar-{}", s.seq);
-    let ms = rem.as_millis().clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
+    let ms = rem
+        .saturating_sub(Duration::from_millis(8))
+        .as_millis()
+        .clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
     let env = match sanitized_env(&task.0.id, &task.1) {
         Ok(env) => env,
         Err(err) => return ScriptHostOutcome::Rejected(err.to_string()),

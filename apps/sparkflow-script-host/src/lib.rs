@@ -87,6 +87,8 @@ pub enum HostError {
     CapabilityDenied(String),
     #[error("audit error: {0}")]
     Audit(String),
+    #[error("script timed out: {0}")]
+    Timeout(String),
     #[error("script execution failed: {0}")]
     Execution(String),
 }
@@ -291,6 +293,7 @@ impl Response {
             HostError::CapabilityDenied(_) => {
                 Self::authorization_denied(request_id, error.to_string())
             }
+            HostError::Timeout(_) => Self::timeout(request_id, error.to_string()),
             other => Self::error(request_id, other.to_string()),
         }
     }

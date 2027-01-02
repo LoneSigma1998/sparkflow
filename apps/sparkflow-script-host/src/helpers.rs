@@ -240,7 +240,7 @@ pub(super) fn execute(
 ) -> Result<ScriptOutput, HostError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(HostError::Execution("script timed out before spawn".into()));
+        return Err(HostError::Timeout("script timed out before spawn".into()));
     }
     let process = build_process_spec(spec, authorized, read_only_sandbox);
     let runner = ScriptProcessRunner::new(build_runner_config(
@@ -252,7 +252,12 @@ pub(super) fn execute(
     ));
     let output = runner
         .run(&process, cancellation)
-        .map_err(|error| HostError::Execution(error.to_string()))?;
+        .map_err(|error| match error {
+            sparkflow_script_runtime::ProcessError::TimedOut(d) => {
+                HostError::Timeout(format!("script timed out after {d:?}"))
+            }
+            other => HostError::Execution(other.to_string()),
+        })?;
     Ok(ScriptOutput {
         stdout: output.stdout,
         stderr: output.stderr,
