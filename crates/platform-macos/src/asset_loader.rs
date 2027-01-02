@@ -116,16 +116,20 @@ impl AssetCacheState {
         }
     }
 
-    fn insert(&mut self, key: &AssetKey, value: LoadedAsset) {
+    /// Inserts `value` and returns `true` iff ready `Bytes` were actually stored.
+    /// Oversized payloads are persisted as `LoadedAsset::Unavailable` and return
+    /// `false` so callers never fire a redraw that immediately re-enqueues them.
+    fn insert(&mut self, key: &AssetKey, value: LoadedAsset) -> bool {
         let k = key.cache_key();
         match key {
             AssetKey::FileIcon(_) => {
                 if let LoadedAsset::Bytes(bytes) = &value
                     && bytes.len() > MAX_FILE_ICON_BYTES
                 {
-                    return;
+                    let _ = self.icons.insert(k, LoadedAsset::Unavailable);
+                    return false;
                 }
-                self.icons.insert(k, value);
+                self.icons.insert(k, value)
             }
             AssetKey::MediaPreview { .. } => self.previews.insert(k, value),
         }
@@ -237,16 +241,15 @@ impl MacAssetLoader {
                         break;
                     }
                     let loaded = loader(&key);
-                    let is_ready = matches!(loaded, LoadedAsset::Bytes(_));
-                    let callbacks = {
+                    let (stored_ready, callbacks) = {
                         let mut state = worker_cache
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         let callbacks = state.in_flight.remove(&key).unwrap_or_default();
-                        state.insert(&key, loaded);
-                        callbacks
+                        let stored_ready = state.insert(&key, loaded);
+                        (stored_ready, callbacks)
                     };
-                    if is_ready && !worker_stop.load(Ordering::Acquire) {
+                    if stored_ready && !worker_stop.load(Ordering::Acquire) {
                         for on_ready_redraw in callbacks {
                             on_ready_redraw();
                         }
@@ -398,39 +401,80 @@ fn set_low_priority_qos() {
 }
 
 /// Returns `true` when `path` is a top-level `.app` bundle inside one of the
-/// standard macOS application directories (`/Applications`, `/System/Applications`,
-/// or `~/Applications`). On macOS 13–26, system apps such as
-/// `/Applications/Safari.app` are symlinks into
-/// `/System/Volumes/Preboot/Cryptexes/App/System/Applications/*.app`.
+/// root-owned macOS system application directories (`/Applications` or
+/// `/System/Applications`). User-writable `~/Applications` is intentionally
+/// excluded so untrusted symlinks can never trigger autofs or traverse outside
+/// system roots.
 fn is_trusted_app_symlink_location(path: &Path) -> bool {
     if path.extension().and_then(|ext| ext.to_str()) != Some("app") {
         return false;
     }
-    let Some(parent) = path.parent() else {
-        return false;
+    matches!(
+        path.parent(),
+        Some(parent)
+            if parent == Path::new("/Applications") || parent == Path::new("/System/Applications")
+    )
+}
+
+/// Lexically resolves a raw symlink target against `parent` without touching
+/// the filesystem or triggering autofs mounts.
+fn resolve_lexical_link_target(parent: &Path, raw_link: &Path) -> Option<PathBuf> {
+    let mut resolved = if raw_link.is_absolute() {
+        PathBuf::new()
+    } else {
+        parent.to_path_buf()
     };
-    if parent == Path::new("/Applications") || parent == Path::new("/System/Applications") {
-        return true;
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-        && !home.contains('\0')
-    {
-        let user_apps = PathBuf::from(home).join("Applications");
-        if parent == user_apps {
-            return true;
+    for component in raw_link.components() {
+        match component {
+            PathComponent::RootDir => resolved.push(Path::new("/")),
+            PathComponent::CurDir => {}
+            PathComponent::ParentDir => {
+                if !resolved.pop() {
+                    return None;
+                }
+            }
+            PathComponent::Normal(part) => resolved.push(part),
+            PathComponent::Prefix(_) => return None,
         }
     }
-    false
+    Some(resolved)
+}
+
+/// Checks whether a pre-canonicalization lexical symlink target points strictly
+/// into Apple's Cryptexes or `/System/Applications` bundle directories and
+/// never into `/net`, `/Network`, or `/dev`.
+fn is_allowed_raw_app_symlink_target(lexical_target: &Path) -> bool {
+    if is_blocked_special_path(lexical_target) {
+        return false;
+    }
+    if lexical_target.extension().and_then(|ext| ext.to_str()) != Some("app") {
+        return false;
+    }
+    lexical_target.starts_with("/System/Volumes/Preboot/Cryptexes/App/System/Applications/")
+        || lexical_target.starts_with("/System/Cryptexes/App/System/Applications/")
+        || lexical_target.starts_with("/System/Applications/")
+}
+
+/// Checks whether the canonicalized target of a trusted `.app` symlink resides
+/// under Apple's preboot Cryptexes or `/System/Applications` root.
+fn is_allowed_canonical_app_target(target: &Path) -> bool {
+    if is_blocked_special_path(target) {
+        return false;
+    }
+    if target.extension().and_then(|ext| ext.to_str()) != Some("app") {
+        return false;
+    }
+    target.starts_with("/System/Volumes/Preboot/Cryptexes/App/System/Applications/")
+        || target.starts_with("/System/Applications/")
 }
 
 /// Validates a candidate icon path on the background thread (absolute, no `..`,
 /// no null bytes, not under `/net`/`/Network`/`/dev`, regular file/directory on
 /// disk, and non-symlink — except top-level `.app` bundle symlinks in
-/// `/Applications`, `/System/Applications`, or `~/Applications` such as
-/// macOS 13–26 Cryptexes `/Applications/Safari.app`, which are resolved via
-/// `fs::canonicalize` and validated to point to an existing `.app` directory
-/// outside blocked paths).
+/// `/Applications` or `/System/Applications` such as macOS 13–26 Cryptexes
+/// `/Applications/Safari.app`, whose parent directory and raw `read_link`
+/// target are verified against blocked roots and the Apple Cryptexes/System
+/// Applications allowlist BEFORE calling `fs::canonicalize`).
 fn validate_icon_path_off_thread(raw_path: &str) -> Option<PathBuf> {
     if raw_path.is_empty() || raw_path.contains('\0') {
         return None;
@@ -454,11 +498,22 @@ fn validate_icon_path_off_thread(raw_path: &str) -> Option<PathBuf> {
         if !is_trusted_app_symlink_location(path) {
             return None;
         }
-        let target = fs::canonicalize(path).ok()?;
-        if is_blocked_special_path(&target) {
+        let parent = path.parent()?;
+        if has_disallowed_symlink(parent) {
             return None;
         }
-        if target.extension().and_then(|ext| ext.to_str()) != Some("app") {
+        // Inspect the raw symlink target BEFORE canonicalize so a malicious
+        // symlink to `/net/...` or `/Network/...` can never trigger autofs.
+        let raw_link = fs::read_link(path).ok()?;
+        if is_blocked_special_path(&raw_link) {
+            return None;
+        }
+        let lexical_target = resolve_lexical_link_target(parent, &raw_link)?;
+        if !is_allowed_raw_app_symlink_target(&lexical_target) {
+            return None;
+        }
+        let target = fs::canonicalize(path).ok()?;
+        if !is_allowed_canonical_app_target(&target) {
             return None;
         }
         let target_meta = fs::metadata(&target).ok()?;
@@ -561,7 +616,11 @@ fn load_media_preview_background(source: &str, mime_type: &str) -> LoadedAsset {
     if buf.is_empty() || (buf.len() as u64) > MAX_ASSET_IMAGE_BYTES {
         return LoadedAsset::Unavailable;
     }
-    match decode_and_downscale_preview(&buf) {
+    #[cfg(target_os = "macos")]
+    let decoded = objc2::rc::autoreleasepool(|_| decode_and_downscale_preview(&buf));
+    #[cfg(not(target_os = "macos"))]
+    let decoded = decode_and_downscale_preview(&buf);
+    match decoded {
         Some(thumbnail_bytes) => LoadedAsset::Bytes(thumbnail_bytes),
         None => LoadedAsset::Unavailable,
     }
@@ -1079,6 +1138,9 @@ mod tests {
             cvar.notify_all();
         });
 
+        let oversized_loaded = Arc::new((Mutex::new(false), Condvar::new()));
+        let oversized_worker = Arc::clone(&oversized_loaded);
+
         let icon_byte_budget = 20 * 1024; // 20 KiB total budget
         let loader = MacAssetLoader::with_loader_and_budgets(
             MAX_CACHED_ICONS,
@@ -1086,14 +1148,24 @@ mod tests {
             MAX_CACHED_PREVIEWS,
             MAX_CACHED_PREVIEW_BYTES,
             MAX_PENDING_ASSETS,
-            Arc::new(|key: &AssetKey| match key {
+            Arc::new(move |key: &AssetKey| match key {
                 AssetKey::FileIcon(path) if path.contains("Oversized") => {
-                    // > 64 KiB single icon payload must be rejected by cache guard.
+                    let (lock, cvar) = &*oversized_worker;
+                    *lock.lock().expect("lock") = true;
+                    cvar.notify_all();
+                    // > 64 KiB single icon payload must be rejected by cache guard
+                    // and stored as Unavailable without firing redraw.
                     LoadedAsset::Bytes(Arc::from(vec![0xFFu8; MAX_FILE_ICON_BYTES + 1]))
                 }
                 _ => LoadedAsset::Bytes(Arc::from(vec![0x42u8; 8 * 1024])),
             }),
         );
+
+        let oversized_redraw_hits = Arc::new(AtomicUsize::new(0));
+        let oversized_redraw_cb_counter = Arc::clone(&oversized_redraw_hits);
+        let oversized_redraw: RedrawCallback = Arc::new(move || {
+            oversized_redraw_cb_counter.fetch_add(1, Ordering::AcqRel);
+        });
 
         for i in 0..5 {
             let _ = loader.lookup_or_enqueue(
@@ -1101,23 +1173,46 @@ mod tests {
                 Arc::clone(&on_ready),
             );
         }
-        let _ = loader.lookup_or_enqueue(
-            &AssetKey::FileIcon("/Applications/Oversized.app".to_owned()),
-            Arc::clone(&on_ready),
-        );
+        let oversized_key = AssetKey::FileIcon("/Applications/Oversized.app".to_owned());
+        let _ = loader.lookup_or_enqueue(&oversized_key, Arc::clone(&oversized_redraw));
 
         let (lock, cvar) = &*done_signal;
         let guard = lock.lock().expect("lock");
         let (guard, timeout) = cvar
-            .wait_timeout_while(guard, Duration::from_secs(2), |n| *n < 6)
+            .wait_timeout_while(guard, Duration::from_secs(2), |n| *n < 5)
             .expect("wait");
-        assert!(!timeout.timed_out() && *guard >= 6);
+        assert!(!timeout.timed_out() && *guard == 5);
+
+        let (ov_lock, ov_cvar) = &*oversized_loaded;
+        let ov_guard = ov_lock.lock().expect("lock");
+        let (ov_guard, ov_timeout) = ov_cvar
+            .wait_timeout_while(ov_guard, Duration::from_secs(2), |done| !*done)
+            .expect("wait");
+        assert!(!ov_timeout.timed_out() && *ov_guard);
+
+        // Give the worker a brief moment to insert Unavailable after returning the payload.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while loader.lookup_or_enqueue(&oversized_key, Arc::clone(&oversized_redraw))
+            == AssetLookup::Pending
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            loader.lookup_or_enqueue(&oversized_key, Arc::clone(&oversized_redraw)),
+            AssetLookup::Unavailable,
+            "oversized icon must be cached as Unavailable to prevent infinite redraw loops"
+        );
+        assert_eq!(
+            oversized_redraw_hits.load(Ordering::Acquire),
+            0,
+            "oversized icon must NEVER invoke on_ready_redraw"
+        );
         assert!(
             loader.cached_icon_bytes() <= icon_byte_budget,
             "icon cache bytes {} exceeded budget {icon_byte_budget}",
             loader.cached_icon_bytes()
         );
-        assert!(loader.cached_icon_count() <= 2);
         const {
             assert!(MAX_CACHED_ICON_BYTES == 4 * 1024 * 1024);
             assert!(MAX_FILE_ICON_BYTES == 64 * 1024);
@@ -1174,6 +1269,40 @@ mod tests {
         )));
         assert!(!is_trusted_app_symlink_location(Path::new(
             "/tmp/Safari.app"
+        )));
+        // User-writable ~/Applications must NOT be trusted for symlink bypass.
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            assert!(!is_trusted_app_symlink_location(
+                &PathBuf::from(home).join("Applications/Evil.app")
+            ));
+        }
+
+        // Raw link target allowlist accepts Cryptexes and /System/Applications and rejects /net, /Network, /dev, /Users.
+        let safari_rel = resolve_lexical_link_target(
+            Path::new("/Applications"),
+            Path::new("../System/Cryptexes/App/System/Applications/Safari.app"),
+        )
+        .expect("resolve safari relative link");
+        assert!(is_allowed_raw_app_symlink_target(&safari_rel));
+        assert!(is_allowed_raw_app_symlink_target(Path::new(
+            "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"
+        )));
+        assert!(is_allowed_raw_app_symlink_target(Path::new(
+            "/System/Applications/Calculator.app"
+        )));
+        assert!(!is_allowed_raw_app_symlink_target(Path::new(
+            "/net/evil/Fake.app"
+        )));
+        assert!(!is_allowed_raw_app_symlink_target(Path::new(
+            "/Network/Servers/Fake.app"
+        )));
+        assert!(!is_allowed_raw_app_symlink_target(Path::new(
+            "/dev/Fake.app"
+        )));
+        assert!(!is_allowed_raw_app_symlink_target(Path::new(
+            "/Users/attacker/Fake.app"
         )));
 
         #[cfg(target_os = "macos")]

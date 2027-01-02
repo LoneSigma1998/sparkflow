@@ -15,6 +15,7 @@ mod clipboard_reaper;
 pub mod diag_trace;
 pub mod dictionary_macos;
 pub mod icons;
+pub mod ime_guard;
 pub mod key_routing;
 pub mod large_type;
 pub mod layout;
@@ -25,6 +26,7 @@ pub mod presentation;
 pub mod preview;
 pub mod preview_decode;
 pub mod quicklook;
+pub mod running_apps;
 pub mod session_state;
 pub mod shortcuts;
 pub mod smart_controls;
@@ -54,17 +56,23 @@ pub use clipboard_monitor::{
     paste_to_previous_app_detailed, read_pasteboard_types_with_retry,
 };
 pub use dictionary_macos::{
-    MAX_DICTIONARY_RESULT_BYTES, MAX_DICTIONARY_WORD_BYTES, lookup_system_dictionary,
+    MAX_DICTIONARY_CACHE_ENTRIES, MAX_DICTIONARY_RESULT_BYTES, MAX_DICTIONARY_WORD_BYTES,
+    lookup_system_dictionary,
 };
 pub use icons::{
     BoundedIconCache, ICON_CACHE_CAPACITY, IconDescriptor, extract_candidate_path,
     extract_existing_path, fallback_symbol, resolve_icon_descriptor,
 };
+pub use ime_guard::{
+    IME_RESIGN_RECHECK_DELAY_MS, ResignKeyAction, WorkspaceActivationDecision, classify_resign_key,
+    classify_workspace_activation, is_ime_bundle_id, is_quicklook_bundle_id,
+    should_hide_after_ime_recheck,
+};
 pub use large_type::{
     CORNER_RADIUS as LARGE_TYPE_CORNER_RADIUS, LARGE_TYPE_WINDOW_LEVEL, LargeTypeKeyAction,
     LargeTypeLayout, MAX_FONT_SIZE, MAX_LARGE_TYPE_CHARS, MIN_FONT_SIZE,
     classify_large_type_key_event, compute_large_type_layout, extract_large_type_raw_expression,
-    extract_large_type_text,
+    extract_large_type_text, format_large_type_display_text,
 };
 pub use layout::{
     DEFAULT_VISIBLE_ROWS, PanelLayout, ScreenPoint, ScreenRect, ViewportWindow, WindowGeometry,
@@ -94,14 +102,16 @@ pub use presentation::{
     should_exempt_resign_key, snapshot_result_count,
 };
 pub use preview::{
-    ChipBarLayout, ChipPlacement, HexColorSwatch, MAX_MEDIA_PREVIEW_BYTES, MediaPreviewSyntax,
-    MediaPreviewTarget, classify_media_preview_syntax, layout_chip_bar, parse_hex_color_swatch,
-    validate_local_image_source, validate_local_image_source_with_limit,
+    ChipBarLayout, ChipPlacement, DetailCodeBoxLayout, HexColorSwatch, MAX_MEDIA_PREVIEW_BYTES,
+    MediaPreviewSyntax, MediaPreviewTarget, classify_media_preview_syntax, layout_chip_bar,
+    layout_detail_code_box, parse_hex_color_swatch, validate_local_image_source,
+    validate_local_image_source_with_limit,
 };
 pub use quicklook::{
     QuickLookPathError, QuickLookStateMachine, QuickLookTransition, ShiftQuickLookTapDetector,
-    extract_quicklook_target_path, validate_quicklook_path,
+    extract_quicklook_target_path, validate_quicklook_path, validate_quicklook_path_syntax,
 };
+pub use running_apps::list_running_gui_apps;
 pub use session_state::{
     CANONICAL_OPEN_SMART_CLIPBOARD_KEY, SearchSyncGuard, SharedSequence,
     format_verbose_startup_line, is_verbose_enabled, open_smart_clipboard_intent,

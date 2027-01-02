@@ -90,8 +90,8 @@ pub const COMPACT_SEPARATOR_HEIGHT: f64 = 8.0;
 pub const COMPACT_ROW_HEIGHT: f64 = 54.0;
 /// Maximum visible result rows before scrolling in [`PanelPresentationMode::CompactList`].
 pub const COMPACT_MAX_VISIBLE_ROWS: usize = 8;
-/// Bottom breathing padding between the last compact row and the footer (`6pt`).
-pub const COMPACT_LIST_VERTICAL_PADDING: f64 = 6.0;
+/// Bottom breathing padding between the last compact row and the footer (`10pt`).
+pub const COMPACT_LIST_VERTICAL_PADDING: f64 = 10.0;
 /// Bottom low-contrast single-line key-hint footer height in compact list mode.
 pub const COMPACT_FOOTER_HEIGHT: f64 = 26.0;
 /// Monochrome Sparkflow geometric mark dimensions (`32 × 32pt`) on the right
@@ -781,10 +781,11 @@ mod tests {
         assert_eq!(list_0, list_1);
         assert_eq!(list_1.width, 700.0);
         assert_eq!(list_1.visible_rows, 1);
-        assert_eq!(list_1.height, 70.0 + 54.0 + 6.0 + 26.0);
-        assert_eq!(list_4.height, 70.0 + 4.0 * 54.0 + 6.0 + 26.0);
+        assert_eq!(list_1.height, 70.0 + 54.0 + 10.0 + 26.0);
+        assert_eq!(list_4.height, 70.0 + 4.0 * 54.0 + 10.0 + 26.0);
         assert_eq!(list_8.visible_rows, 8);
-        assert_eq!(list_8.height, 70.0 + 8.0 * 54.0 + 6.0 + 26.0);
+        assert_eq!(list_8.height, 70.0 + 8.0 * 54.0 + 10.0 + 26.0);
+        assert_eq!(COMPACT_LIST_VERTICAL_PADDING, 10.0);
         // More than 8 items caps height at 8 rows and scrolls via ViewportWindow.
         assert_eq!(list_40, list_8);
 

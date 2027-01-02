@@ -18,11 +18,11 @@ use crate::layout::{PanelLayout, ScreenRect, ViewportWindow};
 use crate::modifier_preview::resolve_held_modifier_subtitle;
 use crate::presentation::{
     COMPACT_BRAND_MARK_SIZE, COMPACT_FOOTER_HEIGHT, COMPACT_LIST_HEADER_HEIGHT,
-    COMPACT_MAX_VISIBLE_ROWS, COMPACT_ROW_HEIGHT, COMPACT_SEARCH_WELL_HEIGHT,
-    COMPACT_SEARCH_WELL_MARGIN, COMPACT_WIDTH, PanelDimensions, PanelPresentationMode,
-    anchor_top_y_for_screen, anchored_panel_frame_with_buffer, classify_presentation_mode,
-    compute_scrollbar_thumb, dimensions_for_mode, ensure_hit_test_alpha, is_calculator_primary_row,
-    snapshot_result_count,
+    COMPACT_LIST_VERTICAL_PADDING, COMPACT_MAX_VISIBLE_ROWS, COMPACT_ROW_HEIGHT,
+    COMPACT_SEARCH_WELL_HEIGHT, COMPACT_SEARCH_WELL_MARGIN, COMPACT_WIDTH, PanelDimensions,
+    PanelPresentationMode, anchor_top_y_for_screen, anchored_panel_frame_with_buffer,
+    classify_presentation_mode, compute_scrollbar_thumb, dimensions_for_mode,
+    ensure_hit_test_alpha, is_calculator_primary_row, snapshot_result_count,
 };
 use crate::render_helpers::{
     collect_components, color, cursor_visible_screen_rect, find_left_list, label, label_styled,
@@ -627,11 +627,12 @@ pub(crate) fn render_compact_list(
         top = row_y;
     }
 
+    let scroll_track_h = (container_h - COMPACT_LIST_VERTICAL_PADDING).max(0.0);
     if let Some((thumb_y, thumb_h)) = compute_scrollbar_thumb(
         items.len(),
         viewport_offset,
         COMPACT_MAX_VISIBLE_ROWS,
-        container_h,
+        scroll_track_h,
     ) {
         let thumb_color = if theme.is_dark() {
             RgbColor::rgba(255, 255, 255, 0x38)
@@ -641,7 +642,7 @@ pub(crate) fn render_compact_list(
         let thumb = NSView::initWithFrame(
             NSView::alloc(mtm),
             NSRect::new(
-                NSPoint::new(COMPACT_WIDTH - 7.0, thumb_y),
+                NSPoint::new(COMPACT_WIDTH - 7.0, thumb_y + COMPACT_LIST_VERTICAL_PADDING),
                 NSSize::new(4.0, thumb_h),
             ),
         );
