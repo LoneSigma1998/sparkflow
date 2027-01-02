@@ -124,6 +124,9 @@ fn immediate_dispatch_scans_integrity_once_and_deferred_confirm_rescans_on_resum
     let kernel = SparkflowKernel::open(KernelConfig::new(data_dir.path())).unwrap();
     let executor = RecordingExecutor::new();
 
+    // Warm script-host session before resetting the integrity-verify counter so cold spawn cannot flake 120ms.
+    let _ = bridge.query_sync_bounded("po warm", 1, PLUGIN_INVOKE_TIMEOUT);
+
     // (1) Pure immediate execution: prepare + authorize_and_execute scans integrity EXACTLY ONCE!
     WarmPluginBridge::reset_test_verify_call_count();
     let PreparedPluginAction::Invoke(inv) = prepare_plugin_invocation(

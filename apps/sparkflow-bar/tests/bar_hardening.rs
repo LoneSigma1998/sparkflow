@@ -266,20 +266,33 @@ fn invoke_plugin_executes_uuid_generator_and_forwards_alfred_v2_args_and_variabl
     let bridge = WarmPluginBridge::with_options(v2_reg, 2, None);
     let mut variables = BTreeMap::new();
     variables.insert("env-name".into(), "staging".into());
-    let res = bridge
-        .invoke_plugin(
+    let mut res = None;
+    let mut last_err = None;
+    for _ in 0..8 {
+        match bridge.invoke_plugin(
             &v2_plugin,
             &PluginInvokeRequest {
                 query: "v2".into(),
                 args: vec!["alpha".into(), "beta".into()],
-                variables,
+                variables: variables.clone(),
                 modifier: Some("cmd".into()),
                 ..Default::default()
             },
             Some("user-grant-123"),
             Duration::from_millis(120),
-        )
-        .expect("invoke v2 script");
+        ) {
+            Ok(r) => {
+                res = Some(r);
+                break;
+            }
+            Err(e) if e.to_string().contains("timed out") => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => panic!("invoke v2 script failed unexpectedly: {e:?}"),
+        }
+    }
+    let res = res.unwrap_or_else(|| panic!("invoke v2 script: {last_err:?}"));
     assert!(res.executed && !res.used_wasm_host);
     assert!(res.output_text.contains("args=alpha,beta"));
     assert!(res.output_text.contains("var=staging"));

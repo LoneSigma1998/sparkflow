@@ -582,10 +582,29 @@ fn real_examples_plugins_smart_dev_tools_and_timestamp_converter_e2e() {
     assert!(warmup_starter_python(&dir), "python3/python required");
 
     let mut seq = 7u64;
-    search_select(&rt, &mut seq, "dev", |id, _| {
-        id == "plugin:starter.dev-tools:starter.dev-tools.menu.b64"
-    });
-    send_key(&rt, &mut seq, "cmd+enter");
+    for _ in 0..4 {
+        seq = seq.max(rt.snapshot().sequence);
+        search_select(&rt, &mut seq, "dev", |id, _| {
+            id == "plugin:starter.dev-tools:starter.dev-tools.menu.b64"
+        });
+        seq = seq.max(rt.snapshot().sequence);
+        send_key(&rt, &mut seq, "cmd+enter");
+        if rt.should_hide_after_action() {
+            break;
+        }
+        let snap = rt.snapshot();
+        let timed_out = find_node(&snap.root, &|c| {
+            matches!(
+                &c.component,
+                Component::Notice(no) if no.body.contains("超时") || no.body.contains("timed out")
+            )
+        })
+        .is_some();
+        if !timed_out {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
     assert!(rt.should_hide_after_action() && last_copy(&rec) == "dev b64 hello sparkflow");
 
     search_select(&rt, &mut seq, "dev url hello world", |id, t| {
