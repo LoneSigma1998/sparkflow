@@ -5,7 +5,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use objc2::{
     DefinedClass, MainThreadOnly, define_class, msg_send,
@@ -22,6 +21,7 @@ use sparkflow_ui_protocol::KeyboardMode;
 
 use crate::appkit::PanelAction;
 use crate::events::{IntentSink, RefreshCallback, search_intent, should_ignore_search_text};
+use crate::session_state::SharedSequence;
 use crate::shortcuts::{KeyAction, classify_escape};
 
 pub(crate) const DECISION_TAG_BASE: isize = 50_000;
@@ -115,7 +115,7 @@ define_class!(
 pub struct SearchDelegateIvars {
     pub search: Retained<NSTextField>,
     pub sink: IntentSink,
-    pub sequence: Arc<AtomicU64>,
+    pub sequence: SharedSequence,
     pub hint_visibility: Rc<dyn Fn(bool)>,
     pub completion: RefreshCallback,
     pub focused: Rc<Cell<bool>>,
@@ -160,7 +160,7 @@ define_class!(
             if should_ignore_search_text(&query) {
                 return;
             }
-            let sequence = self.ivars().sequence.fetch_add(1, Ordering::AcqRel) + 1;
+            let sequence = self.ivars().sequence.next_sequence();
             (self.ivars().sink)(
                 search_intent(sequence, query),
                 Arc::clone(&self.ivars().completion),
@@ -258,7 +258,7 @@ impl SearchDelegate {
         mtm: objc2::MainThreadMarker,
         search: Retained<NSTextField>,
         sink: IntentSink,
-        sequence: Arc<AtomicU64>,
+        sequence: SharedSequence,
         hint_visibility: Rc<dyn Fn(bool)>,
         completion: RefreshCallback,
         focused: Rc<Cell<bool>>,

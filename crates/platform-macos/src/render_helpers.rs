@@ -145,12 +145,13 @@ fn chip_colors(tone: ChipTone, theme: PlainSurfaceTheme) -> (RgbColor, RgbColor,
 }
 
 /// Renders a `Component::MediaPreview` in the right detail pane without
-/// performing any synchronous filesystem I/O on the AppKit UI thread.
+/// performing any synchronous filesystem I/O or full-resolution image decoding
+/// on the AppKit UI thread.
 ///
-/// Only already-ready in-memory image bytes from [`MacAssetLoader`] (decoded
-/// via `NSImage::initWithData`) are rendered immediately; cache misses enqueue
-/// a non-blocking background load and render a clean semantic placeholder until
-/// the background loader triggers a lightweight repaint.
+/// Only already-downscaled (`<= 640px`) compact thumbnail bytes produced off
+/// the UI thread by [`MacAssetLoader`] are wrapped into `NSImage::initWithData`;
+/// cache misses enqueue a non-blocking background decode and render a clean
+/// semantic placeholder until the background loader triggers an asset redraw.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_media_preview(
     container: &NSView,

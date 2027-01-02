@@ -17,14 +17,18 @@ pub mod layout;
 pub mod metrics;
 pub mod paste_delivery;
 pub mod preview;
+pub mod preview_decode;
+pub mod session_state;
 pub mod shortcuts;
 pub mod smart_controls;
 pub mod theme;
 pub mod types;
 
 pub use asset_loader::{
-    AssetKey, AssetLookup, LoadedAsset, MAX_ASSET_IMAGE_BYTES, MAX_CACHED_ICONS,
-    MAX_CACHED_PREVIEWS, MAX_CALLBACKS_PER_KEY, MAX_PENDING_ASSETS, MacAssetLoader, RedrawCallback,
+    AssetKey, AssetLookup, ByteBoundedPreviewCache, LoadedAsset, MAX_ASSET_IMAGE_BYTES,
+    MAX_CACHED_ICONS, MAX_CACHED_PREVIEW_BYTES, MAX_CACHED_PREVIEWS, MAX_CALLBACKS_PER_KEY,
+    MAX_IMAGE_DIMENSION_PX, MAX_IMAGE_TOTAL_PIXELS, MAX_PENDING_ASSETS, MAX_PREVIEW_THUMBNAIL_PX,
+    MacAssetLoader, RedrawCallback,
 };
 #[cfg(target_os = "macos")]
 pub use clipboard_monitor::ClipboardMonitor;
@@ -50,10 +54,13 @@ pub use preview::{
     classify_media_preview_syntax, layout_chip_bar, validate_local_image_source,
     validate_local_image_source_with_limit,
 };
+pub use session_state::{
+    CANONICAL_OPEN_SMART_CLIPBOARD_KEY, SharedSequence, open_smart_clipboard_intent,
+};
 pub use shortcuts::{
     CursorState, HotkeySpec, KeyAction, KeyModifiers, QuickSelectResolution, classify_escape,
     classify_key_event, collect_snapshot_item_ids, enter_chord_key, extract_copy_text,
-    format_hotkey_display, parse_hotkey, quick_select_digit_from_key,
+    format_hotkey_display, list_row_shortcut_badge, parse_hotkey, quick_select_digit_from_key,
     resolve_viewport_quick_select, snapshot_has_smart_clipboard_filter_bar,
 };
 pub use smart_controls::{
@@ -77,6 +84,10 @@ pub use types::{
 
 #[cfg(target_os = "macos")]
 pub mod appkit;
+#[cfg(target_os = "macos")]
+mod appkit_e2e;
+#[cfg(target_os = "macos")]
+mod appkit_list;
 #[cfg(target_os = "macos")]
 mod controls;
 #[cfg(target_os = "macos")]

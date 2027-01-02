@@ -10,7 +10,7 @@ use sparkflow_ui_protocol::{Component, KeyboardMode, ListItem, SemanticNode, UiS
 use crate::icons::extract_candidate_path;
 pub use crate::key_routing::{
     HotkeySpec, QuickSelectResolution, collect_snapshot_item_ids, enter_chord_key,
-    format_hotkey_display, parse_hotkey, quick_select_digit_from_key,
+    format_hotkey_display, list_row_shortcut_badge, parse_hotkey, quick_select_digit_from_key,
     resolve_viewport_quick_select, snapshot_has_smart_clipboard_filter_bar,
 };
 
