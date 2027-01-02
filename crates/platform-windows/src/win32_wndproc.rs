@@ -34,12 +34,14 @@ use crate::button_targets::ButtonClickTarget;
 use crate::contrast::ThemeMode;
 use crate::keyboard::WindowsKeyCommand;
 use crate::layout::PixelRect;
+use crate::panel_state::secondary_clipboard_hotkey_intent;
 use crate::types::parse_hotkey;
 use crate::win32_clipboard::is_internal_clipboard_sequence;
 use crate::win32_paint::{color_to_colorref, paint_window, to_wide_null};
 use crate::win32_shell::{
-    SHELL_WINDOW_CLASS, WM_APP_REFRESH, WM_DPICHANGED_MESSAGE, WM_IME_ENDCOMPOSITION_MESSAGE,
-    WM_IME_STARTCOMPOSITION_MESSAGE, Win32Shell, detect_system_dark_mode,
+    SHELL_WINDOW_CLASS, WM_APP_MEDIA_REFRESH, WM_APP_REFRESH, WM_DPICHANGED_MESSAGE,
+    WM_IME_ENDCOMPOSITION_MESSAGE, WM_IME_STARTCOMPOSITION_MESSAGE, Win32Shell,
+    detect_system_dark_mode,
 };
 use crate::win32_window::{
     HOTKEY_ID_CLIPBOARD, HOTKEY_ID_TOGGLE, IDC_SEARCH_EDIT, IDM_TRAY_QUIT, IDM_TRAY_SHOW,
@@ -206,17 +208,17 @@ pub(crate) unsafe extern "system" fn panel_wnd_proc(
             state.handle_refresh();
             0
         }
+        WM_APP_MEDIA_REFRESH => {
+            state.handle_media_refresh();
+            0
+        }
         WM_HOTKEY => {
             let id = wparam as i32;
             if id == HOTKEY_ID_TOGGLE {
                 state.toggle_panel();
             } else if id == HOTKEY_ID_CLIPBOARD {
                 state.show_and_focus();
-                let key = state
-                    .secondary_hotkey_key
-                    .clone()
-                    .unwrap_or_else(|| "ctrl+shift+v".to_owned());
-                state.dispatch_intent(UiIntentKind::KeyPress { key }, false);
+                state.dispatch_intent(secondary_clipboard_hotkey_intent(), false);
             }
             0
         }

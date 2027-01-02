@@ -781,3 +781,282 @@ fn non_list_modes_emit_zero_alt_quick_select_badges() {
     assert_eq!(list_plan.shortcut_badges.len(), 3);
     assert_eq!(list_plan.shortcut_badges[0].label, "Alt+1");
 }
+
+#[test]
+fn visible_list_rows_emit_aligned_18x18_bitmap_and_fallback_icons_without_title_overlap() {
+    use crate::launcher::{
+        IconPathCache, ROW_ICON_LEADING_PAD_LOGICAL, ROW_ICON_SIZE_LOGICAL,
+        ROW_ICON_TEXT_GAP_LOGICAL,
+    };
+    use crate::media_cache::MediaLookup;
+    use crate::media_decode::DecodedBitmap;
+
+    let image_path = if cfg!(windows) {
+        r"C:\Users\Alice\Pictures\banner.webp"
+    } else {
+        "/Users/alice/Pictures/banner.webp"
+    };
+    let unc_image_path = r"\\attacker\share\evil.png";
+
+    let items = vec![
+        "Banner Preview".to_owned(),
+        "Notepad".to_owned(),
+        "Documents".to_owned(),
+        "Sparkflow Docs".to_owned(),
+        "Untrusted Share".to_owned(),
+        "Run Command".to_owned(),
+    ];
+    let list_children = vec![
+        SemanticNode::new(
+            "row-0",
+            "Banner Preview",
+            Component::ListItem(ListItem {
+                common: PrimitiveCommon::new("row-0", "Banner Preview"),
+                title: "Banner Preview".into(),
+                subtitle: Some(image_path.into()),
+                status: Some("file".into()),
+            }),
+        ),
+        SemanticNode::new(
+            "row-1",
+            "Notepad",
+            Component::ListItem(ListItem {
+                common: PrimitiveCommon::new("row-1", "Notepad"),
+                title: "Notepad".into(),
+                subtitle: Some(r"C:\Windows\System32\notepad.exe".into()),
+                status: Some("app".into()),
+            }),
+        ),
+        SemanticNode::new(
+            "row-2",
+            "Documents",
+            Component::ListItem(ListItem {
+                common: PrimitiveCommon::new("row-2", "Documents"),
+                title: "Documents".into(),
+                subtitle: Some(r"C:\Users\Alice\Documents\".into()),
+                status: Some("folder".into()),
+            }),
+        ),
+        SemanticNode::new(
+            "row-3",
+            "Sparkflow Docs",
+            Component::ListItem(ListItem {
+                common: PrimitiveCommon::new("row-3", "Sparkflow Docs"),
+                title: "Sparkflow Docs".into(),
+                subtitle: Some("https://sparkflow.dev/docs".into()),
+                status: Some("web".into()),
+            }),
+        ),
+        SemanticNode::new(
+            "row-4",
+            "Untrusted Share",
+            Component::ListItem(ListItem {
+                common: PrimitiveCommon::new("row-4", "Untrusted Share"),
+                title: "Untrusted Share".into(),
+                subtitle: Some(unc_image_path.into()),
+                status: Some("file".into()),
+            }),
+        ),
+        SemanticNode::new(
+            "row-5",
+            "Run Command",
+            Component::ListItem(ListItem {
+                common: PrimitiveCommon::new("row-5", "Run Command"),
+                title: "Run Command".into(),
+                subtitle: None,
+                status: Some("workflow".into()),
+            }),
+        ),
+    ];
+
+    let snapshot = UiStateSnapshot {
+        protocol_version: sparkflow_ui_protocol::UI_PROTOCOL_VERSION,
+        sequence: 91,
+        keyboard: KeyboardState::new(KeyboardMode::List, items.len(), 0),
+        capabilities: UiCapabilities::default(),
+        root: SemanticNode::new(
+            "query",
+            "Search",
+            Component::SearchField(SearchField {
+                common: PrimitiveCommon::new("query", "Search"),
+                placeholder: "Search".into(),
+                query: String::new(),
+                shortcut: None,
+            }),
+        )
+        .with_children(vec![
+            SemanticNode::new(
+                "results",
+                "Results",
+                Component::List(List {
+                    common: PrimitiveCommon::new("results", "Results"),
+                    items: items.clone(),
+                    selected_index: 0,
+                    empty_label: String::new(),
+                }),
+            )
+            .with_children(list_children),
+        ]),
+        execution: None,
+    };
+
+    let layout = PlainSurfaceLayout::compute(LayoutInput {
+        width: PlainSurfaceLayout::DEFAULT_PANEL_WIDTH,
+        height: PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT,
+        dpi_percent: 100,
+        row_count: DEFAULT_MAX_VISIBLE_ROWS,
+        focused: true,
+    })
+    .expect("layout 100%");
+    let loaded_icon = Arc::new(
+        DecodedBitmap::from_bgra(18, 18, vec![0xCC; 18 * 18 * 4]).expect("18x18 icon bitmap"),
+    );
+
+    let mut icon_cache = IconPathCache::new();
+    let mut looked_up_paths = Vec::new();
+    let opts = RenderPlanOptions {
+        previous_viewport_offset: 0,
+        theme_mode: ThemeMode::Light,
+        system_dark: false,
+    };
+    let plan = compile_render_plan_with_media_and_icons(
+        &snapshot,
+        &layout,
+        opts,
+        &mut icon_cache,
+        |path| {
+            looked_up_paths.push(path.to_owned());
+            if path == image_path {
+                MediaLookup::Ready(Arc::clone(&loaded_icon))
+            } else {
+                MediaLookup::Loading
+            }
+        },
+    )
+    .expect("plan with row icons");
+
+    // Unsafe UNC image path must NEVER be passed to WinMediaCache lookup.
+    assert_eq!(looked_up_paths, vec![image_path.to_owned()]);
+    assert!(
+        icon_cache.len() >= 4,
+        "IconPathCache should cache resolved visible row paths"
+    );
+
+    // Row 0 (loaded WebP bitmap) emits an 18x18 DrawBitmap aligned inside row 0.
+    let row0_bitmap_rect = plan
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            D2dDrawCommand::DrawBitmap {
+                rect, asset_key, ..
+            } if asset_key == image_path => Some(*rect),
+            _ => None,
+        })
+        .expect("row 0 should emit DrawBitmap for cached image icon");
+    assert_eq!(row0_bitmap_rect.width, ROW_ICON_SIZE_LOGICAL);
+    assert_eq!(row0_bitmap_rect.height, ROW_ICON_SIZE_LOGICAL);
+    assert_eq!(
+        row0_bitmap_rect.x,
+        layout.rows[0].x + ROW_ICON_LEADING_PAD_LOGICAL
+    );
+    assert!(layout.rows[0].contains(row0_bitmap_rect));
+
+    // Rows 1..5 emit crisp 18x18 monochrome fallback DrawIcon commands.
+    let expected_fallbacks = [
+        (1usize, "Notepad", "row-icon-executable"),
+        (2usize, "Documents", "row-icon-directory"),
+        (3usize, "Sparkflow Docs", "row-icon-web-link"),
+        (4usize, "Untrusted Share", "row-icon-document"),
+        (5usize, "Run Command", "row-icon-generic"),
+    ];
+    for (row_idx, title, expected_icon_name) in expected_fallbacks {
+        let row_rect = layout.rows[row_idx];
+        let icon_rect = plan
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                D2dDrawCommand::DrawIcon {
+                    rect,
+                    name,
+                    stroke_width,
+                    ..
+                } if name == expected_icon_name && row_rect.contains(*rect) => {
+                    assert!((*stroke_width - 1.8).abs() < f32::EPSILON);
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("row {row_idx} ({title}) should emit fallback icon '{expected_icon_name}'")
+            });
+        assert_eq!(icon_rect.width, ROW_ICON_SIZE_LOGICAL);
+        assert_eq!(icon_rect.height, ROW_ICON_SIZE_LOGICAL);
+        assert_eq!(icon_rect.x, row_rect.x + ROW_ICON_LEADING_PAD_LOGICAL);
+
+        let title_rect = plan
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                D2dDrawCommand::DrawText { rect, text, .. } if text == title => Some(*rect),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("row {row_idx} title '{title}' must be drawn"));
+        assert!(
+            title_rect.x >= icon_rect.right() + ROW_ICON_TEXT_GAP_LOGICAL,
+            "row {row_idx} title_rect.x={} overlapped icon right={}",
+            title_rect.x,
+            icon_rect.right()
+        );
+        assert!(row_rect.contains(title_rect));
+    }
+
+    // Verify Row 0 title also starts cleanly after its 18x18 bitmap icon without overlap.
+    let row0_title_rect = plan
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            D2dDrawCommand::DrawText { rect, text, .. } if text == "Banner Preview" => Some(*rect),
+            _ => None,
+        })
+        .expect("row 0 title drawn");
+    assert!(row0_title_rect.x >= row0_bitmap_rect.right() + ROW_ICON_TEXT_GAP_LOGICAL);
+
+    // When bitmap is still Loading, row 0 gracefully falls back to an 18x18 DrawIcon.
+    let loading_plan =
+        compile_render_plan_with_media(&snapshot, &layout, opts, |_| MediaLookup::Loading)
+            .expect("loading plan");
+    assert!(loading_plan.commands.iter().any(|cmd| matches!(
+        cmd,
+        D2dDrawCommand::DrawIcon { rect, name, .. }
+            if name == "row-icon-document"
+                && rect.width == ROW_ICON_SIZE_LOGICAL
+                && rect.height == ROW_ICON_SIZE_LOGICAL
+                && layout.rows[0].contains(*rect)
+    )));
+
+    // At 150% DPI, 18x18 logical icon scales cleanly to 27x27 physical px without overlap.
+    let layout_150 = PlainSurfaceLayout::compute(LayoutInput {
+        width: (PlainSurfaceLayout::DEFAULT_PANEL_WIDTH * 3) / 2,
+        height: (PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT * 3) / 2,
+        dpi_percent: 150,
+        row_count: DEFAULT_MAX_VISIBLE_ROWS,
+        focused: true,
+    })
+    .expect("layout 150%");
+    let plan_150 =
+        compile_render_plan_with_media(&snapshot, &layout_150, opts, |_| MediaLookup::Loading)
+            .expect("plan 150%");
+    let scaled_icon = plan_150
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            D2dDrawCommand::DrawIcon { rect, name, .. }
+                if name == "row-icon-executable" && layout_150.rows[1].contains(*rect) =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("150% DPI executable fallback icon");
+    assert_eq!((scaled_icon.width, scaled_icon.height), (27, 27));
+}

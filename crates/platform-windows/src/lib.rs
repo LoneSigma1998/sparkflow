@@ -15,6 +15,7 @@ pub mod layout;
 pub mod media_cache;
 pub mod media_decode;
 pub mod os_services;
+pub mod panel_state;
 pub mod preview;
 pub mod render_plan;
 pub mod trusted_roots;
@@ -292,8 +293,9 @@ pub use keyboard::{
 };
 pub use launcher::{
     IconEntry, IconFallbackKind, IconPathCache, LaunchError, LaunchMethod, LaunchTarget,
-    MAX_ICON_CACHE_ENTRIES, ParameterizedLaunch, classify_icon_fallback, validate_launch_target,
-    validate_launch_with_args,
+    MAX_ICON_CACHE_ENTRIES, ParameterizedLaunch, ROW_ICON_LEADING_PAD_LOGICAL,
+    ROW_ICON_SIZE_LOGICAL, ROW_ICON_TEXT_GAP_LOGICAL, ResolvedRowIcon, classify_icon_fallback,
+    resolve_row_icon, row_icon_fallback_name, validate_launch_target, validate_launch_with_args,
 };
 pub use layout::{
     DpiScale, LayoutError, LayoutGeometry, LayoutInput, PixelRect, PlainSurfaceLayout,
@@ -314,16 +316,20 @@ pub use os_services::{
     FocusRecovery, FocusRecoveryState, FocusTarget, ReadDirectoryChangesSearch, UnsupportedDpapi,
     UsnReadOnlyHelper,
 };
+pub use panel_state::{
+    CANONICAL_SMART_CLIPBOARD_KEY, PanelRefreshKind, PanelSyncState,
+    secondary_clipboard_hotkey_intent,
+};
 pub use render_plan::{
     ChipPlan, Color, ContrastCheck, D2dDrawCommand, DrawTextStyle, MediaPreviewPlan,
     MediaPreviewRejection, MediaPreviewStatus, NativeControlKind, NativeControlSync,
     OBSIDIAN_DARK_ACCENT, OBSIDIAN_DARK_SURFACE, OBSIDIAN_DARK_SURFACE_SUBTLE, OBSIDIAN_DARK_TEXT,
     OBSIDIAN_DARK_TEXT_MUTED, RenderPlan, RenderPlanError, RenderPlanOptions, ResolvedTheme,
     SurfaceContrastTokens, ThemeMode, ValidatedMediaSource, WCAG_AA_NORMAL_TEXT_RATIO,
-    compile_render_plan, compile_render_plan_with_media, compile_render_plan_with_options,
-    compile_render_plan_with_theme, compile_render_plan_with_viewport, fit_media_rect,
-    is_chip_active, light_plain_surface_theme_tokens, obsidian_dark_theme_tokens,
-    validate_media_preview_source,
+    compile_render_plan, compile_render_plan_with_media, compile_render_plan_with_media_and_icons,
+    compile_render_plan_with_options, compile_render_plan_with_theme,
+    compile_render_plan_with_viewport, fit_media_rect, is_chip_active,
+    light_plain_surface_theme_tokens, obsidian_dark_theme_tokens, validate_media_preview_source,
 };
 pub use types::{
     ClipboardEventSink, DecisionSink, IntentSink, MAX_CLIPBOARD_TEXT_BYTES, NativeClipboardEvent,
@@ -345,7 +351,8 @@ pub use win32_shell::{
 };
 #[cfg(windows)]
 pub use win32_shell::{
-    SHELL_WINDOW_CLASS, VK_PROCESSKEY, WM_APP_REFRESH, query_process_working_set_bytes,
+    SHELL_WINDOW_CLASS, VK_PROCESSKEY, WM_APP_MEDIA_REFRESH, WM_APP_REFRESH,
+    query_process_working_set_bytes,
 };
 #[cfg(not(windows))]
 pub use win32_shell::{paste_to_previous_app, paste_to_previous_app_detailed};

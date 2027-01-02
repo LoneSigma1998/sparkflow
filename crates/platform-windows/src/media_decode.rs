@@ -1,15 +1,17 @@
-//! Bounded, non-reparse pure-Rust PNG and BMP image decoder producing crisp
-//! BGRA32 bitmaps (`<= 512×512`) for Windows right-pane media previews.
+//! Bounded, non-reparse pure-Rust PNG, BMP, JPEG, GIF, and WebP image decoder
+//! producing crisp BGRA32 bitmaps (`<= 512×512`) for Windows right-pane media
+//! previews and visible-row icons.
 //!
 //! Runs strictly on the background media worker thread (`sf-win-media`), never
 //! on the Win32 UI thread. Zero `unsafe` code on non-Windows hosts so macOS,
 //! Linux, and Windows CI execute identical decoding, compositing, and quota tests.
 
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::ZlibDecoder;
+use image::{DynamicImage, ImageDecoder as _, ImageError, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -21,6 +23,8 @@ pub const MAX_SOURCE_DIM: u32 = 4_096;
 pub const MAX_DECODED_PIXELS: u64 = 4_194_304;
 /// Maximum decoded thumbnail dimension in either axis after downscaling (`512×512`).
 pub const MAX_OUTPUT_DIM: u32 = 512;
+/// Hard pixel-buffer allocation ceiling enforced by `image::Limits` before decoding (64 MiB).
+const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -284,7 +288,8 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-/// Decodes raw PNG or BMP bytes into a bounded `<= 512×512` BGRA32 [`DecodedBitmap`].
+/// Decodes raw PNG, BMP, JPEG, GIF, or WebP bytes into a bounded `<= 512×512`
+/// BGRA32 [`DecodedBitmap`].
 pub fn decode_media_bytes(bytes: &[u8]) -> Result<DecodedBitmap, MediaDecodeError> {
     if bytes.len() as u64 > MAX_MEDIA_FILE_BYTES {
         return Err(MediaDecodeError::FileTooLarge);
@@ -295,7 +300,64 @@ pub fn decode_media_bytes(bytes: &[u8]) -> Result<DecodedBitmap, MediaDecodeErro
     if bytes.len() >= 2 && bytes[0] == b'B' && bytes[1] == b'M' {
         return decode_bmp(bytes);
     }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return decode_with_image_crate(bytes, ImageFormat::Jpeg);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return decode_with_image_crate(bytes, ImageFormat::Gif);
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return decode_with_image_crate(bytes, ImageFormat::WebP);
+    }
     Err(MediaDecodeError::UnsupportedFormat)
+}
+
+fn strict_image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_DIM);
+    limits.max_image_height = Some(MAX_SOURCE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+    limits
+}
+
+fn map_image_error(err: ImageError) -> MediaDecodeError {
+    match err {
+        ImageError::Limits(limit) => match limit.kind() {
+            image::error::LimitErrorKind::DimensionError => MediaDecodeError::DimensionsExceeded,
+            image::error::LimitErrorKind::InsufficientMemory => {
+                MediaDecodeError::PixelBudgetExceeded
+            }
+            _ => MediaDecodeError::CorruptData(limit.to_string()),
+        },
+        ImageError::Unsupported(_) => MediaDecodeError::UnsupportedFormat,
+        ImageError::Parameter(param) => MediaDecodeError::InvalidHeader(param.to_string()),
+        ImageError::Decoding(dec) => MediaDecodeError::CorruptData(dec.to_string()),
+        ImageError::IoError(io) => MediaDecodeError::CorruptData(io.to_string()),
+        other => MediaDecodeError::CorruptData(other.to_string()),
+    }
+}
+
+fn decode_with_image_crate(
+    bytes: &[u8],
+    format: ImageFormat,
+) -> Result<DecodedBitmap, MediaDecodeError> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(strict_image_limits());
+    let decoder = reader.into_decoder().map_err(map_image_error)?;
+    let (width, height) = decoder.dimensions();
+    validate_dimensions(width, height)?;
+
+    let dynamic = DynamicImage::from_decoder(decoder).map_err(map_image_error)?;
+    let rgba = dynamic.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    validate_dimensions(w, h)?;
+
+    let raw_rgba = rgba.into_raw();
+    let mut bgra = Vec::with_capacity(raw_rgba.len());
+    for px in raw_rgba.as_chunks::<4>().0 {
+        bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    Ok(downscale_bgra_if_needed(w, h, bgra))
 }
 
 fn validate_dimensions(width: u32, height: u32) -> Result<(), MediaDecodeError> {
@@ -783,346 +845,5 @@ fn downscale_bgra_if_needed(src_w: u32, src_h: u32, src: Vec<u8>) -> DecodedBitm
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io::Write;
-
-    use flate2::Compression;
-    use flate2::write::ZlibEncoder;
-
-    use super::*;
-
-    fn write_chunk(out: &mut Vec<u8>, tag: [u8; 4], data: &[u8]) {
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        out.extend_from_slice(&tag);
-        out.extend_from_slice(data);
-        out.extend_from_slice(&[0u8; 4]);
-    }
-
-    fn build_png(
-        width: u32,
-        height: u32,
-        color_type: u8,
-        plte: Option<&[u8]>,
-        trns: Option<&[u8]>,
-        raw_scanlines: &[u8],
-    ) -> Vec<u8> {
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(raw_scanlines).expect("zlib write");
-        let compressed = encoder.finish().expect("zlib finish");
-
-        let mut png = Vec::new();
-        png.extend_from_slice(&PNG_SIGNATURE);
-        let mut ihdr = [0u8; 13];
-        ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-        ihdr[8] = 8;
-        ihdr[9] = color_type;
-        write_chunk(&mut png, *b"IHDR", &ihdr);
-        if let Some(p) = plte {
-            write_chunk(&mut png, *b"PLTE", p);
-        }
-        if let Some(t) = trns {
-            write_chunk(&mut png, *b"tRNS", t);
-        }
-        write_chunk(&mut png, *b"IDAT", &compressed);
-        write_chunk(&mut png, *b"IEND", &[]);
-        png
-    }
-
-    fn build_bmp_24(width: u32, height: u32, pixels_bgr_top_down: &[[u8; 3]]) -> Vec<u8> {
-        let raw_stride = (width as usize) * 3;
-        let row_stride = (raw_stride + 3) & !3;
-        let pixel_bytes = row_stride * (height as usize);
-        let file_size = 54 + pixel_bytes;
-
-        let mut out = vec![0u8; file_size];
-        out[0] = b'B';
-        out[1] = b'M';
-        out[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
-        out[10..14].copy_from_slice(&54u32.to_le_bytes());
-        out[14..18].copy_from_slice(&40u32.to_le_bytes());
-        out[18..22].copy_from_slice(&(width as i32).to_le_bytes());
-        out[22..26].copy_from_slice(&(height as i32).to_le_bytes()); // bottom-up
-        out[26..28].copy_from_slice(&1u16.to_le_bytes());
-        out[28..30].copy_from_slice(&24u16.to_le_bytes());
-
-        for y in 0..height as usize {
-            let dst_row = (height as usize) - 1 - y;
-            let row_start = 54 + dst_row * row_stride;
-            for x in 0..width as usize {
-                let px = pixels_bgr_top_down[y * (width as usize) + x];
-                out[row_start + x * 3..row_start + x * 3 + 3].copy_from_slice(&px);
-            }
-        }
-        out
-    }
-
-    fn build_bmp_32_top_down(width: u32, height: u32, pixels_bgra: &[[u8; 4]]) -> Vec<u8> {
-        let pixel_bytes = (width as usize) * (height as usize) * 4;
-        let file_size = 54 + pixel_bytes;
-        let mut out = vec![0u8; file_size];
-        out[0] = b'B';
-        out[1] = b'M';
-        out[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
-        out[10..14].copy_from_slice(&54u32.to_le_bytes());
-        out[14..18].copy_from_slice(&40u32.to_le_bytes());
-        out[18..22].copy_from_slice(&(width as i32).to_le_bytes());
-        out[22..26].copy_from_slice(&(-(height as i32)).to_le_bytes()); // top-down
-        out[26..28].copy_from_slice(&1u16.to_le_bytes());
-        out[28..30].copy_from_slice(&32u16.to_le_bytes());
-        for (i, px) in pixels_bgra.iter().enumerate() {
-            out[54 + i * 4..54 + i * 4 + 4].copy_from_slice(px);
-        }
-        out
-    }
-
-    #[test]
-    fn decodes_all_supported_png_color_types_and_scanline_filters() {
-        // 1. RGBA with all 5 filters (None, Sub, Up, Average, Paeth) on a 2x5 image.
-        let expected_rgba: Vec<[u8; 4]> = vec![
-            [10, 20, 30, 255],
-            [40, 50, 60, 250],
-            [70, 80, 90, 240],
-            [100, 110, 120, 230],
-            [130, 140, 150, 220],
-            [160, 170, 180, 210],
-            [190, 200, 210, 200],
-            [220, 230, 240, 190],
-            [15, 35, 55, 180],
-            [75, 95, 115, 170],
-        ];
-        let mut raw = Vec::new();
-        let bpp = 4usize;
-        let row_bytes = 2 * bpp;
-        let mut prev = vec![0u8; row_bytes];
-        for row in 0..5usize {
-            let filter = row as u8;
-            raw.push(filter);
-            let mut cur = Vec::with_capacity(row_bytes);
-            cur.extend_from_slice(&expected_rgba[row * 2]);
-            cur.extend_from_slice(&expected_rgba[row * 2 + 1]);
-            for i in 0..row_bytes {
-                let left = if i >= bpp { cur[i - bpp] } else { 0 };
-                let up = prev[i];
-                let up_left = if i >= bpp { prev[i - bpp] } else { 0 };
-                let encoded = match filter {
-                    0 => cur[i],
-                    1 => cur[i].wrapping_sub(left),
-                    2 => cur[i].wrapping_sub(up),
-                    3 => cur[i].wrapping_sub(((u16::from(left) + u16::from(up)) >> 1) as u8),
-                    4 => cur[i].wrapping_sub(paeth_predictor(left, up, up_left)),
-                    _ => unreachable!(),
-                };
-                raw.push(encoded);
-            }
-            prev = cur;
-        }
-        let rgba_png = build_png(2, 5, 6, None, None, &raw);
-        let decoded = decode_media_bytes(&rgba_png).expect("decode RGBA PNG with all 5 filters");
-        assert_eq!((decoded.width, decoded.height), (2, 5));
-        for y in 0..5u32 {
-            for x in 0..2u32 {
-                let [r, g, b, a] = expected_rgba[(y * 2 + x) as usize];
-                assert_eq!(decoded.pixel_at(x, y), Some([b, g, r, a]));
-            }
-        }
-
-        // 2. RGB (color type 2)
-        let rgb_png = build_png(2, 1, 2, None, None, &[0, 200, 100, 50, 10, 20, 30]);
-        let rgb = decode_media_bytes(&rgb_png).expect("decode RGB PNG");
-        assert_eq!(rgb.pixel_at(0, 0), Some([50, 100, 200, 255]));
-        assert_eq!(rgb.pixel_at(1, 0), Some([30, 20, 10, 255]));
-
-        // 3. Grayscale (color type 0)
-        let gray_png = build_png(2, 1, 0, None, None, &[0, 42, 200]);
-        let gray = decode_media_bytes(&gray_png).expect("decode Grayscale PNG");
-        assert_eq!(gray.pixel_at(0, 0), Some([42, 42, 42, 255]));
-        assert_eq!(gray.pixel_at(1, 0), Some([200, 200, 200, 255]));
-
-        // 4. Grayscale+Alpha (color type 4)
-        let ga_png = build_png(1, 1, 4, None, None, &[0, 128, 64]);
-        let ga = decode_media_bytes(&ga_png).expect("decode Grayscale+Alpha PNG");
-        assert_eq!(ga.pixel_at(0, 0), Some([128, 128, 128, 64]));
-
-        // 5. Indexed/PLTE + tRNS (color type 3)
-        let plte = [255, 0, 0, 0, 255, 128];
-        let trns = [255, 120];
-        let idx_png = build_png(2, 1, 3, Some(&plte), Some(&trns), &[0, 0, 1]);
-        let idx = decode_media_bytes(&idx_png).expect("decode Indexed PLTE PNG");
-        assert_eq!(idx.pixel_at(0, 0), Some([0, 0, 255, 255]));
-        assert_eq!(idx.pixel_at(1, 0), Some([128, 255, 0, 120]));
-    }
-
-    #[test]
-    fn decodes_bmp_24_bottom_up_and_bmp_32_top_down() {
-        // 3x2 24-bit BMP tests 4-byte scanline padding (3*3=9 -> stride 12).
-        let pixels = [
-            [10, 20, 30],
-            [40, 50, 60],
-            [70, 80, 90],
-            [100, 110, 120],
-            [130, 140, 150],
-            [160, 170, 180],
-        ];
-        let bmp24 = build_bmp_24(3, 2, &pixels);
-        let decoded24 = decode_media_bytes(&bmp24).expect("decode 24-bit BMP");
-        assert_eq!((decoded24.width, decoded24.height), (3, 2));
-        assert_eq!(decoded24.pixel_at(0, 0), Some([10, 20, 30, 255]));
-        assert_eq!(decoded24.pixel_at(2, 1), Some([160, 170, 180, 255]));
-
-        let pixels32 = [[5, 15, 25, 255], [35, 45, 55, 200]];
-        let bmp32 = build_bmp_32_top_down(2, 1, &pixels32);
-        let decoded32 = decode_media_bytes(&bmp32).expect("decode 32-bit BMP");
-        assert_eq!((decoded32.width, decoded32.height), (2, 1));
-        assert_eq!(decoded32.pixel_at(0, 0), Some([5, 15, 25, 255]));
-        assert_eq!(decoded32.pixel_at(1, 0), Some([35, 45, 55, 200]));
-    }
-
-    #[test]
-    fn downscales_oversized_images_to_512_max_and_enforces_quotas() {
-        // 1024x512 solid green PNG downscales cleanly to 512x256.
-        let mut scanline = Vec::with_capacity(1 + 1024 * 3);
-        scanline.push(0);
-        for _ in 0..1024 {
-            scanline.extend_from_slice(&[20, 180, 60]);
-        }
-        let mut raw = Vec::with_capacity(512 * scanline.len());
-        for _ in 0..512 {
-            raw.extend_from_slice(&scanline);
-        }
-        let big_png = build_png(1024, 512, 2, None, None, &raw);
-        let scaled = decode_media_bytes(&big_png).expect("downscale 1024x512 PNG");
-        assert_eq!((scaled.width, scaled.height), (512, 256));
-        assert_eq!(scaled.pixel_at(256, 128), Some([60, 180, 20, 255]));
-
-        // Reject > MAX_SOURCE_DIM (4097x1).
-        let too_wide = build_png(MAX_SOURCE_DIM + 1, 1, 0, None, None, &[0]);
-        assert_eq!(
-            decode_media_bytes(&too_wide),
-            Err(MediaDecodeError::DimensionsExceeded)
-        );
-
-        // Reject > MAX_DECODED_PIXELS (4096x2048 = 8,388,608 > 4,194,304).
-        let too_many_pixels = build_png(4096, 2048, 0, None, None, &[0]);
-        assert_eq!(
-            decode_media_bytes(&too_many_pixels),
-            Err(MediaDecodeError::PixelBudgetExceeded)
-        );
-
-        // Reject unsupported format.
-        assert_eq!(
-            decode_media_bytes(b"GIF89a......"),
-            Err(MediaDecodeError::UnsupportedFormat)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn decode_media_file_rejects_symlinks_fail_closed() {
-        let dir = std::env::temp_dir().join(format!("sf-win-media-sym-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
-        let target = dir.join("real.png");
-        let link = dir.join("link.png");
-        let _ = fs::remove_file(&link);
-        let png = build_png(1, 1, 2, None, None, &[0, 10, 20, 30]);
-        fs::write(&target, &png).expect("write real png");
-        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
-
-        assert!(decode_media_file(&target).is_ok());
-        assert_eq!(
-            decode_media_file(&link),
-            Err(MediaDecodeError::SymlinkOrReparsePoint)
-        );
-
-        // Symlinked ancestor directory must be rejected fail-closed before opening.
-        let link_dir =
-            std::env::temp_dir().join(format!("sf-win-media-symdir-{}", std::process::id()));
-        let _ = fs::remove_file(&link_dir);
-        std::os::unix::fs::symlink(&dir, &link_dir).expect("create symlink dir");
-        assert_eq!(
-            decode_media_file(&link_dir.join("real.png")),
-            Err(MediaDecodeError::SymlinkOrReparsePoint)
-        );
-
-        let _ = fs::remove_file(&link_dir);
-        let _ = fs::remove_file(&link);
-        let _ = fs::remove_file(&target);
-        let _ = fs::remove_dir(&dir);
-    }
-
-    #[test]
-    fn decode_media_file_rejects_dos_devices_unc_and_validates_local_drive_paths() {
-        for bad in [
-            r"C:\Temp\CONIN$",
-            r"C:\Temp\COM1.png",
-            r"C:\Temp\NUL",
-            r"\\attacker\share\x.png",
-        ] {
-            assert!(
-                matches!(
-                    decode_media_file(Path::new(bad)),
-                    Err(MediaDecodeError::UnsafePath(_))
-                ),
-                "decode_media_file must reject {bad:?} fail-closed"
-            );
-        }
-        assert!(is_local_windows_drive_path(r"C:\Users\Alice\clip.png"));
-        assert!(!is_local_windows_drive_path(r"\\attacker\share\x.png"));
-        assert!(!is_local_windows_drive_path(
-            r"\\?\UNC\attacker\share\x.png"
-        ));
-        assert!(!is_local_windows_drive_path(r"UNC\attacker\share\x.png"));
-        assert!(!is_local_windows_drive_path("/drive-relative/x.png"));
-        assert!(!is_local_windows_drive_path(r"C:\Users\x.png:ads"));
-    }
-
-    #[test]
-    fn alpha_weighted_downscale_composite_and_legacy_32bpp_bmp_alpha() {
-        // 1. Legacy 32bpp BI_RGB BMP with all alpha == 0 normalizes to opaque 0xFF.
-        let legacy_bmp = build_bmp_32_top_down(2, 1, &[[10, 20, 30, 0], [40, 50, 60, 0]]);
-        let decoded_bmp = decode_media_bytes(&legacy_bmp).expect("decode legacy 32bpp BMP");
-        assert_eq!(decoded_bmp.pixel_at(0, 0), Some([10, 20, 30, 255]));
-        assert_eq!(decoded_bmp.pixel_at(1, 0), Some([40, 50, 60, 255]));
-
-        // 2. Alpha-weighted downscaling prevents dark halo bleed from alpha==0 pixels.
-        // 1024x2 RGBA PNG: even columns transparent black [0,0,0,0], odd columns opaque red [255,0,0,255].
-        let mut scanline = Vec::with_capacity(1 + 1024 * 4);
-        scanline.push(0);
-        for x in 0..1024u32 {
-            if x % 2 == 0 {
-                scanline.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                scanline.extend_from_slice(&[255, 0, 0, 255]);
-            }
-        }
-        let mut raw = Vec::with_capacity(2 * scanline.len());
-        raw.extend_from_slice(&scanline);
-        raw.extend_from_slice(&scanline);
-        let png = build_png(1024, 2, 6, None, None, &raw);
-        let scaled = decode_media_bytes(&png).expect("downscale transparent+red PNG");
-        assert_eq!((scaled.width, scaled.height), (512, 1));
-        // RGB stays pure red (R=255, G=0, B=0) with ~50% alpha, ZERO black-halo darkening!
-        let px = scaled.pixel_at(0, 0).expect("pixel 0,0");
-        assert_eq!([px[0], px[1], px[2]], [0, 0, 255]);
-        assert!((i16::from(px[3]) - 128).abs() <= 1);
-
-        // 3. composite_bitmap_over_bgra preserves Light & Dark card backgrounds in alpha==0 border.
-        let bmp = DecodedBitmap::from_bgra(
-            2,
-            1,
-            vec![
-                0, 0, 0, 0, // transparent pixel
-                40, 20, 220, 255, // opaque crimson BGRA
-            ],
-        )
-        .expect("bitmap");
-        let light_card = [0xF5, 0xF7, 0xFA, 0xFF]; // RGBA
-        let dark_card = [0x1E, 0x20, 0x28, 0xFF]; // RGBA
-        let over_light = composite_bitmap_over_bgra(&bmp, light_card);
-        let over_dark = composite_bitmap_over_bgra(&bmp, dark_card);
-        assert_eq!(&over_light[0..4], &[0xFA, 0xF7, 0xF5, 0xFF]);
-        assert_eq!(&over_light[4..8], &[40, 20, 220, 0xFF]);
-        assert_eq!(&over_dark[0..4], &[0x28, 0x20, 0x1E, 0xFF]);
-        assert_eq!(&over_dark[4..8], &[40, 20, 220, 0xFF]);
-    }
-}
+#[path = "media_decode_tests.rs"]
+mod tests;

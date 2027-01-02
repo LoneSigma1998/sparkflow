@@ -25,6 +25,10 @@ pub use crate::contrast::{
 use std::sync::Arc;
 
 use crate::keyboard::{WindowsKeyboardHint, windows_keyboard_hints};
+use crate::launcher::{
+    IconPathCache, ROW_ICON_LEADING_PAD_LOGICAL, ROW_ICON_SIZE_LOGICAL, ROW_ICON_TEXT_GAP_LOGICAL,
+    resolve_row_icon,
+};
 use crate::layout::{LayoutGeometry, PixelRect};
 use crate::media_cache::MediaLookup;
 use crate::media_decode::DecodedBitmap;
@@ -162,6 +166,7 @@ struct Flow<'a> {
     rows: &'a [PixelRect],
     theme: &'a ThemeTokens,
     tokens: &'a SurfaceContrastTokens,
+    icon_cache: &'a mut IconPathCache,
     accent: Color,
     border: Color,
     risk: Color,
@@ -184,6 +189,7 @@ impl<'a> Flow<'a> {
         rows: &'a [PixelRect],
         theme: &'a ThemeTokens,
         tokens: &'a SurfaceContrastTokens,
+        icon_cache: &'a mut IconPathCache,
         accent: Color,
         border: Color,
         risk: Color,
@@ -197,6 +203,7 @@ impl<'a> Flow<'a> {
             rows,
             theme,
             tokens,
+            icon_cache,
             accent,
             border,
             risk,
@@ -334,6 +341,29 @@ pub fn compile_render_plan_with_media<F>(
     snapshot: &UiStateSnapshot,
     layout: &LayoutGeometry,
     options: RenderPlanOptions,
+    media_lookup: F,
+) -> Result<RenderPlan, RenderPlanError>
+where
+    F: FnMut(&str) -> MediaLookup,
+{
+    let mut icon_cache = IconPathCache::new();
+    compile_render_plan_with_media_and_icons(
+        snapshot,
+        layout,
+        options,
+        &mut icon_cache,
+        media_lookup,
+    )
+}
+
+/// Compiles a deterministic `RenderPlan` using a persistent bounded
+/// [`IconPathCache`] for visible-row icons alongside a non-blocking
+/// [`WinMediaCache`](crate::WinMediaCache) lookup callback.
+pub fn compile_render_plan_with_media_and_icons<F>(
+    snapshot: &UiStateSnapshot,
+    layout: &LayoutGeometry,
+    options: RenderPlanOptions,
+    icon_cache: &mut IconPathCache,
     mut media_lookup: F,
 ) -> Result<RenderPlan, RenderPlanError>
 where
@@ -420,6 +450,7 @@ where
         &chip_bar.shifted_rows,
         theme,
         &surface_tokens,
+        icon_cache,
         accent,
         border,
         risk,
@@ -574,6 +605,18 @@ fn walk(
                     });
                 }
             } else {
+                let list_items: Vec<&sparkflow_ui_protocol::ListItem> = node
+                    .children
+                    .iter()
+                    .filter_map(|child| match &child.component {
+                        Component::ListItem(item) => Some(item),
+                        _ => None,
+                    })
+                    .collect();
+                let icon_size = flow.scale(ROW_ICON_SIZE_LOGICAL);
+                let icon_pad_x = flow.scale(ROW_ICON_LEADING_PAD_LOGICAL);
+                let icon_gap = flow.scale(ROW_ICON_TEXT_GAP_LOGICAL);
+
                 for (slot_zero, item_index) in viewport.visible_range().enumerate() {
                     if let (Some(item), Some(rect)) =
                         (v.items.get(item_index), flow.rows.get(slot_zero).copied())
@@ -588,8 +631,61 @@ fn walk(
                             },
                             radius: flow.theme.radii.control,
                         });
-                        let text_width = rect.width.saturating_sub(badge_width).max(0);
-                        let text_rect = PixelRect::new(rect.x, rect.y, text_width, rect.height);
+
+                        let detail = list_items
+                            .get(item_index)
+                            .copied()
+                            .filter(|li| li.title == *item)
+                            .or_else(|| list_items.iter().copied().find(|li| li.title == *item));
+                        let resolved_icon = resolve_row_icon(
+                            flow.icon_cache,
+                            item,
+                            detail.and_then(|li| li.subtitle.as_deref()),
+                            detail.and_then(|li| li.status.as_deref()),
+                        );
+                        let clamped_icon_size = icon_size.min(rect.height).min(rect.width).max(0);
+                        let icon_x = rect.x.saturating_add(icon_pad_x);
+                        let icon_y = rect
+                            .y
+                            .saturating_add((rect.height - clamped_icon_size).max(0) / 2);
+                        let icon_rect =
+                            PixelRect::new(icon_x, icon_y, clamped_icon_size, clamped_icon_size)
+                                .intersect(rect);
+                        if !icon_rect.is_empty() {
+                            if let Some(media_path) = resolved_icon.media_path
+                                && let MediaLookup::Ready(bitmap) = media_lookup(&media_path)
+                            {
+                                commands.push(D2dDrawCommand::DrawBitmap {
+                                    rect: icon_rect,
+                                    asset_key: media_path,
+                                    bitmap,
+                                });
+                            } else {
+                                commands.push(D2dDrawCommand::DrawIcon {
+                                    rect: icon_rect,
+                                    name: resolved_icon.fallback_icon_name.to_owned(),
+                                    stroke: if selected {
+                                        flow.tokens.selected_row_text
+                                    } else {
+                                        flow.tokens.text_muted
+                                    },
+                                    stroke_width: 1.8,
+                                });
+                            }
+                        }
+
+                        let text_x = if icon_rect.is_empty() {
+                            rect.x
+                        } else {
+                            icon_rect.right().saturating_add(icon_gap)
+                        };
+                        let text_right = rect.right().saturating_sub(badge_width).max(text_x);
+                        let text_rect = PixelRect::new(
+                            text_x,
+                            rect.y,
+                            text_right.saturating_sub(text_x),
+                            rect.height,
+                        );
                         commands.push(D2dDrawCommand::DrawText {
                             rect: text_rect,
                             text: item.clone(),
