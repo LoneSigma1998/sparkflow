@@ -427,7 +427,11 @@ pub(crate) fn parse_smart_clipboard_shortcut(
     ) {
         return Some(SmartClipboardShortcut::ToggleFilterBar);
     }
-    if filter_bar_visible && let Some(index) = parse_category_shortcut_index(trimmed) {
+    if let Some(index) = parse_ctrl_category_shortcut_index(trimmed) {
+        return ClipboardItemKind::from_shortcut_index(index)
+            .map(SmartClipboardShortcut::SelectCategory);
+    }
+    if filter_bar_visible && let Some(index) = parse_cmd_category_shortcut_index(trimmed) {
         return ClipboardItemKind::from_shortcut_index(index)
             .map(SmartClipboardShortcut::SelectCategory);
     }
@@ -550,12 +554,22 @@ pub(crate) fn parse_smart_clipboard_shortcut(
     None
 }
 
-fn parse_category_shortcut_index(trimmed: &str) -> Option<usize> {
+fn parse_ctrl_category_shortcut_index(trimmed: &str) -> Option<usize> {
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["ctrl+", "control+"] {
+        if let Some(digit) = lower.strip_prefix(prefix) {
+            return parse_1_to_5(digit);
+        }
+    }
+    None
+}
+
+fn parse_cmd_category_shortcut_index(trimmed: &str) -> Option<usize> {
     if let Some(digit) = trimmed.strip_prefix('⌘') {
         return parse_1_to_5(digit);
     }
     let lower = trimmed.to_ascii_lowercase();
-    for prefix in ["cmd+", "command+", "super+", "meta+", "ctrl+", "control+"] {
+    for prefix in ["cmd+", "command+", "super+", "meta+"] {
         if let Some(digit) = lower.strip_prefix(prefix) {
             return parse_1_to_5(digit);
         }

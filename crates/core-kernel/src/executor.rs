@@ -820,11 +820,13 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                     Ok(Some(status)) => {
                         let teardown_deadline = Instant::now() + PIPE_TEARDOWN_TOTAL_BUDGET;
                         let mut kill_dispatched = false;
+                        let mut pending_child = Some(child);
                         let stdin_result = if let Some((rx, handle)) = stdin_writer {
                             Some(finish_stdin_writer_with_deadline(
                                 &cancel_stdin,
                                 rx,
                                 handle,
+                                &mut pending_child,
                                 child_pid,
                                 expected_stdin_bytes,
                                 teardown_deadline,
@@ -840,6 +842,7 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
                                     &cancel_stderr,
                                     rx,
                                     handle,
+                                    &mut pending_child,
                                     child_pid,
                                     teardown_deadline,
                                     &mut kill_dispatched,

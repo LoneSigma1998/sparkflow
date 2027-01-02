@@ -12,18 +12,17 @@
 //!   starts on Friday = col 5), and real local timezone + UTC+8 `00:30` + DST 23h/25h bounds.
 
 use crate::executor_reaper::{
-    MAX_PENDING_PIPE_TEARDOWNS, PendingPipeTeardown, PipeTeardownReaper, ReaperRegistry,
+    MAX_PENDING_PIPE_TEARDOWNS, PIPE_TEARDOWN_TOTAL_BUDGET, PendingPipeTeardown,
+    PipeTeardownReaper, ReaperRegistry, finish_stderr_drainer_with_deadline,
 };
 use crate::executor_win_root::probe_windows_system_root_with;
-#[cfg(unix)]
-use crate::smart_clipboard_time::parse_tzif;
 use crate::smart_clipboard_time::{
-    LocalTimezone, TzTransitions, days_from_civil, first_weekday_of_month, local_midnight_utc,
-    local_ymd_at,
+    LocalTimezone, PosixTzRule, TzTransitions, days_from_civil, first_weekday_of_month,
+    local_midnight_utc, local_ymd_at, parse_tzif,
 };
 use crate::{
-    ClipboardCapture, ClipboardDateFilter, ClipboardOutcome, CommandSpec, KernelConfig, LaunchMode,
-    RecordingExecutor, SparkflowKernel, execute_command_spec,
+    ClipboardCapture, ClipboardDateFilter, ClipboardItemKind, ClipboardOutcome, CommandSpec,
+    KernelConfig, LaunchMode, RecordingExecutor, SparkflowKernel, execute_command_spec,
 };
 #[cfg(not(windows))]
 use crate::{
@@ -803,6 +802,7 @@ fn r6_p1_14_utc_plus_8_midnight_cross_month_and_dst_23h_25h_boundaries() {
     let ny_tz = LocalTimezone::CustomTransitions(Arc::new(TzTransitions {
         transitions: vec![(spring_ts, -4 * 3_600), (fall_ts, -5 * 3_600)],
         initial_offset: -5 * 3_600,
+        footer: None,
     }));
 
     // Spring-forward day (2026-03-08): 23 hours!
@@ -864,4 +864,242 @@ fn r6_p1_14_utc_plus_8_midnight_cross_month_and_dst_23h_25h_boundaries() {
         let tz_off = parsed.offset_secs_at(now_secs as i64);
         assert!((-12 * 3_600..=14 * 3_600).contains(&tz_off));
     }
+}
+
+/// Builds a minimal RFC 8536 TZif v2 binary with one historical transition, customizable
+/// `ttinfo` entries `(utoff_secs, isdst)`, and an optional trailing `\n<POSIX-TZ>\n` footer.
+fn build_synthetic_tzif_v2(
+    transition_ts: i64,
+    transition_type_idx: u8,
+    ttinfos: &[(i32, u8)],
+    footer: Option<&str>,
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let push_header = |out: &mut Vec<u8>, timecnt: u32, typecnt: u32, charcnt: u32| {
+        out.extend_from_slice(b"TZif2");
+        out.extend_from_slice(&[0_u8; 15]);
+        out.extend_from_slice(&0_u32.to_be_bytes()); // isutcnt
+        out.extend_from_slice(&0_u32.to_be_bytes()); // isstdcnt
+        out.extend_from_slice(&0_u32.to_be_bytes()); // leapcnt
+        out.extend_from_slice(&timecnt.to_be_bytes());
+        out.extend_from_slice(&typecnt.to_be_bytes());
+        out.extend_from_slice(&charcnt.to_be_bytes());
+    };
+    // Empty v1 block (1 dummy ttinfo, 1 NUL abbrev byte) followed by 64-bit v2 block.
+    push_header(&mut bytes, 0, 1, 1);
+    bytes.extend_from_slice(&0_i32.to_be_bytes());
+    bytes.push(0);
+    bytes.push(0);
+    bytes.push(0);
+
+    // v2 header + 64-bit transition + type index + ttinfos + 1 NUL abbrev byte + footer.
+    push_header(&mut bytes, 1, ttinfos.len() as u32, 1);
+    bytes.extend_from_slice(&transition_ts.to_be_bytes());
+    bytes.push(transition_type_idx);
+    for &(utoff, isdst) in ttinfos {
+        bytes.extend_from_slice(&utoff.to_be_bytes());
+        bytes.push(isdst);
+        bytes.push(0);
+    }
+    bytes.push(0);
+    if let Some(f) = footer {
+        bytes.push(b'\n');
+        bytes.extend_from_slice(f.as_bytes());
+        bytes.push(b'\n');
+    }
+    bytes
+}
+
+#[test]
+fn carbon_r7_p1_16_posix_tz_rules_and_tzif_v2_footer_2027_dst() {
+    // 1. Fixed offsets (remembering POSIX west-positive sign convention!).
+    let cst8 = PosixTzRule::parse("CST-8").expect("CST-8 parses");
+    assert_eq!(cst8.offset_secs_at(0), 8 * 3_600);
+    assert_eq!(cst8.offset_secs_at(1_800_000_000), 8 * 3_600);
+
+    let ist = PosixTzRule::parse("<+0530>-5:30").expect("<+0530>-5:30 parses");
+    assert_eq!(ist.offset_secs_at(1_800_000_000), 5 * 3_600 + 30 * 60);
+
+    // Non-POSIX zoneinfo names and incomplete DST specs without rules return None.
+    assert!(PosixTzRule::parse("America/New_York").is_none());
+    assert!(PosixTzRule::parse("EST5EDT").is_none());
+    assert!(PosixTzRule::parse("").is_none());
+
+    // 2. US `EST5EDT,M3.2.0,M11.1.0` across 2027 spring-forward (Mar 14) & fall-back (Nov 7).
+    let us_east = PosixTzRule::parse("EST5EDT,M3.2.0,M11.1.0").expect("EST5EDT parses");
+    let sf_exact_utc = days_from_civil(2027, 3, 14) * 86_400 + 7 * 3_600;
+    assert_eq!(us_east.offset_secs_at(sf_exact_utc - 1), -5 * 3_600);
+    assert_eq!(us_east.offset_secs_at(sf_exact_utc), -4 * 3_600);
+
+    let fb_exact_utc = days_from_civil(2027, 11, 7) * 86_400 + 6 * 3_600;
+    assert_eq!(us_east.offset_secs_at(fb_exact_utc - 1), -4 * 3_600);
+    assert_eq!(us_east.offset_secs_at(fb_exact_utc), -5 * 3_600);
+
+    // 3. Southern Hemisphere (`AEST-10AEDT,M10.1.0,M4.1.0/3`) & Julian (`Jn` / `n`) rules.
+    let sydney = PosixTzRule::parse("AEST-10AEDT,M10.1.0,M4.1.0/3").expect("Sydney parses");
+    let syd_jan = days_from_civil(2027, 1, 15) * 86_400;
+    let syd_jul = days_from_civil(2027, 7, 15) * 86_400;
+    assert_eq!(sydney.offset_secs_at(syd_jan), 11 * 3_600);
+    assert_eq!(sydney.offset_secs_at(syd_jul), 10 * 3_600);
+
+    // Leap year 2024: J60 skips Feb 29 -> Mar 1 01:30 UTC; zero-based 305 = Nov 1 03:00 DST (02:00 UTC).
+    let julian = PosixTzRule::parse("STD0DST,J60/1:30,305/3").expect("Julian rule parses");
+    let j_start = days_from_civil(2024, 3, 1) * 86_400 + 90 * 60;
+    let j_end = days_from_civil(2024, 11, 1) * 86_400 + 2 * 3_600;
+    assert_eq!(julian.offset_secs_at(j_start - 1), 0);
+    assert_eq!(julian.offset_secs_at(j_start), 3_600);
+    assert_eq!(julian.offset_secs_at(j_end - 1), 3_600);
+    assert_eq!(julian.offset_secs_at(j_end), 0);
+
+    // 4. Synthetic TZif v2 (`zic -b slim` style):
+    //    - ttinfo[0] is DST (-4h, isdst=1) and ttinfo[1] is STD (-5h, isdst=0) -> initial_offset
+    //      MUST pick ttinfo[1] (-5h), NOT blindly ttinfo[0]!
+    //    - Last explicit transition is in 2020 -> 2027 timestamps MUST evaluate the trailing footer!
+    let last_tx_2020 = days_from_civil(2020, 11, 1) * 86_400 + 6 * 3_600;
+    let tzif_bytes = build_synthetic_tzif_v2(
+        last_tx_2020,
+        1,
+        &[(-4 * 3_600, 1), (-5 * 3_600, 0)],
+        Some("EST5EDT,M3.2.0,M11.1.0"),
+    );
+    let parsed = parse_tzif(&tzif_bytes).expect("synthetic TZif v2 parses");
+    assert_eq!(parsed.initial_offset, -5 * 3_600);
+    assert_eq!(parsed.footer, Some(us_east));
+    assert_eq!(parsed.offset_secs_at(last_tx_2020 - 86_400), -5 * 3_600);
+
+    let slim_ny_tz = LocalTimezone::CustomTransitions(Arc::new(parsed));
+    let sf_day_len =
+        local_midnight_utc(2027, 3, 15, &slim_ny_tz) - local_midnight_utc(2027, 3, 14, &slim_ny_tz);
+    assert_eq!(sf_day_len, 23 * 3_600, "2027-03-14 must be a 23h DST day");
+    let fb_day_len =
+        local_midnight_utc(2027, 11, 8, &slim_ny_tz) - local_midnight_utc(2027, 11, 7, &slim_ny_tz);
+    assert_eq!(fb_day_len, 25 * 3_600, "2027-11-07 must be a 25h DST day");
+}
+
+#[test]
+fn carbon_r7_p1_18_ctrl_digits_switch_clipboard_category_and_never_quick_select() {
+    let dir = tempdir().expect("tempdir");
+    let recorder = Arc::new(RecordingExecutor::default());
+    let kernel = SparkflowKernel::open_with_executor(long_ttl_config(dir.path()), recorder.clone())
+        .expect("kernel opens");
+    let limits = UiLimits::default();
+
+    // (a) In normal List mode, `ctrl+2` MUST NOT execute row 1!
+    kernel
+        .dispatch(UiIntent::new(
+            1,
+            UiIntentKind::SearchChanged {
+                query: String::new(),
+            },
+        ))
+        .expect("seed default list");
+    kernel
+        .dispatch(UiIntent::new(
+            2,
+            UiIntentKind::KeyPress {
+                key: "ctrl+2".into(),
+            },
+        ))
+        .expect("ctrl+2 in list mode");
+    assert!(
+        recorder.recorded().is_empty(),
+        "ctrl+2 must not execute a row in normal List mode"
+    );
+
+    // (b) In Smart Clipboard with `filter_bar_visible == false`, `ctrl+2` MUST switch to
+    //     Category 2 (Text) and auto-disclose the filter bar — NOT execute/paste row 1!
+    for text in ["first-note-alpha", "second-note-beta"] {
+        kernel
+            .ingest_clipboard_capture(ClipboardCapture {
+                source_app: "Notes".into(),
+                source_bundle_id: None,
+                text: Some(text.into()),
+                media_path: None,
+                is_concealed: false,
+                is_transient: false,
+            })
+            .expect("ingest text");
+    }
+    kernel
+        .dispatch(UiIntent::new(
+            3,
+            UiIntentKind::KeyPress {
+                key: "cmd+shift+v".into(),
+            },
+        ))
+        .expect("open smart clipboard");
+    let before = kernel.smart_clipboard_state().expect("active");
+    assert!(!before.filter_bar_visible);
+    assert_eq!(before.category, ClipboardItemKind::All);
+
+    kernel
+        .dispatch(UiIntent::new(
+            4,
+            UiIntentKind::KeyPress {
+                key: "ctrl+2".into(),
+            },
+        ))
+        .expect("ctrl+2 switches to Text category");
+    let after = kernel.smart_clipboard_state().expect("still active");
+    assert_eq!(after.category, ClipboardItemKind::Text);
+    assert!(
+        after.filter_bar_visible,
+        "ctrl+2 must auto-disclose the filter bar so the active category chip is visible"
+    );
+    assert!(
+        kernel.take_pending_paste_text().is_none(),
+        "ctrl+2 must NOT paste/execute row 1"
+    );
+    assert!(
+        recorder.recorded().is_empty(),
+        "ctrl+2 must NOT invoke executor"
+    );
+    validate_snapshot(&kernel.snapshot(), &limits).expect("category snapshot valid");
+}
+
+#[test]
+fn carbon_r7_p1_8_pipe_stall_transfers_child_handle_to_async_killer() {
+    let reaper = PipeTeardownReaper::global().expect("global reaper");
+    let mut reservation = reaper.reserve_slots(2).expect("reserve 2 slots");
+
+    // Spawn a short-lived isolated child and wait for exit to mirror executor's post-try_wait path.
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("test exe"));
+    cmd.arg("--list")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().expect("spawn test child");
+    let child_pid = child.id();
+    let _ = child.wait();
+    let mut pending_child = Some(child);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+    let stalled_handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(180));
+        let _ = tx.try_send(String::new());
+    });
+
+    let mut kill_dispatched = false;
+    let deadline = Instant::now() + PIPE_TEARDOWN_TOTAL_BUDGET;
+    let _ = finish_stderr_drainer_with_deadline(
+        &cancel,
+        rx,
+        stalled_handle,
+        &mut pending_child,
+        child_pid,
+        deadline,
+        &mut kill_dispatched,
+        &mut reservation,
+    );
+
+    assert!(kill_dispatched, "pipe stall must dispatch async kill");
+    assert!(
+        pending_child.is_none(),
+        "Child HANDLE must be transferred via child.take() into sf-proc-killer, not dropped early"
+    );
 }
