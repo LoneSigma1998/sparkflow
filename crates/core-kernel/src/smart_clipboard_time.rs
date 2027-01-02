@@ -202,7 +202,7 @@ fn parse_simple_posix_utc_offset(spec: &str) -> Option<i64> {
 
 /// Pure safe Rust RFC 8536 TZif v1/v2/v3 parser returning exact transition timestamps
 /// and UTC offsets.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn parse_tzif(bytes: &[u8]) -> Option<TzTransitions> {
     if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
         return None;
@@ -225,7 +225,7 @@ pub(crate) fn parse_tzif(bytes: &[u8]) -> Option<TzTransitions> {
     parse_tzif_body(bytes, 44, v1_hdr, false)
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 struct TzifHeader {
     isutcnt: usize,
@@ -236,7 +236,7 @@ struct TzifHeader {
     charcnt: usize,
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn parse_tzif_header(bytes: &[u8], offset: usize) -> Option<TzifHeader> {
     let slice = bytes.get(offset..offset + 44)?;
     if &slice[0..4] != b"TZif" {
@@ -255,7 +255,7 @@ fn parse_tzif_header(bytes: &[u8], offset: usize) -> Option<TzifHeader> {
     })
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn parse_tzif_body(
     bytes: &[u8],
     body_start: usize,

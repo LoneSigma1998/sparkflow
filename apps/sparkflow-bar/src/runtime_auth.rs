@@ -366,7 +366,7 @@ mod tests {
                 );
                 #[cfg(windows)]
                 let first = if !first.should_hide_panel {
-                    std::thread::sleep(Duration::from_millis(25));
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                     execute_authorized_plugin(
                         &kernel,
                         &executor,

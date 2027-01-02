@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sparkflow_core_capability::EffectClass;
 use sparkflow_script_runtime::FileIdentity;
+#[cfg(unix)]
 use std::collections::BTreeMap;
 
 use crate::HostError;
@@ -17,8 +18,11 @@ use crate::trust::{AuthorizedExecutionSpec, DEFAULT_POLICY_VERSION};
 
 /// Maximum lifetime allowed for an HMAC-signed Core grant token (60 seconds).
 pub const MAX_CORE_GRANT_TTL_MS: u64 = 60_000;
+#[cfg(unix)]
 const MAX_NONCE_LEN: usize = 128;
+#[cfg(unix)]
 const MAX_GRANT_ID_LEN: usize = 128;
+#[cfg(unix)]
 const MAX_USED_NONCES: usize = 1024;
 const MAC_KEY_DOMAIN: &[u8] = b"sparkflow.script-host.grant-mac.v1\0";
 

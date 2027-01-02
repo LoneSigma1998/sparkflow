@@ -15,9 +15,11 @@ use crate::executor_reaper::{
     MAX_PENDING_PIPE_TEARDOWNS, PendingPipeTeardown, PipeTeardownReaper, ReaperRegistry,
 };
 use crate::executor_win_root::probe_windows_system_root_with;
+#[cfg(unix)]
+use crate::smart_clipboard_time::parse_tzif;
 use crate::smart_clipboard_time::{
     LocalTimezone, TzTransitions, days_from_civil, first_weekday_of_month, local_midnight_utc,
-    local_ymd_at, parse_tzif,
+    local_ymd_at,
 };
 use crate::{
     ClipboardCapture, ClipboardDateFilter, ClipboardOutcome, CommandSpec, KernelConfig, LaunchMode,

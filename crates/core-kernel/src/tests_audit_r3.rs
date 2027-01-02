@@ -127,7 +127,7 @@ fn r3_p1_5_finish_stderr_drainer_joins_reader_thread_on_eof_and_cancel() {
         while !cancel_late_worker.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(5));
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(50));
         let _ = tx_late.try_send("bounded-late-stderr".into());
         exited_late_worker.store(true, Ordering::Release);
     });
