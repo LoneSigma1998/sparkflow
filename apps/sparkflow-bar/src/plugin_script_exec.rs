@@ -908,6 +908,9 @@ mod tests {
         let ok = warmup.output().is_ok_and(|o| o.status.success());
         let warm_elapsed = warm_t0.elapsed();
         assert!(ok, "python3 must execute uuid-generator warmup");
+        if warm_elapsed > Duration::from_millis(120) {
+            let _ = warmup.output();
+        }
         let b = WarmPluginBridge::with_options(reg, 2, None);
         let mut r1 = PluginQueryBatch::default();
         for seq in 1..=8 {

@@ -264,7 +264,7 @@ fn has_media_preview(n: &SemanticNode) -> bool {
 
 fn warmup_starter_python(dir: &Path) -> bool {
     let path = if cfg!(target_os = "macos") {
-        "/Library/Developer/CommandLineTools/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/Library/Frameworks/Python.framework/Versions/Current/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        "/opt/homebrew/bin:/Library/Frameworks/Python.framework/Versions/Current/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin"
     } else {
         "/usr/bin:/bin:/usr/local/bin"
     };

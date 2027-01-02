@@ -212,11 +212,11 @@ const MACOS_TRUSTED_ROOTS: &[&str] = &[
 
 #[cfg(target_os = "macos")]
 const MACOS_SEARCH_DIRS: &[&str] = &[
+    "/opt/homebrew/bin",
+    "/Library/Frameworks/Python.framework/Versions/Current/bin",
+    "/usr/local/bin",
     "/Library/Developer/CommandLineTools/usr/bin",
     "/Applications/Xcode.app/Contents/Developer/usr/bin",
-    "/Library/Frameworks/Python.framework/Versions/Current/bin",
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
     "/usr/bin",
     "/bin",
 ];
