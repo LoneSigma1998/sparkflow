@@ -97,6 +97,7 @@ fn reap_direct_child_async(
         }
         pid_guard.mark_reaped();
         drop(pid_guard);
+        drop(child);
         drop(frozen_script);
     });
 }
@@ -180,6 +181,7 @@ pub(super) fn run_script_direct(
     if rem_now().is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
         return Err(timed_out());
     }
+    let env = sanitized_env(&task.0.id, &task.1)?;
     let reservation = core.reserve_child_slot()?;
     let mut cmd = Command::new(&resolved_interp.canonical_path);
     cmd.args(interp_args(
@@ -190,7 +192,7 @@ pub(super) fn run_script_direct(
     .arg(&task.1)
     .current_dir(&task.0.root_dir)
     .env_clear()
-    .envs(sanitized_env(&task.0.id, &task.1))
+    .envs(env)
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
@@ -276,7 +278,7 @@ pub(super) fn run_script_direct(
             }
         }
     };
-    drop(pid_guard);
+    pid_guard.retire_with(child);
     drop(frozen_script);
     if rem_now().is_zero() {
         return Err(timed_out());
@@ -284,7 +286,11 @@ pub(super) fn run_script_direct(
     if !exited_ok || core.is_stale(task.2) || core.is_shutting_down() {
         return Ok(PluginQueryBatch::default());
     }
-    parse_alfred_batch(&task.0.id, &bytes)
+    let batch = parse_alfred_batch(&task.0.id, &bytes)?;
+    if rem_now().is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
+        return Err(timed_out());
+    }
+    Ok(batch)
 }
 
 fn build_invoke_env(
@@ -298,7 +304,7 @@ fn build_invoke_env(
     } else {
         req.arg.as_str()
     };
-    let mut env = sanitized_env(&plugin.id, query_env);
+    let mut env = sanitized_env(&plugin.id, query_env)?;
     for (k, v) in &vars {
         if let Some(env_key) = var_env_name(k) {
             env.insert(env_key, v.clone());
@@ -502,7 +508,7 @@ pub(crate) fn invoke_script_plugin(
             }
         }
     };
-    drop(pid_guard);
+    pid_guard.retire_with(child);
     drop(frozen_script);
     if rem_now().is_zero() {
         return Err(timed_out());
@@ -628,28 +634,48 @@ pub(super) fn kill_process_tree(child: &mut Child) {
     kill_unreaped_process_tree(child);
 }
 
-pub(super) fn sanitized_env(plugin_id: &str, query_arg: &str) -> BTreeMap<String, String> {
+pub(super) fn sanitized_env(
+    plugin_id: &str,
+    query_arg: &str,
+) -> Result<BTreeMap<String, String>, PluginError> {
     #[cfg(windows)]
     {
-        let root = sparkflow_platform_windows::trusted_roots::system_windows_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| r"C:\Windows".to_owned());
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let is_verified_dir = |dir: &Path| {
+            std::fs::symlink_metadata(dir).is_ok_and(|m| {
+                !m.file_type().is_symlink()
+                    && m.is_dir()
+                    && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+            }) && sparkflow_platform_windows::trusted_roots::is_privileged_directory(dir)
+        };
+        let root_path = sparkflow_platform_windows::trusted_roots::system_windows_dir()
+            .or_else(|| sparkflow_core_kernel::verified_windows_system_root().ok())
+            .ok_or_else(|| {
+                PluginError::Execution("verified Windows system root unavailable".into())
+            })?;
+        let root = root_path.to_string_lossy().into_owned();
         let mut path_parts = vec![format!(r"{root}\System32"), root.clone()];
-        let mut git_roots: Vec<PathBuf> =
+        let mut pf_roots: Vec<PathBuf> =
             sparkflow_platform_windows::trusted_roots::program_files_dirs()
                 .into_iter()
-                .map(|p| p.join("Git"))
+                .filter(|p| is_verified_dir(p))
                 .collect();
-        let fallback_git = PathBuf::from(r"C:\Program Files\Git");
-        if git_roots.is_empty() {
-            git_roots.push(fallback_git);
+        if pf_roots.is_empty() {
+            let fallback_pf = PathBuf::from(r"C:\Program Files");
+            if is_verified_dir(&fallback_pf) {
+                pf_roots.push(fallback_pf);
+            }
         }
-        for git_root in git_roots {
+        for pf_root in pf_roots {
+            let git_root = pf_root.join("Git");
+            if !is_verified_dir(&git_root) {
+                continue;
+            }
             for sub in ["cmd", "bin", r"usr\bin"] {
                 let dir = git_root.join(sub);
-                if std::fs::symlink_metadata(&dir)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-                {
+                let parent_ok = sub != r"usr\bin" || is_verified_dir(&git_root.join("usr"));
+                if parent_ok && is_verified_dir(&dir) {
                     let s = dir.to_string_lossy().into_owned();
                     if !path_parts.contains(&s) {
                         path_parts.push(s);
@@ -658,7 +684,7 @@ pub(super) fn sanitized_env(plugin_id: &str, query_arg: &str) -> BTreeMap<String
             }
         }
         let temp_dir = std::env::temp_dir().to_string_lossy().into_owned();
-        BTreeMap::from([
+        Ok(BTreeMap::from([
             ("PATH".into(), path_parts.join(";")),
             ("SystemRoot".into(), root),
             ("PATHEXT".into(), ".COM;.EXE".into()),
@@ -668,7 +694,7 @@ pub(super) fn sanitized_env(plugin_id: &str, query_arg: &str) -> BTreeMap<String
             ("PYTHONIOENCODING".into(), "utf-8".into()),
             ("SPARKFLOW_PLUGIN_ID".into(), plugin_id.to_owned()),
             ("SPARKFLOW_QUERY".into(), query_arg.to_owned()),
-        ])
+        ]))
     }
     #[cfg(not(windows))]
     {
@@ -677,13 +703,13 @@ pub(super) fn sanitized_env(plugin_id: &str, query_arg: &str) -> BTreeMap<String
         } else {
             "/usr/bin:/bin:/usr/local/bin"
         };
-        BTreeMap::from([
+        Ok(BTreeMap::from([
             ("PATH".into(), path.to_owned()),
             ("SPARKFLOW_PLUGIN_ID".into(), plugin_id.to_owned()),
             ("SPARKFLOW_QUERY".into(), query_arg.to_owned()),
             ("LANG".into(), "C.UTF-8".into()),
             ("LC_ALL".into(), "C.UTF-8".into()),
-        ])
+        ]))
     }
 }
 

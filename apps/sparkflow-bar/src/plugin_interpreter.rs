@@ -7,7 +7,6 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::time::Duration;
 use std::time::{Instant, UNIX_EPOCH};
@@ -19,7 +18,7 @@ use crate::plugins::plugin_integrity::{MAX_SCRIPT_FILE_BYTES, sha256_hex};
 use crate::plugins::{InstalledPlugin, MAX_SCRIPT_TIMEOUT_MS, PluginError, non_empty};
 
 const MAX_INTERPRETER_BYTES: u64 = 128 * 1024 * 1024;
-static FROZEN_NONCE: AtomicU64 = AtomicU64::new(1);
+const MAX_FROZEN_DIR_ATTEMPTS: usize = 4;
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -594,10 +593,17 @@ fn validate_windows_candidate(
 
 #[cfg(windows)]
 fn trusted_program_files_roots() -> Vec<PathBuf> {
-    let mut roots = sparkflow_platform_windows::trusted_roots::program_files_dirs();
+    let is_trusted_pf = |dir: &Path| {
+        is_non_reparse_windows_dir(dir)
+            && sparkflow_platform_windows::trusted_roots::is_privileged_directory(dir)
+    };
+    let mut roots: Vec<PathBuf> = sparkflow_platform_windows::trusted_roots::program_files_dirs()
+        .into_iter()
+        .filter(|dir| is_trusted_pf(dir))
+        .collect();
     if roots.is_empty() {
         let fallback = PathBuf::from(r"C:\Program Files");
-        if is_non_reparse_windows_dir(&fallback) {
+        if is_trusted_pf(&fallback) {
             roots.push(fallback);
         }
     }
@@ -605,13 +611,10 @@ fn trusted_program_files_roots() -> Vec<PathBuf> {
 }
 
 #[cfg(windows)]
-fn trusted_windows_system32_dir() -> PathBuf {
-    if let Some(win_dir) = sparkflow_platform_windows::trusted_roots::system_windows_dir() {
-        return win_dir.join("System32");
-    }
-    PathBuf::from(sparkflow_core_kernel::trusted_windows_system_exe(
-        "System32",
-    ))
+fn trusted_windows_system32_dir() -> Option<PathBuf> {
+    sparkflow_platform_windows::trusted_roots::system_windows_dir()
+        .or_else(|| sparkflow_core_kernel::verified_windows_system_root().ok())
+        .map(|w| w.join("System32"))
 }
 
 #[cfg(windows)]
@@ -695,7 +698,7 @@ fn resolve_platform_interpreter(interpreter: &str) -> Result<(PathBuf, fs::File)
                     return Ok(hit);
                 }
             }
-            let sys32 = trusted_windows_system32_dir();
+            let sys32 = trusted_windows_system32_dir().ok_or_else(not_found)?;
             let path = sys32.join(r"WindowsPowerShell\v1.0\powershell.exe");
             sparkflow_core_kernel::validate_windows_system_executable(&path)
                 .map_err(|_| not_found())?;
@@ -713,8 +716,16 @@ fn resolve_platform_interpreter(interpreter: &str) -> Result<(PathBuf, fs::File)
                 ]
             };
             for root in &pf_roots {
+                let git_root = root.join("Git");
+                if !is_non_reparse_windows_dir(&git_root)
+                    || !sparkflow_platform_windows::trusted_roots::is_privileged_directory(
+                        &git_root,
+                    )
+                {
+                    continue;
+                }
                 for rel in rels {
-                    if let Some(hit) = validate_windows_candidate(&root.join(rel), root, false) {
+                    if let Some(hit) = validate_windows_candidate(&root.join(rel), root, true) {
                         return Ok(hit);
                     }
                 }
@@ -928,13 +939,22 @@ pub(crate) fn sanitize_script_filename(script_path: &Path) -> Result<String, Plu
     Ok(raw.to_owned())
 }
 
+fn random_hex_16() -> io::Result<String> {
+    let mut buf = [0_u8; 16];
+    getrandom::fill(&mut buf).map_err(|e| io::Error::other(format!("CSPRNG error: {e}")))?;
+    Ok(hex::encode(buf))
+}
+
 /// Ephemeral private (`0o700` dir, `0o600` file on Unix) copy of a plugin's scan-time
 /// frozen script bytes, automatically deleted when dropped after child exit.
 pub(crate) struct FrozenScriptFile {
     dir: PathBuf,
+    filename: String,
     script_path: PathBuf,
     #[cfg_attr(not(unix), allow(dead_code))]
     sha256_hex: String,
+    #[cfg(unix)]
+    dir_dev_ino: (u64, u64),
     #[cfg(unix)]
     unix_dev_ino: (u64, u64),
 }
@@ -969,12 +989,8 @@ impl FrozenScriptFile {
         let raw_base = std::env::temp_dir();
         let base = fs::canonicalize(&raw_base).unwrap_or(raw_base);
         let (mut last_err, mut dir) = (None, None);
-        for _ in 0..8 {
-            let tag = format!(
-                "sf-sc-{}-{}",
-                std::process::id(),
-                FROZEN_NONCE.fetch_add(1, Ordering::Relaxed)
-            );
+        for _ in 0..MAX_FROZEN_DIR_ATTEMPTS {
+            let tag = format!("sf-sc-{}", random_hex_16()?);
             let cand = base.join(tag);
             match create_private_dir(&cand) {
                 Ok(()) => {
@@ -988,12 +1004,18 @@ impl FrozenScriptFile {
         let dir = dir.ok_or_else(|| {
             PluginError::Io(last_err.unwrap_or_else(|| io::Error::other("frozen script dir")))
         })?;
+        #[cfg(unix)]
+        let dir_dev_ino = verify_private_frozen_dir(&dir)?;
         let script_path = dir.join(&filename);
         let file = match write_private_file(&script_path, bytes) {
             Ok(file) => file,
             Err(err) => {
-                let _ = fs::remove_file(&script_path);
-                let _ = fs::remove_dir_all(&dir);
+                remove_frozen_script_dir(
+                    &dir,
+                    &filename,
+                    #[cfg(unix)]
+                    dir_dev_ino,
+                );
                 return Err(PluginError::Io(err));
             }
         };
@@ -1006,8 +1028,11 @@ impl FrozenScriptFile {
         drop(file);
         Ok(Self {
             dir,
+            filename,
             script_path,
             sha256_hex: frozen_digest,
+            #[cfg(unix)]
+            dir_dev_ino,
             #[cfg(unix)]
             unix_dev_ino,
         })
@@ -1030,9 +1055,63 @@ impl FrozenScriptFile {
 
 impl Drop for FrozenScriptFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.script_path);
-        let _ = fs::remove_dir_all(&self.dir);
+        remove_frozen_script_dir(
+            &self.dir,
+            &self.filename,
+            #[cfg(unix)]
+            self.dir_dev_ino,
+        );
     }
+}
+
+#[cfg(unix)]
+fn verify_private_frozen_dir(dir: &Path) -> io::Result<(u64, u64)> {
+    use rustix::fs::{CWD, Mode, OFlags, fchmod, fstat, openat};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dirfd = openat(CWD, dir, flags, Mode::empty()).map_err(io::Error::from)?;
+    let mut st = fstat(&dirfd).map_err(io::Error::from)?;
+    if (st.st_mode & 0o777) != 0o700 {
+        fchmod(&dirfd, Mode::from_raw_mode(0o700)).map_err(io::Error::from)?;
+        st = fstat(&dirfd).map_err(io::Error::from)?;
+        if (st.st_mode & 0o777) != 0o700 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "frozen script dir mode verification failed",
+            ));
+        }
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
+#[cfg(unix)]
+fn remove_frozen_script_dir(dir: &Path, filename: &str, expected_dev_ino: (u64, u64)) {
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, openat, unlinkat};
+    use std::os::unix::fs::MetadataExt;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(dirfd) = openat(CWD, dir, flags, Mode::empty()) else {
+        return;
+    };
+    let Ok(st) = fstat(&dirfd) else {
+        return;
+    };
+    #[allow(clippy::unnecessary_cast)]
+    if (st.st_dev as u64, st.st_ino as u64) != expected_dev_ino {
+        return;
+    }
+    let _ = unlinkat(&dirfd, filename, AtFlags::empty());
+    drop(dirfd);
+    if fs::symlink_metadata(dir).is_ok_and(|m| {
+        !m.file_type().is_symlink() && m.is_dir() && (m.dev(), m.ino()) == expected_dev_ino
+    }) {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_frozen_script_dir(dir: &Path, filename: &str) {
+    let _ = fs::remove_file(dir.join(filename));
+    let _ = fs::remove_dir(dir);
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {

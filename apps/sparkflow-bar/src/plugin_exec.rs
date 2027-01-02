@@ -36,7 +36,7 @@ use plugin_wasm_exec::{WasmHostSession, run_wasm_plugin};
 use super::plugin_integrity::ResolvedWasmQuota;
 #[cfg(test)]
 use super::plugin_integrity::build_wasm_wire_manifest_and_hash;
-use super::plugin_invoke::is_pure_query_eligible;
+use super::plugin_invoke::{is_pure_query_eligible, requires_core_grant};
 use super::plugin_reaper::{self, CleanupSlotReservation};
 use super::{
     DEFAULT_SCRIPT_TIMEOUT_MS, InstalledPlugin, MAX_MANIFEST_BYTES, MAX_SCRIPT_TIMEOUT_MS,
@@ -218,10 +218,16 @@ pub(super) fn manifest_indicates_wasm(bytes: &[u8]) -> bool {
         .unwrap_or(true)
 }
 
-#[derive(Clone, Copy)]
+pub(super) struct PidKillState {
+    pid: u32,
+    reaped: AtomicBool,
+    /// Serializes `kill_all_async` against `Child` handle drop so Windows cannot
+    /// recycle a PID while `taskkill` is mid-flight (`CARBON-R7-P1-8`).
+    retired: Mutex<bool>,
+}
+
 struct ActiveChildEntry {
-    pid: Option<u32>,
-    reaped: bool,
+    state: Option<Arc<PidKillState>>,
 }
 
 #[derive(Clone, Default)]
@@ -247,13 +253,7 @@ impl ActiveChildRegistry {
                 "active child process registry capacity reached".into(),
             ));
         }
-        map.insert(
-            token,
-            ActiveChildEntry {
-                pid: None,
-                reaped: false,
-            },
-        );
+        map.insert(token, ActiveChildEntry { state: None });
         Ok(ChildSlotReservation {
             token,
             bound: false,
@@ -268,29 +268,36 @@ impl ActiveChildRegistry {
     pub(super) fn active_pids(&self) -> Vec<u32> {
         self.pids
             .lock()
-            .map(|m| m.values().filter_map(|e| e.pid).collect())
+            .map(|m| {
+                m.values()
+                    .filter_map(|e| e.state.as_ref().map(|s| s.pid))
+                    .collect()
+            })
             .unwrap_or_default()
     }
     pub(super) fn kill_all_async(&self) {
-        let entries: Vec<(u32, bool)> = self
+        let entries: Vec<Arc<PidKillState>> = self
             .pids
             .lock()
-            .map(|m| {
-                m.values()
-                    .filter_map(|e| e.pid.map(|pid| (pid, e.reaped)))
-                    .collect()
-            })
+            .map(|m| m.values().filter_map(|e| e.state.clone()).collect())
             .unwrap_or_default();
         if entries.is_empty() {
             return;
         }
         plugin_reaper::submit_cleanup(move || {
-            for (pid, reaped) in entries {
-                if reaped {
-                    kill_reaped_child_group(pid);
-                } else {
-                    kill_pid_tree(pid);
+            for st in entries {
+                let Ok(retired) = st.retired.lock() else {
+                    continue;
+                };
+                if *retired {
+                    continue;
                 }
+                if st.reaped.load(Ordering::Acquire) {
+                    kill_reaped_child_group(st.pid);
+                } else {
+                    kill_pid_tree(st.pid);
+                }
+                drop(retired);
             }
         });
     }
@@ -307,17 +314,23 @@ impl ChildSlotReservation {
         if pid == 0 {
             return Err(PluginError::Execution("invalid child process id".into()));
         }
+        let state = Arc::new(PidKillState {
+            pid,
+            reaped: AtomicBool::new(false),
+            retired: Mutex::new(false),
+        });
         self.registry.lock_pids()?.insert(
             self.token,
             ActiveChildEntry {
-                pid: Some(pid),
-                reaped: false,
+                state: Some(Arc::clone(&state)),
             },
         );
         self.bound = true;
         let cleanup_slot = self.cleanup_slot.take();
         Ok(ChildPidGuard {
             token: self.token,
+            state,
+            retired_done: false,
             cleanup_slot,
             registry: self.registry.clone(),
         })
@@ -334,25 +347,61 @@ impl Drop for ChildSlotReservation {
 }
 pub(super) struct ChildPidGuard {
     token: u64,
+    state: Arc<PidKillState>,
+    retired_done: bool,
     cleanup_slot: Option<CleanupSlotReservation>,
     registry: ActiveChildRegistry,
 }
 impl ChildPidGuard {
     pub(super) fn mark_reaped(&self) {
-        if let Ok(mut map) = self.registry.pids.lock()
-            && let Some(entry) = map.get_mut(&self.token)
-        {
-            entry.reaped = true;
-        }
+        self.state.reaped.store(true, Ordering::Release);
     }
     pub(super) fn take_cleanup_slot(&mut self) -> Option<CleanupSlotReservation> {
         self.cleanup_slot.take()
     }
+    /// Non-blocking retirement that keeps `resource` (e.g. `Child` holding a Win32
+    /// `HANDLE`) alive until any concurrent `kill_all_async` finishes for this PID.
+    pub(super) fn retire_with<R: Send + 'static>(mut self, resource: R) {
+        self.retired_done = true;
+        if let Ok(mut map) = self.registry.pids.lock() {
+            map.remove(&self.token);
+        }
+        match self.state.retired.try_lock() {
+            Ok(mut retired) => {
+                *retired = true;
+                drop(retired);
+                drop(resource);
+            }
+            Err(TryLockError::WouldBlock) => {
+                let state = Arc::clone(&self.state);
+                let slot = self.cleanup_slot.take();
+                plugin_reaper::submit_cleanup_reserved(slot, move || {
+                    if let Ok(mut retired) = state.retired.lock() {
+                        *retired = true;
+                    }
+                    drop(resource);
+                });
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                drop(resource);
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn kill_state(&self) -> Arc<PidKillState> {
+        Arc::clone(&self.state)
+    }
 }
 impl Drop for ChildPidGuard {
     fn drop(&mut self) {
+        if self.retired_done {
+            return;
+        }
         if let Ok(mut map) = self.registry.pids.lock() {
             map.remove(&self.token);
+        }
+        if let Ok(mut retired) = self.state.retired.lock() {
+            *retired = true;
         }
     }
 }
@@ -703,6 +752,7 @@ impl BridgeCore {
                 g.mark_reaped();
             }
             drop(guard);
+            drop(child);
             on_reaped(resource);
         });
         Err(err)
@@ -810,6 +860,10 @@ impl BridgeCore {
                     );
                 }
                 PluginKind::Wasm { .. } => {
+                    if requires_core_grant(p) {
+                        agg.items.push(workflow_rich_item(p));
+                        continue;
+                    }
                     let pd = (Instant::now() + cap).min(deadline);
                     pending += usize::from(
                         exec_tx
@@ -869,7 +923,16 @@ impl BridgeCore {
                     }
                 }
             }
-            PluginKind::Wasm { .. } => run_wasm_plugin(self, task),
+            PluginKind::Wasm { .. } => {
+                if requires_core_grant(&task.0) {
+                    PluginQueryBatch {
+                        items: vec![workflow_rich_item(&task.0)],
+                        ..Default::default()
+                    }
+                } else {
+                    run_wasm_plugin(self, task)
+                }
+            }
             PluginKind::Workflow { .. } => PluginQueryBatch {
                 items: vec![workflow_rich_item(&task.0)],
                 ..Default::default()
@@ -921,16 +984,15 @@ pub(super) fn workflow_rich_item(p: &InstalledPlugin) -> PluginRichItem {
     };
     let sub = non_empty(Some(&text)).map(str::to_owned);
     let arg = match &p.kind {
-        // Static discoverable rows for script-backed workflows and non-pure script filters
-        // must not populate `arg` with description text, so pressing Enter executes the
-        // script and surfaces its actual output.
+        // Static discoverable rows for script-backed workflows, non-pure script filters,
+        // and non-pure WASM plugins must not populate `arg` with description text, so
+        // pressing Enter invokes the plugin and surfaces its actual output.
         PluginKind::Workflow {
             script: Some(_), ..
         }
-        | PluginKind::ScriptFilter { .. } => None,
-        PluginKind::Workflow { script: None, .. } | PluginKind::Wasm { .. } => {
-            Some(PluginArg::Single(text))
-        }
+        | PluginKind::ScriptFilter { .. }
+        | PluginKind::Wasm { .. } => None,
+        PluginKind::Workflow { script: None, .. } => Some(PluginArg::Single(text)),
     };
     simple_rich_item(
         p,

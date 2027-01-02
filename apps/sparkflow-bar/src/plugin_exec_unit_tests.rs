@@ -247,3 +247,41 @@ fn bind_child_slot_shutdown_race_reaps_child_holds_guard_and_runs_cleanup_after_
     assert!(!st[1].load(Ordering::Acquire) && !st[2].load(Ordering::Acquire));
     assert!(!pid_alive(pid) && !sock_dir.exists() && core.active_children.active_pids().is_empty());
 }
+
+#[test]
+fn child_pid_guard_retire_defers_handle_drop_while_kill_is_in_flight() {
+    struct DropSignal(Arc<AtomicBool>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let reg = ActiveChildRegistry::default();
+    let guard = reg.register(42_424).expect("register pid");
+    let state = guard.kill_state();
+    let dropped = flag(false);
+
+    // Simulate `kill_all_async` actively holding the per-PID kill lock (e.g. `taskkill` running).
+    let inflight_kill = state.retired.lock().unwrap();
+    let t0 = Instant::now();
+    guard.retire_with(DropSignal(Arc::clone(&dropped)));
+    assert!(
+        t0.elapsed() < ms(50),
+        "retire_with must never block caller thread"
+    );
+    assert!(reg.active_pids().is_empty());
+    thread::sleep(ms(20));
+    assert!(
+        !dropped.load(Ordering::Acquire),
+        "Child handle resource MUST remain alive while kill lock is held"
+    );
+
+    // Once in-flight kill completes, the deferred cleanup retires the state and drops the handle.
+    drop(inflight_kill);
+    assert!(wait_until(ms(2000), || dropped.load(Ordering::Acquire)));
+    assert!(
+        *state.retired.lock().unwrap(),
+        "retired flag must be set once handle is released"
+    );
+}
