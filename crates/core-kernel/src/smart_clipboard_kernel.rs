@@ -467,6 +467,9 @@ impl SparkflowKernel {
                 mutable.last_outcome = Some(ExecutionOutcome::keep_open(true, "已复制到剪贴板"));
                 Ok("smart_clipboard:copy_keep_open".into())
             }
+            SmartClipboardShortcut::SaveAsSnippet => {
+                self.save_selected_clipboard_as_snippet_locked(mutable)
+            }
             SmartClipboardShortcut::QuickLook => {
                 let selected_index = mutable.reducer.state().selected_index;
                 let Some(entry) = mutable.smart_clipboard.entries.get(selected_index).cloned()
@@ -620,8 +623,9 @@ impl SparkflowKernel {
                 self.clear_pending_paste_text();
                 return None;
             };
-            if snippet.template.contains("{clipboard}") {
-                let Some(live_clip) = self.clipboard.latest_plain_text() else {
+            if snippet.template.contains("{clipboard") {
+                let live_history = self.clipboard.recent_plain_texts(16);
+                if live_history.is_empty() {
                     mutable.smart_clipboard.invalidate_all_clipboard_cache();
                     self.sync_smart_clipboard_list_locked(mutable, snippets, preferred_index);
                     mutable.smart_clipboard.notice = Some(SmartClipboardNotice {
@@ -636,10 +640,14 @@ impl SparkflowKernel {
                     ));
                     self.clear_pending_paste_text();
                     return None;
-                };
-                return Some(crate::snippets::expand_snippet(snippet, Some(&live_clip), None).text);
+                }
+                return snippets
+                    .expand_with_history(snippet_id, &live_history, None)
+                    .map(|expanded| expanded.text);
             }
-            return Some(crate::snippets::expand_snippet(snippet, None, None).text);
+            return snippets
+                .expand_with_history(snippet_id, &[], None)
+                .map(|expanded| expanded.text);
         }
         Some(entry.copy_payload.clone())
     }
@@ -913,6 +921,107 @@ impl SparkflowKernel {
                 Ok(None)
             }
         }
+    }
+
+    fn save_selected_clipboard_as_snippet_locked(
+        &self,
+        mutable: &mut MutableState,
+    ) -> Result<String, KernelError> {
+        let selected_index = mutable.reducer.state().selected_index;
+        let Some(entry) = mutable.smart_clipboard.entries.get(selected_index).cloned() else {
+            mutable.last_outcome =
+                Some(ExecutionOutcome::keep_open(false, "无可选剪贴板条目可转存"));
+            return Ok("smart_clipboard:save_snippet_empty".into());
+        };
+        if entry.kind == ClipboardItemKind::Snippet || entry.record_id.is_none() {
+            mutable.smart_clipboard.notice = Some(SmartClipboardNotice {
+                title: "无法转存为 Snippet".into(),
+                body: "当前选中项已是 Snippet 或非文本剪贴板条目".into(),
+                is_warning: true,
+            });
+            mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                false,
+                "当前选中项不是可转存的剪贴板文本",
+            ));
+            return Ok("smart_clipboard:save_snippet_non_clipboard".into());
+        }
+        let snippets_snapshot = self
+            .snippets
+            .lock()
+            .map_err(|_| KernelError::Poisoned)?
+            .clone();
+        let Some(payload) = self.resolve_live_entry_payload_locked(
+            mutable,
+            &entry,
+            &snippets_snapshot,
+            selected_index,
+        ) else {
+            return Ok("smart_clipboard:save_snippet_expired".into());
+        };
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            mutable.smart_clipboard.notice = Some(SmartClipboardNotice {
+                title: "无法转存空白文本".into(),
+                body: "剪贴板条目内容为空".into(),
+                is_warning: true,
+            });
+            mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, "剪贴板条目内容为空"));
+            return Ok("smart_clipboard:save_snippet_blank".into());
+        }
+        let record_id = entry.record_id.as_deref().unwrap_or("clip");
+        let short_id: String = record_id
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .take(8)
+            .collect();
+        let snippet_id = format!(
+            "clip-{}",
+            if short_id.is_empty() {
+                "item"
+            } else {
+                &short_id
+            }
+        );
+        let slug: String = single_line_excerpt(trimmed, 24)
+            .chars()
+            .filter(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+            .take(18)
+            .collect();
+        let keyword = if slug.is_empty() {
+            format!(":{snippet_id}")
+        } else {
+            format!(":{}", slug.to_lowercase())
+        };
+        let snippet = crate::snippets::Snippet {
+            id: snippet_id.clone(),
+            keyword: keyword.clone(),
+            group: "clipboard".into(),
+            template: payload,
+        };
+        crate::snippets::persist_snippet(&self.database, &snippet);
+        let updated_snippets = {
+            let mut guard = self.snippets.lock().map_err(|_| KernelError::Poisoned)?;
+            guard.add(snippet);
+            guard.clone()
+        };
+        let _ = self.audit.append_value(
+            "smart_clipboard.save_snippet",
+            serde_json::json!({
+                "snippet_id": snippet_id,
+                "keyword": keyword,
+            }),
+        );
+        self.sync_smart_clipboard_list_locked(mutable, &updated_snippets, selected_index);
+        mutable.smart_clipboard.notice = Some(SmartClipboardNotice {
+            title: "已转存为持久化 Snippet".into(),
+            body: format!("关键词 {keyword} · 可通过 sn 检索并复用"),
+            is_warning: false,
+        });
+        mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+            true,
+            format!("已将剪贴板条目保存为 Snippet ({keyword})"),
+        ));
+        Ok(format!("smart_clipboard:save_snippet:{snippet_id}"))
     }
 
     fn sync_smart_clipboard_list_locked(

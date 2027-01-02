@@ -22,6 +22,8 @@ pub(crate) const EXTERNAL_WORKFLOW_CAPABILITY: &str = "external.workflow";
 const ALLOWED_BUILTIN_CAPABILITIES: &[&str] = &[
     "system.command",
     "clipboard.destroy",
+    "clipboard.clear",
+    "app.forcequit",
     "file.trash",
     "terminal.run",
     "workflow.execute",
@@ -554,6 +556,64 @@ pub(crate) fn authorization_request_with_metadata(
                     "record_id": record_id,
                 }),
             )
+        } else if let Some(scope) = trimmed_id.strip_prefix("clipboard:clear:") {
+            let clean_scope = match scope {
+                "5m" | "15m" | "all" => scope,
+                _ => {
+                    return Err(KernelError::Snapshot(format!(
+                        "invalid clipboard clear scope: {scope}"
+                    )));
+                }
+            };
+            let effect = if clean_scope == "all" {
+                EffectClass::Irreversible
+            } else {
+                EffectClass::Reversible
+            };
+            let resource = format!("clipboard://clear/{clean_scope}");
+            (
+                trimmed_id.to_owned(),
+                "clipboard.clear",
+                effect,
+                resource,
+                serde_json::json!({
+                    "action": "clear_clipboard",
+                    "origin": origin,
+                    "scope": clean_scope,
+                }),
+            )
+        } else if let Some(app_name) = trimmed_id.strip_prefix("app:forcequit:") {
+            let clean_name = crate::dynamic_commands::validate_app_process_name(app_name)
+                .map_err(|err| KernelError::Snapshot(err.into()))?;
+            let resource = normalize_scope_resource(&format!("app:forcequit:{clean_name}"));
+            (
+                format!("app:forcequit:{clean_name}"),
+                "app.forcequit",
+                EffectClass::Irreversible,
+                resource.clone(),
+                serde_json::json!({
+                    "action": "forcequit_app",
+                    "app": clean_name,
+                    "origin": origin,
+                    "target": resource,
+                }),
+            )
+        } else if let Some(vol_path) = trimmed_id.strip_prefix("volume:eject:") {
+            let clean_path = crate::dynamic_commands::validate_eject_volume_path(vol_path)
+                .map_err(|err| KernelError::Snapshot(err.into()))?;
+            let resource = normalize_scope_resource(&format!("volume:eject:{clean_path}"));
+            (
+                format!("volume:eject:{clean_path}"),
+                "workflow.execute",
+                EffectClass::Reversible,
+                resource.clone(),
+                serde_json::json!({
+                    "action": "eject_volume",
+                    "origin": origin,
+                    "path": clean_path,
+                    "target": resource,
+                }),
+            )
         } else if let Some(cmd) = find_system_command(trimmed_id) {
             let effect = match cmd.effect() {
                 EffectLevel::Pure => EffectClass::Pure,
@@ -775,6 +835,9 @@ fn sanitize_plugin_uid(uid: &str) -> String {
     if strip_ascii_prefix_ignore_case(trimmed, "dict:copy:").is_some() {
         return "dict/copy".into();
     }
+    if strip_ascii_prefix_ignore_case(trimmed, "spell:copy:").is_some() {
+        return "spell/copy".into();
+    }
     if strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some() {
         return "clipboard/copy".into();
     }
@@ -896,6 +959,9 @@ pub(crate) fn normalize_scope_resource(workflow_id: &str) -> String {
     if strip_ascii_prefix_ignore_case(trimmed, "dict:copy:").is_some() {
         return "dict/copy".into();
     }
+    if strip_ascii_prefix_ignore_case(trimmed, "spell:copy:").is_some() {
+        return "spell/copy".into();
+    }
     if strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some() {
         return "clipboard/copy".into();
     }
@@ -959,6 +1025,71 @@ pub(super) fn build_action_request(
             effect: ExecutionEffect::Pure,
         });
     }
+    if let Some(name) = workflow_id.strip_prefix("app:forcequit:") {
+        let clean = crate::dynamic_commands::validate_app_process_name(name)
+            .map_err(|err| KernelError::Snapshot(err.into()))?;
+        return Ok(ActionRequest {
+            workflow_id: workflow_id.to_owned(),
+            kind: ActionKind::QuitApp {
+                name: clean,
+                force: true,
+            },
+            effect: ExecutionEffect::Irreversible,
+        });
+    }
+    if let Some(name) = workflow_id.strip_prefix("app:quit:") {
+        let clean = crate::dynamic_commands::validate_app_process_name(name)
+            .map_err(|err| KernelError::Snapshot(err.into()))?;
+        return Ok(ActionRequest {
+            workflow_id: workflow_id.to_owned(),
+            kind: ActionKind::QuitApp {
+                name: clean,
+                force: false,
+            },
+            effect: ExecutionEffect::Reversible,
+        });
+    }
+    if let Some(name) = workflow_id.strip_prefix("app:hide:") {
+        let clean = crate::dynamic_commands::validate_app_process_name(name)
+            .map_err(|err| KernelError::Snapshot(err.into()))?;
+        return Ok(ActionRequest {
+            workflow_id: workflow_id.to_owned(),
+            kind: ActionKind::HideApp { name: clean },
+            effect: ExecutionEffect::Reversible,
+        });
+    }
+    if let Some(vol_path) = workflow_id.strip_prefix("volume:eject:") {
+        let clean = crate::dynamic_commands::validate_eject_volume_path(vol_path)
+            .map_err(|err| KernelError::Snapshot(err.into()))?;
+        return Ok(ActionRequest {
+            workflow_id: workflow_id.to_owned(),
+            kind: ActionKind::EjectVolume { path: clean },
+            effect: ExecutionEffect::Reversible,
+        });
+    }
+    if let Some(scope) = workflow_id.strip_prefix("clipboard:clear:") {
+        return Ok(ActionRequest {
+            workflow_id: workflow_id.to_owned(),
+            kind: ActionKind::ClearClipboard {
+                scope: scope.to_owned(),
+            },
+            effect: if scope == "all" {
+                ExecutionEffect::Irreversible
+            } else {
+                ExecutionEffect::Reversible
+            },
+        });
+    }
+    if let Some(word) = strip_ascii_prefix_ignore_case(workflow_id.trim(), "spell:copy:") {
+        return Ok(ActionRequest {
+            workflow_id: "spell:copy:<redacted>".into(),
+            kind: ActionKind::CopyText {
+                text: word.to_owned(),
+                label: "拼写建议".into(),
+            },
+            effect: ExecutionEffect::Pure,
+        });
+    }
     if let Some(path) = workflow_id.strip_prefix("app:") {
         return Ok(ActionRequest {
             workflow_id: workflow_id.to_owned(),
@@ -1018,10 +1149,11 @@ pub(super) fn build_action_request(
         });
     }
     if let Some(value) = strip_ascii_prefix_ignore_case(workflow_id.trim(), "calc:") {
+        let stripped = crate::calculator::strip_thousands_separators(value);
         return Ok(ActionRequest {
             workflow_id: "calc:<redacted>".into(),
             kind: ActionKind::CopyText {
-                text: value.to_owned(),
+                text: stripped,
                 label: "计算结果".into(),
             },
             effect: ExecutionEffect::Pure,
@@ -1121,9 +1253,9 @@ pub(super) fn build_action_request(
         });
     }
     if let Some(snippet_id) = workflow_id.strip_prefix("snippet:") {
-        let latest_clip = clipboard.latest_plain_text();
+        let clip_history = clipboard.recent_plain_texts(16);
         let expanded = snippets
-            .expand(snippet_id, latest_clip.as_deref(), None)
+            .expand_with_history(snippet_id, &clip_history, None)
             .ok_or_else(|| KernelError::Snapshot(format!("snippet not found: {snippet_id}")))?;
         return Ok(ActionRequest {
             workflow_id: workflow_id.to_owned(),
@@ -1237,8 +1369,17 @@ pub(super) fn snapshot_for(
     query: &str,
     items: &[SearchItem],
     file_buffer_chip: Option<&str>,
+    file_buffer_paths: &[std::path::PathBuf],
 ) -> UiStateSnapshot {
-    crate::ui::list_snapshot(sequence, keyboard, theme, query, items, file_buffer_chip)
+    crate::ui::list_snapshot(
+        sequence,
+        keyboard,
+        theme,
+        query,
+        items,
+        file_buffer_chip,
+        file_buffer_paths,
+    )
 }
 
 pub(super) fn unix_seconds() -> u64 {
@@ -1253,8 +1394,11 @@ pub(crate) fn should_record_frecency(workflow_id: &str) -> bool {
     if trimmed.is_empty()
         || strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "dict:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "spell:").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "terminal:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "clipboard:clear:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "dir:previous:").is_some()
     {
         return false;
     }

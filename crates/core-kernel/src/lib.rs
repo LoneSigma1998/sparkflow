@@ -11,6 +11,7 @@ mod bookmarks;
 mod calculator;
 mod clipboard;
 mod dictionary;
+mod dynamic_commands;
 mod executor;
 mod executor_reaper;
 mod executor_validation;
@@ -19,8 +20,10 @@ mod external_workflow;
 pub mod file_buffer;
 mod files;
 mod kernel;
+mod kernel_config;
 mod kernel_file_buffer;
 mod kernel_helpers;
+mod placeholders;
 mod query_history;
 mod search_modes;
 mod smart_clipboard;
@@ -55,6 +58,8 @@ mod tests_smart_clipboard;
 mod tests_smart_clipboard_ui;
 #[cfg(test)]
 mod tests_wave2b_alfred_parity;
+#[cfg(test)]
+mod tests_wave3b_alfred_parity;
 
 pub use app_localization::{
     BundleLocalization, MAX_LOCALIZATION_FILE_BYTES, decode_strings_bytes, parse_dot_strings_name,
@@ -72,12 +77,22 @@ pub use bookmarks::{
 };
 pub use calculator::{
     CalculationResult, Calculator, CalculatorError, evaluate, evaluate_expression,
+    format_grouped_number, strip_thousands_separators,
 };
 pub use clipboard::{
     ClipboardError, ClipboardOutcome, ClipboardRecord, ClipboardVault, clipboard_entry_from_core,
 };
 pub use dictionary::{
-    DictionaryLookupFn, MAX_DICTIONARY_WORD_BYTES, dictionary_mode_items, parse_dictionary_query,
+    DictionaryLookupFn, MAX_DICTIONARY_WORD_BYTES, SpellCheckFn, dictionary_mode_items,
+    parse_dictionary_query, parse_spell_query, spell_mode_items,
+};
+pub use dynamic_commands::{
+    DynamicAppMode, MAX_APP_NAME_BYTES, MAX_DYNAMIC_ITEMS, MountedVolume, NoopRunningAppsProvider,
+    NoopVolumesProvider, OsRunningAppsProvider, OsVolumesProvider, RunningApp, RunningAppsProvider,
+    StaticRunningAppsProvider, StaticVolumesProvider, VolumesProvider, clipboard_clear_mode_items,
+    dynamic_app_mode_items, dynamic_eject_mode_items, is_protected_volume,
+    parse_clipboard_clear_query, parse_dynamic_app_query, parse_eject_query,
+    validate_app_process_name, validate_eject_volume_path,
 };
 pub use executor::{
     ActionError, ActionExecutor, ActionKind, ActionRequest, CommandSpec, DEFAULT_SYNC_TIMEOUT,
@@ -97,10 +112,14 @@ pub use file_buffer::{
 pub use files::{
     DirectoryBrowseResult, DirectoryEntry, FileBuffer, FileEntry, FileError, FileManager,
     MAX_DIR_BROWSE_ITEMS, browse_directory_query, directory_search_items, file_search_items,
-    is_path_navigation_query,
+    is_path_navigation_query, parent_directory_query,
 };
 pub use kernel::{KernelConfig, KernelError, KernelEvent, PermissionChoice, SparkflowKernel};
 pub use kernel_helpers::WorkflowTrustMetadata;
+pub use placeholders::{
+    MAX_PLACEHOLDER_EXPANSION_BYTES, MAX_SNIPPET_RECURSION_DEPTH, PlaceholderContext,
+    PlaceholderExpansion, expand_template,
+};
 pub use query_history::{
     HistoryNavigation, MAX_QUERY_HISTORY_ENTRIES, MAX_QUERY_HISTORY_ITEM_BYTES, QueryHistory,
     should_record_query,
@@ -111,16 +130,18 @@ pub use smart_clipboard::{
     is_blocked_password_manager, redact_sensitive_text,
 };
 pub use snippets::{
-    ExpandedSnippet, Snippet, SnippetStore, expand_snippet, snippet_search_items, snippets_from_map,
+    ExpandedSnippet, MAX_EXPANSION_BYTES, Snippet, SnippetStore, expand_snippet,
+    snippet_search_items, snippets_from_map,
 };
 pub use sparkflow_core_capability::{
     GrantApprovalSource, capability_floor_effect, is_inherently_sensitive_capability,
 };
 pub use spotlight::{
     FileSearchMode, FileSearchQuery, MAX_SPOTLIGHT_QUERY_BYTES, MAX_SPOTLIGHT_RESULTS,
-    NoopSpotlightProvider, OsSpotlightProvider, SPOTLIGHT_CACHE_TTL, SPOTLIGHT_TIMEOUT,
-    SpotlightEngine, SpotlightProvider, StaticSpotlightProvider, escape_mdfind_literal,
-    parse_spotlight_query, rank_spotlight_paths, sanitize_spotlight_query,
+    MAX_SPOTLIGHT_TAGS, NoopSpotlightProvider, OsSpotlightProvider, SPOTLIGHT_CACHE_TTL,
+    SPOTLIGHT_TIMEOUT, SpotlightEngine, SpotlightProvider, StaticSpotlightEntry,
+    StaticSpotlightProvider, build_mdfind_predicate, escape_mdfind_literal, is_spotlight_ignored,
+    parse_spotlight_query, parse_spotlight_tags, rank_spotlight_paths, sanitize_spotlight_query,
 };
 pub use system_settings::{
     SYSTEM_SETTINGS_URL_PREFIX, SYSTEM_SETTINGS_WORKFLOW_PREFIX, SystemSettingsPane,

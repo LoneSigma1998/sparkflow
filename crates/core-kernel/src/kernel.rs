@@ -6,33 +6,38 @@ use crate::executor::{
     ActionExecutor, ActionKind, ExecutionOutcome, NoopExecutor, OsActionExecutor,
 };
 use crate::files::is_path_navigation_query;
+pub use crate::kernel_config::{KernelConfig, KernelError, KernelEvent, PermissionChoice};
 use crate::kernel_helpers::{
     BUILTIN_POLICY_VERSION, BUILTIN_SIGNER, authorization_request, build_action_request,
     build_trust_binding, find_system_command, is_allowed_builtin_capability, parse_key,
     parse_quick_select_index, permission_choice, should_record_frecency, snapshot_for,
     unix_seconds, validate_authorization_request,
 };
-use crate::search_modes::{FrecencyTable, evaluate_search, studio_search_item};
+use crate::search_modes::{
+    FrecencyTable, evaluate_search, load_keyword_latches, persist_keyword_latch,
+    should_record_keyword_latch, studio_search_item,
+};
 use crate::universal_actions::{ContextualAction, contextual_actions_for_item};
 use crate::{
-    apps_and_system::{
-        AppScanner, SystemCommand, app_search_items, default_app_roots, system_search_items,
-    },
+    apps_and_system::{AppScanner, SystemCommand, app_search_items, system_search_items},
     bookmarks::BookmarkIndex,
     calculator::Calculator,
     clipboard::ClipboardVault,
-    dictionary::DictionaryLookupFn,
+    dictionary::{DictionaryLookupFn, SpellCheckFn},
+    dynamic_commands::{
+        NoopRunningAppsProvider, NoopVolumesProvider, OsRunningAppsProvider, OsVolumesProvider,
+        RunningAppsProvider, VolumesProvider,
+    },
     file_buffer::{FileBuffer as StagedFileBuffer, parse_file_buffer_hotkey},
     files::{FileBuffer, FileManager},
     query_history::{HistoryNavigation, QueryHistory},
-    snippets::{Snippet, SnippetStore},
+    snippets::{Snippet, SnippetStore, load_persisted_snippets},
     spotlight::{NoopSpotlightProvider, OsSpotlightProvider, SpotlightEngine, SpotlightProvider},
     system_settings::system_settings_search_items,
     universal_actions::ActionCatalog,
     web_search::WebSearch,
 };
 use arc_swap::ArcSwap;
-use serde::{Deserialize, Serialize};
 use sparkflow_core_audit::AuditLog;
 use sparkflow_core_capability::{
     AuthorizationDecision, AuthorizationRequest, CapabilityBroker, Policy, Signature,
@@ -48,151 +53,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
 };
-use thiserror::Error;
-
-#[derive(Clone)]
-pub struct KernelConfig {
-    pub data_dir: PathBuf,
-    pub blob_key: [u8; 32],
-    pub app_roots: Vec<PathBuf>,
-    pub app_max_entries: usize,
-    pub app_max_depth: usize,
-    pub file_max_entries: usize,
-    pub file_roots: Vec<PathBuf>,
-    pub file_scan_depth: usize,
-    pub clipboard_ttl: Duration,
-    pub max_clipboard_entries: usize,
-    pub file_buffer_ttl: Duration,
-    pub dark_mode: bool,
-    pub seal_key: Option<Vec<u8>>,
-    /// Guardrail: defaults to `false` so unit/integration tests calling `KernelConfig::new`
-    /// never trigger real OS side effects (locking screen, opening browsers/apps, etc.).
-    /// Interactive desktop launches should use `KernelConfig::interactive(data_dir)` or set `true`.
-    pub execute_os_actions: bool,
-    /// Optional pluggable native dictionary callback for `define <word>` / `d <word>`.
-    pub dictionary_lookup: Option<DictionaryLookupFn>,
-    /// Optional pluggable Spotlight / OS file search provider for `'<query>`, `open `, `find `.
-    pub spotlight_provider: Option<Arc<dyn SpotlightProvider>>,
-    /// Optional explicit Chromium-family JSON `Bookmarks` files for `bm` / `bm <query>`.
-    /// When `None`, interactive non-test launches auto-detect common browser bookmark files.
-    pub bookmark_sources: Option<Vec<PathBuf>>,
-}
-
-impl std::fmt::Debug for KernelConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("KernelConfig")
-            .field("data_dir", &self.data_dir)
-            .field("app_roots", &self.app_roots)
-            .field("dark_mode", &self.dark_mode)
-            .field("execute_os_actions", &self.execute_os_actions)
-            .field("has_dictionary_lookup", &self.dictionary_lookup.is_some())
-            .field("has_spotlight_provider", &self.spotlight_provider.is_some())
-            .field("bookmark_sources", &self.bookmark_sources)
-            .finish_non_exhaustive()
-    }
-}
-
-impl KernelConfig {
-    pub fn new(data_dir: impl AsRef<Path>) -> Self {
-        Self {
-            data_dir: data_dir.as_ref().to_path_buf(),
-            ..Self::default()
-        }
-    }
-
-    /// Production configuration enabling real parameterized OS action execution.
-    pub fn interactive(data_dir: impl AsRef<Path>) -> Self {
-        Self {
-            data_dir: data_dir.as_ref().to_path_buf(),
-            execute_os_actions: true,
-            ..Self::default()
-        }
-    }
-
-    pub fn with_dictionary_lookup(mut self, lookup: DictionaryLookupFn) -> Self {
-        self.dictionary_lookup = Some(lookup);
-        self
-    }
-
-    pub fn with_spotlight_provider(mut self, provider: Arc<dyn SpotlightProvider>) -> Self {
-        self.spotlight_provider = Some(provider);
-        self
-    }
-
-    pub fn with_bookmark_sources(mut self, sources: Vec<PathBuf>) -> Self {
-        self.bookmark_sources = Some(sources);
-        self
-    }
-}
-
-impl Default for KernelConfig {
-    fn default() -> Self {
-        let mut blob_key = [0_u8; 32];
-        if getrandom::fill(&mut blob_key).is_err() {
-            blob_key.copy_from_slice(b"sparkflow-m1-test-key-32-bytes!!");
-        }
-        Self {
-            data_dir: PathBuf::from(".sparkflow"),
-            blob_key,
-            app_roots: default_app_roots(),
-            app_max_entries: 4_096,
-            app_max_depth: 3,
-            file_max_entries: 4_096,
-            file_roots: Vec::new(),
-            file_scan_depth: 3,
-            clipboard_ttl: Duration::from_secs(86_400),
-            max_clipboard_entries: 1_024,
-            file_buffer_ttl: Duration::from_secs(900),
-            dark_mode: false,
-            seal_key: None,
-            execute_os_actions: false,
-            dictionary_lookup: None,
-            spotlight_provider: None,
-            bookmark_sources: None,
-        }
-    }
-}
-
-#[derive(Debug, Error)]
-pub enum KernelError {
-    #[error("database: {0}")]
-    Database(#[from] sparkflow_core_index::DatabaseError),
-    #[error("kernel I/O: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("blob store: {0}")]
-    Blob(#[from] sparkflow_core_index::BlobError),
-    #[error("audit: {0}")]
-    Audit(#[from] sparkflow_core_audit::AuditError),
-    #[error("clipboard: {0}")]
-    Clipboard(#[from] crate::clipboard::ClipboardError),
-    #[error("file: {0}")]
-    File(#[from] crate::files::FileError),
-    #[error("action: {0}")]
-    Action(#[from] crate::executor::ActionError),
-    #[error("UI snapshot failed validation: {0}")]
-    Snapshot(String),
-    #[error("kernel state lock poisoned")]
-    Poisoned,
-    #[error("stale intent sequence {sequence}, latest {latest}")]
-    StaleIntent { sequence: u64, latest: u64 },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum KernelEvent {
-    Accepted { sequence: u64, action: String },
-    Stale { sequence: u64 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PermissionChoice {
-    AllowOnce,
-    SessionTtl,
-    ScopedTrust,
-    Reject,
-}
 
 pub(crate) struct PendingExecution {
     pub(crate) workflow_id: String,
@@ -221,6 +82,7 @@ pub(crate) struct MutableState {
     pub(crate) file_buffer: StagedFileBuffer,
     pub(crate) smart_clipboard: crate::smart_clipboard::SmartClipboardSession,
     pub(crate) query_history: QueryHistory,
+    pub(crate) last_browsed_dir: Option<PathBuf>,
     pub(crate) current_items: Vec<SearchItem>,
     pub(crate) active_grants: HashMap<String, String>,
     pub(crate) active_external_grants: crate::external_workflow::BoundedExternalGrants,
@@ -249,6 +111,9 @@ pub struct SparkflowKernel {
     spotlight: SpotlightEngine,
     bookmarks: BookmarkIndex,
     dictionary_lookup: Option<DictionaryLookupFn>,
+    spell_check: Option<SpellCheckFn>,
+    running_apps: Arc<dyn RunningAppsProvider>,
+    volumes: Arc<dyn VolumesProvider>,
     calculator: Calculator,
     pub(crate) theme: ThemeTokens,
 }
@@ -294,6 +159,7 @@ impl SparkflowKernel {
         initial_items.push(studio_search_item());
         frecency.apply_to_items(&mut initial_items);
         let search = Arc::new(SearchEngine::new(initial_items.clone(), 256));
+        search.load_latch_entries(load_keyword_latches(&database));
         let files = Arc::new(FileManager::new(
             Arc::clone(&database),
             64,
@@ -325,7 +191,7 @@ impl SparkflowKernel {
             ThemeTokens::default()
         };
         let keyboard = KeyboardState::new(KeyboardMode::List, initial_items.len().max(1), 0);
-        let initial = snapshot_for(0, keyboard.clone(), &theme, "", &initial_items, None);
+        let initial = snapshot_for(0, keyboard.clone(), &theme, "", &initial_items, None, &[]);
         validate_snapshot(&initial, &UiLimits::default())
             .map_err(|error| KernelError::Snapshot(error.to_string()))?;
         let spotlight_provider: Arc<dyn SpotlightProvider> =
@@ -345,6 +211,24 @@ impl SparkflowKernel {
         };
         let bookmarks = BookmarkIndex::new(bookmark_sources);
         let dictionary_lookup = config.dictionary_lookup.clone();
+        let spell_check = config.spell_check.clone();
+        let running_apps: Arc<dyn RunningAppsProvider> =
+            if let Some(provider) = config.running_apps_provider.clone() {
+                provider
+            } else if config.execute_os_actions {
+                Arc::new(OsRunningAppsProvider)
+            } else {
+                Arc::new(NoopRunningAppsProvider)
+            };
+        let volumes: Arc<dyn VolumesProvider> =
+            if let Some(provider) = config.volumes_provider.clone() {
+                provider
+            } else if config.execute_os_actions {
+                Arc::new(OsVolumesProvider)
+            } else {
+                Arc::new(NoopVolumesProvider)
+            };
+        let initial_snippets = SnippetStore::new(load_persisted_snippets(&database));
         let kernel = Self {
             config: config.clone(),
             state: Arc::new(ArcSwap::from_pointee(initial)),
@@ -356,6 +240,7 @@ impl SparkflowKernel {
                 file_buffer: StagedFileBuffer::new(),
                 smart_clipboard: crate::smart_clipboard::SmartClipboardSession::default(),
                 query_history: QueryHistory::new(),
+                last_browsed_dir: None,
                 current_items: initial_items,
                 active_grants: HashMap::new(),
                 active_external_grants: crate::external_workflow::BoundedExternalGrants::default(),
@@ -373,12 +258,15 @@ impl SparkflowKernel {
             files: Arc::clone(&files),
             clipboard,
             pending_paste_text: Mutex::new(None),
-            snippets: Mutex::new(SnippetStore::default()),
+            snippets: Mutex::new(initial_snippets),
             web_search: Mutex::new(WebSearch::default()),
             actions: Mutex::new(crate::universal_actions::built_in_actions()),
             spotlight: SpotlightEngine::new(spotlight_provider),
             bookmarks,
             dictionary_lookup,
+            spell_check,
+            running_apps,
+            volumes,
             calculator: Calculator,
             theme,
         };
@@ -415,6 +303,7 @@ impl SparkflowKernel {
                             "",
                             &mutable.current_items,
                             mutable.file_buffer.chip_label().as_deref(),
+                            mutable.file_buffer.list(),
                         );
                         if validate_snapshot(&snapshot, &UiLimits::default()).is_ok() {
                             state_for_scan.store(Arc::new(snapshot));
@@ -460,6 +349,11 @@ impl SparkflowKernel {
 
     pub fn search_engine(&self) -> Arc<SearchEngine> {
         Arc::clone(&self.search)
+    }
+
+    /// Returns the active Keyword Latching entry for `keyword`, if any.
+    pub fn keyword_latch(&self, keyword: &str) -> Option<sparkflow_core_search::LatchEntry> {
+        self.search.latch_for(keyword)
     }
 
     pub fn databases(&self) -> Arc<DatabaseSet> {
@@ -561,6 +455,7 @@ impl SparkflowKernel {
             &query,
             &mutable.current_items,
             mutable.file_buffer.chip_label().as_deref(),
+            mutable.file_buffer.list(),
         );
         crate::ui::attach_focus_notice(&mut next, status);
         self.publish(next, sequence, "focus_status".into())
@@ -651,7 +546,7 @@ impl SparkflowKernel {
         self.publish(next, sequence, action)
     }
 
-    fn apply_search_locked(
+    pub(crate) fn apply_search_locked(
         &self,
         mutable: &mut MutableState,
         query: &str,
@@ -683,6 +578,13 @@ impl SparkflowKernel {
             mutable.current_items = mutable.smart_clipboard.search_items();
         } else {
             mutable.smart_clipboard.exit();
+            if is_path_navigation_query(trimmed)
+                && let Some(browse) = crate::files::browse_directory_query(trimmed, 1)
+                && !browse.directory.as_os_str().is_empty()
+                && browse.directory.is_dir()
+            {
+                mutable.last_browsed_dir = Some(browse.directory);
+            }
             mutable.current_items = evaluate_search(
                 query,
                 &self.search,
@@ -692,7 +594,11 @@ impl SparkflowKernel {
                 self.calculator,
                 &self.spotlight,
                 self.dictionary_lookup.as_ref(),
+                self.spell_check.as_ref(),
                 &self.bookmarks,
+                self.running_apps.as_ref(),
+                self.volumes.as_ref(),
+                mutable.last_browsed_dir.as_deref(),
             );
         }
         mutable.reducer = KeyboardReducer::new(
@@ -734,6 +640,11 @@ impl SparkflowKernel {
             && let Some(hotkey) = parse_file_buffer_hotkey(key)
         {
             return self.handle_file_buffer_hotkey_locked(mutable, hotkey);
+        }
+        if current_mode == KeyboardMode::List
+            && let Some(action) = self.try_handle_list_shortcut_locked(mutable, key)?
+        {
+            return Ok(action);
         }
 
         let parsed = parse_key(key);
@@ -1008,13 +919,30 @@ impl SparkflowKernel {
                 return_selected_index,
             );
         }
-        if workflow_id.starts_with("dict:") && !workflow_id.starts_with("dict:copy:") {
+        if let Some(path) = workflow_id.strip_prefix("dir:previous:") {
+            if path == "none" || path.trim().is_empty() {
+                mutable.last_outcome =
+                    Some(ExecutionOutcome::keep_open(false, "暂无上次浏览目录记录"));
+                return Ok("noop:dir:previous:none".into());
+            }
+            let next_query = crate::kernel_helpers::format_directory_query(path);
+            self.apply_search_locked(mutable, &next_query)?;
+            mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                true,
+                format!("已回到上次浏览目录 {next_query}"),
+            ));
+            return Ok(format!("navigate:previous:{next_query}"));
+        }
+        if workflow_id == "dynamic:empty"
+            || (workflow_id.starts_with("spell:") && !workflow_id.starts_with("spell:copy:"))
+            || (workflow_id.starts_with("dict:") && !workflow_id.starts_with("dict:copy:"))
+        {
             let msg = mutable
                 .current_items
                 .iter()
                 .find(|item| item.id == workflow_id)
                 .map(|item| item.content.clone())
-                .unwrap_or_else(|| "词典暂不可复制".into());
+                .unwrap_or_else(|| "当前项无可执行操作".into());
             mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, msg));
             return Ok(format!("noop:{workflow_id}"));
         }
@@ -1145,6 +1073,9 @@ impl SparkflowKernel {
                 &snippets,
             );
         }
+        if let ActionKind::ClearClipboard { scope } = &action_request.kind {
+            return self.complete_clipboard_clear_locked(mutable, scope);
+        }
         let outcome = self.executor.execute(&action_request)?;
         if workflow_id.starts_with("clipboard:")
             && !workflow_id.starts_with("clipboard:destroy:")
@@ -1161,7 +1092,15 @@ impl SparkflowKernel {
         if !should_record_frecency(workflow_id) {
             return;
         }
-        mutable.frecency.record(&self.database, workflow_id);
+        let query = mutable.reducer.state().search_query.clone();
+        let entry = mutable.frecency.record(&self.database, workflow_id);
+        if should_record_keyword_latch(&query, workflow_id)
+            && let Some(latch) =
+                self.search
+                    .record_keyword_selection(&query, workflow_id, entry.last_used_unix_ms)
+        {
+            persist_keyword_latch(&self.database, &query, &latch);
+        }
         let mut items = self.search.snapshot().items.to_vec();
         mutable.frecency.apply_to_items(&mut items);
         self.search.publish(items);
@@ -1345,6 +1284,7 @@ impl SparkflowKernel {
             );
         }
         let buffer_chip = mutable.file_buffer.chip_label();
+        let buffer_paths = mutable.file_buffer.list();
         if let Some(popover) = mutable.popover.as_ref()
             && keyboard.mode == KeyboardMode::PopoverForm
         {
@@ -1356,6 +1296,7 @@ impl SparkflowKernel {
                 &popover.target,
                 &popover.filtered_actions,
                 buffer_chip.as_deref(),
+                buffer_paths,
             );
         }
         if mutable.smart_clipboard.is_active() {
@@ -1373,6 +1314,7 @@ impl SparkflowKernel {
             &query,
             &mutable.current_items,
             buffer_chip.as_deref(),
+            buffer_paths,
         )
     }
 

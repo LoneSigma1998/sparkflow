@@ -10,6 +10,77 @@ pub struct CalculationResult {
     pub unit: Option<String>,
 }
 
+impl CalculationResult {
+    /// Returns the human-readable display string with thousands separators for
+    /// large numbers (e.g. `1,234,567.89`) for list rows and LargeType/Metric cards.
+    pub fn formatted_display(&self) -> String {
+        if let Some(unit) = self.unit.as_deref()
+            && matches!(unit, "hex" | "bin" | "oct" | "dec")
+        {
+            if unit == "dec" {
+                return format_grouped_number(&self.display);
+            }
+            return self.display.clone();
+        }
+        if let Some((dec_part, rest)) = self.display.split_once(" (") {
+            return format!("{} ({rest}", format_grouped_number(dec_part));
+        }
+        format_grouped_number(&self.display)
+    }
+
+    /// Returns the raw copy value with thousands separators stripped
+    /// (e.g. `1234567.89`), safe for pasting into code, terminals, or spreadsheets.
+    pub fn copy_value(&self) -> String {
+        strip_thousands_separators(&self.display)
+    }
+}
+
+/// Formats a plain decimal string with thousands separators (e.g. `1234567.89` -> `1,234,567.89`).
+pub fn format_grouped_number(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(['e', 'E', ' ']) {
+        return trimmed.to_owned();
+    }
+    let (sign, rest) = match trimmed.strip_prefix('-') {
+        Some(after) => ("-", after),
+        None => ("", trimmed),
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (rest, None),
+    };
+    if int_part.len() < 4 || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.to_owned();
+    }
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    let len = int_part.len();
+    for (idx, ch) in int_part.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    match frac_part {
+        Some(frac) => format!("{sign}{grouped}.{frac}"),
+        None => format!("{sign}{grouped}"),
+    }
+}
+
+/// Strips thousands separator commas from a formatted calculator string while
+/// preserving signs, decimals, scientific notation, and radix prefixes.
+pub fn strip_thousands_separators(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(',')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'.' | b'-' | b'+' | b'e' | b'E'))
+    {
+        trimmed.replace(',', "")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum CalculatorError {
     Empty,
@@ -204,22 +275,59 @@ fn finite(value: f64) -> Result<(), CalculatorError> {
 }
 
 fn format_number(value: f64) -> String {
-    if value == 0.0 {
-        "0".into()
-    } else if value.fract().abs() < f64::EPSILON {
-        format!("{value:.0}")
-    } else {
-        let fixed = format!("{value:.12}")
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_owned();
-        if fixed == "0" || fixed == "-0" {
-            format!("{value:.12e}")
-                .replace("e+", "e")
-                .replace("e-0", "e-")
-        } else {
-            fixed
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if value == 0.0 || value.abs() < 1e-15 {
+        return "0".into();
+    }
+    if value.abs() <= MAX_EXACT_F64_INT && value.fract() == 0.0 {
+        return format!("{value:.0}");
+    }
+    // Round to 12 significant digits so IEEE-754 binary float artifacts like
+    // `0.1 + 0.2 = 0.30000000000000004` or `1000000.1 + 0.2 = 1000000.30000000005`
+    // normalize cleanly across all magnitudes without losing tiny values like `1e-13`.
+    let neg = value.is_sign_negative();
+    let abs = value.abs();
+    let sci = format!("{abs:.11e}");
+    let Some((mantissa, exp_str)) = sci.split_once('e') else {
+        return format!("{value}");
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        return format!("{value}");
+    };
+    let digits_all: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
+    let digits = digits_all.trim_end_matches('0');
+    if digits.is_empty() {
+        return "0".into();
+    }
+    let sign = if neg { "-" } else { "" };
+    if (-9..=14).contains(&exp) {
+        if exp >= 0 {
+            let int_len = (exp + 1) as usize;
+            if digits.len() <= int_len {
+                let mut out = String::with_capacity(sign.len() + int_len);
+                out.push_str(sign);
+                out.push_str(digits);
+                for _ in 0..(int_len - digits.len()) {
+                    out.push('0');
+                }
+                return out;
+            }
+            return format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..]);
         }
+        let leading_zeros = (-exp - 1) as usize;
+        let mut out = String::with_capacity(sign.len() + 2 + leading_zeros + digits.len());
+        out.push_str(sign);
+        out.push_str("0.");
+        for _ in 0..leading_zeros {
+            out.push('0');
+        }
+        out.push_str(digits);
+        return out;
+    }
+    if digits.len() == 1 {
+        format!("{sign}{digits}e{exp}")
+    } else {
+        format!("{sign}{}.{}e{exp}", &digits[..1], &digits[1..])
     }
 }
 
@@ -376,6 +484,8 @@ struct Parser<'a> {
     input: &'a [u8],
     pos: usize,
     depth: usize,
+    arg_list_depth: usize,
+    allow_number_commas: bool,
 }
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Self {
@@ -383,6 +493,8 @@ impl<'a> Parser<'a> {
             input: input.as_bytes(),
             pos: 0,
             depth: 0,
+            arg_list_depth: 0,
+            allow_number_commas: true,
         }
     }
     fn parse(mut self) -> Result<f64, CalculatorError> {
@@ -508,18 +620,48 @@ impl<'a> Parser<'a> {
             && (self.input[self.pos].is_ascii_alphabetic() || self.input[self.pos] == b'_')
         {
             let name = self.ident();
+            let lower = name.to_ascii_lowercase();
             self.ws();
             if !self.take(b'(') {
-                return Err(CalculatorError::UnknownFunction(name));
+                let constant = match lower.as_str() {
+                    "pi" => std::f64::consts::PI,
+                    "e" => std::f64::consts::E,
+                    _ => return Err(CalculatorError::UnknownFunction(name)),
+                };
+                return self.postfix(constant);
+            }
+            if matches!(lower.as_str(), "min" | "max") {
+                let args = self.parse_variadic_args(&name)?;
+                let value = if lower == "min" {
+                    args.into_iter().fold(f64::INFINITY, f64::min)
+                } else {
+                    args.into_iter().fold(f64::NEG_INFINITY, f64::max)
+                };
+                return self.postfix(value);
             }
             let value = self.expr()?;
             self.ws();
             if !self.take(b')') {
                 return Err(CalculatorError::InvalidExpression("missing )".into()));
             }
-            let value = match name.to_ascii_lowercase().as_str() {
+            let value = match lower.as_str() {
+                "sin" => value.sin(),
+                "cos" => value.cos(),
+                "tan" => value.tan(),
+                "asin" => value.asin(),
+                "acos" => value.acos(),
+                "atan" => value.atan(),
+                "sinh" => value.sinh(),
+                "cosh" => value.cosh(),
+                "tanh" => value.tanh(),
+                "ln" => value.ln(),
+                "log" | "log10" => value.log10(),
+                "log2" => value.log2(),
+                "exp" => value.exp(),
                 "sqrt" => value.sqrt(),
                 "abs" => value.abs(),
+                "floor" => value.floor(),
+                "ceil" => value.ceil(),
                 "round" => value.round(),
                 _ => return Err(CalculatorError::UnknownFunction(name)),
             };
@@ -555,11 +697,16 @@ impl<'a> Parser<'a> {
             return self.postfix(value);
         }
         let start = self.pos;
-        while self.pos < self.input.len()
-            && (self.input[self.pos].is_ascii_digit()
-                || matches!(self.input[self.pos], b'.' | b','))
-        {
-            self.pos += 1;
+        while self.pos < self.input.len() {
+            let byte = self.input[self.pos];
+            if byte.is_ascii_digit()
+                || byte == b'.'
+                || (byte == b',' && self.should_consume_number_comma())
+            {
+                self.pos += 1;
+            } else {
+                break;
+            }
         }
         if start == self.pos {
             return Err(CalculatorError::InvalidExpression("expected number".into()));
@@ -573,6 +720,73 @@ impl<'a> Parser<'a> {
             .parse::<f64>()
             .map_err(|_| CalculatorError::InvalidExpression(std::mem::take(&mut text)))?;
         self.postfix(value)
+    }
+
+    fn should_consume_number_comma(&self) -> bool {
+        if !self.allow_number_commas {
+            return false;
+        }
+        if self.arg_list_depth == 0 {
+            return true;
+        }
+        // Inside variadic function argument lists (e.g. `min(1,000, 2,000)` vs `min(1,2)`),
+        // only treat `,` as a thousands separator when immediately followed by 3 digits
+        // and not followed by another digit.
+        let next = self.pos + 1;
+        let has_three_digits = next + 3 <= self.input.len()
+            && self.input[next].is_ascii_digit()
+            && self.input[next + 1].is_ascii_digit()
+            && self.input[next + 2].is_ascii_digit();
+        let fourth_is_digit = next + 3 < self.input.len() && self.input[next + 3].is_ascii_digit();
+        has_three_digits && !fourth_is_digit
+    }
+
+    fn parse_variadic_args(&mut self, name: &str) -> Result<Vec<f64>, CalculatorError> {
+        let saved_pos = self.pos;
+        let saved_allow = self.allow_number_commas;
+        self.arg_list_depth = self.arg_list_depth.saturating_add(1);
+        let first_attempt = self.parse_arg_sequence();
+        if let Ok(args) = first_attempt
+            && args.len() >= 2
+        {
+            self.arg_list_depth = self.arg_list_depth.saturating_sub(1);
+            return Ok(args);
+        }
+        // Fallback for compact 3-digit calls like `min(100,200)` without spaces after comma.
+        self.pos = saved_pos;
+        self.allow_number_commas = false;
+        let second_attempt = self.parse_arg_sequence();
+        self.allow_number_commas = saved_allow;
+        self.arg_list_depth = self.arg_list_depth.saturating_sub(1);
+        let args = second_attempt?;
+        if args.len() < 2 {
+            return Err(CalculatorError::InvalidExpression(format!(
+                "{name} requires at least 2 arguments"
+            )));
+        }
+        Ok(args)
+    }
+
+    fn parse_arg_sequence(&mut self) -> Result<Vec<f64>, CalculatorError> {
+        let mut args = Vec::new();
+        loop {
+            let arg = self.expr()?;
+            args.push(arg);
+            self.ws();
+            if self.take(b',') {
+                if args.len() >= 64 {
+                    return Err(CalculatorError::InvalidExpression(
+                        "too many function arguments".into(),
+                    ));
+                }
+                continue;
+            }
+            if self.take(b')') {
+                break;
+            }
+            return Err(CalculatorError::InvalidExpression("missing )".into()));
+        }
+        Ok(args)
     }
     fn postfix(&mut self, mut value: f64) -> Result<TermVal, CalculatorError> {
         self.ws();

@@ -501,6 +501,7 @@ pub(crate) enum SmartClipboardShortcut {
     StepDateDays(i64),
     ToggleSemantic,
     CopyKeepOpen,
+    SaveAsSnippet,
     QuickLook,
     DeleteSelected,
     ResetAllFilters,
@@ -636,6 +637,12 @@ pub(crate) fn parse_smart_clipboard_shortcut(
             | "⌘⇧c"
     ) {
         return Some(SmartClipboardShortcut::CopyKeepOpen);
+    }
+    if matches!(
+        lower.as_str(),
+        "cmd+s" | "command+s" | "super+s" | "meta+s" | "ctrl+s" | "control+s" | "⌘s"
+    ) {
+        return Some(SmartClipboardShortcut::SaveAsSnippet);
     }
     if matches!(
         lower.as_str(),

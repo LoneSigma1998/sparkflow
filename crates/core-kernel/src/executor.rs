@@ -145,6 +145,10 @@ pub enum ActionKind {
     OpenSystemSettings { url: String },
     RunTerminalCommand { command: String },
     SystemCommand { command: String },
+    QuitApp { name: String, force: bool },
+    HideApp { name: String },
+    EjectVolume { path: String },
+    ClearClipboard { scope: String },
     DeleteClipboardRecord { record_id: String },
     OpenStudio,
     Workflow { workflow_id: String },
@@ -565,7 +569,98 @@ pub fn build_command_spec_for_platform(
         ActionKind::SystemCommand { command } => {
             build_system_command_spec(command, platform).map(Some)
         }
-        ActionKind::DeleteClipboardRecord { .. } | ActionKind::OpenStudio => Ok(None),
+        ActionKind::QuitApp { name, force } => {
+            let clean = crate::dynamic_commands::validate_app_process_name(name)
+                .map_err(|err| ActionError::UnsupportedCommand(err.into()))?;
+            let spec = match (platform, *force) {
+                (TargetPlatform::MacOs, false) => CommandSpec::sync(
+                    "/usr/bin/osascript",
+                    vec![
+                        "-e".into(),
+                        "on run argv".into(),
+                        "-e".into(),
+                        "tell application (item 1 of argv) to quit".into(),
+                        "-e".into(),
+                        "end run".into(),
+                        "--".into(),
+                        clean,
+                    ],
+                ),
+                (TargetPlatform::MacOs, true) => {
+                    CommandSpec::sync("/usr/bin/killall", vec!["-9".into(), "--".into(), clean])
+                }
+                (TargetPlatform::Windows, true) => CommandSpec::sync(
+                    resolve_windows_system_exe_for_platform(WINDOWS_TASKKILL_SUBPATH)?,
+                    vec!["/F".into(), "/IM".into(), clean],
+                ),
+                (TargetPlatform::Windows, false) => CommandSpec::sync(
+                    resolve_windows_system_exe_for_platform(WINDOWS_TASKKILL_SUBPATH)?,
+                    vec!["/IM".into(), clean],
+                ),
+                (TargetPlatform::Linux, true) => {
+                    CommandSpec::sync("pkill", vec!["-9".into(), "-x".into(), "--".into(), clean])
+                }
+                (TargetPlatform::Linux, false) => {
+                    CommandSpec::sync("pkill", vec!["-x".into(), "--".into(), clean])
+                }
+            };
+            Ok(Some(spec))
+        }
+        ActionKind::HideApp { name } => {
+            let clean = crate::dynamic_commands::validate_app_process_name(name)
+                .map_err(|err| ActionError::UnsupportedCommand(err.into()))?;
+            let spec = match platform {
+                TargetPlatform::MacOs => CommandSpec::sync(
+                    "/usr/bin/osascript",
+                    vec![
+                        "-e".into(),
+                        "on run argv".into(),
+                        "-e".into(),
+                        "tell application \"System Events\" to set visible of process (item 1 of argv) to false".into(),
+                        "-e".into(),
+                        "end run".into(),
+                        "--".into(),
+                        clean,
+                    ],
+                ),
+                TargetPlatform::Windows => CommandSpec::sync(
+                    resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
+                    vec![
+                        "-NoProfile".into(),
+                        "-NonInteractive".into(),
+                        "-Command".into(),
+                        "(New-Object -ComObject Shell.Application).MinimizeAll()".into(),
+                    ],
+                ),
+                TargetPlatform::Linux => {
+                    CommandSpec::sync("wmctrl", vec!["-k".into(), "on".into()])
+                }
+            };
+            Ok(Some(spec))
+        }
+        ActionKind::EjectVolume { path } => {
+            let clean = crate::dynamic_commands::validate_eject_volume_path(path)
+                .map_err(|err| ActionError::InvalidPath(err.into()))?;
+            let spec = match platform {
+                TargetPlatform::MacOs => {
+                    CommandSpec::sync("/usr/sbin/diskutil", vec!["eject".into(), clean])
+                }
+                TargetPlatform::Windows => CommandSpec::sync(
+                    resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
+                    vec![
+                        "-NoProfile".into(),
+                        "-NonInteractive".into(),
+                        "-Command".into(),
+                        "$s = New-Object -ComObject Shell.Application; $s.Namespace(17).Items() | Where-Object { $_.InvokeVerb('Eject') }".into(),
+                    ],
+                ),
+                TargetPlatform::Linux => CommandSpec::sync("eject", vec![clean]),
+            };
+            Ok(Some(spec))
+        }
+        ActionKind::ClearClipboard { .. }
+        | ActionKind::DeleteClipboardRecord { .. }
+        | ActionKind::OpenStudio => Ok(None),
         ActionKind::Workflow { workflow_id } => {
             if workflow_id.trim().starts_with("plugin:") {
                 return Err(ActionError::UnsupportedCommand(format!(
@@ -602,6 +697,101 @@ fn build_system_command_spec(
             vec!["powrprof.dll,SetSuspendState".into(), "0,1,0".into()],
         ),
         ("sleep", TargetPlatform::Linux) => CommandSpec::sync("systemctl", vec!["suspend".into()]),
+        ("sleep_displays", TargetPlatform::MacOs) => {
+            CommandSpec::sync("pmset", vec!["displaysleepnow".into()])
+        }
+        ("sleep_displays", TargetPlatform::Windows) => CommandSpec::sync(
+            resolve_windows_system_exe_for_platform(WINDOWS_RUNDLL32_SUBPATH)?,
+            vec!["user32.dll,LockWorkStation".into()],
+        ),
+        ("sleep_displays", TargetPlatform::Linux) => {
+            CommandSpec::sync("xset", vec!["dpms".into(), "force".into(), "off".into()])
+        }
+        ("open_trash", TargetPlatform::MacOs) => CommandSpec::detached(
+            "/usr/bin/osascript",
+            vec![
+                "-e".into(),
+                "tell application \"Finder\" to open trash".into(),
+                "-e".into(),
+                "tell application \"Finder\" to activate".into(),
+            ],
+        ),
+        ("open_trash", TargetPlatform::Windows) => CommandSpec::detached(
+            resolve_windows_system_exe_for_platform(WINDOWS_EXPLORER_SUBPATH)?,
+            vec!["shell:RecycleBinFolder".into()],
+        ),
+        ("open_trash", TargetPlatform::Linux) => {
+            CommandSpec::detached("xdg-open", vec!["trash:///".into()])
+        }
+        ("volume_up", TargetPlatform::MacOs) => CommandSpec::sync(
+            "osascript",
+            vec![
+                "-e".into(),
+                "set volume output volume ((output volume of (get volume settings)) + 10)".into(),
+            ],
+        ),
+        ("volume_up", TargetPlatform::Windows) => CommandSpec::sync(
+            resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "(New-Object -ComObject WScript.Shell).SendKeys([char]175)".into(),
+            ],
+        ),
+        ("volume_up", TargetPlatform::Linux) => CommandSpec::sync(
+            "pactl",
+            vec![
+                "set-sink-volume".into(),
+                "@DEFAULT_SINK@".into(),
+                "+10%".into(),
+            ],
+        ),
+        ("volume_down", TargetPlatform::MacOs) => CommandSpec::sync(
+            "osascript",
+            vec![
+                "-e".into(),
+                "set volume output volume ((output volume of (get volume settings)) - 10)".into(),
+            ],
+        ),
+        ("volume_down", TargetPlatform::Windows) => CommandSpec::sync(
+            resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "(New-Object -ComObject WScript.Shell).SendKeys([char]174)".into(),
+            ],
+        ),
+        ("volume_down", TargetPlatform::Linux) => CommandSpec::sync(
+            "pactl",
+            vec![
+                "set-sink-volume".into(),
+                "@DEFAULT_SINK@".into(),
+                "-10%".into(),
+            ],
+        ),
+        ("quit_all", TargetPlatform::MacOs) => CommandSpec::sync(
+            "osascript",
+            vec![
+                "-e".into(),
+                "tell application \"System Events\" to set appList to name of every application process whose background only is false and name is not \"Finder\"".into(),
+                "-e".into(),
+                "repeat with appName in appList\ntell application appName to quit\nend repeat".into(),
+            ],
+        ),
+        ("quit_all", TargetPlatform::Windows) => CommandSpec::sync(
+            resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { $_.CloseMainWindow() | Out-Null }".into(),
+            ],
+        ),
+        ("quit_all", TargetPlatform::Linux) => {
+            CommandSpec::sync("wmctrl", vec!["-c".into(), ":ACTIVE:".into()])
+        }
         ("toggle_mute", TargetPlatform::MacOs) => CommandSpec::sync(
             "osascript",
             vec![
@@ -1124,6 +1314,18 @@ pub fn default_outcome(request: &ActionRequest) -> ExecutionOutcome {
         }
         ActionKind::SystemCommand { command } => {
             ExecutionOutcome::hidden(format!("已执行系统命令 {command}"))
+        }
+        ActionKind::QuitApp { name, force } => ExecutionOutcome::hidden(if *force {
+            format!("已强制退出应用 {name}")
+        } else {
+            format!("已退出应用 {name}")
+        }),
+        ActionKind::HideApp { name } => ExecutionOutcome::hidden(format!("已隐藏应用 {name}")),
+        ActionKind::EjectVolume { path } => {
+            ExecutionOutcome::hidden(format!("已安全推出卷 {path}"))
+        }
+        ActionKind::ClearClipboard { scope } => {
+            ExecutionOutcome::keep_open(true, format!("已清理剪贴板 ({scope})"))
         }
         ActionKind::DeleteClipboardRecord { record_id } => {
             ExecutionOutcome::keep_open(true, format!("已删除剪贴板条目 {record_id}"))

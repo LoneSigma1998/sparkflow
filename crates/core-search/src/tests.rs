@@ -654,3 +654,137 @@ fn pinyin_initials_match_chinese_titles_without_ascii_aliases() {
     assert!(fd_ids.contains(&"finder".to_owned()));
     assert!(fd_ids.contains(&"mixed".to_owned()));
 }
+
+#[test]
+fn keyword_latching_state_machine_weak_strong_misclick_and_switch() {
+    let mut table = LatchingTable::new();
+    let t0 = 1_700_000_000_000_u64;
+
+    // Empty keyword or item_id is ignored
+    assert_eq!(table.record_selection("   ", "item-a", t0), None);
+    assert_eq!(table.record_selection("sf", "  ", t0), None);
+
+    // 1st selection of A under "SF" (normalized to "sf") -> Weak(A)
+    let e1 = table
+        .record_selection("  SF ", "item-a", t0 + 1)
+        .expect("first latch");
+    assert_eq!(e1.item_id, "item-a");
+    assert!(!e1.strong);
+
+    // 2nd consecutive selection of A under "sf" -> promoted to Strong(A)
+    let e2 = table
+        .record_selection("sf", "item-a", t0 + 2)
+        .expect("strong latch");
+    assert_eq!(e2.item_id, "item-a");
+    assert!(e2.strong);
+
+    // Single accidental misclick on B while Strong(A) -> demotes A to Weak(A),
+    // NEVER immediately promotes B to #1!
+    let e3 = table
+        .record_selection("sf", "item-b", t0 + 3)
+        .expect("demoted latch");
+    assert_eq!(e3.item_id, "item-a");
+    assert!(!e3.strong);
+    assert_eq!(table.get("sf"), Some(&e3));
+
+    // Clicking A again immediately re-promotes back to Strong(A)
+    let e4 = table
+        .record_selection("sf", "item-a", t0 + 4)
+        .expect("re-promoted");
+    assert_eq!(e4.item_id, "item-a");
+    assert!(e4.strong);
+
+    // Now simulate intentional switch to B: 1st click demotes A, 2nd click switches to Weak(B),
+    // 3rd click locks Strong(B)
+    let d1 = table
+        .record_selection("sf", "item-b", t0 + 5)
+        .expect("demote A");
+    assert_eq!(d1.item_id, "item-a");
+    assert!(!d1.strong);
+
+    let s2 = table
+        .record_selection("sf", "item-b", t0 + 6)
+        .expect("switch to Weak(B)");
+    assert_eq!(s2.item_id, "item-b");
+    assert!(!s2.strong);
+
+    let s3 = table
+        .record_selection("sf", "item-b", t0 + 7)
+        .expect("promote Strong(B)");
+    assert_eq!(s3.item_id, "item-b");
+    assert!(s3.strong);
+}
+
+#[test]
+fn keyword_latching_table_enforces_bounded_lru_eviction() {
+    let mut table = LatchingTable::new();
+    let base = 1_700_000_000_000_u64;
+    for i in 0..MAX_LATCHING_ENTRIES {
+        table.record_selection(&format!("kw-{i}"), &format!("item-{i}"), base + i as u64);
+    }
+    assert_eq!(table.len(), MAX_LATCHING_ENTRIES);
+
+    // Touch kw-0 so kw-1 becomes LRU
+    table.record_selection("kw-0", "item-0", base + MAX_LATCHING_ENTRIES as u64 + 1);
+    assert_eq!(table.len(), MAX_LATCHING_ENTRIES);
+
+    // Overflow evicts kw-1 while preserving kw-0
+    table.record_selection(
+        "kw-overflow",
+        "item-overflow",
+        base + MAX_LATCHING_ENTRIES as u64 + 2,
+    );
+    assert_eq!(table.len(), MAX_LATCHING_ENTRIES);
+    assert!(table.get("kw-1").is_none());
+    assert!(table.get("kw-0").is_some());
+    assert!(table.get("kw-overflow").is_some());
+}
+
+#[test]
+fn search_engine_keyword_latching_pins_choice_and_resists_single_misclick() {
+    let items = vec![
+        uniform_item("safari", "Safari", "web browser"),
+        uniform_item("slack", "Slack", "team chat"),
+        uniform_item("settings", "System Settings", "preferences"),
+    ];
+    let engine = SearchEngine::new(items, 8);
+
+    // Before latching, "sa" matches Safari as prefix (#1) and Slack/Settings lower
+    assert_eq!(engine.query("sa", 5).results[0].item.id, "safari");
+
+    // 1st click on "slack" for query "s" -> Weak(slack) pins Slack to #1
+    let e1 = engine
+        .record_keyword_selection("s", "slack", 1_000)
+        .expect("weak latch");
+    assert!(!e1.strong);
+    let r1 = engine.query("s", 5).results;
+    assert_eq!(r1[0].item.id, "slack");
+    assert!(r1[0].score <= CORE_SCORE_BUDGET);
+
+    // 2nd click on "slack" -> Strong(slack)
+    let e2 = engine
+        .record_keyword_selection("s", "slack", 2_000)
+        .expect("strong latch");
+    assert!(e2.strong);
+    assert_eq!(engine.query("s", 5).results[0].item.id, "slack");
+
+    // Accidental single click on "safari" -> demotes Slack to Weak, Slack STILL ranks #1!
+    let e3 = engine
+        .record_keyword_selection("s", "safari", 3_000)
+        .expect("demote slack");
+    assert_eq!(e3.item_id, "slack");
+    assert!(!e3.strong);
+    assert_eq!(
+        engine.query("s", 5).results[0].item.id,
+        "slack",
+        "single misclick must NOT dethrone Strong latched item"
+    );
+
+    // 2nd consecutive click on "safari" -> switches latch to Weak(safari), Safari now ranks #1!
+    let e4 = engine
+        .record_keyword_selection("s", "safari", 4_000)
+        .expect("switch to safari");
+    assert_eq!(e4.item_id, "safari");
+    assert!(!e4.strong);
+    assert_eq!(engine.query("s", 5).results[0].item.id, "safari");
+}

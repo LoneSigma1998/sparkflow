@@ -1,5 +1,6 @@
-//! Alfred-style live file search (`'<query>`, `open <query>`, `find <query>`)
-//! backed by parameterized macOS `/usr/bin/mdfind` with hard 100ms timeout,
+//! Alfred-style live file search (`'<query>`, `open <query>`, `find <query>`,
+//! `in <query>`, `tags <t1> <t2>`) backed by parameterized macOS `/usr/bin/mdfind`
+//! with hard 100ms timeout, `alfred:ignore` / `sparkflow:ignore` exclusion,
 //! directory relevance ranking, 2s TTL caching, and an injectable offline trait.
 
 use sparkflow_core_search::SearchItem;
@@ -20,6 +21,7 @@ use std::{
 
 pub const MAX_SPOTLIGHT_RESULTS: usize = 20;
 pub const MAX_SPOTLIGHT_QUERY_BYTES: usize = 256;
+pub const MAX_SPOTLIGHT_TAGS: usize = 16;
 pub const SPOTLIGHT_TIMEOUT: Duration = Duration::from_millis(100);
 pub const SPOTLIGHT_CACHE_TTL: Duration = Duration::from_secs(2);
 const MAX_CACHE_ENTRIES: usize = 64;
@@ -27,12 +29,18 @@ const MAX_RAW_CANDIDATES: usize = 128;
 #[cfg(target_os = "macos")]
 const MAX_STDOUT_BYTES: u64 = 128 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const SPOTLIGHT_IGNORE_CLAUSE: &str = "kMDItemFinderComment != '*alfred:ignore*'cd && kMDItemFinderComment != '*sparkflow:ignore*'cd && kMDItemUserTags != 'alfred:ignore'cd && kMDItemUserTags != 'sparkflow:ignore'cd";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FileSearchMode {
     /// `'<query>` or `open <query>`: Enter opens the file (`file:<path>`).
     Open,
     /// `find <query>`: Enter reveals the file in Finder (`file:reveal:<path>`).
     Find,
+    /// `in <query>`: Full-text content search via `kMDItemTextContent`.
+    In,
+    /// `tags <t1> <t2>`: Multi-tag AND match via `kMDItemUserTags`.
+    Tags,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +49,8 @@ pub struct FileSearchQuery<'a> {
     pub term: &'a str,
 }
 
-/// Parses Alfred-style file search prefixes: `'<query>`, `open <query>`, `find <query>`.
+/// Parses Alfred-style file search prefixes: `'<query>`, `open <query>`,
+/// `find <query>`, `in <query>`, and `tags <t1> <t2>`.
 pub fn parse_spotlight_query(query: &str) -> Option<FileSearchQuery<'_>> {
     let trimmed = query.trim();
     if let Some(rest) = trimmed.strip_prefix('\'') {
@@ -59,6 +68,18 @@ pub fn parse_spotlight_query(query: &str) -> Option<FileSearchQuery<'_>> {
     if let Some(rest) = strip_prefix_space_ascii_case(trimmed, "find") {
         return Some(FileSearchQuery {
             mode: FileSearchMode::Find,
+            term: rest.trim(),
+        });
+    }
+    if let Some(rest) = strip_prefix_space_ascii_case(trimmed, "in") {
+        return Some(FileSearchQuery {
+            mode: FileSearchMode::In,
+            term: rest.trim(),
+        });
+    }
+    if let Some(rest) = strip_prefix_space_ascii_case(trimmed, "tags") {
+        return Some(FileSearchQuery {
+            mode: FileSearchMode::Tags,
             term: rest.trim(),
         });
     }
@@ -108,10 +129,73 @@ pub fn escape_mdfind_literal(term: &str) -> String {
     out
 }
 
+/// Parses sanitized Spotlight tags from `tags <t1> <t2>` (whitespace or comma separated).
+pub fn parse_spotlight_tags(term: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    for raw in term.split(|ch: char| ch.is_whitespace() || ch == ',') {
+        let Some(clean) = sanitize_spotlight_query(raw) else {
+            continue;
+        };
+        if !tags
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&clean))
+        {
+            tags.push(clean);
+            if tags.len() >= MAX_SPOTLIGHT_TAGS {
+                break;
+            }
+        }
+    }
+    tags
+}
+
+/// Returns true if a file's Finder comment or tags contain `alfred:ignore` or `sparkflow:ignore`.
+pub fn is_spotlight_ignored(comment: Option<&str>, tags: &[String]) -> bool {
+    let has_marker = |value: &str| {
+        let lower = value.to_ascii_lowercase();
+        lower.contains("alfred:ignore") || lower.contains("sparkflow:ignore")
+    };
+    comment.is_some_and(has_marker) || tags.iter().any(|tag| has_marker(tag))
+}
+
+/// Builds a parameterized, injection-safe macOS Spotlight `mdfind` predicate
+/// excluding files tagged or commented with `alfred:ignore` / `sparkflow:ignore`.
+pub fn build_mdfind_predicate(mode: FileSearchMode, term: &str) -> Option<String> {
+    let clean = sanitize_spotlight_query(term)?;
+    let main_clause = match mode {
+        FileSearchMode::Open | FileSearchMode::Find => {
+            let escaped = escape_mdfind_literal(&clean);
+            format!("kMDItemFSName == '*{escaped}*'cd")
+        }
+        FileSearchMode::In => {
+            let escaped = escape_mdfind_literal(&clean);
+            format!("kMDItemTextContent == '*{escaped}*'cd")
+        }
+        FileSearchMode::Tags => {
+            let tags = parse_spotlight_tags(&clean);
+            if tags.is_empty() {
+                return None;
+            }
+            let clauses = tags
+                .iter()
+                .map(|tag| format!("kMDItemUserTags == '{}'cd", escape_mdfind_literal(tag)))
+                .collect::<Vec<_>>()
+                .join(" && ");
+            format!("({clauses})")
+        }
+    };
+    Some(format!("{main_clause} && {SPOTLIGHT_IGNORE_CLAUSE}"))
+}
+
 /// Pluggable backend for Spotlight / OS file search so unit tests run offline
 /// on all platforms without requiring macOS Spotlight indexing.
 pub trait SpotlightProvider: Send + Sync {
     fn search(&self, query: &str, limit: usize) -> Vec<PathBuf>;
+
+    fn search_with_mode(&self, mode: FileSearchMode, query: &str, limit: usize) -> Vec<PathBuf> {
+        let _ = mode;
+        self.search(query, limit)
+    }
 }
 
 /// Deterministic no-op provider for offline/headless test environments.
@@ -131,20 +215,22 @@ pub struct OsSpotlightProvider;
 
 impl SpotlightProvider for OsSpotlightProvider {
     fn search(&self, query: &str, limit: usize) -> Vec<PathBuf> {
-        let Some(clean) = sanitize_spotlight_query(query) else {
+        self.search_with_mode(FileSearchMode::Open, query, limit)
+    }
+
+    fn search_with_mode(&self, mode: FileSearchMode, query: &str, limit: usize) -> Vec<PathBuf> {
+        let Some(predicate) = build_mdfind_predicate(mode, query) else {
             return Vec::new();
         };
         let cap = limit.clamp(1, MAX_RAW_CANDIDATES);
-        run_mdfind(&clean, cap)
+        run_mdfind_predicate(&predicate, cap)
     }
 }
 
 #[cfg(target_os = "macos")]
-fn run_mdfind(clean_query: &str, cap: usize) -> Vec<PathBuf> {
-    let escaped = escape_mdfind_literal(clean_query);
-    let predicate = format!("kMDItemFSName == '*{escaped}*'cd");
+fn run_mdfind_predicate(predicate: &str, cap: usize) -> Vec<PathBuf> {
     let mut cmd = Command::new("/usr/bin/mdfind");
-    cmd.arg(&predicate)
+    cmd.arg(predicate)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -193,21 +279,68 @@ fn run_mdfind(clean_query: &str, cap: usize) -> Vec<PathBuf> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn run_mdfind(_clean_query: &str, _cap: usize) -> Vec<PathBuf> {
+fn run_mdfind_predicate(_predicate: &str, _cap: usize) -> Vec<PathBuf> {
     Vec::new()
+}
+
+/// Rich offline Spotlight fixture entry supporting content (`in`), Finder tags (`tags`),
+/// and Finder comments (`alfred:ignore` / `sparkflow:ignore`) for deterministic tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticSpotlightEntry {
+    pub path: PathBuf,
+    pub text_content: Option<String>,
+    pub tags: Vec<String>,
+    pub comment: Option<String>,
+}
+
+impl StaticSpotlightEntry {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            text_content: None,
+            tags: Vec::new(),
+            comment: None,
+        }
+    }
+
+    pub fn with_text_content(mut self, text: impl Into<String>) -> Self {
+        self.text_content = Some(text.into());
+        self
+    }
+
+    pub fn with_tags<I, S>(mut self, tags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.tags = tags.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_comment(mut self, comment: impl Into<String>) -> Self {
+        self.comment = Some(comment.into());
+        self
+    }
 }
 
 /// Offline mock provider for deterministic cross-platform tests.
 #[derive(Debug, Default)]
 pub struct StaticSpotlightProvider {
-    paths: Vec<PathBuf>,
+    entries: Vec<StaticSpotlightEntry>,
     calls: Mutex<usize>,
 }
 
 impl StaticSpotlightProvider {
     pub fn new(paths: Vec<PathBuf>) -> Self {
         Self {
-            paths,
+            entries: paths.into_iter().map(StaticSpotlightEntry::new).collect(),
+            calls: Mutex::new(0),
+        }
+    }
+
+    pub fn with_entries(entries: Vec<StaticSpotlightEntry>) -> Self {
+        Self {
+            entries,
             calls: Mutex::new(0),
         }
     }
@@ -219,19 +352,44 @@ impl StaticSpotlightProvider {
 
 impl SpotlightProvider for StaticSpotlightProvider {
     fn search(&self, query: &str, limit: usize) -> Vec<PathBuf> {
+        self.search_with_mode(FileSearchMode::Open, query, limit)
+    }
+
+    fn search_with_mode(&self, mode: FileSearchMode, query: &str, limit: usize) -> Vec<PathBuf> {
         if let Ok(mut guard) = self.calls.lock() {
             *guard += 1;
         }
         let lower = query.to_ascii_lowercase();
-        self.paths
+        let wanted_tags = if mode == FileSearchMode::Tags {
+            parse_spotlight_tags(query)
+        } else {
+            Vec::new()
+        };
+        if mode == FileSearchMode::Tags && wanted_tags.is_empty() {
+            return Vec::new();
+        }
+        self.entries
             .iter()
-            .filter(|path| {
-                path.file_name()
+            .filter(|entry| !is_spotlight_ignored(entry.comment.as_deref(), &entry.tags))
+            .filter(|entry| match mode {
+                FileSearchMode::Open | FileSearchMode::Find => entry
+                    .path
+                    .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.to_ascii_lowercase().contains(&lower))
+                    .is_some_and(|name| name.to_ascii_lowercase().contains(&lower)),
+                FileSearchMode::In => entry
+                    .text_content
+                    .as_deref()
+                    .is_some_and(|text| text.to_ascii_lowercase().contains(&lower)),
+                FileSearchMode::Tags => wanted_tags.iter().all(|wanted| {
+                    entry
+                        .tags
+                        .iter()
+                        .any(|tag| tag.eq_ignore_ascii_case(wanted))
+                }),
             })
             .take(limit)
-            .cloned()
+            .map(|entry| entry.path.clone())
             .collect()
     }
 }
@@ -269,10 +427,14 @@ impl SpotlightEngine {
     }
 
     pub fn search_paths(&self, term: &str) -> Vec<PathBuf> {
+        self.search_paths_with_mode(FileSearchMode::Open, term)
+    }
+
+    pub fn search_paths_with_mode(&self, mode: FileSearchMode, term: &str) -> Vec<PathBuf> {
         let Some(clean) = sanitize_spotlight_query(term) else {
             return Vec::new();
         };
-        let cache_key = clean.to_ascii_lowercase();
+        let cache_key = format!("{mode:?}:{}", clean.to_ascii_lowercase());
         let now = Instant::now();
 
         if let Ok(mut guard) = self.cache.lock()
@@ -284,7 +446,9 @@ impl SpotlightEngine {
             guard.remove(&cache_key);
         }
 
-        let raw = self.provider.search(&clean, MAX_RAW_CANDIDATES);
+        let raw = self
+            .provider
+            .search_with_mode(mode, &clean, MAX_RAW_CANDIDATES);
         let ranked =
             rank_spotlight_paths(raw, &clean, self.home_dir.as_deref(), MAX_SPOTLIGHT_RESULTS);
 
@@ -311,7 +475,7 @@ impl SpotlightEngine {
     }
 
     pub fn search_items(&self, mode: FileSearchMode, term: &str) -> Vec<SearchItem> {
-        let paths = self.search_paths(term);
+        let paths = self.search_paths_with_mode(mode, term);
         paths
             .into_iter()
             .map(|path| {
@@ -334,6 +498,10 @@ impl SpotlightEngine {
                         format!("file:reveal:{path_str}"),
                         "spotlight:find".to_owned(),
                     ),
+                    FileSearchMode::In => (format!("file:{path_str}"), "spotlight:in".to_owned()),
+                    FileSearchMode::Tags => {
+                        (format!("file:{path_str}"), "spotlight:tags".to_owned())
+                    }
                 };
                 let mut item = SearchItem::new(id, name, path_str);
                 item.source = source;

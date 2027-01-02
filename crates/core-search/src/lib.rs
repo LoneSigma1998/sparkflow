@@ -2,17 +2,19 @@
 
 mod acronym;
 mod frecency;
+pub mod latching;
 mod pinyin;
 mod scoring;
 
 use acronym::AcronymTable;
 use arc_swap::ArcSwap;
 use frecency::{DYNAMIC_FRECENCY_WEIGHT, FrecencyStore, FrecencyView};
+use latching::{LatchingStore, LatchingView};
 use lru::LruCache;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use scoring::{
-    acronym_score, content_substring_score, exact_title_score, fuzzy_score, normalize,
+    acronym_score, content_substring_score, exact_title_score, fuzzy_score, latch_score, normalize,
     title_prefix_score, title_substring_score,
 };
 use std::cell::RefCell;
@@ -26,6 +28,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use frecency::{FRECENCY_HALF_LIFE_SECS, MAX_FRECENCY_ENTRIES};
+pub use latching::{
+    LatchEntry, LatchingTable, MAX_LATCH_KEYWORD_BYTES, MAX_LATCHING_ENTRIES,
+    normalize_latch_keyword,
+};
 pub use pinyin::{pinyin_initial, pinyin_initials};
 pub use scoring::{CORE_SCORE_BUDGET, PLUGIN_SCORE_BUDGET};
 
@@ -373,6 +379,7 @@ pub struct SearchEngine {
     file_cache: Mutex<LruCache<String, Arc<[SearchItem]>>>,
     plugin_pool: PluginPool,
     frecency: FrecencyStore,
+    latching: LatchingStore,
 }
 
 impl SearchEngine {
@@ -396,6 +403,7 @@ impl SearchEngine {
                 PLUGIN_QUEUE_CAPACITY.max(worker_count.saturating_mul(2)),
             ),
             frecency: FrecencyStore::new(),
+            latching: LatchingStore::new(),
         }
     }
 
@@ -428,6 +436,35 @@ impl SearchEngine {
         self.frecency.score(item_id, now_secs)
     }
 
+    /// Records a keyword-to-item selection in the dual-state Keyword Latching
+    /// state machine (`Weak -> Strong -> misclick demotes Strong to Weak`).
+    pub fn record_keyword_selection(
+        &self,
+        keyword: &str,
+        item_id: &str,
+        ts_ms: u64,
+    ) -> Option<LatchEntry> {
+        self.latching.record_selection(keyword, item_id, ts_ms)
+    }
+
+    /// Hydrates persisted keyword latches into the lock-free hot-path view.
+    pub fn load_latch_entries<I>(&self, entries: I)
+    where
+        I: IntoIterator<Item = (String, LatchEntry)>,
+    {
+        self.latching.load_entries(entries);
+    }
+
+    /// Returns the active latch entry for `keyword`, if any.
+    pub fn latch_for(&self, keyword: &str) -> Option<LatchEntry> {
+        self.latching.get(keyword)
+    }
+
+    /// Returns the number of tracked keyword latches.
+    pub fn latch_len(&self) -> usize {
+        self.latching.len()
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked_frecency_len(&self) -> usize {
         self.frecency.load_view().len()
@@ -437,9 +474,10 @@ impl SearchEngine {
         let sequence = self.next_sequence();
         let snapshot = self.snapshot.load_full();
         let frecency_view = self.frecency.load_view();
+        let latch_view = self.latching.load_view();
         QueryResponse {
             sequence,
-            results: rank_core(&snapshot, &frecency_view, query, limit),
+            results: rank_core(&snapshot, &frecency_view, &latch_view, query, limit),
         }
     }
 
@@ -453,7 +491,8 @@ impl SearchEngine {
         let sequence = self.next_sequence();
         let snapshot = self.snapshot.load_full();
         let frecency_view = self.frecency.load_view();
-        let core_results = rank_core(&snapshot, &frecency_view, &query, limit);
+        let latch_view = self.latching.load_view();
+        let core_results = rank_core(&snapshot, &frecency_view, &latch_view, &query, limit);
         let (sender, receiver) = mpsc::channel();
         let mut cancellations = Vec::with_capacity(plugins.len());
         for plugin in plugins {
@@ -493,18 +532,27 @@ impl SearchEngine {
 fn rank_core(
     snapshot: &SearchIndexSnapshot,
     frecency_view: &FrecencyView,
+    latch_view: &LatchingView,
     query: &str,
     limit: usize,
 ) -> Vec<SearchResult> {
     SEARCH_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
-        rank_core_with_scratch(snapshot, frecency_view, query, limit, &mut scratch)
+        rank_core_with_scratch(
+            snapshot,
+            frecency_view,
+            latch_view,
+            query,
+            limit,
+            &mut scratch,
+        )
     })
 }
 
 fn rank_core_with_scratch(
     snapshot: &SearchIndexSnapshot,
     frecency_view: &FrecencyView,
+    latch_view: &LatchingView,
     query: &str,
     limit: usize,
     scratch: &mut SearchScratch,
@@ -572,8 +620,23 @@ fn rank_core_with_scratch(
         .fold(0u128, |mask, ch| mask | char_bit(ch));
 
     let query_has_newline = scratch.query_lower.as_bytes().contains(&b'\n');
+    let latched_target = if latch_view.is_empty() {
+        None
+    } else if !query_has_whitespace {
+        latch_view.lookup_normalized(scratch.query_lower.as_str())
+    } else {
+        let collapsed = normalize_latch_keyword(query_trimmed);
+        latch_view.lookup_normalized(&collapsed)
+    };
+    let mut latched_index: Option<usize> = None;
+
     let mut direct_matches = 0usize;
     for index in 0..items.len() {
+        if let Some((latched_id, _)) = latched_target
+            && items[index].id == latched_id
+        {
+            latched_index = Some(index);
+        }
         if query_mask & !char_masks[index] != 0 {
             continue;
         }
@@ -718,6 +781,35 @@ fn rank_core_with_scratch(
             };
             let frec = effective_frecency(index);
             scratch.update(index, fuzzy_score(raw_fuzzy, frec));
+        }
+    }
+
+    if let (Some((_, strong)), Some(idx)) = (latched_target, latched_index) {
+        let already_matched = scratch.stamps[idx] == scratch.generation;
+        let matches_as_subsequence = if already_matched {
+            true
+        } else if query_mask & !char_masks[idx] != 0 {
+            false
+        } else if query_is_ascii {
+            let text = texts[idx].as_bytes();
+            if !query_has_whitespace {
+                is_ascii_subsequence(scratch.query_lower.as_bytes(), text)
+            } else {
+                scratch
+                    .query_lower
+                    .split_whitespace()
+                    .all(|token| is_ascii_subsequence(token.as_bytes(), text))
+            }
+        } else {
+            scratch.populate_unicode_tokens();
+            let utf32 = &snapshot.utf32_texts[idx];
+            scratch
+                .query_token_spans
+                .iter()
+                .all(|&(start, end)| is_subsequence(&scratch.query_token_chars[start..end], utf32))
+        };
+        if matches_as_subsequence {
+            scratch.update(idx, latch_score(strong));
         }
     }
 
