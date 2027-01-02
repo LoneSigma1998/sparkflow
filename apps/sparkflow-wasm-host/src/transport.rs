@@ -14,6 +14,78 @@ const WINDOWS_PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 #[cfg(windows)]
 const CONNECT_POLL_INTERVAL_MS: u32 = 20;
 
+/// Win32 `FILE_FLAG_FIRST_PIPE_INSTANCE` (`0x0008_0000`) — enforces exclusive
+/// creation of the initial named pipe instance so pre-created squatter pipes
+/// fail closed with `ERROR_ACCESS_DENIED`.
+#[cfg(any(windows, test))]
+pub(crate) const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+
+/// Bounded wait (in milliseconds) after `CancelIoEx` before detaching a
+/// still-pending heap-boxed overlapped I/O operation. Never `INFINITE`.
+#[cfg(any(windows, test))]
+pub(crate) const OVERLAPPED_CANCEL_WAIT_MS: u32 = 25;
+
+#[cfg(any(windows, test))]
+mod win_helpers {
+    use super::FILE_FLAG_FIRST_PIPE_INSTANCE;
+    #[cfg(test)]
+    use super::OVERLAPPED_CANCEL_WAIT_MS;
+    use std::time::Duration;
+
+    pub(crate) const WIN32_INFINITE: u32 = 0xFFFF_FFFF;
+    pub(crate) const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    pub(crate) const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    pub(crate) const ERROR_OPERATION_ABORTED: u32 = 995;
+    pub(crate) const ERROR_IO_INCOMPLETE: u32 = 996;
+    pub(crate) const ERROR_IO_PENDING: u32 = 997;
+
+    pub(crate) const fn pipe_open_mode(first_instance: bool) -> u32 {
+        let base = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+        if first_instance {
+            base | FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            base
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum CancelDrainResult {
+        Completed,
+        Aborted,
+        StillPending,
+        Failed(u32),
+    }
+
+    pub(crate) const fn classify_cancel_result(ok: i32, last_error: u32) -> CancelDrainResult {
+        if ok != 0 {
+            CancelDrainResult::Completed
+        } else if last_error == ERROR_IO_INCOMPLETE || last_error == ERROR_IO_PENDING {
+            CancelDrainResult::StillPending
+        } else if last_error == ERROR_OPERATION_ABORTED {
+            CancelDrainResult::Aborted
+        } else {
+            CancelDrainResult::Failed(last_error)
+        }
+    }
+
+    pub(crate) fn duration_to_win32_ms(timeout: Option<Duration>) -> u32 {
+        match timeout {
+            None => WIN32_INFINITE,
+            Some(d) if d.as_millis() == 0 && !d.is_zero() => 1,
+            Some(d) => u32::try_from(d.as_millis())
+                .unwrap_or(WIN32_INFINITE - 1)
+                .min(WIN32_INFINITE - 1),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn cancel_wait_is_bounded() -> bool {
+        OVERLAPPED_CANCEL_WAIT_MS > 0
+            && OVERLAPPED_CANCEL_WAIT_MS <= 25
+            && OVERLAPPED_CANCEL_WAIT_MS != WIN32_INFINITE
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum HostStream {
     #[cfg(unix)]
@@ -252,15 +324,8 @@ pub(crate) fn write_frame_with_deadline(
     stream.set_timeouts(Some(rem), Some(rem))?;
     match stream.flush() {
         Ok(()) => Ok(()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            Err(deadline_exceeded_error())
-        }
-        Err(error) => Err(HostError::Io(error)),
+        Err(err) if is_timeout_kind(err.kind()) => Err(deadline_exceeded_error()),
+        Err(err) => Err(HostError::Io(err)),
     }
 }
 
@@ -297,16 +362,9 @@ fn write_all_with_deadline(
                 )));
             }
             Ok(count) => data = &data[count..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                return Err(deadline_exceeded_error());
-            }
-            Err(error) => return Err(HostError::Io(error)),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if is_timeout_kind(err.kind()) => return Err(deadline_exceeded_error()),
+            Err(err) => return Err(HostError::Io(err)),
         }
     }
     Ok(())
@@ -324,19 +382,16 @@ fn read_exact_with_deadline(
         match stream.read(&mut destination[offset..]) {
             Ok(0) => return Err(HostError::TruncatedFrame),
             Ok(count) => offset += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                return Err(deadline_exceeded_error());
-            }
-            Err(error) => return Err(HostError::Io(error)),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if is_timeout_kind(err.kind()) => return Err(deadline_exceeded_error()),
+            Err(err) => return Err(HostError::Io(err)),
         }
     }
     Ok(())
+}
+
+fn is_timeout_kind(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
 }
 
 pub(crate) fn decode_token(token: &str) -> Result<Vec<u8>, HostError> {
@@ -518,8 +573,12 @@ fn set_socket_permissions(path: &Path) -> Result<(), HostError> {
 
 #[cfg(windows)]
 mod windows_pipe {
+    use super::win_helpers::{
+        CancelDrainResult, classify_cancel_result, duration_to_win32_ms, pipe_open_mode,
+    };
     use super::{
-        CONNECT_POLL_INTERVAL_MS, HostError, WINDOWS_PIPE_BUFFER_BYTES, validate_windows_pipe_name,
+        CONNECT_POLL_INTERVAL_MS, HostError, OVERLAPPED_CANCEL_WAIT_MS, WINDOWS_PIPE_BUFFER_BYTES,
+        validate_windows_pipe_name,
     };
     use std::io::{self, Read, Write};
     use std::path::Path;
@@ -527,42 +586,157 @@ mod windows_pipe {
     use std::thread;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
-        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
+        ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+        GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FlushFileBuffers,
-        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile, WriteFile,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
         PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
     };
-    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+
+    fn last_os_err() -> io::Error {
+        io::Error::from_raw_os_error(unsafe { GetLastError() as i32 })
+    }
 
     #[derive(Debug)]
-    struct OwnedHandle(HANDLE);
+    struct EventHandle(HANDLE);
 
-    // SAFETY: `OwnedHandle` exclusively owns a Win32 kernel handle and closes it
-    // once on Drop, so transferring ownership across threads is sound.
-    unsafe impl Send for OwnedHandle {}
+    // SAFETY: Win32 manual-reset events are thread-safe kernel synchronization objects.
+    unsafe impl Send for EventHandle {}
+    unsafe impl Sync for EventHandle {}
 
-    impl Drop for OwnedHandle {
+    impl EventHandle {
+        fn new_manual_reset() -> io::Result<Self> {
+            let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err(last_os_err());
+            }
+            Ok(Self(handle))
+        }
+
+        fn reset(&self) -> io::Result<()> {
+            if unsafe { ResetEvent(self.0) } == 0 {
+                return Err(last_os_err());
+            }
+            Ok(())
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for EventHandle {
         fn drop(&mut self) {
             if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-                unsafe {
-                    CloseHandle(self.0);
-                }
+                let _ = unsafe { CloseHandle(self.0) };
+                self.0 = std::ptr::null_mut();
             }
         }
     }
 
     #[derive(Debug)]
+    struct RawPipeHandle {
+        raw: HANDLE,
+        is_server: bool,
+        connected: bool,
+    }
+
+    // SAFETY: `RawPipeHandle` exclusively owns a Win32 pipe handle and closes it
+    // once on `cancel_and_close` / `Drop`, so transferring ownership across threads is sound.
+    unsafe impl Send for RawPipeHandle {}
+
+    impl RawPipeHandle {
+        fn raw(&self) -> HANDLE {
+            self.raw
+        }
+
+        fn is_open(&self) -> bool {
+            !self.raw.is_null() && self.raw != INVALID_HANDLE_VALUE
+        }
+
+        fn cancel_and_close(&mut self) {
+            if self.is_open() {
+                unsafe {
+                    let _ = CancelIoEx(self.raw, std::ptr::null());
+                    if self.is_server && self.connected {
+                        let _ = DisconnectNamedPipe(self.raw);
+                    }
+                    let _ = CloseHandle(self.raw);
+                }
+                self.raw = INVALID_HANDLE_VALUE;
+                self.connected = false;
+            }
+        }
+    }
+
+    impl Drop for RawPipeHandle {
+        fn drop(&mut self) {
+            self.cancel_and_close();
+        }
+    }
+
+    struct BoxedOverlapped {
+        ov_ptr: *mut OVERLAPPED,
+        event: EventHandle,
+        buf: Vec<u8>,
+    }
+
+    impl BoxedOverlapped {
+        fn new(event: EventHandle, buf: Vec<u8>) -> Self {
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            overlapped.hEvent = event.raw();
+            let ov_ptr = Box::into_raw(Box::new(overlapped));
+            Self { ov_ptr, event, buf }
+        }
+
+        fn reclaim(self) -> (EventHandle, Vec<u8>) {
+            // SAFETY: Caller verified kernel completed/aborted the IRP for `self.ov_ptr`.
+            unsafe { drop(Box::from_raw(self.ov_ptr)) };
+            (self.event, self.buf)
+        }
+
+        fn detach(self) {
+            // Kernel still holds `ov_ptr`, `event`, and `buf`'s backing allocation; leak
+            // all three intentionally so neither stack nor freed memory can be aliased.
+            std::mem::forget(self.event);
+            std::mem::forget(self.buf);
+        }
+    }
+
+    fn timeout_or_os_err(timed_out: bool, wait_err: u32, msg: &'static str) -> io::Error {
+        if timed_out {
+            io::Error::new(io::ErrorKind::TimedOut, msg)
+        } else {
+            io::Error::from_raw_os_error(wait_err as i32)
+        }
+    }
+
+    fn cancel_pending_overlapped(handle: HANDLE, op: &BoxedOverlapped) -> (CancelDrainResult, u32) {
+        // SAFETY: `op.ov_ptr` is heap-allocated and live; wait boundedly (25ms)
+        // and poll non-blocking GetOverlappedResult(..., 0) — never INFINITE or bWait=1.
+        let _ = unsafe { CancelIoEx(handle, op.ov_ptr) };
+        let _ = unsafe { WaitForSingleObject(op.event.raw(), OVERLAPPED_CANCEL_WAIT_MS) };
+        let mut transferred: u32 = 0;
+        let ok = unsafe { GetOverlappedResult(handle, op.ov_ptr, &mut transferred, 0) };
+        let err = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        (classify_cancel_result(ok, err), transferred)
+    }
+
+    #[derive(Debug)]
     pub(crate) struct WindowsNamedPipeListener {
         wide_name: Vec<u16>,
-        pending_instance: Option<OwnedHandle>,
+        pending_instance: Option<RawPipeHandle>,
     }
 
     impl WindowsNamedPipeListener {
@@ -590,7 +764,7 @@ mod windows_pipe {
                 if stop.load(Ordering::Acquire) {
                     return Ok(None);
                 }
-                let instance = match self.pending_instance.take() {
+                let mut instance = match self.pending_instance.take() {
                     Some(handle) => handle,
                     None => match create_pipe_instance(&self.wide_name, false) {
                         Ok(handle) => handle,
@@ -601,7 +775,7 @@ mod windows_pipe {
                         Err(error) => return Err(HostError::Io(error)),
                     },
                 };
-                if !wait_for_pipe_client(&instance, stop)? {
+                if !wait_for_pipe_client(&mut instance, stop)? {
                     return Ok(None);
                 }
                 if !stop.load(Ordering::Acquire)
@@ -609,41 +783,159 @@ mod windows_pipe {
                 {
                     self.pending_instance = Some(next);
                 }
-                return Ok(Some(WindowsNamedPipeStream::new(instance, true)));
+                return Ok(Some(WindowsNamedPipeStream::new(instance)?));
             }
         }
     }
 
     #[derive(Debug)]
     pub(crate) struct WindowsNamedPipeStream {
-        handle: OwnedHandle,
-        is_server_end: bool,
+        handle: RawPipeHandle,
+        io_event: Option<EventHandle>,
         read_timeout: Option<Duration>,
         write_timeout: Option<Duration>,
     }
 
     impl WindowsNamedPipeStream {
-        fn new(handle: OwnedHandle, is_server_end: bool) -> Self {
-            Self {
+        fn new(handle: RawPipeHandle) -> io::Result<Self> {
+            Ok(Self {
                 handle,
-                is_server_end,
+                io_event: Some(EventHandle::new_manual_reset()?),
                 read_timeout: None,
                 write_timeout: None,
-            }
+            })
         }
 
         pub(crate) fn set_timeouts(&mut self, read: Option<Duration>, write: Option<Duration>) {
             self.read_timeout = read;
             self.write_timeout = write;
         }
-    }
 
-    impl Drop for WindowsNamedPipeStream {
-        fn drop(&mut self) {
-            if self.is_server_end {
-                unsafe {
-                    let _ = DisconnectNamedPipe(self.handle.0);
+        fn ensure_open(&self) -> io::Result<()> {
+            if self.handle.is_open() {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "named pipe stream is closed",
+                ))
+            }
+        }
+
+        fn start_op(&mut self, buf: Vec<u8>) -> io::Result<BoxedOverlapped> {
+            let event = match self.io_event.take() {
+                Some(event) => event,
+                None => EventHandle::new_manual_reset()?,
+            };
+            event.reset()?;
+            Ok(BoxedOverlapped::new(event, buf))
+        }
+
+        fn finish_error(
+            &mut self,
+            op: BoxedOverlapped,
+            is_read: bool,
+            err: u32,
+        ) -> io::Result<(usize, Option<Vec<u8>>)> {
+            let (event, _) = op.reclaim();
+            self.io_event = Some(event);
+            if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
+                if is_read {
+                    Ok((0, None))
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "named pipe disconnected",
+                    ))
                 }
+            } else {
+                Err(io::Error::from_raw_os_error(err as i32))
+            }
+        }
+
+        fn cancel_and_drain(
+            &mut self,
+            op: BoxedOverlapped,
+            is_read: bool,
+            timed_out: bool,
+            wait_err: u32,
+        ) -> io::Result<(usize, Option<Vec<u8>>)> {
+            let (outcome, transferred) = cancel_pending_overlapped(self.handle.raw(), &op);
+            match outcome {
+                CancelDrainResult::Completed => {
+                    let (event, buf) = op.reclaim();
+                    self.io_event = Some(event);
+                    Ok((transferred as usize, Some(buf)))
+                }
+                CancelDrainResult::StillPending => {
+                    op.detach();
+                    self.handle.cancel_and_close();
+                    Err(timeout_or_os_err(
+                        timed_out,
+                        wait_err,
+                        "named pipe operation timed out (overlapped cancel still pending)",
+                    ))
+                }
+                CancelDrainResult::Aborted => {
+                    let (event, _) = op.reclaim();
+                    self.io_event = Some(event);
+                    Err(timeout_or_os_err(
+                        timed_out,
+                        wait_err,
+                        "named pipe operation timed out",
+                    ))
+                }
+                CancelDrainResult::Failed(code) => self.finish_error(op, is_read, code),
+            }
+        }
+
+        fn complete_overlapped_io(
+            &mut self,
+            started_ok: i32,
+            op: BoxedOverlapped,
+            timeout: Option<Duration>,
+            is_read: bool,
+        ) -> io::Result<(usize, Option<Vec<u8>>)> {
+            if started_ok != 0 {
+                let mut transferred: u32 = 0;
+                let res = unsafe {
+                    GetOverlappedResult(self.handle.raw(), op.ov_ptr, &mut transferred, 0)
+                };
+                if res == 0 {
+                    let ov_err = unsafe { GetLastError() };
+                    if ov_err == ERROR_IO_INCOMPLETE || ov_err == ERROR_IO_PENDING {
+                        return self.cancel_and_drain(op, is_read, true, ov_err);
+                    }
+                    return self.finish_error(op, is_read, ov_err);
+                }
+                let (event, buf) = op.reclaim();
+                self.io_event = Some(event);
+                return Ok((transferred as usize, Some(buf)));
+            }
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return self.finish_error(op, is_read, err);
+            }
+            match unsafe { WaitForSingleObject(op.event.raw(), duration_to_win32_ms(timeout)) } {
+                WAIT_OBJECT_0 => {
+                    let mut transferred: u32 = 0;
+                    let ok = unsafe {
+                        GetOverlappedResult(self.handle.raw(), op.ov_ptr, &mut transferred, 0)
+                    };
+                    if ok != 0 {
+                        let (event, buf) = op.reclaim();
+                        self.io_event = Some(event);
+                        return Ok((transferred as usize, Some(buf)));
+                    }
+                    let ov_err = unsafe { GetLastError() };
+                    if ov_err == ERROR_IO_INCOMPLETE || ov_err == ERROR_IO_PENDING {
+                        self.cancel_and_drain(op, is_read, true, ov_err)
+                    } else {
+                        self.finish_error(op, is_read, ov_err)
+                    }
+                }
+                WAIT_TIMEOUT => self.cancel_and_drain(op, is_read, true, 0),
+                _ => self.cancel_and_drain(op, is_read, false, unsafe { GetLastError() }),
             }
         }
     }
@@ -653,37 +945,26 @@ mod windows_pipe {
             if buf.is_empty() {
                 return Ok(0);
             }
-            let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-            let event = create_manual_reset_event()?;
-            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-            overlapped.hEvent = event.0;
-            let mut transferred: u32 = 0;
+            self.ensure_open()?;
+            let chunk_len = buf.len().min(WINDOWS_PIPE_BUFFER_BYTES as usize);
+            let mut op = self.start_op(vec![0_u8; chunk_len])?;
             let ok = unsafe {
                 ReadFile(
-                    self.handle.0,
-                    buf.as_mut_ptr(),
-                    len,
-                    &mut transferred,
-                    &mut overlapped,
+                    self.handle.raw(),
+                    op.buf.as_mut_ptr(),
+                    chunk_len as u32,
+                    std::ptr::null_mut(),
+                    op.ov_ptr,
                 )
             };
-            if ok != 0 {
-                return Ok(transferred as usize);
+            let (n, maybe_buf) = self.complete_overlapped_io(ok, op, self.read_timeout, true)?;
+            if let Some(filled) = maybe_buf {
+                let n = n.min(chunk_len);
+                buf[..n].copy_from_slice(&filled[..n]);
+                Ok(n)
+            } else {
+                Ok(0)
             }
-            let err = unsafe { GetLastError() };
-            if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
-                return Ok(0);
-            }
-            if err == ERROR_IO_PENDING {
-                return finish_overlapped(
-                    self.handle.0,
-                    event.0,
-                    &overlapped,
-                    self.read_timeout,
-                    true,
-                );
-            }
-            Err(io::Error::from_raw_os_error(err as i32))
         }
     }
 
@@ -692,55 +973,27 @@ mod windows_pipe {
             if buf.is_empty() {
                 return Ok(0);
             }
-            let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-            let event = create_manual_reset_event()?;
-            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-            overlapped.hEvent = event.0;
-            let mut transferred: u32 = 0;
+            self.ensure_open()?;
+            let chunk_len = buf.len().min(WINDOWS_PIPE_BUFFER_BYTES as usize);
+            let op = self.start_op(buf[..chunk_len].to_vec())?;
             let ok = unsafe {
                 WriteFile(
-                    self.handle.0,
-                    buf.as_ptr(),
-                    len,
-                    &mut transferred,
-                    &mut overlapped,
+                    self.handle.raw(),
+                    op.buf.as_ptr(),
+                    chunk_len as u32,
+                    std::ptr::null_mut(),
+                    op.ov_ptr,
                 )
             };
-            if ok != 0 {
-                return Ok(transferred as usize);
-            }
-            let err = unsafe { GetLastError() };
-            if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "named pipe disconnected",
-                ));
-            }
-            if err == ERROR_IO_PENDING {
-                return finish_overlapped(
-                    self.handle.0,
-                    event.0,
-                    &overlapped,
-                    self.write_timeout,
-                    false,
-                );
-            }
-            Err(io::Error::from_raw_os_error(err as i32))
+            let (n, _) = self.complete_overlapped_io(ok, op, self.write_timeout, false)?;
+            Ok(n)
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            let ok = unsafe { FlushFileBuffers(self.handle.0) };
-            if ok != 0 {
-                return Ok(());
-            }
-            let err = unsafe { GetLastError() };
-            if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "named pipe disconnected",
-                ));
-            }
-            Err(io::Error::from_raw_os_error(err as i32))
+            self.ensure_open()?;
+            // WriteFile on an unbuffered Named Pipe writes directly into the kernel pipe
+            // buffer; FlushFileBuffers would block indefinitely on a stalled peer.
+            Ok(())
         }
     }
 
@@ -764,7 +1017,12 @@ mod windows_pipe {
                 )
             };
             if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
-                return Ok(WindowsNamedPipeStream::new(OwnedHandle(handle), false));
+                let raw = RawPipeHandle {
+                    raw: handle,
+                    is_server: false,
+                    connected: true,
+                };
+                return Ok(WindowsNamedPipeStream::new(raw)?);
             }
             let err = unsafe { GetLastError() };
             if err == ERROR_PIPE_BUSY {
@@ -779,11 +1037,8 @@ mod windows_pipe {
         }
     }
 
-    fn create_pipe_instance(wide_name: &[u16], first_instance: bool) -> io::Result<OwnedHandle> {
-        let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
-        if first_instance {
-            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-        }
+    fn create_pipe_instance(wide_name: &[u16], first_instance: bool) -> io::Result<RawPipeHandle> {
+        let open_mode = pipe_open_mode(first_instance);
         let pipe_mode =
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
         let max_instances = u32::try_from(crate::MAX_CONNECTIONS)
@@ -802,129 +1057,88 @@ mod windows_pipe {
             )
         };
         if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            return Err(io::Error::from_raw_os_error(unsafe {
-                GetLastError() as i32
-            }));
+            return Err(last_os_err());
         }
-        Ok(OwnedHandle(handle))
+        Ok(RawPipeHandle {
+            raw: handle,
+            is_server: true,
+            connected: false,
+        })
     }
 
-    fn wait_for_pipe_client(handle: &OwnedHandle, stop: &AtomicBool) -> Result<bool, HostError> {
-        let event = create_manual_reset_event()?;
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        overlapped.hEvent = event.0;
-        let ok = unsafe { ConnectNamedPipe(handle.0, &mut overlapped) };
+    fn cancel_connect_op(pipe: &mut RawPipeHandle, op: BoxedOverlapped) {
+        match cancel_pending_overlapped(pipe.raw(), &op).0 {
+            CancelDrainResult::Completed => {
+                let _ = op.reclaim();
+                pipe.connected = true;
+            }
+            CancelDrainResult::StillPending => {
+                op.detach();
+                pipe.cancel_and_close();
+            }
+            CancelDrainResult::Aborted | CancelDrainResult::Failed(_) => {
+                let _ = op.reclaim();
+            }
+        }
+    }
+
+    fn wait_for_pipe_client(
+        pipe: &mut RawPipeHandle,
+        stop: &AtomicBool,
+    ) -> Result<bool, HostError> {
+        let op = BoxedOverlapped::new(EventHandle::new_manual_reset()?, Vec::new());
+        let ok = unsafe { ConnectNamedPipe(pipe.raw(), op.ov_ptr) };
         if ok != 0 {
+            let _ = op.reclaim();
+            pipe.connected = true;
             return Ok(true);
         }
         let err = unsafe { GetLastError() };
         if err == ERROR_PIPE_CONNECTED {
+            let _ = op.reclaim();
+            pipe.connected = true;
             return Ok(true);
         }
         if err != ERROR_IO_PENDING {
+            let _ = op.reclaim();
             return Err(HostError::Io(io::Error::from_raw_os_error(err as i32)));
         }
         loop {
-            match unsafe { WaitForSingleObject(event.0, CONNECT_POLL_INTERVAL_MS) } {
+            match unsafe { WaitForSingleObject(op.event.raw(), CONNECT_POLL_INTERVAL_MS) } {
                 WAIT_OBJECT_0 => {
                     let mut transferred: u32 = 0;
                     let done =
-                        unsafe { GetOverlappedResult(handle.0, &overlapped, &mut transferred, 0) };
+                        unsafe { GetOverlappedResult(pipe.raw(), op.ov_ptr, &mut transferred, 0) };
                     if done != 0 {
+                        let _ = op.reclaim();
+                        pipe.connected = true;
                         return Ok(true);
                     }
                     let last = unsafe { GetLastError() };
+                    if last == ERROR_IO_INCOMPLETE || last == ERROR_IO_PENDING {
+                        cancel_connect_op(pipe, op);
+                        return Err(HostError::Io(io::Error::from_raw_os_error(last as i32)));
+                    }
+                    let _ = op.reclaim();
+                    if last == ERROR_PIPE_CONNECTED {
+                        pipe.connected = true;
+                        return Ok(true);
+                    }
                     return Err(HostError::Io(io::Error::from_raw_os_error(last as i32)));
                 }
                 WAIT_TIMEOUT => {
                     if stop.load(Ordering::Acquire) {
-                        unsafe {
-                            let _ = CancelIoEx(handle.0, &overlapped);
-                        }
-                        let mut transferred: u32 = 0;
-                        let _ = unsafe {
-                            GetOverlappedResult(handle.0, &overlapped, &mut transferred, 1)
-                        };
+                        cancel_connect_op(pipe, op);
                         return Ok(false);
                     }
                 }
                 _ => {
                     let last = unsafe { GetLastError() };
-                    unsafe {
-                        let _ = CancelIoEx(handle.0, &overlapped);
-                    }
-                    let mut transferred: u32 = 0;
-                    let _ =
-                        unsafe { GetOverlappedResult(handle.0, &overlapped, &mut transferred, 1) };
+                    cancel_connect_op(pipe, op);
                     return Err(HostError::Io(io::Error::from_raw_os_error(last as i32)));
                 }
             }
         }
-    }
-
-    fn finish_overlapped(
-        handle: HANDLE,
-        event: HANDLE,
-        overlapped: &OVERLAPPED,
-        timeout: Option<Duration>,
-        eof_on_broken_pipe: bool,
-    ) -> io::Result<usize> {
-        let wait_ms = timeout.map_or(INFINITE, |duration| {
-            u32::try_from(duration.as_millis())
-                .unwrap_or(INFINITE - 1)
-                .clamp(1, INFINITE - 1)
-        });
-        let mut transferred: u32 = 0;
-        match unsafe { WaitForSingleObject(event, wait_ms) } {
-            WAIT_OBJECT_0 => {
-                let ok = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, 0) };
-                if ok != 0 {
-                    return Ok(transferred as usize);
-                }
-                let err = unsafe { GetLastError() };
-                if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
-                    if eof_on_broken_pipe {
-                        return Ok(0);
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "named pipe disconnected",
-                    ));
-                }
-                Err(io::Error::from_raw_os_error(err as i32))
-            }
-            WAIT_TIMEOUT => {
-                unsafe {
-                    let _ = CancelIoEx(handle, overlapped);
-                }
-                let ok = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, 1) };
-                if ok != 0 {
-                    return Ok(transferred as usize);
-                }
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "named pipe I/O timed out",
-                ))
-            }
-            _ => {
-                let err = unsafe { GetLastError() };
-                unsafe {
-                    let _ = CancelIoEx(handle, overlapped);
-                }
-                let _ = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, 1) };
-                Err(io::Error::from_raw_os_error(err as i32))
-            }
-        }
-    }
-
-    fn create_manual_reset_event() -> io::Result<OwnedHandle> {
-        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::from_raw_os_error(unsafe {
-                GetLastError() as i32
-            }));
-        }
-        Ok(OwnedHandle(handle))
     }
 
     fn to_wide_null(value: &str) -> Vec<u16> {
@@ -934,3 +1148,51 @@ mod windows_pipe {
 
 #[cfg(windows)]
 use windows_pipe::{WindowsNamedPipeListener, WindowsNamedPipeStream, connect_windows_pipe};
+
+#[cfg(test)]
+mod tests {
+    use super::win_helpers::*;
+    use super::{FILE_FLAG_FIRST_PIPE_INSTANCE, OVERLAPPED_CANCEL_WAIT_MS};
+    use std::time::Duration;
+
+    #[test]
+    fn windows_pipe_overlapped_cancel_wait_is_bounded_and_first_instance_flag_is_set() {
+        assert_eq!(OVERLAPPED_CANCEL_WAIT_MS, 25);
+        assert!(cancel_wait_is_bounded());
+        assert_ne!(OVERLAPPED_CANCEL_WAIT_MS, WIN32_INFINITE);
+
+        assert_eq!(FILE_FLAG_FIRST_PIPE_INSTANCE, 0x0008_0000);
+        let initial_flags = pipe_open_mode(true);
+        let subsequent_flags = pipe_open_mode(false);
+        assert_ne!(initial_flags & FILE_FLAG_FIRST_PIPE_INSTANCE, 0);
+        assert_eq!(subsequent_flags & FILE_FLAG_FIRST_PIPE_INSTANCE, 0);
+        assert_eq!(
+            initial_flags & (PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
+        );
+        assert_eq!(
+            subsequent_flags & (PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED
+        );
+
+        for (ok, err, expected) in [
+            (1, 0, CancelDrainResult::Completed),
+            (0, ERROR_IO_INCOMPLETE, CancelDrainResult::StillPending),
+            (0, ERROR_IO_PENDING, CancelDrainResult::StillPending),
+            (0, ERROR_OPERATION_ABORTED, CancelDrainResult::Aborted),
+            (0, 5, CancelDrainResult::Failed(5)),
+        ] {
+            assert_eq!(classify_cancel_result(ok, err), expected);
+        }
+
+        for (input, expected) in [
+            (None, WIN32_INFINITE),
+            (Some(Duration::ZERO), 0),
+            (Some(Duration::from_nanos(100)), 1),
+            (Some(Duration::from_millis(60)), 60),
+            (Some(Duration::from_secs(u64::MAX)), WIN32_INFINITE - 1),
+        ] {
+            assert_eq!(duration_to_win32_ms(input), expected);
+        }
+    }
+}

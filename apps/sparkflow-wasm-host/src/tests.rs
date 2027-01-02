@@ -55,6 +55,39 @@ fn test_manifest() -> PluginManifest {
     }
 }
 
+fn sign_test_grant(
+    session_token: &str,
+    grant_id: &str,
+    manifest: &PluginManifest,
+    workflow_hash: &str,
+    request: &ExecutionRequest,
+    resource: &str,
+) -> ApprovedGrantToken {
+    let declared = manifest
+        .capabilities
+        .iter()
+        .find(|claim| claim.name == request.capability)
+        .map(|claim| claim.parameters.as_slice())
+        .unwrap_or(&[]);
+    let now = unix_now_ms();
+    let payload = ApprovedGrantPayload {
+        grant_id: grant_id.to_owned(),
+        nonce: generate_grant_nonce().expect("nonce"),
+        workflow_id: manifest.id.clone(),
+        workflow_hash: workflow_hash.to_owned(),
+        capability: request.capability.clone(),
+        canonical_params_digest: compute_canonical_params_digest(
+            &request.capability,
+            resource,
+            declared,
+            &request.parameters,
+        ),
+        issued_at_unix_ms: now,
+        expires_at_unix_ms: now + 30_000,
+    };
+    ApprovedGrantToken::sign(session_token, payload)
+}
+
 fn test_state() -> Arc<Mutex<HostState>> {
     let audit = AuditLog::open_in_memory().expect("in-memory audit");
     let engine_config = EngineConfig::default();
@@ -234,24 +267,37 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
         parameters: vec![("value".to_owned(), "hello".to_owned())],
         cancel_token: None,
     };
+    let invoke_irreversible = |request_id: &str,
+                               grant_id: Option<&str>,
+                               resource: &str,
+                               lock: Option<String>,
+                               policy: Option<String>| {
+        dispatch_request(
+            HostRequest::Invoke {
+                plugin_id: "demo".to_owned(),
+                request: mk_req(request_id),
+                grant_id: grant_id.map(str::to_owned),
+                effect: CoreEffectClass::Irreversible,
+                sensitive: false,
+                batch: false,
+                cross_boundary_write: false,
+                resource: Some(resource.to_owned()),
+                expected_workflow_hash: None,
+                dependency_lock_hash: lock,
+                policy_version: policy,
+                approved_grants: Vec::new(),
+            },
+            &state,
+        )
+    };
 
     // Without a grant, irreversible invoke requires confirmation.
-    let denied_without_grant = dispatch_request(
-        HostRequest::Invoke {
-            plugin_id: "demo".to_owned(),
-            request: mk_req("req-no-grant"),
-            grant_id: None,
-            effect: CoreEffectClass::Irreversible,
-            sensitive: false,
-            batch: false,
-            cross_boundary_write: false,
-            resource: Some("https://api.example.test/v1".to_owned()),
-            expected_workflow_hash: None,
-            dependency_lock_hash: Some(normalized_lock.clone()),
-            policy_version: Some(custom_policy.clone()),
-            approved_grants: Vec::new(),
-        },
-        &state,
+    let denied_without_grant = invoke_irreversible(
+        "req-no-grant",
+        None,
+        "https://api.example.test/v1",
+        Some(normalized_lock.clone()),
+        Some(custom_policy.clone()),
     );
     assert!(matches!(
         denied_without_grant,
@@ -280,42 +326,22 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
     }
 
     // Matching trust tuple succeeds.
-    let allowed = dispatch_request(
-        HostRequest::Invoke {
-            plugin_id: "demo".to_owned(),
-            request: mk_req("req-ok"),
-            grant_id: Some("trust-valid".to_owned()),
-            effect: CoreEffectClass::Irreversible,
-            sensitive: false,
-            batch: false,
-            cross_boundary_write: false,
-            resource: Some("https://api.example.test/v1".to_owned()),
-            expected_workflow_hash: None,
-            dependency_lock_hash: Some(normalized_lock.clone()),
-            policy_version: Some(custom_policy.clone()),
-            approved_grants: Vec::new(),
-        },
-        &state,
+    let allowed = invoke_irreversible(
+        "req-ok",
+        Some("trust-valid"),
+        "https://api.example.test/v1",
+        Some(normalized_lock.clone()),
+        Some(custom_policy.clone()),
     );
     assert!(matches!(allowed, HostReply::Invoke { .. }));
 
     // Tampered request dependency_lock_hash is rejected immediately.
-    let tampered_lock = dispatch_request(
-        HostRequest::Invoke {
-            plugin_id: "demo".to_owned(),
-            request: mk_req("req-tampered-lock"),
-            grant_id: Some("trust-valid".to_owned()),
-            effect: CoreEffectClass::Irreversible,
-            sensitive: false,
-            batch: false,
-            cross_boundary_write: false,
-            resource: Some("https://api.example.test/v1".to_owned()),
-            expected_workflow_hash: None,
-            dependency_lock_hash: Some(format!("sha256:{}", "ff".repeat(32))),
-            policy_version: Some(custom_policy.clone()),
-            approved_grants: Vec::new(),
-        },
-        &state,
+    let tampered_lock = invoke_irreversible(
+        "req-tampered-lock",
+        Some("trust-valid"),
+        "https://api.example.test/v1",
+        Some(format!("sha256:{}", "ff".repeat(32))),
+        Some(custom_policy.clone()),
     );
     assert!(matches!(
         tampered_lock,
@@ -323,22 +349,12 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
     ));
 
     // Stale ScopedTrust grant (lock hash differs from registered plugin) fails BindingMismatch.
-    let stale_grant = dispatch_request(
-        HostRequest::Invoke {
-            plugin_id: "demo".to_owned(),
-            request: mk_req("req-stale-grant"),
-            grant_id: Some("trust-stale-lock".to_owned()),
-            effect: CoreEffectClass::Irreversible,
-            sensitive: false,
-            batch: false,
-            cross_boundary_write: false,
-            resource: Some("https://api.example.test/v1".to_owned()),
-            expected_workflow_hash: None,
-            dependency_lock_hash: None,
-            policy_version: None,
-            approved_grants: Vec::new(),
-        },
-        &state,
+    let stale_grant = invoke_irreversible(
+        "req-stale-grant",
+        Some("trust-stale-lock"),
+        "https://api.example.test/v1",
+        None,
+        None,
     );
     assert!(matches!(
         stale_grant,
@@ -346,22 +362,12 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
     ));
 
     // Mismatched resource scope fails BindingMismatch.
-    let wrong_resource = dispatch_request(
-        HostRequest::Invoke {
-            plugin_id: "demo".to_owned(),
-            request: mk_req("req-wrong-scope"),
-            grant_id: Some("trust-valid".to_owned()),
-            effect: CoreEffectClass::Irreversible,
-            sensitive: false,
-            batch: false,
-            cross_boundary_write: false,
-            resource: Some("https://api.example.test/v2".to_owned()),
-            expected_workflow_hash: None,
-            dependency_lock_hash: None,
-            policy_version: None,
-            approved_grants: Vec::new(),
-        },
-        &state,
+    let wrong_resource = invoke_irreversible(
+        "req-wrong-scope",
+        Some("trust-valid"),
+        "https://api.example.test/v2",
+        None,
+        None,
     );
     assert!(matches!(
         wrong_resource,
@@ -370,22 +376,12 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
 
     // Invalid traversal/wildcard resource scope is rejected.
     for bad_resource in ["", "*", "/tmp/../secret", "https://api.example.test/*"] {
-        let reply = dispatch_request(
-            HostRequest::Invoke {
-                plugin_id: "demo".to_owned(),
-                request: mk_req("req-bad-scope"),
-                grant_id: Some("trust-valid".to_owned()),
-                effect: CoreEffectClass::Irreversible,
-                sensitive: false,
-                batch: false,
-                cross_boundary_write: false,
-                resource: Some(bad_resource.to_owned()),
-                expected_workflow_hash: None,
-                dependency_lock_hash: None,
-                policy_version: None,
-                approved_grants: Vec::new(),
-            },
-            &state,
+        let reply = invoke_irreversible(
+            "req-bad-scope",
+            Some("trust-valid"),
+            bad_resource,
+            None,
+            None,
         );
         assert!(
             matches!(reply, HostReply::Error { .. }),
@@ -395,22 +391,12 @@ fn trust_binding_propagates_canonical_tuple_and_rejects_tampered_lock_hash() {
 
     // Mismatched or "local" policy version is rejected.
     for bad_policy in ["local", "sparkflow.policy.v999"] {
-        let reply = dispatch_request(
-            HostRequest::Invoke {
-                plugin_id: "demo".to_owned(),
-                request: mk_req("req-bad-policy"),
-                grant_id: Some("trust-valid".to_owned()),
-                effect: CoreEffectClass::Irreversible,
-                sensitive: false,
-                batch: false,
-                cross_boundary_write: false,
-                resource: Some("https://api.example.test/v1".to_owned()),
-                expected_workflow_hash: None,
-                dependency_lock_hash: None,
-                policy_version: Some(bad_policy.to_owned()),
-                approved_grants: Vec::new(),
-            },
-            &state,
+        let reply = invoke_irreversible(
+            "req-bad-policy",
+            Some("trust-valid"),
+            "https://api.example.test/v1",
+            None,
+            Some(bad_policy.to_owned()),
         );
         assert!(
             matches!(reply, HostReply::Error { .. }),
@@ -671,17 +657,35 @@ fn assert_authenticated_roundtrip_and_trust(path: &Path) {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].score, 42.0);
 
+    let demo_exec = ExecutionRequest {
+        request_id: "r1".to_owned(),
+        capability: "demo.run".to_owned(),
+        parameters: vec![("value".to_owned(), "hello guest".to_owned())],
+        cancel_token: None,
+    };
+    assert!(
+        client.invoke("demo", demo_exec.clone()).is_err(),
+        "ungranted non-pure invoke must fail closed"
+    );
+    let invoke_grant = sign_test_grant(
+        &token,
+        "live-invoke-grant",
+        &manifest,
+        &expected_wf,
+        &demo_exec,
+        "plugin://demo/demo.run",
+    );
     let events = client
-        .invoke(
+        .invoke_with_authorization(
             "demo",
-            ExecutionRequest {
-                request_id: "r1".to_owned(),
-                capability: "demo.run".to_owned(),
-                parameters: vec![("value".to_owned(), "hello guest".to_owned())],
-                cancel_token: None,
+            demo_exec,
+            CapabilityAuthorization {
+                grant_id: Some("live-invoke-grant".to_owned()),
+                approved_grants: vec![invoke_grant],
+                ..CapabilityAuthorization::default()
             },
         )
-        .expect("invoke");
+        .expect("invoke with valid signed grant");
     assert!(matches!(
         events.last(),
         Some(ExecutionEvent::Completed(true))
@@ -1088,14 +1092,16 @@ fn register_and_invoke_enforce_expected_workflow_hash_and_audit_denials() {
     assert!(matches!(reg_ok, HostReply::Registered));
     assert!(state.lock().expect("lock").plugins.contains_key("demo"));
 
-    // 3. Invoke with matching expected_workflow_hash succeeds.
-    let invoke_ok = dispatch_request(
-        HostRequest::Invoke {
+    let session_secret = "ab".repeat(32);
+    state.lock().expect("lock").session_token =
+        Some(RedactedSessionSecret::new(session_secret.clone()));
+    let mk_invoke =
+        |id: &str, value: &str, wf: String, grants: Vec<ApprovedGrantToken>| HostRequest::Invoke {
             plugin_id: "demo".to_owned(),
             request: ExecutionRequest {
-                request_id: "wf-ok".to_owned(),
+                request_id: id.to_owned(),
                 capability: "demo.run".to_owned(),
-                parameters: vec![("value".to_owned(), "matched".to_owned())],
+                parameters: vec![("value".to_owned(), value.to_owned())],
                 cancel_token: None,
             },
             grant_id: None,
@@ -1104,36 +1110,46 @@ fn register_and_invoke_enforce_expected_workflow_hash_and_audit_denials() {
             batch: false,
             cross_boundary_write: false,
             resource: None,
-            expected_workflow_hash: Some(actual_wf.clone()),
+            expected_workflow_hash: Some(wf),
             dependency_lock_hash: None,
             policy_version: None,
-            approved_grants: Vec::new(),
-        },
+            approved_grants: grants,
+        };
+
+    // 3a. Ungranted Reversible invoke fails closed even when expected_workflow_hash matches.
+    let invoke_no_grant = dispatch_request(
+        mk_invoke("wf-no-grant", "matched", actual_wf.clone(), Vec::new()),
+        &state,
+    );
+    assert!(matches!(
+        invoke_no_grant,
+        HostReply::Error { ref message } if message.contains("PolicyDenied")
+    ));
+
+    // 3b. Invoke with matching expected_workflow_hash and signed ApprovedGrantToken succeeds.
+    let ok_req = ExecutionRequest {
+        request_id: "wf-ok".to_owned(),
+        capability: "demo.run".to_owned(),
+        parameters: vec![("value".to_owned(), "matched".to_owned())],
+        cancel_token: None,
+    };
+    let ok_grant = sign_test_grant(
+        &session_secret,
+        "wf-ok-grant",
+        &manifest,
+        &actual_wf,
+        &ok_req,
+        "plugin://demo/demo.run",
+    );
+    let invoke_ok = dispatch_request(
+        mk_invoke("wf-ok", "matched", actual_wf.clone(), vec![ok_grant]),
         &state,
     );
     assert!(matches!(invoke_ok, HostReply::Invoke { .. }));
 
     // 4. Invoke with mismatched expected_workflow_hash fails closed and writes wasm.invoke.denied.
     let invoke_mismatch = dispatch_request(
-        HostRequest::Invoke {
-            plugin_id: "demo".to_owned(),
-            request: ExecutionRequest {
-                request_id: "wf-bad".to_owned(),
-                capability: "demo.run".to_owned(),
-                parameters: vec![("value".to_owned(), "tampered".to_owned())],
-                cancel_token: None,
-            },
-            grant_id: None,
-            effect: CoreEffectClass::Reversible,
-            sensitive: false,
-            batch: false,
-            cross_boundary_write: false,
-            resource: None,
-            expected_workflow_hash: Some(wrong_wf.clone()),
-            dependency_lock_hash: None,
-            policy_version: None,
-            approved_grants: Vec::new(),
-        },
+        mk_invoke("wf-bad", "tampered", wrong_wf.clone(), Vec::new()),
         &state,
     );
     assert!(matches!(
@@ -1146,10 +1162,10 @@ fn register_and_invoke_enforce_expected_workflow_hash_and_audit_denials() {
             .audit
             .query(&AuditQuery::with_event_type("wasm.invoke.denied"))
             .expect("query invoke denied audit");
-        assert_eq!(denied.len(), 1);
-        assert_eq!(denied[0].payload["plugin_id"], "demo");
-        assert_eq!(denied[0].payload["expected_workflow_hash"], wrong_wf);
-        assert_eq!(denied[0].payload["actual_workflow_hash"], actual_wf);
+        assert_eq!(denied.len(), 2);
+        assert_eq!(denied[1].payload["plugin_id"], "demo");
+        assert_eq!(denied[1].payload["expected_workflow_hash"], wrong_wf);
+        assert_eq!(denied[1].payload["actual_workflow_hash"], actual_wf);
         guard.audit.verify_chain().expect("audit chain intact");
     }
 

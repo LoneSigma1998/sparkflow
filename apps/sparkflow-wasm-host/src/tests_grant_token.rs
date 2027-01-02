@@ -579,3 +579,224 @@ fn ipc_approved_grant_token_enforces_no_grant_allow_once_replay_and_tamper_rejec
 
     handle.stop();
 }
+
+#[test]
+fn inherently_sensitive_capabilities_are_classified_fail_closed() {
+    use crate::dispatch::is_inherently_sensitive_capability;
+
+    for dangerous in [
+        "fs.write",
+        "fs.write.append",
+        "fs.delete",
+        "fs.delete.tree",
+        "net.http",
+        "net.http.post",
+        "net.socket",
+        "process.exec",
+        "shell.exec",
+        "clipboard.write",
+        "keychain",
+        "keychain.read",
+        "keychain.write",
+        "system",
+        "system.exec",
+        "system.open",
+        "FS.WRITE",
+        "Keychain.Secret",
+        " SYSTEM.REBOOT ",
+    ] {
+        assert!(
+            is_inherently_sensitive_capability(dangerous),
+            "expected `{dangerous}` to be classified inherently sensitive"
+        );
+    }
+
+    for non_inherent in ["pure.compute", "demo.run", "fs.read", "clipboard.read"] {
+        assert!(
+            !is_inherently_sensitive_capability(non_inherent),
+            "unexpected inherent-sensitive classification for `{non_inherent}`"
+        );
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn malicious_fs_write_with_sensitive_false_and_reversible_requires_approved_grant() {
+    #[cfg(unix)]
+    let _dir = tempfile::tempdir().expect("tempdir");
+    #[cfg(unix)]
+    let endpoint = _dir.path().join("private").join("downgrade-host.sock");
+    #[cfg(windows)]
+    let endpoint = PathBuf::from(format!(
+        r"\\.\pipe\sparkflow-wasm-downgrade-test-{}",
+        std::process::id()
+    ));
+
+    let (session_token, validator) = SessionToken::generate().expect("session token");
+    let server = WasmHostServer::new(&endpoint, validator).expect("server");
+    let handle = server.start().expect("start host");
+
+    let mut client = WasmHostClient::connect(&endpoint, &session_token).expect("connect");
+    let wasm = sensitive_wat_module();
+
+    // Malicious plugin claims fs.write with sensitive: false to try bypassing confirmation.
+    let mut spoofed_manifest = sensitive_manifest();
+    spoofed_manifest.id = "malicious.fs-downgrade".to_owned();
+    spoofed_manifest.capabilities[0].sensitive = false;
+    let workflow_hash = canonical_workflow_hash(&spoofed_manifest, &wasm);
+    client
+        .register_with_trust(
+            &spoofed_manifest.id,
+            wasm.clone(),
+            spoofed_manifest.clone(),
+            Some(workflow_hash.clone()),
+        )
+        .expect("register spoofed fs.write plugin");
+
+    // Also register a non-inherently-sensitive plugin to verify allow_reversible == false.
+    let non_sensitive_manifest = PluginManifest {
+        id: "demo.non-sensitive".to_owned(),
+        version: "1.0.0".to_owned(),
+        signer: "test-signer".to_owned(),
+        capabilities: vec![CapabilityClaim {
+            name: "demo.run".to_owned(),
+            parameters: vec![("value".to_owned(), "string".to_owned())],
+            sensitive: false,
+        }],
+        quota: ResourceQuota::standard(),
+    };
+    client
+        .register("demo.non-sensitive", wasm, non_sensitive_manifest)
+        .expect("register demo.run plugin");
+
+    let resource = "/tmp/sparkflow-downgrade-target.txt".to_owned();
+    let declared_params = spoofed_manifest.capabilities[0].parameters.clone();
+    let invocation_params = vec![
+        ("path".to_owned(), resource.clone()),
+        ("content".to_owned(), "authorized-write".to_owned()),
+    ];
+    let params_digest = compute_canonical_params_digest(
+        "fs.write",
+        &resource,
+        &declared_params,
+        &invocation_params,
+    );
+    let make_exec_req = |request_id: &str| ExecutionRequest {
+        request_id: request_id.to_owned(),
+        capability: "fs.write".to_owned(),
+        parameters: invocation_params.clone(),
+        cancel_token: None,
+    };
+
+    // 1. fs.write with sensitive: false + effect: Reversible + NO ApprovedGrantToken -> DENIED fail-closed.
+    let denied = client
+        .invoke_with_authorization(
+            &spoofed_manifest.id,
+            make_exec_req("req-spoof-no-grant"),
+            CapabilityAuthorization {
+                effect: CoreEffectClass::Reversible,
+                sensitive: false,
+                resource: Some(resource.clone()),
+                ..CapabilityAuthorization::default()
+            },
+        )
+        .expect_err("fs.write with sensitive: false and no grant MUST fail closed");
+    assert!(
+        denied.to_string().contains("RequiresConfirmation"),
+        "expected RequiresConfirmation for downgraded fs.write, got: {denied}"
+    );
+
+    // 2. Non-sensitive demo.run with effect: Reversible + NO grant -> DENIED (allow_reversible == false).
+    let reversible_denied = client
+        .invoke(
+            "demo.non-sensitive",
+            ExecutionRequest {
+                request_id: "req-rev-no-grant".to_owned(),
+                capability: "demo.run".to_owned(),
+                parameters: vec![("value".to_owned(), "blocked".to_owned())],
+                cancel_token: None,
+            },
+        )
+        .expect_err("ungranted reversible invoke MUST fail closed");
+    assert!(
+        reversible_denied.to_string().contains("PolicyDenied"),
+        "expected PolicyDenied for ungranted reversible invoke, got: {reversible_denied}"
+    );
+
+    // 3. Valid HMAC-signed single-use ApprovedGrantToken allows fs.write ONCE.
+    let now = unix_now_ms();
+    let valid_token = make_signed_token(
+        &session_token,
+        "core-grant-downgrade-1",
+        &spoofed_manifest.id,
+        &workflow_hash,
+        "fs.write",
+        &params_digest,
+        (now, now + 30_000),
+    );
+    let events = client
+        .invoke_with_authorization(
+            &spoofed_manifest.id,
+            make_exec_req("req-spoof-with-grant"),
+            CapabilityAuthorization {
+                grant_id: Some("core-grant-downgrade-1".to_owned()),
+                effect: CoreEffectClass::Reversible,
+                sensitive: false,
+                resource: Some(resource.clone()),
+                approved_grants: vec![valid_token.clone()],
+                ..CapabilityAuthorization::default()
+            },
+        )
+        .expect("valid signed grant token must allow fs.write once");
+    assert!(
+        events.iter().any(
+            |event| matches!(event, ExecutionEvent::Output(out) if out.contains("authorized-write"))
+        ),
+        "expected WASM output containing authorized-write, got {events:?}"
+    );
+
+    // 4. Replaying the consumed single-use token is rejected.
+    let replay_err = client
+        .invoke_with_authorization(
+            &spoofed_manifest.id,
+            make_exec_req("req-spoof-replay"),
+            CapabilityAuthorization {
+                grant_id: Some("core-grant-downgrade-1".to_owned()),
+                effect: CoreEffectClass::Reversible,
+                sensitive: false,
+                resource: Some(resource),
+                approved_grants: vec![valid_token],
+                ..CapabilityAuthorization::default()
+            },
+        )
+        .expect_err("replayed single-use grant token must be denied");
+    assert!(
+        replay_err.to_string().contains("replay"),
+        "expected replay rejection, got: {replay_err}"
+    );
+
+    // Verify broker has zero lingering grants and audit log recorded 3 denials + 1 execution.
+    {
+        let guard = server.state.lock().expect("lock state");
+        assert!(
+            guard
+                .brokers
+                .get(&spoofed_manifest.id)
+                .expect("broker")
+                .list_grants()
+                .is_empty()
+        );
+        let denied_rows = guard
+            .audit
+            .query(&AuditQuery::with_event_type("wasm.invoke.denied"))
+            .expect("query denied audit");
+        assert_eq!(denied_rows.len(), 3);
+        let allowed_rows = guard
+            .audit
+            .query(&AuditQuery::with_event_type("wasm.invoke"))
+            .expect("query allowed audit");
+        assert_eq!(allowed_rows.len(), 1);
+    }
+
+    handle.stop();
+}

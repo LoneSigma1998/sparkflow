@@ -112,6 +112,32 @@ pub fn canonical_dependency_lock_hash(manifest: &PluginManifest, wasm: &[u8]) ->
     format!("{SHA256_PREFIX}{}", encode_hex(&hasher.finalize()))
 }
 
+/// Classifies capability names that are inherently privileged/sensitive
+/// regardless of a plugin manifest's self-reported `sensitive` flag.
+pub(crate) fn is_inherently_sensitive_capability(name: &str) -> bool {
+    let normalized = name.trim().to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "fs.write"
+            | "fs.delete"
+            | "net.http"
+            | "net.socket"
+            | "process.exec"
+            | "shell.exec"
+            | "clipboard.write"
+            | "keychain"
+            | "system"
+    ) || normalized.starts_with("fs.write.")
+        || normalized.starts_with("fs.delete.")
+        || normalized.starts_with("net.http.")
+        || normalized.starts_with("net.socket.")
+        || normalized.starts_with("process.exec.")
+        || normalized.starts_with("shell.exec.")
+        || normalized.starts_with("clipboard.write.")
+        || normalized.starts_with("keychain.")
+        || normalized.starts_with("system.")
+}
+
 /// Clamps any query execution deadline to the hard warm-path ceiling (120ms).
 pub fn clamp_query_timeout(timeout: Duration) -> Duration {
     timeout.min(QUERY_TIMEOUT)
@@ -383,10 +409,12 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                 Policy {
                     version: broker_policy_version,
                     allow_pure: true,
-                    allow_reversible: true,
+                    allow_reversible: false,
                     sensitive_capabilities: claims
                         .iter()
-                        .filter(|claim| claim.sensitive)
+                        .filter(|claim| {
+                            claim.sensitive || is_inherently_sensitive_capability(&claim.name)
+                        })
                         .map(|claim| claim.name.clone())
                         .collect(),
                 },
@@ -859,7 +887,11 @@ pub(super) fn effective_query_timeout(
 }
 
 fn trust_tier(manifest: &PluginManifest) -> TrustTier {
-    if manifest.capabilities.iter().any(|claim| claim.sensitive) {
+    if manifest
+        .capabilities
+        .iter()
+        .any(|claim| claim.sensitive || is_inherently_sensitive_capability(&claim.name))
+    {
         TrustTier::Elevated
     } else {
         TrustTier::Standard
@@ -906,7 +938,7 @@ fn capability_from_request(
             name: claim.name.clone(),
             parameters: canonical_capability_parameters(&claim.parameters),
         },
-        sensitive: claim.sensitive,
+        sensitive: claim.sensitive || is_inherently_sensitive_capability(&claim.name),
         declared_params: claim.parameters.clone(),
     })
 }
