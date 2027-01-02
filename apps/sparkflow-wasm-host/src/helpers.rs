@@ -50,6 +50,7 @@ impl Default for CapabilityAuthorization {
             expected_workflow_hash: None,
             dependency_lock_hash: None,
             policy_version: None,
+            approved_grants: Vec::new(),
         }
     }
 }

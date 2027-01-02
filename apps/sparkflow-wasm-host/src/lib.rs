@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 mod dispatch;
+mod grant_token;
 mod helpers;
 mod transport;
 
@@ -30,10 +31,17 @@ pub use dispatch::{
     canonical_dependency_lock_hash, canonical_workflow_hash, clamp_query_timeout,
     validate_workflow_hash,
 };
+pub use grant_token::{
+    ApprovedGrantError, ApprovedGrantPayload, ApprovedGrantToken, GRANT_NONCE_BYTES,
+    GrantVerificationContext, MAX_APPROVED_GRANT_CLOCK_SKEW_MS, MAX_APPROVED_GRANT_TTL_MS,
+    MAX_APPROVED_GRANTS_PER_INVOKE, compute_approved_grant_mac, compute_canonical_params_digest,
+    generate_grant_nonce, verify_approved_grant_token,
+};
 pub use transport::validate_windows_pipe_name;
 
 use dispatch::{build_trust_binding, dispatch_request};
-use helpers::{SessionCredential, generate_session, unix_now_ms};
+use grant_token::{GrantReplayCache, RedactedSessionSecret};
+use helpers::{SessionCredential, encode_hex, generate_session, unix_now_ms};
 #[cfg(test)]
 use transport::connect_stream;
 use transport::{
@@ -144,6 +152,8 @@ enum HostRequest {
         dependency_lock_hash: Option<String>,
         #[serde(default)]
         policy_version: Option<String>,
+        #[serde(default)]
+        approved_grants: Vec<ApprovedGrantToken>,
     },
 }
 
@@ -193,6 +203,8 @@ pub struct CapabilityAuthorization {
     pub dependency_lock_hash: Option<String>,
     #[serde(default)]
     pub policy_version: Option<String>,
+    #[serde(default)]
+    pub approved_grants: Vec<ApprovedGrantToken>,
 }
 
 #[derive(Debug)]
@@ -204,6 +216,8 @@ struct HostState {
     brokers: HashMap<String, CapabilityBroker>,
     audit: AuditLog,
     session: Option<SessionCredential>,
+    session_token: Option<RedactedSessionSecret>,
+    grant_replay_cache: GrantReplayCache,
     audit_entries: usize,
 }
 
@@ -282,6 +296,8 @@ impl WasmHostServer {
             brokers: HashMap::new(),
             audit,
             session: None,
+            session_token: None,
+            grant_replay_cache: GrantReplayCache::default(),
             audit_entries: 0,
         };
         Ok(Self {
@@ -621,6 +637,7 @@ impl WasmHostClient {
                 expected_workflow_hash: authorization.expected_workflow_hash,
                 dependency_lock_hash: authorization.dependency_lock_hash,
                 policy_version: authorization.policy_version,
+                approved_grants: authorization.approved_grants,
             },
             deadline,
         )? {
@@ -776,10 +793,9 @@ fn handle_connection(
             } else {
                 let generated = generate_session(unix_now_ms())
                     .map_err(|error| HostError::Runtime(error.to_string()))?;
-                state
-                    .lock()
-                    .map_err(|_| HostError::StateUnavailable)?
-                    .session = Some(generated.1.clone());
+                let mut guard = state.lock().map_err(|_| HostError::StateUnavailable)?;
+                guard.session = Some(generated.1.clone());
+                guard.session_token = Some(RedactedSessionSecret::new(encode_hex(&candidate)));
                 Some(generated)
             }
         } else {
@@ -852,3 +868,5 @@ fn handle_connection(
 mod tests;
 #[cfg(test)]
 mod tests_deadline;
+#[cfg(test)]
+mod tests_grant_token;

@@ -2,6 +2,10 @@ use super::{
     CapabilityBroker, DEFAULT_POLICY_VERSION, HostReply, HostRequest, HostState, MAX_AUDIT_ENTRIES,
     MAX_PLUGINS, MAX_QUERY_DURATION_MS, QUERY_TIMEOUT, RegisteredPlugin,
 };
+use crate::grant_token::{
+    ApprovedGrantError, GrantVerificationContext, MAX_APPROVED_GRANTS_PER_INVOKE,
+    compute_canonical_params_digest, verify_approved_grant_token,
+};
 use crate::helpers::{encode_hex, unix_now_ms};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -492,6 +496,7 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             expected_workflow_hash,
             dependency_lock_hash,
             policy_version,
+            approved_grants,
         } => {
             let Some(plugin) = state.plugins.get(&plugin_id) else {
                 return HostReply::Error {
@@ -538,7 +543,11 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                     return HostReply::Error { message };
                 }
             }
-            let (capability, claim_sensitive) = if matches!(effect, CoreEffectClass::Pure) {
+            let ResolvedCapability {
+                capability,
+                sensitive: claim_sensitive,
+                declared_params,
+            } = if matches!(effect, CoreEffectClass::Pure) {
                 if !manifest.capabilities.is_empty()
                     || request.capability != "pure.compute"
                     || sensitive
@@ -549,13 +558,14 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                         message: "pure effect is only accepted for zero-capability pure.compute invocations".to_owned(),
                     };
                 }
-                (
-                    Capability {
+                ResolvedCapability {
+                    capability: Capability {
                         name: "pure.compute".to_owned(),
                         parameters: serde_json::json!({}),
                     },
-                    false,
-                )
+                    sensitive: false,
+                    declared_params: Vec::new(),
+                }
             } else {
                 match capability_from_request(&manifest, &request) {
                     Ok(value) => value,
@@ -609,27 +619,147 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                 signer: manifest.signer.clone(),
                 policy_version: effective_policy_version,
             };
+            let now_ms = unix_now_ms();
+            let mut ephemeral_grant_id: Option<String> = None;
+            if !approved_grants.is_empty() {
+                if approved_grants.len() > MAX_APPROVED_GRANTS_PER_INVOKE {
+                    let message = format!(
+                        "approved_grants exceeds maximum of {MAX_APPROVED_GRANTS_PER_INVOKE}"
+                    );
+                    append_invoke_denied(
+                        &mut state,
+                        &plugin_id,
+                        &request.capability,
+                        &workflow_hash,
+                        &message,
+                    );
+                    return HostReply::Error { message };
+                }
+                let Some(session_secret) = state
+                    .session_token
+                    .as_ref()
+                    .map(|secret| secret.as_str().to_owned())
+                else {
+                    let message = ApprovedGrantError::EmptySessionToken.to_string();
+                    append_invoke_denied(
+                        &mut state,
+                        &plugin_id,
+                        &request.capability,
+                        &workflow_hash,
+                        &message,
+                    );
+                    return HostReply::Error { message };
+                };
+                let expected_params_digest = compute_canonical_params_digest(
+                    &authorization.capability.name,
+                    &authorization.resource,
+                    &declared_params,
+                    &request.parameters,
+                );
+                let verification_context = GrantVerificationContext {
+                    workflow_id: &manifest.id,
+                    workflow_hash: &workflow_hash,
+                    capability: &authorization.capability.name,
+                    expected_params_digest: &expected_params_digest,
+                    now_unix_ms: now_ms,
+                };
+                for token in &approved_grants {
+                    if let Err(error) =
+                        verify_approved_grant_token(&session_secret, token, &verification_context)
+                    {
+                        let message = error.to_string();
+                        append_invoke_denied(
+                            &mut state,
+                            &plugin_id,
+                            &request.capability,
+                            &workflow_hash,
+                            &message,
+                        );
+                        return HostReply::Error { message };
+                    }
+                }
+                let selected_token = match grant_id.as_deref() {
+                    Some(requested_id) => match approved_grants
+                        .iter()
+                        .find(|token| token.grant_id == requested_id)
+                    {
+                        Some(token) => token,
+                        None => {
+                            let message = ApprovedGrantError::GrantIdMismatch.to_string();
+                            append_invoke_denied(
+                                &mut state,
+                                &plugin_id,
+                                &request.capability,
+                                &workflow_hash,
+                                &message,
+                            );
+                            return HostReply::Error { message };
+                        }
+                    },
+                    None => &approved_grants[0],
+                };
+                let nonces = approved_grants
+                    .iter()
+                    .map(|token| (token.nonce.clone(), token.expires_at_unix_ms))
+                    .collect::<Vec<_>>();
+                if let Err(error) = state
+                    .grant_replay_cache
+                    .check_and_record_batch(&nonces, now_ms)
+                {
+                    let message = error.to_string();
+                    append_invoke_denied(
+                        &mut state,
+                        &plugin_id,
+                        &request.capability,
+                        &workflow_hash,
+                        &message,
+                    );
+                    return HostReply::Error { message };
+                }
+                let temp_id = format!(
+                    "approved:{}:{}",
+                    selected_token.grant_id,
+                    selected_token.nonce.to_ascii_lowercase()
+                );
+                let Some(broker) = state.brokers.get_mut(&plugin_id) else {
+                    return HostReply::Error {
+                        message: "plugin capability broker is unavailable".to_owned(),
+                    };
+                };
+                if let Err(error) = broker.grant_allow_once_for(temp_id.clone(), &authorization) {
+                    let message = format!("failed to install approved grant: {error}");
+                    append_invoke_denied(
+                        &mut state,
+                        &plugin_id,
+                        &request.capability,
+                        &workflow_hash,
+                        &message,
+                    );
+                    return HostReply::Error { message };
+                }
+                ephemeral_grant_id = Some(temp_id);
+            }
+            let effective_grant_id = ephemeral_grant_id
+                .as_deref()
+                .or(grant_id.as_deref())
+                .unwrap_or("");
             let Some(broker) = state.brokers.get_mut(&plugin_id) else {
                 return HostReply::Error {
                     message: "plugin capability broker is unavailable".to_owned(),
                 };
             };
-            let decision = broker.authorize(
-                grant_id.as_deref().unwrap_or(""),
-                &authorization,
-                unix_now_ms(),
-            );
+            let decision = broker.authorize(effective_grant_id, &authorization, now_ms);
+            if let Some(ref temp_id) = ephemeral_grant_id {
+                let _ = broker.revoke_grant(temp_id);
+            }
             if !matches!(decision, AuthorizationDecision::Allowed) {
                 let message = format!("{decision:?}");
-                append_audit(
+                append_invoke_denied(
                     &mut state,
-                    "wasm.invoke.denied",
-                    serde_json::json!({
-                        "plugin_id": plugin_id,
-                        "capability": request.capability,
-                        "workflow_hash": workflow_hash,
-                        "reason": message,
-                    }),
+                    &plugin_id,
+                    &request.capability,
+                    &workflow_hash,
+                    &message,
                 );
                 return HostReply::Error { message };
             }
@@ -736,10 +866,16 @@ fn trust_tier(manifest: &PluginManifest) -> TrustTier {
     }
 }
 
+struct ResolvedCapability {
+    capability: Capability,
+    sensitive: bool,
+    declared_params: Vec<(String, String)>,
+}
+
 fn capability_from_request(
     manifest: &PluginManifest,
     request: &ExecutionRequest,
-) -> Result<(Capability, bool), String> {
+) -> Result<ResolvedCapability, String> {
     let Some(claim) = manifest
         .capabilities
         .iter()
@@ -765,13 +901,33 @@ fn capability_from_request(
             ));
         }
     }
-    Ok((
-        Capability {
+    Ok(ResolvedCapability {
+        capability: Capability {
             name: claim.name.clone(),
             parameters: canonical_capability_parameters(&claim.parameters),
         },
-        claim.sensitive,
-    ))
+        sensitive: claim.sensitive,
+        declared_params: claim.parameters.clone(),
+    })
+}
+
+fn append_invoke_denied(
+    state: &mut HostState,
+    plugin_id: &str,
+    capability: &str,
+    workflow_hash: &str,
+    reason: &str,
+) {
+    append_audit(
+        state,
+        "wasm.invoke.denied",
+        serde_json::json!({
+            "plugin_id": plugin_id,
+            "capability": capability,
+            "workflow_hash": workflow_hash,
+            "reason": reason,
+        }),
+    );
 }
 
 fn append_audit(state: &mut HostState, event: &str, payload: serde_json::Value) {
