@@ -800,3 +800,316 @@ fn malicious_fs_write_with_sensitive_false_and_reversible_requires_approved_gran
 
     handle.stop();
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn zero_capability_non_pure_and_risk_flagged_pure_require_and_accept_approved_grant() {
+    #[cfg(unix)]
+    let _dir = tempfile::tempdir().expect("tempdir");
+    #[cfg(unix)]
+    let endpoint = _dir.path().join("private").join("zero-cap-host.sock");
+    #[cfg(windows)]
+    let endpoint = PathBuf::from(format!(
+        r"\\.\pipe\sparkflow-wasm-zero-cap-test-{}",
+        std::process::id()
+    ));
+
+    let (session_token, validator) = SessionToken::generate().expect("session token");
+    let server = WasmHostServer::new(&endpoint, validator).expect("server");
+    let handle = server.start().expect("start host");
+
+    let mut client = WasmHostClient::connect(&endpoint, &session_token).expect("connect");
+    let wasm = sensitive_wat_module();
+    let manifest = PluginManifest {
+        id: "demo.zero-cap-risk".to_owned(),
+        version: "1.0.0".to_owned(),
+        signer: "test-signer".to_owned(),
+        capabilities: Vec::new(),
+        quota: ResourceQuota::standard(),
+    };
+    let workflow_hash = canonical_workflow_hash(&manifest, &wasm);
+    client
+        .register_with_trust(
+            &manifest.id,
+            wasm,
+            manifest.clone(),
+            Some(workflow_hash.clone()),
+        )
+        .expect("register zero-capability plugin");
+
+    let resource = format!("plugin://{}/pure.compute", manifest.id);
+    let invocation_params = vec![
+        ("query".to_owned(), "100 km".to_owned()),
+        ("arg".to_owned(), "62.137 mi".to_owned()),
+    ];
+    let params_digest =
+        compute_canonical_params_digest("pure.compute", &resource, &[], &invocation_params);
+    let make_req =
+        |request_id: &str, capability: &str, params: Vec<(String, String)>| ExecutionRequest {
+            request_id: request_id.to_owned(),
+            capability: capability.to_owned(),
+            parameters: params,
+            cancel_token: None,
+        };
+
+    // 0. Zero-capability plugin MUST reject any capability name other than `pure.compute`.
+    let undeclared_err = client
+        .invoke_with_authorization(
+            &manifest.id,
+            make_req("req-undeclared", "fs.write", invocation_params.clone()),
+            CapabilityAuthorization {
+                effect: CoreEffectClass::Irreversible,
+                resource: Some(resource.clone()),
+                ..CapabilityAuthorization::default()
+            },
+        )
+        .expect_err("undeclared capability on zero-capability plugin must fail closed");
+    assert!(
+        undeclared_err
+            .to_string()
+            .contains("capability is not declared: fs.write"),
+        "unexpected error: {undeclared_err}"
+    );
+
+    // 1. Effect::Irreversible without grant -> fails closed (RequiresConfirmation).
+    let irrev_no_grant = client
+        .invoke_with_authorization(
+            &manifest.id,
+            make_req(
+                "req-irrev-no-grant",
+                "pure.compute",
+                invocation_params.clone(),
+            ),
+            CapabilityAuthorization {
+                effect: CoreEffectClass::Irreversible,
+                sensitive: true,
+                batch: true,
+                cross_boundary_write: true,
+                resource: Some(resource.clone()),
+                ..CapabilityAuthorization::default()
+            },
+        )
+        .expect_err("zero-cap Irreversible without grant must fail closed");
+    assert!(
+        irrev_no_grant.to_string().contains("RequiresConfirmation"),
+        "expected RequiresConfirmation, got: {irrev_no_grant}"
+    );
+
+    // 2. Effect::Irreversible with valid HMAC-signed ApprovedGrantToken -> succeeds once.
+    let now = unix_now_ms();
+    let irrev_token = make_signed_token(
+        &session_token,
+        "core-grant-zcap-irrev",
+        &manifest.id,
+        &workflow_hash,
+        "pure.compute",
+        &params_digest,
+        (now, now + 30_000),
+    );
+    let irrev_events = client
+        .invoke_with_authorization(
+            &manifest.id,
+            make_req("req-irrev-ok", "pure.compute", invocation_params.clone()),
+            CapabilityAuthorization {
+                grant_id: Some("core-grant-zcap-irrev".to_owned()),
+                effect: CoreEffectClass::Irreversible,
+                sensitive: true,
+                batch: true,
+                cross_boundary_write: true,
+                resource: Some(resource.clone()),
+                approved_grants: vec![irrev_token.clone()],
+                ..CapabilityAuthorization::default()
+            },
+        )
+        .expect("valid grant for zero-cap Irreversible must execute once");
+    assert!(
+        irrev_events
+            .iter()
+            .any(|ev| matches!(ev, ExecutionEvent::Output(out) if out.contains("100 km"))),
+        "expected WASM output containing query param, got: {irrev_events:?}"
+    );
+
+    // 3. Replaying the Irreversible token -> rejected.
+    let irrev_replay = client
+        .invoke_with_authorization(
+            &manifest.id,
+            make_req(
+                "req-irrev-replay",
+                "pure.compute",
+                invocation_params.clone(),
+            ),
+            CapabilityAuthorization {
+                grant_id: Some("core-grant-zcap-irrev".to_owned()),
+                effect: CoreEffectClass::Irreversible,
+                sensitive: true,
+                batch: true,
+                cross_boundary_write: true,
+                resource: Some(resource.clone()),
+                approved_grants: vec![irrev_token],
+                ..CapabilityAuthorization::default()
+            },
+        )
+        .expect_err("replayed zero-cap Irreversible token must be denied");
+    assert!(
+        irrev_replay.to_string().contains("replay"),
+        "expected replay rejection, got: {irrev_replay}"
+    );
+
+    // 4. Mutating request.parameters against a fresh signed token -> rejected via params digest.
+    let tampered_token = make_signed_token(
+        &session_token,
+        "core-grant-zcap-tamper",
+        &manifest.id,
+        &workflow_hash,
+        "pure.compute",
+        &params_digest,
+        (now, now + 30_000),
+    );
+    let tampered_err = client
+        .invoke_with_authorization(
+            &manifest.id,
+            make_req(
+                "req-irrev-tamper",
+                "pure.compute",
+                vec![("query".to_owned(), "tampered".to_owned())],
+            ),
+            CapabilityAuthorization {
+                grant_id: Some("core-grant-zcap-tamper".to_owned()),
+                effect: CoreEffectClass::Irreversible,
+                resource: Some(resource.clone()),
+                approved_grants: vec![tampered_token],
+                ..CapabilityAuthorization::default()
+            },
+        )
+        .expect_err("mutated request.parameters must fail canonical_params_digest check");
+    assert!(
+        tampered_err.to_string().contains("canonical_params_digest"),
+        "expected params digest mismatch, got: {tampered_err}"
+    );
+
+    // 5. Effect::Pure + sensitive == true without grant -> fails closed (RequiresConfirmation).
+    let pure_sens_no_grant = client
+        .invoke_with_authorization(
+            &manifest.id,
+            make_req(
+                "req-pure-sens-no-grant",
+                "pure.compute",
+                invocation_params.clone(),
+            ),
+            CapabilityAuthorization {
+                effect: CoreEffectClass::Pure,
+                sensitive: true,
+                resource: Some(resource.clone()),
+                ..CapabilityAuthorization::default()
+            },
+        )
+        .expect_err("zero-cap Pure + sensitive without grant must fail closed");
+    assert!(
+        pure_sens_no_grant
+            .to_string()
+            .contains("RequiresConfirmation"),
+        "expected RequiresConfirmation, got: {pure_sens_no_grant}"
+    );
+
+    // 6. Effect::Pure + sensitive == true with valid ApprovedGrantToken -> succeeds once.
+    let pure_sens_now = unix_now_ms();
+    let pure_sens_token = make_signed_token(
+        &session_token,
+        "core-grant-zcap-pure-sens",
+        &manifest.id,
+        &workflow_hash,
+        "pure.compute",
+        &params_digest,
+        (pure_sens_now, pure_sens_now + 30_000),
+    );
+    let pure_sens_events = client
+        .invoke_with_authorization(
+            &manifest.id,
+            make_req(
+                "req-pure-sens-ok",
+                "pure.compute",
+                invocation_params.clone(),
+            ),
+            CapabilityAuthorization {
+                grant_id: Some("core-grant-zcap-pure-sens".to_owned()),
+                effect: CoreEffectClass::Pure,
+                sensitive: true,
+                resource: Some(resource.clone()),
+                approved_grants: vec![pure_sens_token.clone()],
+                ..CapabilityAuthorization::default()
+            },
+        )
+        .expect("valid grant for zero-cap Pure + sensitive must execute once");
+    assert!(
+        pure_sens_events
+            .iter()
+            .any(|ev| matches!(ev, ExecutionEvent::Completed(true))),
+        "expected completion event, got: {pure_sens_events:?}"
+    );
+
+    // 7. Replaying the Pure + sensitive token -> rejected.
+    let pure_sens_replay = client
+        .invoke_with_authorization(
+            &manifest.id,
+            make_req(
+                "req-pure-sens-replay",
+                "pure.compute",
+                invocation_params.clone(),
+            ),
+            CapabilityAuthorization {
+                grant_id: Some("core-grant-zcap-pure-sens".to_owned()),
+                effect: CoreEffectClass::Pure,
+                sensitive: true,
+                resource: Some(resource.clone()),
+                approved_grants: vec![pure_sens_token],
+                ..CapabilityAuthorization::default()
+            },
+        )
+        .expect_err("replayed Pure + sensitive token must be denied");
+    assert!(
+        pure_sens_replay.to_string().contains("replay"),
+        "expected replay rejection, got: {pure_sens_replay}"
+    );
+
+    // 8. Effect::Reversible (no risk flags) without grant -> fails closed (allow_reversible == false).
+    let rev_no_grant = client
+        .invoke_with_authorization(
+            &manifest.id,
+            make_req("req-rev-no-grant", "pure.compute", invocation_params),
+            CapabilityAuthorization {
+                effect: CoreEffectClass::Reversible,
+                resource: Some(resource),
+                ..CapabilityAuthorization::default()
+            },
+        )
+        .expect_err("zero-cap Reversible without grant must fail closed");
+    assert!(
+        rev_no_grant.to_string().contains("PolicyDenied"),
+        "expected PolicyDenied, got: {rev_no_grant}"
+    );
+
+    {
+        let guard = server.state.lock().expect("lock state");
+        assert!(
+            guard
+                .brokers
+                .get(&manifest.id)
+                .expect("broker")
+                .list_grants()
+                .is_empty(),
+            "ephemeral grants must not linger"
+        );
+        let denied = guard
+            .audit
+            .query(&AuditQuery::with_event_type("wasm.invoke.denied"))
+            .expect("query denied");
+        assert_eq!(denied.len(), 6);
+        let allowed = guard
+            .audit
+            .query(&AuditQuery::with_event_type("wasm.invoke"))
+            .expect("query allowed");
+        assert_eq!(allowed.len(), 2);
+    }
+
+    handle.stop();
+}
