@@ -167,9 +167,10 @@ pub struct WindowsKeyContext {
     /// QuickLook while normal List mode retains `Ctrl+P` upward navigation.
     #[serde(default)]
     pub smart_clipboard: bool,
-    /// True when a dismissible Smart Clipboard overlay (`sc-calendar` or
-    /// `sc-filter-*` category filter bar) is currently mounted so `Esc`
-    /// dismisses the overlay first instead of wiping search text or hiding.
+    /// True when a dismissible overlay (`sc-calendar`, `sc-filter-*` category
+    /// filter bar, or `largetype-overlay` Large Type presentation) is currently
+    /// mounted so `Esc` dismisses the overlay first instead of wiping search
+    /// text or hiding.
     #[serde(default)]
     pub has_dismissible_overlay: bool,
 }
@@ -990,6 +991,47 @@ mod tests {
         assert_eq!(
             map_windows_key(vk::ESCAPE, KeyModifiers::none(), no_overlay_empty),
             WindowsKeyCommand::HideAndRestoreFocus
+        );
+    }
+
+    #[test]
+    fn progressive_escape_dismisses_largetype_overlay_in_list_mode_for_empty_and_non_empty_query() {
+        for (query, seq) in [("", 101_u64), ("v2 run", 102_u64)] {
+            let ctx = WindowsKeyContext::list(false, SearchInputCursor::at_end(query.len()))
+                .with_dismissible_overlay(true);
+            let cmd = map_windows_key(vk::ESCAPE, KeyModifiers::none(), ctx);
+            assert_eq!(cmd, WindowsKeyCommand::ReturnToList, "query={query:?}");
+            assert!(!cmd.should_hide_and_restore_focus());
+            assert_eq!(cmd.protocol_key().as_deref(), Some("escape"));
+            assert!(matches!(
+                cmd.to_ui_intent(seq),
+                Some(UiIntent {
+                    sequence,
+                    kind: UiIntentKind::KeyPress { ref key },
+                }) if sequence == seq && key == "escape"
+            ));
+        }
+
+        // Once the overlay is dismissed, Escape reverts to ClearSearchQuery / HideAndRestoreFocus.
+        let non_empty = WindowsKeyContext::list(false, SearchInputCursor::at_end("v2 run".len()))
+            .with_dismissible_overlay(false);
+        assert_eq!(
+            map_windows_key(vk::ESCAPE, KeyModifiers::none(), non_empty),
+            WindowsKeyCommand::ClearSearchQuery
+        );
+
+        let empty = WindowsKeyContext::list(false, SearchInputCursor::at_end("".len()))
+            .with_dismissible_overlay(false);
+        let hide = map_windows_key(vk::ESCAPE, KeyModifiers::none(), empty);
+        assert_eq!(hide, WindowsKeyCommand::HideAndRestoreFocus);
+        assert!(hide.should_hide_and_restore_focus());
+
+        // Active IME composition still wins over overlay Escape routing.
+        let ime_ctx = WindowsKeyContext::list(true, SearchInputCursor::at_end("v2 run".len()))
+            .with_dismissible_overlay(true);
+        assert_eq!(
+            map_windows_key(vk::ESCAPE, KeyModifiers::none(), ime_ctx),
+            WindowsKeyCommand::PassThroughToEdit
         );
     }
 }
