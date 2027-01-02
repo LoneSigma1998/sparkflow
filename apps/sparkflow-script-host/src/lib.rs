@@ -22,7 +22,8 @@ use sparkflow_script_runtime::default_controlled_path;
 #[cfg(unix)]
 use sparkflow_script_runtime::{
     AlfredLimits, AlfredResponse, CancellationToken, FrameMode, PersistentJsonRpcWorker,
-    PersistentWorkerConfig, ProcessSpec, RunnerConfig, ScriptProcessRunner, parse_alfred_filter,
+    PersistentWorkerConfig, ProcessSpec, RunnerConfig, ScriptProcessRunner,
+    allowed_plugin_runtime_env_keys, parse_alfred_filter,
 };
 use std::collections::BTreeMap;
 #[cfg(unix)]
@@ -61,8 +62,8 @@ pub use grant_token::{
 };
 #[cfg(unix)]
 use helpers::{
-    execute, now_ms, read_frame, read_request_frame, remove_stale_socket, unique_suffix,
-    write_frame,
+    build_persistent_worker_config, ensure_private_socket_dir, execute, now_ms, read_frame,
+    read_request_frame, remove_stale_socket, unique_suffix, write_frame,
 };
 #[cfg(unix)]
 pub use trust::{
@@ -77,7 +78,7 @@ use trust::{
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -396,20 +397,7 @@ impl ScriptHostServer {
                 (unique_suffix() as u64).wrapping_add(HOST_COUNTER.fetch_add(1, Ordering::Relaxed))
             ))
         });
-        if parent.exists() {
-            let metadata = fs::symlink_metadata(&parent)?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(HostError::Protocol(
-                    "socket parent must be a real directory".into(),
-                ));
-            }
-            // SAFETY: geteuid only reads the current process credentials.
-            if metadata.uid() != unsafe { libc::geteuid() } {
-                return Err(HostError::Protocol("socket parent owner mismatch".into()));
-            }
-        }
-        fs::create_dir_all(&parent)?;
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700))?;
+        let parent = ensure_private_socket_dir(&parent)?;
         let socket_path = parent.join("host.sock");
         remove_stale_socket(&socket_path)?;
         let listener = UnixListener::bind(&socket_path)?;
@@ -749,17 +737,13 @@ impl ScriptHostServer {
         let worker = match self.take_worker(&worker_id, &fingerprint) {
             Ok(Some(worker)) => worker,
             Ok(None) => {
-                let worker_config = PersistentWorkerConfig {
-                    program: resolved_program_str.clone(),
-                    args: spec.args.clone(),
-                    mode: FrameMode::Ndjson,
-                    max_frame_bytes: self.config.max_frame_bytes,
-                    controlled_path: self.config.controlled_path.clone(),
-                    require_absolute_program: true,
-                    expected_program_identity: Some(authorized.program_identity),
-                    expected_program_sha256: Some(authorized.program_digest.clone()),
-                    verified_program_file: Some(Arc::clone(&authorized.verified_program_file)),
-                };
+                let worker_config = build_persistent_worker_config(
+                    resolved_program_str.clone(),
+                    &spec,
+                    &authorized,
+                    self.config.max_frame_bytes,
+                    self.config.controlled_path.clone(),
+                );
                 match PersistentJsonRpcWorker::spawn_config_with_env(worker_config, &spec.env) {
                     Ok(worker) => worker,
                     Err(error) => {

@@ -16,7 +16,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -211,6 +211,7 @@ pub struct PersistentWorkerConfig {
     pub mode: FrameMode,
     pub max_frame_bytes: usize,
     pub controlled_path: String,
+    pub allowed_sensitive_env: BTreeSet<String>,
     pub require_absolute_program: bool,
     pub expected_program_identity: Option<FileIdentity>,
     pub expected_program_sha256: Option<String>,
@@ -225,6 +226,7 @@ impl PersistentWorkerConfig {
             mode: FrameMode::Ndjson,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             controlled_path: default_controlled_path(),
+            allowed_sensitive_env: BTreeSet::new(),
             require_absolute_program: false,
             expected_program_identity: None,
             expected_program_sha256: None,
@@ -239,6 +241,7 @@ impl PersistentWorkerConfig {
             mode: FrameMode::Ndjson,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             controlled_path: try_default_controlled_path()?,
+            allowed_sensitive_env: BTreeSet::new(),
             require_absolute_program: false,
             expected_program_identity: None,
             expected_program_sha256: None,
@@ -260,6 +263,9 @@ pub struct PersistentJsonRpcWorker {
     responses: Mutex<Receiver<Result<WorkerResponse, JsonRpcError>>>,
     query_lock: Mutex<()>,
     next_id: AtomicU64,
+    terminated: AtomicBool,
+    #[cfg(all(test, unix))]
+    terminate_executions: std::sync::atomic::AtomicUsize,
     mode: FrameMode,
     max_frame_bytes: usize,
 }
@@ -346,7 +352,9 @@ impl PersistentJsonRpcWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         command.env_clear();
-        for (key, value) in sanitized_environment(&controlled_path, env, &BTreeSet::new()) {
+        for (key, value) in
+            sanitized_environment(&controlled_path, env, &config.allowed_sensitive_env)
+        {
             command.env(key, value);
         }
         configure_process_group(&mut command);
@@ -379,9 +387,16 @@ impl PersistentJsonRpcWorker {
             responses: Mutex::new(receiver),
             query_lock: Mutex::new(()),
             next_id: AtomicU64::new(1),
+            terminated: AtomicBool::new(false),
+            #[cfg(all(test, unix))]
+            terminate_executions: std::sync::atomic::AtomicUsize::new(0),
             mode: config.mode,
             max_frame_bytes: config.max_frame_bytes,
         })
+    }
+
+    pub fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::Acquire)
     }
 
     pub fn query<P: Serialize, R: DeserializeOwned>(
@@ -404,6 +419,9 @@ impl PersistentJsonRpcWorker {
             .query_lock
             .lock()
             .map_err(|_| JsonRpcError::LockPoisoned)?;
+        if self.terminated.load(Ordering::Acquire) {
+            return Err(JsonRpcError::WorkerExited);
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_owned(),
@@ -456,6 +474,11 @@ impl PersistentJsonRpcWorker {
     }
 
     pub fn terminate(&self) {
+        if self.terminated.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(all(test, unix))]
+        self.terminate_executions.fetch_add(1, Ordering::AcqRel);
         #[cfg(windows)]
         self.job.terminate(1);
         if let Ok(mut child) = self.child.lock() {
@@ -602,5 +625,100 @@ mod tests {
             ),
             Err(JsonRpcError::FrameTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn terminate_is_strictly_idempotent_across_repeated_calls_and_drop() {
+        let worker_args = vec!["-c".to_owned(), "sleep 30".to_owned()];
+        let worker = PersistentJsonRpcWorker::spawn(
+            "/bin/sh",
+            &worker_args,
+            FrameMode::Ndjson,
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .expect("spawn worker");
+        assert!(!worker.is_terminated());
+
+        worker.terminate();
+        assert!(worker.is_terminated());
+        assert_eq!(worker.terminate_executions.load(Ordering::Acquire), 1);
+
+        let repeat_started = std::time::Instant::now();
+        for _ in 0..8 {
+            worker.terminate();
+        }
+        assert_eq!(worker.terminate_executions.load(Ordering::Acquire), 1);
+        drop(worker);
+        assert!(
+            repeat_started.elapsed() < Duration::from_millis(50),
+            "repeated terminate + drop must be an instant no-op, took {:?}",
+            repeat_started.elapsed()
+        );
+    }
+
+    #[test]
+    fn timeout_then_terminate_and_drop_executes_termination_once() {
+        let worker_args = vec!["-c".to_owned(), "sleep 30".to_owned()];
+        let worker = PersistentJsonRpcWorker::spawn(
+            "/bin/sh",
+            &worker_args,
+            FrameMode::Ndjson,
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .expect("spawn worker");
+
+        let err = worker
+            .query::<serde_json::Value, serde_json::Value>(
+                "query",
+                serde_json::json!({}),
+                Duration::from_millis(30),
+            )
+            .expect_err("slow worker must time out");
+        assert!(matches!(err, JsonRpcError::TimedOut));
+        assert!(worker.is_terminated());
+        assert_eq!(worker.terminate_executions.load(Ordering::Acquire), 1);
+
+        let follow_up_started = std::time::Instant::now();
+        worker.terminate();
+        worker.terminate();
+        assert_eq!(worker.terminate_executions.load(Ordering::Acquire), 1);
+        assert!(matches!(
+            worker.query::<serde_json::Value, serde_json::Value>(
+                "query",
+                serde_json::json!({}),
+                Duration::from_millis(30),
+            ),
+            Err(JsonRpcError::WorkerExited)
+        ));
+        drop(worker);
+        assert!(
+            follow_up_started.elapsed() < Duration::from_millis(50),
+            "post-timeout terminate + drop must not sleep or re-signal, took {:?}",
+            follow_up_started.elapsed()
+        );
+    }
+
+    #[test]
+    fn worker_config_respects_allowed_sensitive_env() {
+        let worker_args = vec![
+            "-c".to_owned(),
+            r#"while IFS= read -r line; do id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); printf '{"jsonrpc":"2.0","id":%s,"result":{"pid":"%s","tok":"%s","host":"%s"}}\n' "$id" "${SPARKFLOW_PLUGIN_ID:-UNSET}" "${SPARKFLOW_VAR_API_TOKEN:-UNSET}" "${SPARKFLOW_SCRIPT_HOST_TOKEN:-UNSET}"; done"#.to_owned(),
+        ];
+        let mut env = BTreeMap::new();
+        env.insert("SPARKFLOW_PLUGIN_ID".into(), "demo".into());
+        env.insert("SPARKFLOW_VAR_API_TOKEN".into(), "var-secret".into());
+        env.insert("SPARKFLOW_SCRIPT_HOST_TOKEN".into(), "host-secret".into());
+
+        let mut config = PersistentWorkerConfig::new("/bin/sh");
+        config.args = worker_args;
+        config.allowed_sensitive_env = crate::env::allowed_plugin_runtime_env_keys(&env);
+        let worker =
+            PersistentJsonRpcWorker::spawn_config_with_env(config, &env).expect("spawn worker");
+        let response: serde_json::Value = worker
+            .query("query", serde_json::json!({}), Duration::from_millis(200))
+            .expect("worker response");
+        assert_eq!(response["pid"], "demo");
+        assert_eq!(response["tok"], "var-secret");
+        assert_eq!(response["host"], "UNSET");
     }
 }

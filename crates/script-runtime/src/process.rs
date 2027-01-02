@@ -303,6 +303,8 @@ impl ScriptProcessRunner {
         // `(dev, ino)` and digest right before spawn.
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut spawn_program = spec.program.clone();
+        #[cfg(target_os = "linux")]
+        let mut spawned_via_proc_fd = false;
         let mut _held_program_file: Option<fs::File> = None;
         let mut _held_script_file: Option<fs::File> = None;
         #[cfg(unix)]
@@ -326,6 +328,7 @@ impl ScriptProcessRunner {
                 if !crate::file_identity::is_shebang_file(&mut fresh_for_magic) {
                     spawn_program =
                         PathBuf::from(format!("/proc/self/fd/{}", fresh_for_magic.as_raw_fd()));
+                    spawned_via_proc_fd = true;
                 }
                 _held_program_file = Some(fresh_for_magic);
             }
@@ -369,6 +372,11 @@ impl ScriptProcessRunner {
         }
 
         let mut command = Command::new(&spawn_program);
+        #[cfg(target_os = "linux")]
+        if spawned_via_proc_fd {
+            use std::os::unix::process::CommandExt;
+            command.arg0(&spec.program);
+        }
         command
             .args(&spec.args)
             .stdin(Stdio::null())
@@ -970,5 +978,29 @@ mod tests {
             .run(&ok_spec, None)
             .expect("absolute executable must run");
         assert_eq!(output.stdout, b"exact");
+    }
+
+    #[test]
+    fn verified_binary_spawn_preserves_program_argv0() {
+        let sh_path = fs::canonicalize("/bin/sh").expect("canonical /bin/sh");
+        let verified =
+            open_verified_file(&sh_path, true, MAX_VERIFY_PROGRAM_BYTES).expect("verify /bin/sh");
+        let runner = ScriptProcessRunner::new(RunnerConfig {
+            require_absolute_program: true,
+            ..RunnerConfig::default()
+        });
+        let mut spec = ProcessSpec::new(&sh_path);
+        spec.args = vec!["-c".into(), "printf '%s' \"$0\"".into()];
+        spec.expected_program_identity = Some(verified.identity);
+        spec.expected_program_sha256 = Some(verified.sha256);
+        spec.verified_program_file = Some(verified.handle);
+
+        let output = runner.run(&spec, None).expect("verified shell must run");
+        let argv0 = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            argv0,
+            sh_path.to_string_lossy(),
+            "argv[0] must match spec.program rather than /proc/self/fd/<fd>"
+        );
     }
 }

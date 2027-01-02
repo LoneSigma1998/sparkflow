@@ -862,3 +862,172 @@ fn path_hijack_and_binary_substitution_are_blocked_end_to_end() {
     drop(client);
     join.join().expect("server thread").expect("serve");
 }
+
+#[test]
+fn plugin_runtime_env_allowlist_delivers_contract_vars_and_strips_secrets() {
+    let (server, token) = ScriptHostServer::bind(HostConfig {
+        timeout: Duration::from_secs(2),
+        ..HostConfig::default()
+    })
+    .expect("bind");
+    let path = server.socket_path().to_owned();
+    let join = thread::spawn(move || server.serve_once());
+    let mut client = ScriptHostClient::connect(path, &token).expect("connect");
+
+    let mut env = BTreeMap::new();
+    env.insert("SPARKFLOW_PLUGIN_ID".into(), "git-quick-status".into());
+    env.insert("SPARKFLOW_QUERY".into(), "status".into());
+    env.insert(
+        "SPARKFLOW_VARIABLES_JSON".into(),
+        "{\"tier\":\"pro\"}".into(),
+    );
+    env.insert("SPARKFLOW_MODIFIER".into(), "cmd".into());
+    env.insert("SPARKFLOW_GRANT_ID".into(), "grant-42".into());
+    env.insert("SPARKFLOW_VAR_API_TOKEN".into(), "var-api-tok".into());
+    env.insert("SPARKFLOW_SCRIPT_HOST_TOKEN".into(), "host-secret".into());
+    env.insert("SPARKFLOW_SESSION_TOKEN".into(), "session-secret".into());
+    env.insert("AWS_SECRET_ACCESS_KEY".into(), "aws-secret".into());
+    env.insert("OPENAI_API_KEY".into(), "openai-secret".into());
+
+    // 1. Oneshot execution delivers allowlisted SPARKFLOW_* runtime contract vars
+    //    (including SPARKFLOW_VAR_* even when ending in _TOKEN) and strips secrets.
+    let mut oneshot = pure_query_spec(
+        "/bin/sh",
+        &[
+            "-c",
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+             \"${SPARKFLOW_PLUGIN_ID-UNSET}\" \
+             \"${SPARKFLOW_QUERY-UNSET}\" \
+             \"${SPARKFLOW_VARIABLES_JSON-UNSET}\" \
+             \"${SPARKFLOW_MODIFIER-UNSET}\" \
+             \"${SPARKFLOW_GRANT_ID-UNSET}\" \
+             \"${SPARKFLOW_VAR_API_TOKEN-UNSET}\" \
+             \"${SPARKFLOW_SCRIPT_HOST_TOKEN-UNSET}\" \
+             \"${SPARKFLOW_SESSION_TOKEN-UNSET}\" \
+             \"${AWS_SECRET_ACCESS_KEY-UNSET}\" \
+             \"${OPENAI_API_KEY-UNSET}\"",
+        ],
+    );
+    oneshot.env = env.clone();
+    let output = client
+        .run_oneshot("env-allowlist-oneshot", oneshot)
+        .expect("oneshot env allowlist");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "git-quick-status|status|{\"tier\":\"pro\"}|cmd|grant-42|var-api-tok|UNSET|UNSET|UNSET|UNSET"
+    );
+
+    // 2. Persistent worker execution enforces the exact same allowlist and secret stripping.
+    let mut persistent = pure_query_spec(
+        "/bin/sh",
+        &[
+            "-c",
+            r#"while IFS= read -r line; do id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p'); printf '{"jsonrpc":"2.0","id":%s,"result":{"variables":%s,"items":[{"title":"%s|%s|%s|%s|%s|%s|%s|%s|%s"}]}}\n' "$id" "${SPARKFLOW_VARIABLES_JSON-null}" "${SPARKFLOW_PLUGIN_ID-UNSET}" "${SPARKFLOW_QUERY-UNSET}" "${SPARKFLOW_MODIFIER-UNSET}" "${SPARKFLOW_GRANT_ID-UNSET}" "${SPARKFLOW_VAR_API_TOKEN-UNSET}" "${SPARKFLOW_SCRIPT_HOST_TOKEN-UNSET}" "${SPARKFLOW_SESSION_TOKEN-UNSET}" "${AWS_SECRET_ACCESS_KEY-UNSET}" "${OPENAI_API_KEY-UNSET}"; done"#,
+        ],
+    );
+    persistent.env = env;
+    let (_, alfred) = client
+        .query_persistent_worker("env-allowlist-worker", "worker-env-1", persistent)
+        .expect("persistent worker env allowlist");
+    let alfred = alfred.expect("persistent worker alfred response");
+    assert_eq!(
+        alfred.variables.as_ref().and_then(|vars| vars.get("tier")),
+        Some(&json!("pro"))
+    );
+    assert_eq!(
+        alfred.items[0].title,
+        "git-quick-status|status|cmd|grant-42|var-api-tok|UNSET|UNSET|UNSET|UNSET"
+    );
+
+    drop(client);
+    join.join().expect("server thread").expect("serve");
+}
+
+#[test]
+fn bind_creates_missing_parent_dir_with_0700_and_rejects_symlinks() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    let base = tempfile::tempdir().expect("tempdir");
+
+    // 1. Missing nested parent dir is created atomically with 0o700 permissions.
+    let nested = base.path().join("missing-a").join("missing-b");
+    let (server, _token) = ScriptHostServer::bind(HostConfig {
+        parent_dir: Some(nested.clone()),
+        ..HostConfig::default()
+    })
+    .expect("bind with missing nested parent");
+    let nested_meta = std::fs::symlink_metadata(&nested).expect("nested metadata");
+    assert!(nested_meta.is_dir());
+    assert_eq!(
+        nested_meta.mode() & 0o777,
+        0o700,
+        "newly created socket parent must have 0o700 permissions"
+    );
+    let parent_a_meta =
+        std::fs::symlink_metadata(base.path().join("missing-a")).expect("parent_a metadata");
+    assert_eq!(
+        parent_a_meta.mode() & 0o777,
+        0o700,
+        "newly created intermediate directory must also have 0o700 permissions"
+    );
+    drop(server);
+
+    // 2. Live symlink to an existing directory is rejected fail-closed without mutating target.
+    let real_target = base.path().join("real-target");
+    std::fs::create_dir(&real_target).expect("mkdir real_target");
+    std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod 0755");
+    let link_dir = base.path().join("link-parent");
+    symlink(&real_target, &link_dir).expect("symlink to real_target");
+    assert!(
+        ScriptHostServer::bind(HostConfig {
+            parent_dir: Some(link_dir.clone()),
+            ..HostConfig::default()
+        })
+        .is_err(),
+        "symlink parent dir must be rejected"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&real_target)
+            .expect("target meta")
+            .mode()
+            & 0o777,
+        0o755,
+        "rejected symlink bind must not mutate target directory mode"
+    );
+
+    // 3. Symlink with trailing slash is also rejected fail-closed.
+    let link_with_slash = std::path::PathBuf::from(format!("{}/", link_dir.display()));
+    assert!(
+        ScriptHostServer::bind(HostConfig {
+            parent_dir: Some(link_with_slash),
+            ..HostConfig::default()
+        })
+        .is_err(),
+        "trailing-slash symlink parent dir must be rejected"
+    );
+
+    // 4. Dangling symlink is rejected fail-closed.
+    let dangling = base.path().join("dangling-parent");
+    symlink(base.path().join("does-not-exist"), &dangling).expect("dangling symlink");
+    assert!(
+        ScriptHostServer::bind(HostConfig {
+            parent_dir: Some(dangling),
+            ..HostConfig::default()
+        })
+        .is_err(),
+        "dangling symlink parent dir must be rejected"
+    );
+
+    // 5. Regular file as parent dir is rejected fail-closed.
+    let regular = base.path().join("not-a-dir");
+    std::fs::write(&regular, b"file").expect("write regular file");
+    assert!(
+        ScriptHostServer::bind(HostConfig {
+            parent_dir: Some(regular),
+            ..HostConfig::default()
+        })
+        .is_err(),
+        "regular file parent must be rejected"
+    );
+}

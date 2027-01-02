@@ -127,6 +127,44 @@ pub fn default_controlled_path() -> String {
     try_default_controlled_path().unwrap_or_default()
 }
 
+/// Returns `true` iff `key` is an explicitly allowed Sparkflow plugin runtime
+/// contract environment variable.
+///
+/// Allows only:
+/// - Exact contract keys: `SPARKFLOW_PLUGIN_ID`, `SPARKFLOW_QUERY`,
+///   `SPARKFLOW_VARIABLES_JSON`, `SPARKFLOW_MODIFIER`, `SPARKFLOW_GRANT_ID`
+/// - Validated plugin variable keys: `SPARKFLOW_VAR_<SUFFIX>` where `<SUFFIX>`
+///   is non-empty and consists strictly of ASCII alphanumeric characters or `_`.
+///
+/// Strictly rejects host/internal secrets (`SPARKFLOW_WASM_HOST_*`,
+/// `SPARKFLOW_SCRIPT_HOST_*`, `SPARKFLOW_CONTROL_PLANE_*`,
+/// `SPARKFLOW_SESSION_TOKEN`, `AWS_*`, `OPENAI_*`, `ANTHROPIC_*`, `GEMINI_*`,
+/// and any non-allowlisted `*_SECRET`/`*_TOKEN`/`*_API_KEY`/`*_PASSWORD`/`*_PRIVATE_KEY`).
+pub fn is_allowed_plugin_runtime_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "SPARKFLOW_PLUGIN_ID"
+            | "SPARKFLOW_QUERY"
+            | "SPARKFLOW_VARIABLES_JSON"
+            | "SPARKFLOW_MODIFIER"
+            | "SPARKFLOW_GRANT_ID"
+    ) || key.strip_prefix("SPARKFLOW_VAR_").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+/// Collects the subset of keys in `env` permitted by
+/// [`is_allowed_plugin_runtime_env_key`].
+pub fn allowed_plugin_runtime_env_keys(env: &BTreeMap<String, String>) -> BTreeSet<String> {
+    env.keys()
+        .filter(|key| is_allowed_plugin_runtime_env_key(key))
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn sanitized_environment(
     controlled_path: &str,
     explicit: &BTreeMap<String, String>,
@@ -287,5 +325,106 @@ mod tests {
         )
         .expect("verified Windows root should succeed");
         assert_eq!(ok, r"D:\WinOS\System32;D:\WinOS");
+    }
+
+    #[test]
+    fn plugin_runtime_env_allowlist_permits_contract_keys_and_blocks_secrets() {
+        for allowed in [
+            "SPARKFLOW_PLUGIN_ID",
+            "SPARKFLOW_QUERY",
+            "SPARKFLOW_VARIABLES_JSON",
+            "SPARKFLOW_MODIFIER",
+            "SPARKFLOW_GRANT_ID",
+            "SPARKFLOW_VAR_API_TOKEN",
+            "SPARKFLOW_VAR_MY_SECRET",
+            "SPARKFLOW_VAR_DB_PASSWORD",
+            "SPARKFLOW_VAR_tier_1",
+        ] {
+            assert!(
+                is_allowed_plugin_runtime_env_key(allowed),
+                "expected allowlisted key: {allowed}"
+            );
+        }
+
+        for blocked in [
+            "SPARKFLOW_VAR_",
+            "SPARKFLOW_VAR_BAD-KEY",
+            "SPARKFLOW_VAR_BAD KEY",
+            "SPARKFLOW_VAR_BAD=1",
+            "sparkflow_var_lower",
+            "sparkflow_plugin_id",
+            "SPARKFLOW_SCRIPT_HOST_TOKEN",
+            "SPARKFLOW_SCRIPT_HOST_DIR",
+            "SPARKFLOW_WASM_HOST_TOKEN",
+            "SPARKFLOW_CONTROL_PLANE_TOKEN",
+            "SPARKFLOW_SESSION_TOKEN",
+            "SPARKFLOW_SECRET",
+            "AWS_SECRET_ACCESS_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "APP_TOKEN",
+            "DB_PASSWORD",
+            "SSH_PRIVATE_KEY",
+            "PATH",
+        ] {
+            assert!(
+                !is_allowed_plugin_runtime_env_key(blocked),
+                "expected blocked key: {blocked}"
+            );
+        }
+
+        let mut explicit = BTreeMap::new();
+        explicit.insert("SPARKFLOW_PLUGIN_ID".into(), "git-quick-status".into());
+        explicit.insert("SPARKFLOW_QUERY".into(), "status".into());
+        explicit.insert(
+            "SPARKFLOW_VARIABLES_JSON".into(),
+            "{\"env\":\"dev\"}".into(),
+        );
+        explicit.insert("SPARKFLOW_MODIFIER".into(), "cmd".into());
+        explicit.insert("SPARKFLOW_GRANT_ID".into(), "grant-1".into());
+        explicit.insert("SPARKFLOW_VAR_API_TOKEN".into(), "var-tok".into());
+        explicit.insert("SPARKFLOW_SCRIPT_HOST_TOKEN".into(), "host-tok".into());
+        explicit.insert("SPARKFLOW_SESSION_TOKEN".into(), "sess-tok".into());
+        explicit.insert("AWS_SECRET_ACCESS_KEY".into(), "aws-sec".into());
+        explicit.insert("OPENAI_API_KEY".into(), "sk-test".into());
+        explicit.insert("PATH".into(), "/evil/bin".into());
+
+        let allowed = allowed_plugin_runtime_env_keys(&explicit);
+        let sanitized = sanitized_environment("/usr/bin:/bin", &explicit, &allowed);
+        assert_eq!(
+            sanitized.get("PATH").map(String::as_str),
+            Some("/usr/bin:/bin")
+        );
+        assert_eq!(
+            sanitized.get("SPARKFLOW_PLUGIN_ID").map(String::as_str),
+            Some("git-quick-status")
+        );
+        assert_eq!(
+            sanitized.get("SPARKFLOW_QUERY").map(String::as_str),
+            Some("status")
+        );
+        assert_eq!(
+            sanitized
+                .get("SPARKFLOW_VARIABLES_JSON")
+                .map(String::as_str),
+            Some("{\"env\":\"dev\"}")
+        );
+        assert_eq!(
+            sanitized.get("SPARKFLOW_MODIFIER").map(String::as_str),
+            Some("cmd")
+        );
+        assert_eq!(
+            sanitized.get("SPARKFLOW_GRANT_ID").map(String::as_str),
+            Some("grant-1")
+        );
+        assert_eq!(
+            sanitized.get("SPARKFLOW_VAR_API_TOKEN").map(String::as_str),
+            Some("var-tok")
+        );
+        assert!(!sanitized.contains_key("SPARKFLOW_SCRIPT_HOST_TOKEN"));
+        assert!(!sanitized.contains_key("SPARKFLOW_SESSION_TOKEN"));
+        assert!(!sanitized.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!sanitized.contains_key("OPENAI_API_KEY"));
     }
 }
