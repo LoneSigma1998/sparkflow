@@ -91,6 +91,23 @@ impl StudioSessionHandle {
         }
         Ok(())
     }
+
+    /// Reaps the exited `sparkflow-studio` watchdog thread and releases all session resources.
+    pub fn finish_reap(mut self) {
+        let _ = self.wait();
+    }
+}
+
+/// Launches `sparkflow-studio` on demand and returns its live [`StudioSessionHandle`] so
+/// the async launcher can persist it and prevent duplicate concurrent Studio processes.
+pub(crate) fn launch_studio_on_demand(data_dir: &Path) -> io::Result<Option<StudioSessionHandle>> {
+    let Some(bin_dir) = current_exe_dir() else {
+        eprintln!(
+            "sparkflow-bar: unable to determine executable directory; skipping sparkflow-studio launch"
+        );
+        return Ok(None);
+    };
+    StudioSessionHandle::launch(&bin_dir, data_dir)
 }
 
 /// Launches `sparkflow-studio` on demand if the sibling binary exists alongside the
@@ -99,13 +116,7 @@ impl StudioSessionHandle {
 /// Returns `Ok(true)` if the independent Studio process was spawned, or `Ok(false)` if
 /// the sibling binary is absent (logged cleanly without panicking).
 pub fn spawn_studio_on_demand(data_dir: &Path) -> io::Result<bool> {
-    let Some(bin_dir) = current_exe_dir() else {
-        eprintln!(
-            "sparkflow-bar: unable to determine executable directory; skipping sparkflow-studio launch"
-        );
-        return Ok(false);
-    };
-    spawn_studio_from_dir(&bin_dir, data_dir)
+    Ok(launch_studio_on_demand(data_dir)?.is_some())
 }
 
 /// Launches `sparkflow-studio` from an explicit binary directory.

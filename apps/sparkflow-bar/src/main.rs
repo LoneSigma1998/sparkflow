@@ -167,6 +167,19 @@ fn windows_paste_feedback(
 }
 
 #[cfg(target_os = "windows")]
+fn handle_windows_paste_outcome(
+    runtime: &dyn BarRuntime,
+    result: Result<sparkflow_platform_windows::PasteDeliveryOutcome, String>,
+) -> bool {
+    if let Some((title, body)) = windows_paste_feedback(result) {
+        eprintln!("sparkflow-bar: {title}: {body}");
+        runtime.report_paste_delivery_notice(title.to_owned(), body);
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
 fn init_verified_windows_system_root() -> Result<(), String> {
     let Some(dir) = sparkflow_platform_windows::trusted_roots::system_windows_dir() else {
         return Err(
@@ -415,9 +428,8 @@ fn main() {
             if let Some(paste_text) = hide_runtime.consume_paste_to_frontmost_text() {
                 let result =
                     sparkflow_platform_windows::paste_to_previous_app_detailed(&paste_text);
-                if let Some((title, body)) = windows_paste_feedback(result) {
-                    eprintln!("sparkflow-bar: {title}: {body}");
-                    hide_runtime.report_paste_delivery_notice(title.to_owned(), body);
+                if !handle_windows_paste_outcome(hide_runtime.as_ref(), result) {
+                    return false;
                 }
             }
             hide_runtime.should_hide_after_action()
@@ -621,5 +633,19 @@ mod tests {
             .expect("error must surface feedback");
         assert!(title.contains("失败"));
         assert!(body.contains("clipboard locked"));
+
+        let runtime = LocalSnapshotRuntime::new(demo_snapshot(ScreenshotMode::List));
+        assert!(handle_windows_paste_outcome(
+            &runtime,
+            Ok(PasteDeliveryOutcome::Pasted)
+        ));
+        assert!(!handle_windows_paste_outcome(
+            &runtime,
+            Ok(PasteDeliveryOutcome::CopiedOnlyForegroundLost)
+        ));
+        assert!(!handle_windows_paste_outcome(
+            &runtime,
+            Ok(PasteDeliveryOutcome::CopiedOnlyWriteFailed)
+        ));
     }
 }

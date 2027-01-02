@@ -6,7 +6,7 @@ mod runtime_queue;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -15,7 +15,9 @@ use sparkflow_core_kernel::{
     PermissionChoice, SparkflowKernel,
 };
 use sparkflow_core_search::SearchItem;
-use sparkflow_ui_protocol::{KeyboardMode, UiIntent, UiIntentKind, UiStateSnapshot};
+use sparkflow_ui_protocol::{
+    Component, KeyboardMode, SemanticNode, UiIntent, UiIntentKind, UiStateSnapshot,
+};
 
 use crate::plugin_merge::{
     collect_result_items, count_result_items, deduplicate_plugin_items, merge_plugin_items,
@@ -45,6 +47,7 @@ pub(crate) fn spawn_kernel_worker(
     executor: Arc<dyn ActionExecutor>,
     bridge: Arc<WarmPluginBridge>,
     shared: Arc<SharedRuntimeState>,
+    paste_notice_completions: Arc<Mutex<VecDeque<RuntimeCompletion>>>,
     wake_tx: Weak<SyncSender<WorkerCommand>>,
     rx: Receiver<WorkerCommand>,
 ) -> Result<JoinHandle<()>, KernelError> {
@@ -60,10 +63,13 @@ pub(crate) fn spawn_kernel_worker(
                 executor,
                 bridge,
                 shared,
+                paste_notice_completions,
                 wake_tx,
                 active_search_sequence: None,
                 active_query: None,
                 published_sequence: initial_seq,
+                published_snapshot_sequence: initial_seq,
+                notice_seq_bump_pending: false,
                 local_count: initial_local,
                 selected_index: initial_selected,
                 plugin_items: Vec::new(),
@@ -83,10 +89,13 @@ struct KernelWorker {
     executor: Arc<dyn ActionExecutor>,
     bridge: Arc<WarmPluginBridge>,
     shared: Arc<SharedRuntimeState>,
+    paste_notice_completions: Arc<Mutex<VecDeque<RuntimeCompletion>>>,
     wake_tx: Weak<SyncSender<WorkerCommand>>,
     active_search_sequence: Option<u64>,
     active_query: Option<String>,
     published_sequence: u64,
+    published_snapshot_sequence: u64,
+    notice_seq_bump_pending: bool,
     local_count: usize,
     selected_index: usize,
     plugin_items: Vec<SearchItem>,
@@ -160,6 +169,7 @@ impl KernelWorker {
                 let _ = reply.try_send(Err(KernelError::Poisoned));
             }
         }
+        self.flush_paste_notice_completions();
     }
 
     fn drain_overflow(&mut self, queue: &mut VecDeque<WorkerCommand>) -> bool {
@@ -248,16 +258,24 @@ impl KernelWorker {
             }
             WorkerCommand::PasteDeliveryNotice { title, body } => {
                 let current = self.shared.snapshot.load_full();
-                let next_seq = self.published_sequence.max(current.sequence);
+                let next_seq = self
+                    .published_snapshot_sequence
+                    .max(current.sequence)
+                    .saturating_add(1);
                 if let Some(updated) =
                     build_paste_delivery_notice_snapshot(&current, next_seq, &title, &body)
                 {
+                    self.published_snapshot_sequence =
+                        self.published_snapshot_sequence.max(updated.sequence);
+                    self.notice_seq_bump_pending = true;
                     self.shared.snapshot.store(updated);
                 }
+                self.shared.set_keep_open();
                 let _ = self.kernel.audit_log().append_value(
                     "smart_clipboard.paste_delivery",
                     serde_json::json!({ "title": title, "body": body }),
                 );
+                self.flush_paste_notice_completions();
             }
             WorkerCommand::WakeOverflow | WorkerCommand::Shutdown => {}
         }
@@ -594,7 +612,7 @@ impl KernelWorker {
             let mut restored = (*prev).clone();
             restored.sequence = seq.max(self.published_sequence);
             self.published_sequence = self.published_sequence.max(restored.sequence);
-            self.shared.snapshot.store(Arc::new(restored));
+            self.store_snapshot(Arc::new(restored));
         }
         self.shared.sync_outcome(
             Some(ExecutionOutcome::keep_open(false, "已关闭大字预览")),
@@ -616,7 +634,7 @@ impl KernelWorker {
         {
             self.largetype_restore = Some(Arc::new(snap.clone()));
             self.published_sequence = self.published_sequence.max(overlay.sequence);
-            self.shared.snapshot.store(overlay);
+            self.store_snapshot(overlay);
             self.shared.sync_outcome(
                 Some(ExecutionOutcome::keep_open(
                     false,
@@ -685,16 +703,29 @@ impl KernelWorker {
                 return;
             }
         }
-        if let Some(copy_mod) = parse_plugin_copy_key(kl)
-            && let Some((wf, meta)) = self.selected_plugin_meta(snap)
-            && let Some(text) = resolve_copy_for_modifier(&meta, copy_mod.as_deref())
-        {
-            let kind = ActionKind::CopyText {
-                text,
-                label: "插件结果".into(),
-            };
-            self.execute_keep_open(wf, kind, "plugin.copy_keep_open", done);
-            return;
+        if let Some(copy_mod) = parse_plugin_copy_key(kl) {
+            if let Some((wf, meta)) = self.selected_plugin_meta(snap) {
+                if let Some(text) = resolve_copy_for_modifier(&meta, copy_mod.as_deref()) {
+                    let kind = ActionKind::CopyText {
+                        text,
+                        label: "插件结果".into(),
+                    };
+                    self.execute_keep_open(wf, kind, "plugin.copy_keep_open", done);
+                    return;
+                }
+            } else if copy_mod.is_none() {
+                if let Some((wf, text, label)) = resolve_non_plugin_copy_payload(snap) {
+                    let kind = ActionKind::CopyText {
+                        text,
+                        label: label.into(),
+                    };
+                    self.execute_keep_open(wf, kind, "list.copy_keep_open", done);
+                } else {
+                    self.shared.set_keep_open();
+                    done();
+                }
+                return;
+            }
         }
         if matches!(kl, "up" | "arrowup") {
             self.largetype_restore = None;
@@ -707,6 +738,11 @@ impl KernelWorker {
             if self.try_move_merged_selection(seq, SelectionMove::Down, &done) {
                 return;
             }
+        }
+        if is_ctrl_digit_key(kl) {
+            self.shared.set_keep_open();
+            done();
+            return;
         }
         if let Some(index) = parse_quick_select_index(&key) {
             match workflow_id_at(snap, index) {
@@ -856,7 +892,7 @@ impl KernelWorker {
                 self.rejected_quicklooks.clear();
                 self.published_sequence = self.published_sequence.max(snapshot.sequence);
                 self.selected_index = snapshot.keyboard.selected_index;
-                self.shared.snapshot.store(Arc::new(*snapshot));
+                self.store_snapshot(Arc::new(*snapshot));
                 self.shared.sync_outcome(self.kernel.last_outcome(), None);
             }
             ExternalDispatchResult::Executed { outcome, auth_seq } => {
@@ -940,7 +976,7 @@ impl KernelWorker {
         self.plugin_items.clear();
         self.plugin_metas.clear();
         self.rejected_quicklooks.clear();
-        self.shared.snapshot.store(snap);
+        self.store_snapshot(snap);
     }
 
     fn publish_merged(&mut self, base: &UiStateSnapshot, index: usize) -> bool {
@@ -955,8 +991,37 @@ impl KernelWorker {
         };
         self.selected_index = merged.keyboard.selected_index;
         self.published_sequence = self.published_sequence.max(merged.sequence);
-        self.shared.snapshot.store(merged);
+        self.store_snapshot(merged);
         true
+    }
+
+    fn store_snapshot(&mut self, snap: Arc<UiStateSnapshot>) {
+        if snap.sequence < self.published_snapshot_sequence
+            || (self.notice_seq_bump_pending && snap.sequence == self.published_snapshot_sequence)
+        {
+            let mut bumped = (*snap).clone();
+            bumped.sequence = self.published_snapshot_sequence.saturating_add(1);
+            self.published_snapshot_sequence = bumped.sequence;
+            self.notice_seq_bump_pending = false;
+            self.shared.snapshot.store(Arc::new(bumped));
+        } else {
+            if snap.sequence > self.published_snapshot_sequence {
+                self.published_snapshot_sequence = snap.sequence;
+                self.notice_seq_bump_pending = false;
+            }
+            self.shared.snapshot.store(snap);
+        }
+    }
+
+    fn flush_paste_notice_completions(&self) {
+        let callbacks: Vec<RuntimeCompletion> = self
+            .paste_notice_completions
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        for done in callbacks {
+            done();
+        }
     }
 
     fn selected_plugin_meta(&self, snapshot: &UiStateSnapshot) -> Option<(String, PluginItemMeta)> {
@@ -972,6 +1037,116 @@ impl KernelWorker {
         })??;
         Some((id, meta))
     }
+}
+
+/// Extracts the best copyable payload from a non-plugin snapshot (Calculator, File, App,
+/// Web, Snippet, Demo, or general ListItem) for keep-open copy shortcuts (`⌘C`/`⇧⌘C`/`Ctrl+C`).
+pub(crate) fn resolve_non_plugin_copy_payload(
+    snapshot: &UiStateSnapshot,
+) -> Option<(String, String, &'static str)> {
+    let selected = selected_list_item(snapshot);
+    if let Some((ref id, _, _)) = selected {
+        if let Some(val) = id
+            .strip_prefix("calc:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some((id.clone(), val.to_owned(), "计算结果"));
+        }
+        if let Some(path) = id
+            .strip_prefix("file:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some((id.clone(), path.to_owned(), "文件路径"));
+        }
+        if let Some(path) = id
+            .strip_prefix("app:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some((id.clone(), path.to_owned(), "应用路径"));
+        }
+        if let Some(url) = id.strip_prefix("web:").map(str::trim)
+            && (url.starts_with("https://") || url.starts_with("http://"))
+        {
+            return Some((id.clone(), url.to_owned(), "链接"));
+        }
+    }
+    let fallback_id = selected
+        .as_ref()
+        .map(|(id, _, _)| id.clone())
+        .unwrap_or_else(|| "list:copy".into());
+    if let Some(code) = find_code_block_text(&snapshot.root, Some("detail-code")) {
+        return Some((fallback_id, code, "条目内容"));
+    }
+    if let Some(metric) = find_metric_text(&snapshot.root) {
+        return Some((fallback_id, metric, "计算结果"));
+    }
+    if let Some(code) = find_code_block_text(&snapshot.root, None) {
+        return Some((fallback_id, code, "条目内容"));
+    }
+    let (id, title, subtitle) = selected?;
+    let text = subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let t = title.trim();
+            (!t.is_empty()).then_some(t)
+        })?;
+    Some((id, text.to_owned(), "搜索结果"))
+}
+
+fn selected_list_item(snapshot: &UiStateSnapshot) -> Option<(String, String, Option<String>)> {
+    let mut items = Vec::new();
+    if let Some(results) = snapshot.root.children.iter().find(|n| n.id == "results") {
+        collect_list_item_rows(results, &mut items);
+    }
+    if items.is_empty() {
+        collect_list_item_rows(&snapshot.root, &mut items);
+    }
+    items
+        .get(snapshot.keyboard.selected_index)
+        .or_else(|| items.first())
+        .cloned()
+}
+
+fn collect_list_item_rows(node: &SemanticNode, out: &mut Vec<(String, String, Option<String>)>) {
+    if let Component::ListItem(item) = &node.component {
+        out.push((node.id.clone(), item.title.clone(), item.subtitle.clone()));
+    }
+    for child in &node.children {
+        collect_list_item_rows(child, out);
+    }
+}
+
+fn find_code_block_text(node: &SemanticNode, target_id: Option<&str>) -> Option<String> {
+    if let Component::CodeBlock(cb) = &node.component
+        && target_id.is_none_or(|id| node.id == id)
+        && !cb.code.trim().is_empty()
+    {
+        return Some(cb.code.trim().to_owned());
+    }
+    node.children
+        .iter()
+        .find_map(|child| find_code_block_text(child, target_id))
+}
+
+fn find_metric_text(node: &SemanticNode) -> Option<String> {
+    if let Component::Metric(metric) = &node.component
+        && !metric.value.trim().is_empty()
+    {
+        return Some(metric.value.trim().to_owned());
+    }
+    node.children.iter().find_map(find_metric_text)
+}
+
+fn is_ctrl_digit_key(kl: &str) -> bool {
+    ["ctrl+", "control+"]
+        .iter()
+        .find_map(|p| kl.strip_prefix(p))
+        .is_some_and(|d| d.len() == 1 && (b'1'..=b'9').contains(&d.as_bytes()[0]))
 }
 
 fn workflow_id_at(snapshot: &UiStateSnapshot, index: usize) -> Option<String> {
