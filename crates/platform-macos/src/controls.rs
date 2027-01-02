@@ -24,6 +24,10 @@ use crate::appkit::PanelAction;
 use crate::events::{IntentSink, RefreshCallback, search_intent, should_ignore_search_text};
 use crate::shortcuts::{KeyAction, classify_escape};
 
+pub(crate) const DECISION_TAG_BASE: isize = 50_000;
+pub(crate) const CHIP_TAG_BASE: isize = 100_000;
+pub(crate) const BUTTON_TARGET_TAG_BASE: isize = 200_000;
+
 pub struct PanelIvars {
     pub action: Rc<dyn Fn(PanelAction)>,
 }
@@ -43,10 +47,12 @@ define_class!(
         #[unsafe(method(buttonPressed:))]
         fn button_pressed(&self, sender: &NSButton) {
             let tag = sender.tag();
-            if tag >= 1000 {
-                (self.ivars().action)(PanelAction::Chip((tag - 1000) as usize));
-            } else if tag >= 100 {
-                (self.ivars().action)(PanelAction::Decision((tag - 100) as usize));
+            if tag >= BUTTON_TARGET_TAG_BASE {
+                (self.ivars().action)(PanelAction::Button((tag - BUTTON_TARGET_TAG_BASE) as usize));
+            } else if tag >= CHIP_TAG_BASE {
+                (self.ivars().action)(PanelAction::Chip((tag - CHIP_TAG_BASE) as usize));
+            } else if tag >= DECISION_TAG_BASE {
+                (self.ivars().action)(PanelAction::Decision((tag - DECISION_TAG_BASE) as usize));
             } else if tag >= 0 {
                 (self.ivars().action)(PanelAction::Row(tag as usize));
             }
@@ -125,9 +131,7 @@ define_class!(
 
     unsafe impl NSObjectProtocol for SearchDelegate {}
 
-    unsafe impl NSControlTextEditingDelegate for SearchDelegate {}
-
-    unsafe impl NSTextFieldDelegate for SearchDelegate {
+    unsafe impl NSControlTextEditingDelegate for SearchDelegate {
         #[unsafe(method(controlTextDidBeginEditing:))]
         fn control_text_did_begin_editing(&self, _notification: &NSNotification) {
             self.ivars().focused.set(true);
@@ -203,6 +207,8 @@ define_class!(
             false
         }
     }
+
+    unsafe impl NSTextFieldDelegate for SearchDelegate {}
 );
 
 impl SparkflowPanel {

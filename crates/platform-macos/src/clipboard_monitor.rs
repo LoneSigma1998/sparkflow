@@ -18,6 +18,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 #[cfg(any(target_os = "macos", test))]
+use crate::clipboard_reaper::ClipboardWorkerReaper;
+#[cfg(any(target_os = "macos", test))]
 use crate::types::ClipboardEventSink;
 
 /// Maximum UTF-8 payload read from a single clipboard change (2 MiB).
@@ -429,12 +431,12 @@ impl ClipboardWorker {
             guard.take();
         }
 
-        let Some(handle_ref) = self.join_handle.as_ref() else {
-            let (lock, _) = &*self.finished;
-            return *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        };
-        if handle_ref.thread().id() == thread::current().id() {
-            let _ = self.join_handle.take();
+        if let Some(handle_ref) = self.join_handle.as_ref()
+            && handle_ref.thread().id() == thread::current().id()
+        {
+            if let Some(handle) = self.join_handle.take() {
+                ClipboardWorkerReaper::global().enqueue(handle);
+            }
             return false;
         }
 
@@ -452,6 +454,9 @@ impl ClipboardWorker {
             }
             true
         } else {
+            if let Some(handle) = self.join_handle.take() {
+                ClipboardWorkerReaper::global().enqueue(handle);
+            }
             false
         }
     }
@@ -462,6 +467,9 @@ impl Drop for ClipboardWorker {
     fn drop(&mut self) {
         if !self.shutdown_attempted {
             let _ = self.shutdown_bounded(CLIPBOARD_DROP_SHUTDOWN_TIMEOUT);
+        }
+        if let Some(handle) = self.join_handle.take() {
+            ClipboardWorkerReaper::global().enqueue(handle);
         }
     }
 }
@@ -989,50 +997,65 @@ mod tests {
         assert!(!delivered[0].is_transient);
     }
 
-    #[test]
-    fn shutdown_bounded_returns_promptly_when_capture_is_stalled() {
-        use std::time::Instant;
+    struct StalledWorkerFixture {
+        worker: ClipboardWorker,
+        sender: ClipboardTickSender,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        worker_exited: Arc<AtomicBool>,
+        saw_stop: Arc<AtomicBool>,
+        sink_called: Arc<AtomicBool>,
+    }
 
-        let entered = Arc::new((Mutex::new(false), Condvar::new()));
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        let saw_stop = Arc::new(AtomicBool::new(false));
-        let sink_called = Arc::new(AtomicBool::new(false));
+    impl StalledWorkerFixture {
+        fn spawn_entered(max_wait: Duration) -> Self {
+            struct ExitMarker(Arc<AtomicBool>);
+            impl Drop for ExitMarker {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
 
-        let entered_worker = Arc::clone(&entered);
-        let release_worker = Arc::clone(&release);
-        let saw_stop_worker = Arc::clone(&saw_stop);
-        let sink_called_cb = Arc::clone(&sink_called);
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let worker_exited = Arc::new(AtomicBool::new(false));
+            let saw_stop = Arc::new(AtomicBool::new(false));
+            let sink_called = Arc::new(AtomicBool::new(false));
 
-        let mut stalled_worker = ClipboardWorker::spawn_with_stop(
-            move |change_count, stop| {
-                let (lock, cvar) = &*entered_worker;
-                *lock.lock().expect("lock") = true;
-                cvar.notify_all();
+            let entered_worker = Arc::clone(&entered);
+            let release_worker = Arc::clone(&release);
+            let exit_marker = ExitMarker(Arc::clone(&worker_exited));
+            let saw_stop_worker = Arc::clone(&saw_stop);
+            let sink_called_cb = Arc::clone(&sink_called);
 
-                // Simulate a pasteboard/AppKit call stalled for 500ms.
-                let (gate_lock, gate_cvar) = &*release_worker;
-                let released = gate_lock.lock().expect("lock");
-                let _ = gate_cvar
-                    .wait_timeout_while(released, Duration::from_millis(500), |done| !*done)
-                    .expect("wait");
-                saw_stop_worker.store(stop.load(Ordering::Acquire), Ordering::Release);
-                Some(build_clipboard_event(
-                    "Notes",
-                    Some("com.apple.Notes".to_owned()),
-                    &["public.utf8-plain-text"],
-                    Some(format!("stalled-{change_count}")),
-                    None,
-                ))
-            },
-            Arc::new(move |_event| {
-                sink_called_cb.store(true, Ordering::Release);
-            }),
-        )
-        .expect("spawn stalled worker");
+            let worker = ClipboardWorker::spawn_with_stop(
+                move |change_count, stop| {
+                    let _marker = &exit_marker;
+                    let (lock, cvar) = &*entered_worker;
+                    *lock.lock().expect("lock") = true;
+                    cvar.notify_all();
 
-        let sender = stalled_worker.tick_sender();
-        assert_eq!(sender.try_notify(1), TickDispatch::Queued);
-        {
+                    let (gate_lock, gate_cvar) = &*release_worker;
+                    let released = gate_lock.lock().expect("lock");
+                    let _ = gate_cvar
+                        .wait_timeout_while(released, max_wait, |done| !*done)
+                        .expect("wait");
+                    saw_stop_worker.store(stop.load(Ordering::Acquire), Ordering::Release);
+                    Some(build_clipboard_event(
+                        "Notes",
+                        Some("com.apple.Notes".to_owned()),
+                        &["public.utf8-plain-text"],
+                        Some(format!("stalled-{change_count}")),
+                        None,
+                    ))
+                },
+                Arc::new(move |_event| {
+                    sink_called_cb.store(true, Ordering::Release);
+                }),
+            )
+            .expect("spawn stalled worker");
+
+            let sender = worker.tick_sender();
+            assert_eq!(sender.try_notify(1), TickDispatch::Queued);
             let (lock, cvar) = &*entered;
             let guard = lock.lock().expect("lock");
             let (guard, timeout) = cvar
@@ -1042,27 +1065,45 @@ mod tests {
                 !timeout.timed_out() && *guard,
                 "stalled worker never entered capture"
             );
+
+            Self {
+                worker,
+                sender,
+                release,
+                worker_exited,
+                saw_stop,
+                sink_called,
+            }
         }
 
+        fn unblock(&self) {
+            let (lock, cvar) = &*self.release;
+            *lock.lock().expect("lock") = true;
+            cvar.notify_all();
+        }
+    }
+
+    #[test]
+    fn shutdown_bounded_returns_promptly_when_capture_is_stalled() {
+        use std::time::Instant;
+
+        let mut fixture = StalledWorkerFixture::spawn_entered(Duration::from_millis(500));
+
         let started = Instant::now();
-        let joined = stalled_worker.shutdown_bounded(Duration::from_millis(40));
+        let joined = fixture.worker.shutdown_bounded(Duration::from_millis(40));
         let elapsed = started.elapsed();
         assert!(!joined, "stalled capture should hit bounded timeout");
         assert!(
             elapsed < Duration::from_millis(100),
             "shutdown_bounded stalled for {elapsed:?} (expected < 100ms)"
         );
-        assert_eq!(sender.try_notify(2), TickDispatch::Closed);
+        assert_eq!(fixture.sender.try_notify(2), TickDispatch::Closed);
 
         // Unblock and verify clean finish + no stale sink callback after stop.
-        {
-            let (lock, cvar) = &*release;
-            *lock.lock().expect("lock") = true;
-            cvar.notify_all();
-        }
-        assert!(stalled_worker.shutdown_bounded(Duration::from_secs(2)));
-        assert!(saw_stop.load(Ordering::Acquire));
-        assert!(!sink_called.load(Ordering::Acquire));
+        fixture.unblock();
+        assert!(fixture.worker.shutdown_bounded(Duration::from_secs(2)));
+        assert!(fixture.saw_stop.load(Ordering::Acquire));
+        assert!(!fixture.sink_called.load(Ordering::Acquire));
 
         // Normal (non-stalled) worker joins cleanly and returns `true`.
         let (normal_tx, normal_rx) = mpsc::channel::<NativeClipboardEvent>();
@@ -1093,5 +1134,62 @@ mod tests {
         );
         assert!(normal_worker.shutdown_bounded(Duration::from_millis(100)));
         assert_eq!(normal_sender.try_notify(2), TickDispatch::Closed);
+    }
+
+    #[test]
+    fn shutdown_bounded_transfers_stalled_handle_to_reaper_and_joins_when_unblocked() {
+        use std::time::Instant;
+
+        let mut fixture = StalledWorkerFixture::spawn_entered(Duration::from_secs(5));
+        let reaper = ClipboardWorkerReaper::global();
+        let reaped_before = reaper.total_reaped();
+
+        // 1. Bounded shutdown times out promptly (< 150ms) without blocking UI teardown.
+        let started = Instant::now();
+        let joined = fixture.worker.shutdown_bounded(Duration::from_millis(50));
+        let elapsed = started.elapsed();
+        assert!(!joined, "stalled capture should hit 50ms timeout");
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "shutdown_bounded stalled for {elapsed:?} (expected < 150ms)"
+        );
+        assert_eq!(fixture.sender.try_notify(2), TickDispatch::Closed);
+
+        // 2. Ownership of the unfinished JoinHandle was transferred to the reaper (not detached).
+        assert!(
+            fixture.worker.join_handle.is_none(),
+            "JoinHandle must be transferred out of ClipboardWorker on timeout"
+        );
+        assert!(
+            reaper.pending_count() >= 1,
+            "reaper must hold ownership of the unfinished JoinHandle"
+        );
+        assert!(!fixture.worker_exited.load(Ordering::Acquire));
+
+        // Dropping the ClipboardWorker must not block or detach the transferred handle.
+        let release = Arc::clone(&fixture.release);
+        let worker_exited = Arc::clone(&fixture.worker_exited);
+        let saw_stop = Arc::clone(&fixture.saw_stop);
+        let sink_called = Arc::clone(&fixture.sink_called);
+        let drop_started = Instant::now();
+        drop(fixture);
+        assert!(drop_started.elapsed() < Duration::from_millis(50));
+        assert!(reaper.pending_count() >= 1);
+
+        // 3. Releasing the stalled capture lets the reaper join cleanly and return pending to 0.
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().expect("lock") = true;
+            cvar.notify_all();
+        }
+        assert!(
+            reaper.wait_until_idle(Duration::from_secs(2)),
+            "reaper did not drain timed-out clipboard worker within 2s"
+        );
+        assert_eq!(reaper.pending_count(), 0);
+        assert!(reaper.total_reaped() > reaped_before);
+        assert!(worker_exited.load(Ordering::Acquire));
+        assert!(saw_stop.load(Ordering::Acquire));
+        assert!(!sink_called.load(Ordering::Acquire));
     }
 }
