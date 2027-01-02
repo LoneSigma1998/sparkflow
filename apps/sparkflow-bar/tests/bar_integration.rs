@@ -6,8 +6,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,6 +23,8 @@ use sparkflow_ui_protocol::{
     Chip, Component, KeyboardMode, SemanticNode, UiIntent, UiIntentKind, UiLimits, UiStateSnapshot,
     validate_snapshot,
 };
+
+static STARTER_E2E_LOCK: Mutex<()> = Mutex::new(());
 
 fn bar_bin() -> &'static str {
     env!("CARGO_BIN_EXE_sparkflow-bar")
@@ -466,6 +468,7 @@ fn kernel_runtime_open_with_plugins_dir_scans_custom_directory() {
 
 #[test]
 fn real_examples_plugins_smart_dev_tools_and_timestamp_converter_e2e() {
+    let _e2e_lock = STARTER_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = examples_plugins_dir();
     let reg = PluginRegistry::scan_with_wasm_host(&dir, None);
     assert!(
@@ -737,6 +740,7 @@ fn smart_clipboard_e2e_capture_filter_chips_copy_keep_open_and_delete_next() {
 
 #[test]
 fn real_starter_uuid_generator_and_wasm_unit_converter_execute_end_to_end() {
+    let _e2e_lock = STARTER_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = examples_plugins_dir();
     let wasm_bin = locate_wasm_host_binary()
         .expect("sparkflow-wasm-host binary must be built for bar_integration");
@@ -773,6 +777,7 @@ fn real_starter_uuid_generator_and_wasm_unit_converter_execute_end_to_end() {
 
 #[test]
 fn all_five_starter_plugins_select_and_enter_execute_with_real_side_effects_and_audit() {
+    let _e2e_lock = STARTER_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = examples_plugins_dir();
     let wasm_bin = locate_wasm_host_binary()
         .expect("sparkflow-wasm-host binary must be built for bar_integration");
