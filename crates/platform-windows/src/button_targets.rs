@@ -202,6 +202,21 @@ pub fn is_smart_clipboard_snapshot(node: &SemanticNode) -> bool {
     node.children.iter().any(is_smart_clipboard_snapshot)
 }
 
+/// Returns whether a snapshot currently mounts a dismissible Smart Clipboard
+/// overlay (`sc-calendar` month picker or `sc-filter-*` category filter bar)
+/// so progressive `Esc` closes the overlay before wiping query text or hiding.
+#[must_use]
+pub fn snapshot_has_dismissible_overlay(snapshot: &UiStateSnapshot) -> bool {
+    node_has_dismissible_overlay(&snapshot.root)
+}
+
+fn node_has_dismissible_overlay(node: &SemanticNode) -> bool {
+    if node.id == "sc-calendar" || node.id.starts_with("sc-filter-") {
+        return true;
+    }
+    node.children.iter().any(node_has_dismissible_overlay)
+}
+
 /// Pre-composites `foreground` over `background` at `opacity` (`0.0..=1.0`) so
 /// Win32 GDI pens/brushes faithfully render quiet `0.55` opacity vs `1.0`
 /// active contrast in both Light and Obsidian Dark themes.
@@ -1100,5 +1115,27 @@ mod tests {
             classify_button_click_target(KeyboardMode::PermissionConfirm, "permission:Reject"),
             ButtonClickTarget::PermissionDecision(PermissionDecision::Deny)
         );
+    }
+
+    #[test]
+    fn dismissible_overlay_detection_matches_calendar_and_filter_bar_only() {
+        let plain = smart_clipboard_snapshot(false, false, false, false);
+        assert!(!snapshot_has_dismissible_overlay(&plain));
+
+        let with_calendar = smart_clipboard_snapshot(false, true, false, true);
+        assert!(snapshot_has_dismissible_overlay(&with_calendar));
+
+        let mut with_filter_bar = smart_clipboard_snapshot(true, false, false, false);
+        with_filter_bar.root.children.push(SemanticNode::new(
+            "sc-filter-all",
+            "分类筛选 全部",
+            Component::Chip(Chip {
+                common: PrimitiveCommon::new("sc-filter-all", "分类筛选 全部"),
+                text: "全部".into(),
+                tone: ChipTone::Accent,
+                removable: false,
+            }),
+        ));
+        assert!(snapshot_has_dismissible_overlay(&with_filter_bar));
     }
 }

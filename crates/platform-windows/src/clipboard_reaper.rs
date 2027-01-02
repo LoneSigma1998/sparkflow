@@ -16,9 +16,13 @@ use std::time::{Duration, Instant};
 /// Dedicated OS thread name for the lazily initialized clipboard handle reaper.
 pub(crate) const CLIPBOARD_REAPER_THREAD_NAME: &str = "sparkflow-windows-clipboard-reaper";
 
-/// Hard upper bound on queued timed-out handles to prevent unbounded memory
-/// growth under pathological repeated teardown storms.
+/// Hard upper bound on queued timed-out handles before [`WindowsClipboardWorker`]
+/// refuses spawning additional workers until pending OS calls unblock.
 pub(crate) const MAX_REAPER_PENDING_HANDLES: usize = 64;
+
+/// Polling cadence used by [`reaper_loop`] to sweep finished handles without
+/// blocking behind a stalled head-of-line worker.
+const REAPER_SWEEP_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Default)]
 struct ReaperState {
@@ -113,34 +117,39 @@ impl ClipboardWorkerReaper {
             let mut finished = Vec::new();
             if state.queue.len() >= MAX_REAPER_PENDING_HANDLES {
                 finished = state.drain_finished();
+                state.joining = state.joining.saturating_add(finished.len());
             }
-            if state.queue.len() < MAX_REAPER_PENDING_HANDLES {
-                state.queue.push_back(handle);
-                self.shared.work_ready.notify_one();
-            } else {
-                // Bounded safety valve: even under >64 simultaneously wedged OS
-                // kernel calls, drop oldest only after reclaiming finished ones.
-                let _ = state.queue.pop_front();
-                state.queue.push_back(handle);
-                self.shared.work_ready.notify_one();
-            }
+            // Never drop/detach an unfinished JoinHandle even at or above
+            // capacity; retain ownership so `pending_count` and `reaped_total`
+            // remain strictly consistent while `is_at_capacity()` prevents new
+            // worker spawns until pending handles drain.
+            state.queue.push_back(handle);
+            self.shared.work_ready.notify_one();
             finished
         };
 
         if !finished_to_join.is_empty() {
-            let mut reaped = 0u64;
+            let reaped = finished_to_join.len();
             for finished_handle in finished_to_join {
                 let _ = finished_handle.join();
-                reaped = reaped.saturating_add(1);
             }
             let mut state = self
                 .shared
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.reaped_total = state.reaped_total.saturating_add(reaped);
+            state.joining = state.joining.saturating_sub(reaped);
+            state.reaped_total = state.reaped_total.saturating_add(reaped as u64);
             self.shared.idle_changed.notify_all();
         }
+    }
+
+    /// Returns `true` when pending timed-out handles have reached
+    /// [`MAX_REAPER_PENDING_HANDLES`], signalling [`crate::WindowsClipboardWorker::spawn`]
+    /// to refuse spawning additional workers until existing handles drain.
+    #[must_use]
+    pub fn is_at_capacity(&self) -> bool {
+        self.pending_count() >= MAX_REAPER_PENDING_HANDLES
     }
 
     /// Returns the number of handles currently owned by the reaper (both queued
@@ -193,38 +202,76 @@ impl ClipboardWorkerReaper {
         }
         true
     }
+    #[cfg(test)]
+    fn wait_until_reaped_at_least(&self, target: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.reaped_total < target {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, wait_result) = self
+                .shared
+                .idle_changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+            if wait_result.timed_out() && state.reaped_total < target {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 fn reaper_loop(shared: &ReaperShared) {
     loop {
-        let handle = {
+        let finished = {
             let mut state = shared
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            while state.queue.is_empty() {
-                state = shared
+            loop {
+                if state.queue.is_empty() {
+                    state = shared
+                        .work_ready
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                }
+                let drained = state.drain_finished();
+                if !drained.is_empty() {
+                    state.joining = state.joining.saturating_add(drained.len());
+                    break drained;
+                }
+                // Sweep every 20ms so a stalled head-of-line worker never
+                // blocks reaping later workers that have already exited.
+                let (next, _) = shared
                     .work_ready
-                    .wait(state)
+                    .wait_timeout(state, REAPER_SWEEP_INTERVAL)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next;
             }
-            let Some(handle) = state.queue.pop_front() else {
-                continue;
-            };
-            state.joining = state.joining.saturating_add(1);
-            handle
         };
 
-        // Join outside the mutex so new timed-out handles can be enqueued
-        // without ever blocking the Win32 UI thread.
-        let _ = handle.join();
+        // Join ONLY already-finished handles outside the mutex so `reaper_loop`
+        // never blocks on an unfinished worker and `enqueue` stays non-blocking.
+        let count = finished.len();
+        for handle in finished {
+            let _ = handle.join();
+        }
 
         let mut state = shared
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.joining = state.joining.saturating_sub(1);
-        state.reaped_total = state.reaped_total.saturating_add(1);
+        state.joining = state.joining.saturating_sub(count);
+        state.reaped_total = state.reaped_total.saturating_add(count as u64);
         shared.idle_changed.notify_all();
     }
 }
@@ -353,5 +400,145 @@ mod tests {
         assert!(normal_worker.shutdown_bounded(Duration::from_millis(100)));
         assert_eq!(normal_sender.try_notify(2), TickDispatch::Closed);
         assert_eq!(reaper.pending_count(), 0);
+    }
+
+    #[test]
+    fn reaper_has_zero_head_of_line_blocking_when_first_worker_stays_stalled() {
+        let _reaper_guard = REAPER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let reaper = ClipboardWorkerReaper::global();
+        assert!(reaper.wait_until_idle(Duration::from_secs(2)));
+        assert_eq!(reaper.pending_count(), 0);
+        let reaped_before = reaper.reaped_count();
+
+        let release_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_second = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_first = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_second = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let spawn_stalled = |entered: &Arc<(Mutex<bool>, Condvar)>,
+                             release: &Arc<(Mutex<bool>, Condvar)>| {
+            let e = Arc::clone(entered);
+            let r = Arc::clone(release);
+            let mut worker = WindowsClipboardWorker::spawn_with_stop(
+                move |_seq, _stop| {
+                    *e.0.lock().expect("lock") = true;
+                    e.1.notify_all();
+                    let guard = r.0.lock().expect("lock");
+                    let _ =
+                        r.1.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done)
+                            .expect("wait");
+                    None
+                },
+                Arc::new(|_| {}),
+            )
+            .expect("spawn stalled worker");
+            assert_eq!(worker.tick_sender().try_notify(1), TickDispatch::Queued);
+            let (guard, timeout) = entered
+                .1
+                .wait_timeout_while(
+                    entered.0.lock().expect("lock"),
+                    Duration::from_secs(2),
+                    |started| !*started,
+                )
+                .expect("wait entered");
+            assert!(!timeout.timed_out() && *guard);
+            drop(guard);
+            assert!(!worker.shutdown_bounded(Duration::from_millis(25)));
+            worker
+        };
+
+        let worker1 = spawn_stalled(&entered_first, &release_first);
+        let worker2 = spawn_stalled(&entered_second, &release_second);
+        assert_eq!(reaper.pending_count(), 2);
+
+        // Unblock ONLY Worker #2 while Worker #1 stays blocked at head-of-line.
+        let started = Instant::now();
+        *release_second.0.lock().expect("lock") = true;
+        release_second.1.notify_all();
+
+        assert!(
+            reaper.wait_until_reaped_at_least(reaped_before + 1, Duration::from_millis(200)),
+            "Worker #2 was blocked behind stalled Worker #1 (elapsed {:?})",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "reaping Worker #2 took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(reaper.pending_count(), 1);
+        assert_eq!(reaper.reaped_count(), reaped_before + 1);
+
+        // Now release Worker #1 and confirm exact accounting back to idle.
+        *release_first.0.lock().expect("lock") = true;
+        release_first.1.notify_all();
+        assert!(reaper.wait_until_idle(Duration::from_secs(2)));
+        assert_eq!(reaper.pending_count(), 0);
+        assert_eq!(reaper.reaped_count(), reaped_before + 2);
+        drop(worker1);
+        drop(worker2);
+    }
+
+    #[test]
+    fn reaper_retains_all_handles_on_overflow_and_blocks_spawns_at_capacity() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _reaper_guard = REAPER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let reaper = ClipboardWorkerReaper::global();
+        assert!(reaper.wait_until_idle(Duration::from_secs(2)));
+        assert_eq!(reaper.pending_count(), 0);
+        assert!(!reaper.is_at_capacity());
+        let reaped_before = reaper.reaped_count();
+
+        let total = MAX_REAPER_PENDING_HANDLES + 2;
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let exited = Arc::new(AtomicUsize::new(0));
+
+        for idx in 0..total {
+            let r = Arc::clone(&release);
+            let exited_ref = Arc::clone(&exited);
+            let handle = thread::Builder::new()
+                .name(format!("reaper-overflow-test-{idx}"))
+                .spawn(move || {
+                    let guard = r.0.lock().expect("lock");
+                    let _ =
+                        r.1.wait_timeout_while(guard, Duration::from_secs(5), |done| !*done)
+                            .expect("wait");
+                    exited_ref.fetch_add(1, Ordering::AcqRel);
+                })
+                .expect("spawn blocked handle");
+            reaper.enqueue(handle);
+        }
+
+        // Zero dropped/detached handles even beyond MAX_REAPER_PENDING_HANDLES.
+        assert_eq!(reaper.pending_count(), total);
+        assert!(reaper.is_at_capacity());
+        assert_eq!(reaper.reaped_count(), reaped_before);
+
+        // WindowsClipboardWorker::spawn refuses cleanly while reaper is at capacity.
+        let spawn_err = WindowsClipboardWorker::spawn(|_| None, Arc::new(|_| {}))
+            .expect_err("spawn must be refused while reaper is at capacity");
+        assert!(
+            spawn_err.contains("capacity"),
+            "unexpected err: {spawn_err}"
+        );
+
+        // Release all blocked threads and verify every single handle is joined.
+        *release.0.lock().expect("lock") = true;
+        release.1.notify_all();
+        assert!(reaper.wait_until_idle(Duration::from_secs(5)));
+        assert_eq!(reaper.pending_count(), 0);
+        assert!(!reaper.is_at_capacity());
+        assert_eq!(reaper.reaped_count(), reaped_before + total as u64);
+        assert_eq!(exited.load(Ordering::Acquire), total);
+
+        // Spawning works again once capacity drains.
+        let mut recovered = WindowsClipboardWorker::spawn(|_| None, Arc::new(|_| {}))
+            .expect("spawn succeeds after reaper drains");
+        assert!(recovered.shutdown_bounded(Duration::from_millis(100)));
     }
 }

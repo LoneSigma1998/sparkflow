@@ -831,6 +831,9 @@ mod tests {
             }
         }
 
+        let _reaper_guard = crate::clipboard_reaper::REAPER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let gate_for_worker = Arc::clone(&release_gate);
         let exit_guard = ExitGuard(Arc::clone(&worker_exited));
         let worker = WindowsClipboardWorker::spawn(

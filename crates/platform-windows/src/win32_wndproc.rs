@@ -30,9 +30,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WNDPROC,
 };
 
-use crate::button_targets::{ButtonClickTarget, is_smart_clipboard_snapshot};
+use crate::button_targets::ButtonClickTarget;
 use crate::contrast::ThemeMode;
-use crate::keyboard::{WindowsKeyCommand, WindowsKeyContext};
+use crate::keyboard::WindowsKeyCommand;
 use crate::layout::PixelRect;
 use crate::types::parse_hotkey;
 use crate::win32_clipboard::is_internal_clipboard_sequence;
@@ -367,12 +367,7 @@ pub(crate) unsafe extern "system" fn edit_subclass_proc(
             let vk = wparam as u32;
             let modifiers = Win32Shell::current_modifiers();
             let cursor = read_edit_cursor(hwnd);
-            let ctx = WindowsKeyContext {
-                mode: state.snapshot.keyboard.mode,
-                ime_composing: state.shell.ime.composing,
-                cursor,
-                smart_clipboard: is_smart_clipboard_snapshot(&state.snapshot.root),
-            };
+            let ctx = state.current_key_context(cursor);
             let command = state.shell.dispatch_key(vk, modifiers, ctx);
             if matches!(
                 command,
