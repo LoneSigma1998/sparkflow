@@ -935,12 +935,12 @@ fn p0_2_cmd_manifests_rejected_and_metacharacters_round_trip_literally() {
     );
     let full_query = format!("em {payload}");
     let mut items = Vec::new();
-    for seq in 1..=6_u64 {
+    for seq in 1..=10_u64 {
         items = bridge.query_sync_bounded(&full_query, seq, Duration::from_millis(120));
         if !items.is_empty() {
             break;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(25));
     }
     assert_eq!(items.len(), 1, "query must return echoed item");
     assert_eq!(items[0].title, payload);

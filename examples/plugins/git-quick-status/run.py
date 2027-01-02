@@ -8,7 +8,6 @@ Windows Low-Integrity (`S-1-16-4096`) read-only sandbox.
 
 import json
 import os
-import subprocess
 import sys
 import zlib
 
@@ -156,6 +155,14 @@ def try_read_head_commit_fast(target_dir):
                 return None
             body = raw[nul + 1 :].decode("utf-8", errors="replace")
             sep = body.find("\n\n")
+            hdr_part = body[:sep] if sep >= 0 else body
+            tree_oid = ""
+            for hline in hdr_part.splitlines():
+                if hline.startswith("tree "):
+                    cand = hline[5:].strip().lower()
+                    if len(cand) == 40 and _is_hex_oid(cand):
+                        tree_oid = cand
+                    break
             msg = body[sep + 2 :] if sep >= 0 else ""
             subject_lines = []
             for line in msg.splitlines():
@@ -166,13 +173,202 @@ def try_read_head_commit_fast(target_dir):
                     continue
                 subject_lines.append(stripped)
             subject = " ".join(subject_lines)
-            return (oid[:7], oid, subject)
+            return (oid[:7], oid, subject, tree_oid, gitdir, commondir, head)
         except (OSError, zlib.error):
             return None
     return None
 
 
+def _read_loose_flat_tree(commondir, tree_oid):
+    """Parse a loose root Git tree object when it contains only regular files (<= 64)."""
+    if len(tree_oid) != 40:
+        return None
+    obj_path = os.path.join(commondir, "objects", tree_oid[:2], tree_oid[2:])
+    if not os.path.isfile(obj_path):
+        return None
+    try:
+        with open(obj_path, "rb") as fh:
+            raw = zlib.decompress(fh.read(65536))
+    except (OSError, zlib.error):
+        return None
+    if not raw.startswith(b"tree "):
+        return None
+    nul = raw.find(b"\x00")
+    if nul < 0:
+        return None
+    pos = nul + 1
+    end = len(raw)
+    entries = {}
+    while pos < end:
+        sp = raw.find(b" ", pos)
+        if sp < 0:
+            return None
+        mode = raw[pos:sp]
+        if mode not in (b"100644", b"100755"):
+            return None
+        name_end = raw.find(b"\x00", sp + 1)
+        if name_end < 0 or name_end + 21 > end:
+            return None
+        name = raw[sp + 1 : name_end].decode("utf-8", errors="surrogateescape")
+        oid_bytes = raw[name_end + 1 : name_end + 21]
+        entries[name] = oid_bytes
+        if len(entries) > 64:
+            return None
+        pos = name_end + 21
+    return entries
+
+
+def _read_flat_index_v23(gitdir):
+    """Parse a small flat Git index (v2/v3, <= 64 entries, no conflicts or subdirs)."""
+    idx_path = os.path.join(gitdir, "index")
+    if not os.path.isfile(idx_path):
+        return None
+    try:
+        with open(idx_path, "rb") as fh:
+            data = fh.read(262144)
+    except OSError:
+        return None
+    if len(data) < 12 or data[:4] != b"DIRC":
+        return None
+    import struct
+
+    version, count = struct.unpack(">II", data[4:12])
+    if version not in (2, 3) or count > 64:
+        return None
+    pos = 12
+    entries = {}
+    for _ in range(count):
+        if pos + 62 > len(data):
+            return None
+        oid_bytes = data[pos + 40 : pos + 60]
+        flags = struct.unpack(">H", data[pos + 60 : pos + 62])[0]
+        if (flags & 0x3000) != 0 or (version == 3 and (flags & 0x4000) != 0):
+            return None
+        name_start = pos + 62
+        name_end = data.find(b"\x00", name_start)
+        if name_end < 0:
+            return None
+        name = data[name_start:name_end].decode("utf-8", errors="surrogateescape")
+        if "/" in name or "\\" in name:
+            return None
+        entries[name] = oid_bytes
+        entry_len = (name_end - pos) + 1
+        pos += (entry_len + 7) & ~7
+    return entries
+
+
+def try_read_fast_git_status(target_dir, fast_commit):
+    """Compute exact Git status in pure Python (<1ms) for small flat local repos.
+
+    Falls back to `git status --porcelain=v1 -b` whenever the repository has
+    subdirectories, ignore rules, submodules, tracking remotes, CRLF conversion,
+    packed trees, index v4, or > 64 entries.
+    """
+    if fast_commit is None:
+        return None
+    _, _, _, tree_oid, gitdir, commondir, head = fast_commit
+    if gitdir != commondir or not tree_oid:
+        return None
+    if os.path.dirname(gitdir) != os.path.abspath(target_dir):
+        return None
+    if not head.startswith("ref: refs/heads/"):
+        return None
+    branch = head[len("ref: refs/heads/") :]
+    if not branch:
+        return None
+    if os.path.exists(os.path.join(target_dir, ".gitignore")) or os.path.exists(
+        os.path.join(target_dir, ".gitmodules")
+    ):
+        return None
+    exclude_path = os.path.join(gitdir, "info", "exclude")
+    if os.path.isfile(exclude_path):
+        try:
+            with open(exclude_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if s and not s.startswith("#"):
+                        return None
+        except OSError:
+            return None
+    cfg_path = os.path.join(gitdir, "config")
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8", errors="replace") as fh:
+                cfg_text = fh.read(65536)
+            if f'[branch "{branch}"]' in cfg_text:
+                return None
+        except OSError:
+            return None
+
+    head_tree = _read_loose_flat_tree(commondir, tree_oid)
+    if head_tree is None:
+        return None
+    index_entries = _read_flat_index_v23(gitdir)
+    if index_entries is None:
+        return None
+
+    work_files = {}
+    try:
+        with os.scandir(target_dir) as it:
+            for entry in it:
+                if entry.name == ".git":
+                    continue
+                if entry.is_symlink() or entry.is_dir(follow_symlinks=False):
+                    return None
+                work_files[entry.name] = entry.path
+                if len(work_files) > 64:
+                    return None
+    except OSError:
+        return None
+
+    import hashlib
+
+    changed_total = 0
+    staged = 0
+    unstaged = 0
+    untracked = 0
+    for name in set(head_tree) | set(index_entries) | set(work_files):
+        in_head = name in head_tree
+        in_index = name in index_entries
+        in_work = name in work_files
+        if not in_head and not in_index:
+            untracked += 1
+            changed_total += 1
+            continue
+        is_staged = head_tree.get(name) != index_entries.get(name)
+        is_unstaged = False
+        if in_index:
+            if not in_work:
+                is_unstaged = True
+            else:
+                try:
+                    st = os.lstat(work_files[name])
+                    if st.st_size > 1_048_576:
+                        return None
+                    with open(work_files[name], "rb") as fh:
+                        content = fh.read()
+                except OSError:
+                    return None
+                blob_sha = hashlib.sha1(
+                    f"blob {len(content)}\0".encode("ascii") + content
+                ).digest()
+                if blob_sha != index_entries[name]:
+                    if b"\r\n" in content:
+                        # Delegate CRLF / core.autocrlf comparisons to real git.
+                        return None
+                    is_unstaged = True
+        if is_staged:
+            staged += 1
+        if is_unstaged:
+            unstaged += 1
+        if is_staged or is_unstaged:
+            changed_total += 1
+
+    return (branch, "local branch", changed_total, staged, unstaged, untracked)
+
+
 def run_git_queries(git_bin, target_dir, need_log):
+    import subprocess
     git_env = dict(os.environ)
     git_env["GIT_CONFIG_NOSYSTEM"] = "1"
     git_env["GIT_ATTR_NOSYSTEM"] = "1"
@@ -259,12 +455,8 @@ def main() -> None:
     if not os.path.isdir(target_dir):
         emit_error("Directory not found", f"Path does not exist: {target_dir}")
 
-    git_bin = resolve_git_binary()
-    if not git_bin:
-        emit_error("Git not found", "Install git or ensure it is available on PATH")
-
     fast_commit = try_read_head_commit_fast(target_dir)
-    status_out, log_out = run_git_queries(git_bin, target_dir, need_log=fast_commit is None)
+    fast_status = try_read_fast_git_status(target_dir, fast_commit)
 
     branch = ""
     tracking = ""
@@ -272,39 +464,47 @@ def main() -> None:
     staged = 0
     unstaged = 0
     untracked = 0
+    log_out = ""
 
-    for raw_line in status_out.splitlines():
-        line = raw_line.rstrip("\r")
-        if not line:
-            continue
-        if line.startswith("## "):
-            hdr = line[3:]
-            if hdr.startswith("No commits yet on "):
-                branch = hdr[len("No commits yet on ") :]
-                tracking = "unborn branch"
-            elif hdr.startswith("Initial commit on "):
-                branch = hdr[len("Initial commit on ") :]
-                tracking = "unborn branch"
-            elif hdr == "HEAD (no branch)":
-                branch = "HEAD (detached)"
-                tracking = "detached HEAD"
-            elif "..." in hdr:
-                b, rest = hdr.split("...", 1)
-                branch = b
-                tracking = f"tracking {rest}"
-            else:
-                branch = hdr
-                tracking = "local branch"
-        elif line.startswith("?? "):
-            changed_total += 1
-            untracked += 1
-        elif len(line) >= 2:
-            changed_total += 1
-            x, y = line[0], line[1]
-            if x not in (" ", "?"):
-                staged += 1
-            if y not in (" ", "?"):
-                unstaged += 1
+    if fast_status is not None:
+        branch, tracking, changed_total, staged, unstaged, untracked = fast_status
+    else:
+        git_bin = resolve_git_binary()
+        if not git_bin:
+            emit_error("Git not found", "Install git or ensure it is available on PATH")
+        status_out, log_out = run_git_queries(git_bin, target_dir, need_log=fast_commit is None)
+        for raw_line in status_out.splitlines():
+            line = raw_line.rstrip("\r")
+            if not line:
+                continue
+            if line.startswith("## "):
+                hdr = line[3:]
+                if hdr.startswith("No commits yet on "):
+                    branch = hdr[len("No commits yet on ") :]
+                    tracking = "unborn branch"
+                elif hdr.startswith("Initial commit on "):
+                    branch = hdr[len("Initial commit on ") :]
+                    tracking = "unborn branch"
+                elif hdr == "HEAD (no branch)":
+                    branch = "HEAD (detached)"
+                    tracking = "detached HEAD"
+                elif "..." in hdr:
+                    b, rest = hdr.split("...", 1)
+                    branch = b
+                    tracking = f"tracking {rest}"
+                else:
+                    branch = hdr
+                    tracking = "local branch"
+            elif line.startswith("?? "):
+                changed_total += 1
+                untracked += 1
+            elif len(line) >= 2:
+                changed_total += 1
+                x, y = line[0], line[1]
+                if x not in (" ", "?"):
+                    staged += 1
+                if y not in (" ", "?"):
+                    unstaged += 1
 
     if not branch:
         emit_error(
@@ -316,7 +516,7 @@ def main() -> None:
     commit_full_hash = ""
     commit_subject = ""
     if fast_commit is not None:
-        commit_hash, commit_full_hash, commit_subject = fast_commit
+        commit_hash, commit_full_hash, commit_subject = fast_commit[:3]
     else:
         first_log = log_out.splitlines()[0].rstrip("\r") if log_out.strip() else ""
         if first_log:
