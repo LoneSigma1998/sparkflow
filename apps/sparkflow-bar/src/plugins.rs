@@ -514,8 +514,9 @@ fn load_wasm_dir(
 }
 
 fn load_dir(dir: &Path, wasm_host: Option<&Path>) -> Result<Option<InstalledPlugin>, PluginError> {
+    let entry_present = |name: &str| fs::symlink_metadata(dir.join(name)).is_ok();
     for name in ["alfred-script.json", "plugin.json"] {
-        if dir.join(name).exists() {
+        if entry_present(name) {
             let bytes = read_bounded(dir, name, MAX_MANIFEST_BYTES)?;
             let p: ScriptFilterManifest = decode_bounded_json(&bytes, MAX_MANIFEST_BYTES)
                 .map_err(|e| PluginError::InvalidManifest(e.to_string()))?;
@@ -550,12 +551,12 @@ fn load_dir(dir: &Path, wasm_host: Option<&Path>) -> Result<Option<InstalledPlug
         }
     }
     let (has_manifest, has_wf) = (
-        dir.join("manifest.json").exists(),
-        dir.join("workflow.toml").exists(),
+        entry_present("manifest.json"),
+        entry_present("workflow.toml"),
     );
     if has_manifest {
         let bytes = read_bounded(dir, "manifest.json", MAX_MANIFEST_BYTES)?;
-        if !has_wf || dir.join("plugin.wasm").exists() || manifest_indicates_wasm(&bytes) {
+        if !has_wf || entry_present("plugin.wasm") || manifest_indicates_wasm(&bytes) {
             return load_wasm_dir(dir, &bytes, has_wf, wasm_host).map(Some);
         }
     }
@@ -1157,5 +1158,30 @@ mod tests {
         assert!(t0.elapsed() < budget, "Drop blocked: {:?}", t0.elapsed());
         assert_eq!(live_drainers.load(Ordering::Acquire), 0, "stuck drainers");
         assert!(active_children.active_pids().is_empty(), "leaked children");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlink_manifest_fails_closed_even_beside_valid_workflow_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin_dir = tmp.path().join("shadowed");
+        put(
+            &plugin_dir,
+            "workflow.toml",
+            "id = \"wf.ok\"\nname = \"OK\"\nkeyword = \"ok\"\ncommand = \"echo ok\"\n",
+        );
+        std::os::unix::fs::symlink(
+            tmp.path().join("nonexistent-target.json"),
+            plugin_dir.join("plugin.json"),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            load_dir(&plugin_dir, None),
+            Err(PluginError::UnsafePath(_))
+        ));
+        let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+        assert!(reg.is_empty(), "dangling symlink must not fall through");
+        assert_eq!(reg.warnings().len(), 1, "warnings: {:?}", reg.warnings());
     }
 }
