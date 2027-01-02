@@ -6,11 +6,12 @@
 //!   then opens relative targets via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`
 //!   on Linux (with `ENOSYS` fallback) or stepwise `openat(..., O_NOFOLLOW)` across
 //!   every intermediate directory and leaf component, followed by handle `fstat`.
-//! - Windows: opens directory and leaf handles directly with
-//!   `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` (eliminating
-//!   pre-open `symlink_metadata` -> `File::open` TOCTOU) and verifies handle
-//!   `fstat` (`!is_symlink()`, `(file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0`)
-//!   plus canonical root containment.
+//! - Windows: opens directory and leaf handles directly with `FILE_SHARE_READ`
+//!   only (omitting `FILE_SHARE_WRITE | FILE_SHARE_DELETE`) plus
+//!   `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`, verifies
+//!   handle `fstat` (`!is_symlink()`, `(file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0`),
+//!   and checks kernel-resolved handle containment via `GetFinalPathNameByHandleW`
+//!   (`final_path_by_handle`) while holding every intermediate directory handle.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -26,6 +27,8 @@ use rustix::fs::{Mode, OFlags};
 
 use super::PluginError;
 
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 0x0000_0001;
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 #[cfg(windows)]
@@ -213,6 +216,7 @@ fn open_dir_nofollow_windows(path: &Path, label: &str) -> Result<fs::File, Plugi
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let dir = fs::OpenOptions::new()
         .read(true)
+        .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let meta = dir.metadata()?;
@@ -230,6 +234,7 @@ fn open_regular_nofollow(path: &Path, label: &str) -> Result<fs::File, PluginErr
     use std::os::windows::fs::OpenOptionsExt;
     let file = fs::OpenOptions::new()
         .read(true)
+        .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     let meta = file.metadata()?;
@@ -240,27 +245,53 @@ fn open_regular_nofollow(path: &Path, label: &str) -> Result<fs::File, PluginErr
 }
 
 #[cfg(windows)]
-fn open_relative_nofollow(root: &Path, rel: &str) -> Result<(fs::File, Vec<PathBuf>), PluginError> {
+fn match_root_prefix(plugin_dir: &Path, target_canon: PathBuf) -> PathBuf {
+    use std::ffi::OsString;
+    let root_str = plugin_dir.to_string_lossy();
+    let needs_prefix = root_str.starts_with(r"\\?\")
+        && !root_str.starts_with(r"\\?\UNC\")
+        && !target_canon.to_string_lossy().starts_with(r"\\?\");
+    if needs_prefix {
+        let mut prefixed = OsString::from(r"\\?\");
+        prefixed.push(target_canon.as_os_str());
+        PathBuf::from(prefixed)
+    } else {
+        target_canon
+    }
+}
+
+#[cfg(windows)]
+fn open_relative_nofollow(root: &Path, rel: &str) -> Result<(fs::File, PathBuf), PluginError> {
+    use sparkflow_platform_windows::trusted_roots::final_path_by_handle;
+
     let segments = parse_safe_segments(rel)?;
+    let root_handle = open_dir_nofollow_windows(root, rel)?;
+    let root_canon = final_path_by_handle(&root_handle)?;
     let mut dir_handles = Vec::with_capacity(segments.len());
-    dir_handles.push(open_dir_nofollow_windows(root, rel)?);
-    let (leaf, dirs) = segments
+    dir_handles.push(root_handle);
+    let (&leaf, dirs) = segments
         .split_last()
         .ok_or_else(|| PluginError::UnsafePath(rel.to_owned()))?;
-    let mut cur = root.to_path_buf();
-    for dir_seg in dirs {
-        cur.push(dir_seg);
-        dir_handles.push(open_dir_nofollow_windows(&cur, rel)?);
+    let mut prev_canon = root_canon.clone();
+    for &dir_seg in dirs {
+        let next_path = prev_canon.join(dir_seg);
+        let dir_handle = open_dir_nofollow_windows(&next_path, rel)?;
+        let dir_canon = final_path_by_handle(&dir_handle)?;
+        if !dir_canon.starts_with(&root_canon) || dir_canon.parent() != Some(prev_canon.as_path()) {
+            return Err(PluginError::UnsafePath(rel.to_owned()));
+        }
+        prev_canon = dir_canon;
+        dir_handles.push(dir_handle);
     }
-    cur.push(leaf);
-    let file = open_regular_nofollow(&cur, rel)?;
-    let (root_canon, target_canon) = (fs::canonicalize(root)?, fs::canonicalize(&cur)?);
-    if !target_canon.starts_with(&root_canon) {
+    let leaf_path = prev_canon.join(leaf);
+    let file = open_regular_nofollow(&leaf_path, rel)?;
+    let target_canon = final_path_by_handle(&file)?;
+    if !target_canon.starts_with(&root_canon) || target_canon.parent() != Some(prev_canon.as_path())
+    {
         return Err(PluginError::UnsafePath(rel.to_owned()));
     }
     drop(dir_handles);
-    let parts = segments.into_iter().map(PathBuf::from).collect();
-    Ok((file, parts))
+    Ok((file, match_root_prefix(root, target_canon)))
 }
 
 fn read_bounded_from_file(
@@ -285,6 +316,7 @@ fn read_bounded_from_file(
 /// Resolves a relative path beneath `plugin_dir` using atomic handle-based no-follow
 /// opening, rejecting symlinked roots, intermediate symlink directories, leaf symlinks,
 /// and non-regular files.
+#[cfg(unix)]
 pub(super) fn resolve_safe_path(plugin_dir: &Path, raw: &str) -> Result<PathBuf, PluginError> {
     let err = || PluginError::UnsafePath(raw.to_owned());
     let (file, parts) = open_relative_nofollow(plugin_dir, raw)?;
@@ -297,20 +329,24 @@ pub(super) fn resolve_safe_path(plugin_dir: &Path, raw: &str) -> Result<PathBuf,
     if !target_canon.starts_with(&root_canon) {
         return Err(err());
     }
-    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let canon_meta = fs::symlink_metadata(&target_canon)?;
+    if canon_meta.file_type().is_symlink()
+        || !canon_meta.is_file()
+        || canon_meta.dev() != opened_meta.dev()
+        || canon_meta.ino() != opened_meta.ino()
     {
-        use std::os::unix::fs::MetadataExt;
-        let canon_meta = fs::symlink_metadata(&target_canon)?;
-        if canon_meta.file_type().is_symlink()
-            || !canon_meta.is_file()
-            || canon_meta.dev() != opened_meta.dev()
-            || canon_meta.ino() != opened_meta.ino()
-        {
-            return Err(err());
-        }
+        return Err(err());
     }
-    #[cfg(not(unix))]
-    let _ = opened_meta;
+    Ok(target_canon)
+}
+
+/// Resolves a relative path beneath `plugin_dir` on Windows while holding
+/// `FILE_SHARE_READ`-only directory handles and verifying kernel handle paths
+/// via `GetFinalPathNameByHandleW` (`final_path_by_handle`).
+#[cfg(windows)]
+pub(super) fn resolve_safe_path(plugin_dir: &Path, raw: &str) -> Result<PathBuf, PluginError> {
+    let (_file, target_canon) = open_relative_nofollow(plugin_dir, raw)?;
     Ok(target_canon)
 }
 
