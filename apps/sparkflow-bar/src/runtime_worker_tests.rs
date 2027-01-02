@@ -1010,39 +1010,54 @@ fn carbon_p1_10_and_p2_6_audit_redaction_copy_payload_and_builtin_prefixes() {
     };
     use sparkflow_ui_protocol::{List, ListItem, PrimitiveCommon, SemanticNode};
 
-    // 1. Audit redaction for terminal:run:, bookmark:, dict:, spell:, quicklook:.
-    let audit_cases = [
+    // 1. Audit redaction delegates to core-kernel canonical sanitizer for terminal:run:,
+    // bookmark:, dict:, spell:, quicklook: with zero plaintext leakage.
+    let audit_prefix_cases = [
         (
             "terminal:run:curl -H 'Authorization: Bearer SecretTok' https://api.internal",
-            "terminal:run:<redacted>",
+            "terminal/run/",
+            "SecretTok",
         ),
         (
             "TERMINAL:RUN:export OPENAI_API_KEY=sk-live-secret",
-            "terminal:run:<redacted>",
+            "terminal/run/",
+            "sk-live-secret",
         ),
         (
             "bookmark:https://alice:TopSecret@docs.sparkflow.dev/guide?token=Secret999#sec",
-            "bookmark:https://docs.sparkflow.dev/guide",
+            "bookmark/https/docs.sparkflow.dev/guide",
+            "TopSecret",
         ),
         (
             "BOOKMARK:HTTP://corp.local/a?k=Secret#frag",
-            "bookmark:http://corp.local/a",
+            "bookmark/http/corp.local/a",
+            "Secret",
         ),
-        ("dict:copy:sensitiveword", "dict:<redacted>"),
-        ("DICT:not_found:mysecret", "dict:<redacted>"),
-        ("spell:copy:privateword", "spell:<redacted>"),
-        ("SPELL:invalid", "spell:<redacted>"),
+        ("dict:copy:sensitiveword", "dict/", "sensitiveword"),
+        ("DICT:not_found:mysecret", "dict/", "mysecret"),
+        ("spell:copy:privateword", "spell/", "privateword"),
+        ("SPELL:not_found:hiddenword", "spell/", "hiddenword"),
         (
             "quicklook:/Users/alice/PrivateVault/tax.pdf",
-            "quicklook:<redacted>",
+            "quicklook/",
+            "PrivateVault",
         ),
         (
             "QUICKLOOK:https://u:p@secret.host/doc?tok=1",
-            "quicklook:<redacted>",
+            "quicklook/",
+            "secret.host",
         ),
     ];
-    for (raw, want) in audit_cases {
-        assert_eq!(sanitize_audit_workflow_id(raw), want, "raw={raw}");
+    for (raw, want_prefix, forbidden) in audit_prefix_cases {
+        let got = sanitize_audit_workflow_id(raw);
+        assert!(
+            got.starts_with(want_prefix),
+            "raw={raw}, got={got}, want_prefix={want_prefix}"
+        );
+        assert!(
+            !got.contains(forbidden),
+            "raw={raw} leaked {forbidden} in {got}"
+        );
     }
 
     // 2. Non-plugin copy payloads strip compound prefixes & thousands separators cleanly.

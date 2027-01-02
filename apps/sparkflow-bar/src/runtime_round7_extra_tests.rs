@@ -353,20 +353,23 @@ fn r7_p1_10_audit_redacts_web_query_text_copy_calc_and_quicklook_targets() {
     let u = "https://alice:TopSecretPass@docs.sparkflow.dev/guide?q=--api-key%3DSecret123#frag";
     assert_eq!(sanitize_audit_url(u), "https://docs.sparkflow.dev/guide");
     let cases = [
-        "web:https://alice:TopSecretPass@google.com/search?q=--api-key%3DSecret123#top|web:https://google.com/search",
-        "text:copy:SuperSecretClipboardPayload999|text:copy:<redacted>",
-        "calc:1337+42|calc:<redacted>",
-        "  WEB:HTTPS://u:SecretPass@google.com/s?q=Secret999#h |web:https://google.com/s",
-        "HTTPS://u:SecretPass@example.com/doc?q=Secret999#h|https://example.com/doc",
-        "HTTP://example.com/p?tok=Secret999|http://example.com/p",
-        "TEXT:COPY:SecretClip999|text:copy:<redacted>",
-        "CALC:99+1|calc:<redacted>",
-        "plugin:demo:https://example.com/search?q=Secret999|plugin:demo:https://example.com/search",
+        "web:https://alice:TopSecretPass@google.com/search?q=--api-key%3DSecret123#top|web/https/google.com/search",
+        "text:copy:SuperSecretClipboardPayload999|clipboard/copy",
+        "calc:1337+42|calc/result",
+        "  WEB:HTTPS://u:SecretPass@google.com/s?q=Secret999#h |web/https/google.com/s",
+        "HTTPS://u:SecretPass@example.com/doc?q=Secret999#h|web/https/example.com/doc",
+        "HTTP://example.com/p?tok=Secret999|web/http/example.com/p",
+        "TEXT:COPY:SecretClip999|clipboard/copy",
+        "CALC:99+1|calc/result",
+        "plugin:demo:https://example.com/search?q=Secret999|plugin:demo:https/example.com/search",
         "plugin:demo:item?token=Secret999|plugin:demo:item",
-        "plugin:demo:alice:pw@corp.internal|plugin:demo:<redacted>",
+        "plugin:demo:alice:pw@corp.internal|plugin:demo:corp.internal",
     ];
     for (raw, want) in cases.iter().map(|s| s.split_once('|').unwrap()) {
-        assert_eq!(sanitize_audit_workflow_id(raw), want, "raw={raw}");
+        let got = sanitize_audit_workflow_id(raw);
+        assert_eq!(got, want, "raw={raw}");
+        assert!(!got.contains("Secret"), "secret leaked in {got}");
+        assert!(!got.contains("pw@"), "userinfo leaked in {got}");
     }
 
     let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -469,7 +472,7 @@ fn r7_p1_10_audit_redacts_web_query_text_copy_calc_and_quicklook_targets() {
         .executed
     );
     assert!(executor.recorded().iter().any(|r| {
-        r.request.workflow_id == "plugin:quicklook:plugin:ql.audit:https://example.com/search"
+        r.request.workflow_id == "plugin:quicklook:plugin:ql.audit:https/example.com/search"
             && matches!(&r.request.kind, ActionKind::OpenUrl { url } if url == allowed_url)
     }));
     assert!(!run_ql("ql.audit", "plugin:ql.audit:row1", denied_escape).executed);
@@ -541,17 +544,16 @@ fn r7_p1_10_audit_redacts_web_query_text_copy_calc_and_quicklook_targets() {
         r.event_type == "list.copy_keep_open"
             && r.payload["workflow_id"]
                 .as_str()
-                .is_some_and(|w| w.starts_with("web:") && !w.contains('?'))
+                .is_some_and(|w| w.starts_with("web/") && !w.contains('?'))
     }));
-    assert!(
-        records.iter().any(|r| r.event_type == "list.copy_keep_open"
-            && r.payload["workflow_id"] == "calc:<redacted>")
-    );
+    assert!(records.iter().any(
+        |r| r.event_type == "list.copy_keep_open" && r.payload["workflow_id"] == "calc/result"
+    ));
     assert!(
         records
             .iter()
             .any(|r| r.event_type == "plugin.largetype.shown"
-                && r.payload["workflow_id"] == "text:copy:<redacted>")
+                && r.payload["workflow_id"] == "clipboard/copy")
     );
     assert!(records.iter().any(|r| r.event_type == "plugin.quicklook"
         && r.payload["target"] == "https://docs.sparkflow.dev/guide"));

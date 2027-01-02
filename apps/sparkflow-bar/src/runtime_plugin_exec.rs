@@ -519,65 +519,10 @@ fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .map(|_| &s[prefix.len()..])
 }
 
-/// Redacts inline user payloads from `web:*`, `bookmark:*`, `terminal:run:*`, `dict:*`,
-/// `spell:*`, `quicklook:*`, `text:copy:*`, `calc:*`, `plugin:<id>:<uid>`, and raw URL
-/// workflow IDs so secrets never enter `audit.sqlite` (`P1-10`, `P1-3`, `CARBON-P1-10`).
+/// Delegates to `sparkflow_core_kernel::sanitize_audit_workflow_id` (single source of
+/// truth across kernel and bar) so inline payloads never enter `audit.sqlite` (`CARBON-P1-10`).
 pub(super) fn sanitize_audit_workflow_id(workflow_id: &str) -> String {
-    let t = workflow_id.trim();
-    if let Some(rest) = strip_ascii_prefix(t, "web:") {
-        let clean = sanitize_audit_url(rest);
-        return if clean.is_empty() {
-            "web:<redacted>".into()
-        } else {
-            format!("web:{clean}")
-        };
-    }
-    if let Some(rest) = strip_ascii_prefix(t, "bookmark:") {
-        let clean = sanitize_audit_url(rest);
-        return if clean.is_empty() {
-            "bookmark:<redacted>".into()
-        } else {
-            format!("bookmark:{clean}")
-        };
-    }
-    if strip_ascii_prefix(t, "terminal:run:").is_some() {
-        return "terminal:run:<redacted>".into();
-    }
-    if strip_ascii_prefix(t, "dict:").is_some() {
-        return "dict:<redacted>".into();
-    }
-    if strip_ascii_prefix(t, "spell:").is_some() {
-        return "spell:<redacted>".into();
-    }
-    if strip_ascii_prefix(t, "quicklook:").is_some() {
-        return "quicklook:<redacted>".into();
-    }
-    if strip_ascii_prefix(t, "text:copy:").is_some() {
-        return "text:copy:<redacted>".into();
-    }
-    if strip_ascii_prefix(t, "calc:").is_some() {
-        return "calc:<redacted>".into();
-    }
-    if strip_ascii_prefix(t, "https://").is_some() || strip_ascii_prefix(t, "http://").is_some() {
-        return sanitize_audit_url(t);
-    }
-    if let Some(rest) = strip_ascii_prefix(t, "plugin:")
-        && let Some((pid, uid)) = rest.split_once(':')
-    {
-        if uid.contains("://") {
-            return format!("plugin:{pid}:{}", sanitize_audit_url(uid));
-        }
-        if uid.contains(['?', '#', '@']) {
-            let head = uid.split(['?', '#']).next().unwrap_or("");
-            let clean = if head.is_empty() || head.contains('@') {
-                "<redacted>"
-            } else {
-                head
-            };
-            return format!("plugin:{pid}:{clean}");
-        }
-    }
-    t.to_owned()
+    sparkflow_core_kernel::sanitize_audit_workflow_id(workflow_id)
 }
 
 fn deny_quicklook(

@@ -202,6 +202,19 @@ fn init_verified_windows_system_root() -> Result<(), String> {
         })
 }
 
+#[cfg(target_os = "macos")]
+struct MacOsWorkspaceRunningAppsProvider;
+
+#[cfg(target_os = "macos")]
+impl sparkflow_core_kernel::RunningAppsProvider for MacOsWorkspaceRunningAppsProvider {
+    fn running_apps(&self) -> Vec<sparkflow_core_kernel::RunningApp> {
+        sparkflow_platform_macos::list_running_gui_apps()
+            .into_iter()
+            .map(sparkflow_core_kernel::RunningApp::new)
+            .collect()
+    }
+}
+
 fn build_bar_kernel_config(
     data_dir: &std::path::Path,
     is_interactive: bool,
@@ -217,6 +230,11 @@ fn build_bar_kernel_config(
     {
         config.dictionary_lookup =
             Some(Arc::new(sparkflow_platform_macos::lookup_system_dictionary));
+        config.running_apps_provider = Some(Arc::new(
+            sparkflow_core_kernel::CachedRunningAppsProvider::new(Arc::new(
+                MacOsWorkspaceRunningAppsProvider,
+            )),
+        ));
     }
     config
 }
