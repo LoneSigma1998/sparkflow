@@ -68,4 +68,5 @@ jobs:
             -p sparkflow-studio \
             -p sparkflow-core-kernel \
             -p sparkflow-core-control-plane \
-            -p sparkflow-security-suite
+            -p sparkflow-security-suite \
+            -- --test-threads=2
