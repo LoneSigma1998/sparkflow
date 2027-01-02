@@ -769,8 +769,7 @@ fn declared_dependencies_lock_hash_requires_real_non_symlink_dependency_lock() {
     #[cfg(windows)]
     let (interp, file, body) = ("cmd", "run.cmd", "@echo off\r\necho ok\r\n");
     fs::write(wf_dir.join(file), body).expect("script");
-    let lock_body = "format = \"sparkflow-dependency-lock-v1\"\npackage = \"declared.lock\"\n";
-    // SHA-256 of `lock_body` is fixed; test missing lock first with any valid 64-hex hash.
+    // Test missing dependency.lock first with any valid 64-hex hash.
     let fake_hash = "4f57a00037437780f43248057bd1f588be25e1da05d325e6f34c2eb88e4f0ab2";
     fs::write(
         wf_dir.join("workflow.toml"),
@@ -795,6 +794,7 @@ fn declared_dependencies_lock_hash_requires_real_non_symlink_dependency_lock() {
 
     #[cfg(unix)]
     {
+        let lock_body = "format = \"sparkflow-dependency-lock-v1\"\npackage = \"declared.lock\"\n";
         let real_lock = tmp.path().join("real.lock");
         fs::write(&real_lock, lock_body).expect("real lock");
         std::os::unix::fs::symlink(&real_lock, wf_dir.join("dependency.lock")).expect("symlink");

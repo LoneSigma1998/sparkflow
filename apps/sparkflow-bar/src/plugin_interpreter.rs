@@ -77,14 +77,16 @@ const MACOS_TRUSTED_ROOTS: &[&str] = &[
     "/opt/homebrew",
     "/Library/Developer/CommandLineTools",
     "/Library/Frameworks/Python.framework",
+    "/Applications/Xcode.app/Contents/Developer",
 ];
 
 #[cfg(target_os = "macos")]
 const MACOS_SEARCH_DIRS: &[&str] = &[
     "/Library/Developer/CommandLineTools/usr/bin",
+    "/Applications/Xcode.app/Contents/Developer/usr/bin",
+    "/Library/Frameworks/Python.framework/Versions/Current/bin",
     "/opt/homebrew/bin",
     "/usr/local/bin",
-    "/Library/Frameworks/Python.framework/Versions/Current/bin",
     "/usr/bin",
     "/bin",
 ];
@@ -132,7 +134,23 @@ pub(crate) fn resolve_controlled_interpreter(
 
 #[cfg(unix)]
 fn is_under_trusted_root(path: &Path, roots: &[&str]) -> bool {
-    roots.iter().any(|root| path.starts_with(Path::new(root)))
+    if roots.iter().any(|root| path.starts_with(Path::new(root))) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Support versioned Xcode bundles (e.g. /Applications/Xcode_16.2.app/Contents/Developer/...)
+        // resolved via /Applications/Xcode.app symlink on CI and developer macOS hosts.
+        if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix("/Applications/"))
+            && let Some((bundle, tail)) = rest.split_once('/')
+            && bundle.starts_with("Xcode")
+            && bundle.ends_with(".app")
+            && tail.starts_with("Contents/Developer/")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(unix)]

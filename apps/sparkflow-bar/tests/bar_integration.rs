@@ -261,7 +261,7 @@ fn has_media_preview(n: &SemanticNode) -> bool {
 
 fn warmup_starter_python(dir: &Path) -> bool {
     let path = if cfg!(target_os = "macos") {
-        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        "/Library/Developer/CommandLineTools/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/Library/Frameworks/Python.framework/Versions/Current/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     } else {
         "/usr/bin:/bin:/usr/local/bin"
     };
@@ -273,7 +273,7 @@ fn warmup_starter_python(dir: &Path) -> bool {
     let run = |script: &str, arg: &str| {
         py_bins.iter().any(|bin| {
             let mut cmd = Command::new(bin);
-            cmd.arg(dir.join(script)).arg(arg);
+            cmd.args(["-I", "-B"]).arg(dir.join(script)).arg(arg);
             if !cfg!(windows) {
                 cmd.env_clear().env("PATH", path);
             }

@@ -192,18 +192,27 @@ pub(super) fn run_script_direct(
         }
         thread::sleep(rem.min(Duration::from_millis(2)));
     };
-    let drain_wait = rem_now().min(Duration::from_millis(10));
-    if drain_wait.is_zero() {
-        kill_pid_tree(child_pid);
-        return Err(timed_out());
-    }
-    let bytes = drain_stdout_bounded(
-        &out_rx,
-        child_pid,
-        drain_wait,
-        || core.is_stale(task.2) || core.is_shutting_down(),
-        timed_out,
-    )?;
+    let bytes = match out_rx.try_recv() {
+        Ok(res) => res?,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            kill_pid_tree(child_pid);
+            return Err(timed_out());
+        }
+        Err(mpsc::TryRecvError::Empty) => {
+            let drain_wait = rem_now().min(Duration::from_millis(10));
+            if drain_wait.is_zero() {
+                kill_pid_tree(child_pid);
+                return Err(timed_out());
+            }
+            drain_stdout_bounded(
+                &out_rx,
+                child_pid,
+                drain_wait,
+                || core.is_stale(task.2) || core.is_shutting_down(),
+                timed_out,
+            )?
+        }
+    };
     drop(_pid_guard);
     drop(frozen_script);
     if !exited_ok || core.is_stale(task.2) || core.is_shutting_down() {
@@ -323,18 +332,27 @@ pub(crate) fn invoke_script_plugin(
         }
         thread::sleep(rem.min(Duration::from_millis(2)));
     };
-    let drain_wait = rem_now().min(Duration::from_millis(10));
-    if drain_wait.is_zero() {
-        kill_pid_tree(child_pid);
-        return Err(timed_out());
-    }
-    let bytes = drain_stdout_bounded(
-        &out_rx,
-        child_pid,
-        drain_wait,
-        || core.is_shutting_down(),
-        timed_out,
-    )?;
+    let bytes = match out_rx.try_recv() {
+        Ok(res) => res?,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            kill_pid_tree(child_pid);
+            return Err(timed_out());
+        }
+        Err(mpsc::TryRecvError::Empty) => {
+            let drain_wait = rem_now().min(Duration::from_millis(10));
+            if drain_wait.is_zero() {
+                kill_pid_tree(child_pid);
+                return Err(timed_out());
+            }
+            drain_stdout_bounded(
+                &out_rx,
+                child_pid,
+                drain_wait,
+                || core.is_shutting_down(),
+                timed_out,
+            )?
+        }
+    };
     drop(_pid_guard);
     drop(frozen_script);
     if !status.success() {
@@ -523,6 +541,7 @@ pub(super) fn interp_args(interp: &str, script: &Path, extra: &[String]) -> Vec<
     let mut args: Vec<String> = match interp {
         "pwsh" => vec!["-NoProfile".into(), "-File".into()],
         "cmd" => vec!["/C".into()],
+        "python3" => vec!["-I".into(), "-B".into()],
         _ => Vec::new(),
     };
     let raw = script.to_string_lossy();
@@ -833,7 +852,12 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(25));
         }
-        assert!(r1.items.len() == 3 && r2.items.len() == 3);
+        assert!(
+            r1.items.len() == 3 && r2.items.len() == 3,
+            "uuid-generator expected 3 items each; r1={} r2={}",
+            r1.items.len(),
+            r2.items.len()
+        );
         let (u1, u2) = (&r1.items[0], &r2.items[0]);
         assert!(
             u1.meta.valid
