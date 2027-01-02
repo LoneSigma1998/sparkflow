@@ -3,20 +3,22 @@
 //! deadline-bounded non-blocking Unix domain socket connect, and ephemeral
 //! private (`0o700`/`0o600`) frozen script materialization (`#![forbid(unsafe_code)]`).
 
+use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use crate::plugins::plugin_exec::WorkflowToml;
 use crate::plugins::plugin_integrity::{MAX_SCRIPT_FILE_BYTES, sha256_hex};
 use crate::plugins::{InstalledPlugin, PluginError, non_empty};
 
-const MAX_FULL_INTERP_HASH_BYTES: u64 = 4 * 1024 * 1024;
-const LARGE_INTERP_PREFIX_BYTES: usize = 1024 * 1024;
+const MAX_INTERPRETER_BYTES: u64 = 128 * 1024 * 1024;
 static FROZEN_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(windows)]
@@ -42,51 +44,43 @@ pub struct InterpreterFileIdentity {
     pub file_attributes: u32,
     #[cfg(windows)]
     pub creation_time_ns: u128,
+    #[cfg(windows)]
+    pub volume_serial_number: u32,
+    #[cfg(windows)]
+    pub file_index: u64,
 }
 
 impl InterpreterFileIdentity {
-    fn from_metadata(meta: &fs::Metadata) -> Self {
+    fn from_file(file: &fs::File, meta: &fs::Metadata) -> Result<Self, PluginError> {
         #[cfg(unix)]
         {
+            let _ = file;
             use std::os::unix::fs::MetadataExt;
             let ctime_ns = i128::from(meta.ctime())
                 .saturating_mul(1_000_000_000)
                 .saturating_add(i128::from(meta.ctime_nsec()));
-            Self {
+            Ok(Self {
                 len: meta.len(),
                 mtime_ns: modified_nanos(meta),
                 dev: meta.dev(),
                 ino: meta.ino(),
                 ctime_ns,
                 mode: meta.mode(),
-            }
+            })
         }
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
-            Self {
+            let (volume_serial_number, file_index) =
+                sparkflow_platform_windows::trusted_roots::file_identity_by_handle(file)?;
+            Ok(Self {
                 len: meta.len(),
                 mtime_ns: modified_nanos(meta),
                 file_attributes: meta.file_attributes(),
                 creation_time_ns: u128::from(meta.creation_time()).saturating_mul(100),
-            }
-        }
-    }
-
-    fn extend_digest_payload(&self, payload: &mut Vec<u8>) {
-        payload.extend_from_slice(&self.len.to_le_bytes());
-        payload.extend_from_slice(&self.mtime_ns.to_le_bytes());
-        #[cfg(unix)]
-        {
-            payload.extend_from_slice(&self.dev.to_le_bytes());
-            payload.extend_from_slice(&self.ino.to_le_bytes());
-            payload.extend_from_slice(&self.ctime_ns.to_le_bytes());
-            payload.extend_from_slice(&self.mode.to_le_bytes());
-        }
-        #[cfg(windows)]
-        {
-            payload.extend_from_slice(&self.file_attributes.to_le_bytes());
-            payload.extend_from_slice(&self.creation_time_ns.to_le_bytes());
+                volume_serial_number,
+                file_index,
+            })
         }
     }
 }
@@ -147,7 +141,7 @@ pub(crate) fn connect_unix_stream_with_deadline(
     loop {
         match connect(&sock, &addr) {
             Ok(()) | Err(Errno::ISCONN) => break,
-            Err(Errno::INPROGRESS) => {
+            Err(Errno::INPROGRESS | Errno::ALREADY) => {
                 loop {
                     let rem = deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
@@ -198,6 +192,9 @@ pub(crate) fn connect_unix_stream_with_deadline(
     stream.set_write_timeout(Some(rem))?;
     Ok(stream)
 }
+
+#[cfg(target_os = "macos")]
+const MACOS_SIP_SHELL_DIRS: &[&str] = &["/bin", "/usr/bin"];
 
 #[cfg(target_os = "macos")]
 const MACOS_TRUSTED_ROOTS: &[&str] = &[
@@ -303,10 +300,21 @@ fn validate_unix_canonical_exe(candidate: &Path, roots: &[&str]) -> Option<PathB
 #[cfg(target_os = "macos")]
 fn resolve_platform_interpreter(interpreter: &str) -> Result<PathBuf, PluginError> {
     if interpreter == "/bin/sh" {
-        return validate_unix_canonical_exe(Path::new("/bin/sh"), MACOS_TRUSTED_ROOTS)
+        return validate_unix_canonical_exe(Path::new("/bin/sh"), MACOS_SIP_SHELL_DIRS)
             .ok_or_else(|| PluginError::DisallowedInterpreter(interpreter.to_owned()));
     }
-    if matches!(interpreter, "python3" | "node" | "bash" | "sh") {
+    if matches!(interpreter, "sh" | "bash") {
+        for dir in MACOS_SIP_SHELL_DIRS {
+            let cand = Path::new(dir).join(interpreter);
+            if let Some(canonical) = validate_unix_canonical_exe(&cand, MACOS_SIP_SHELL_DIRS) {
+                return Ok(canonical);
+            }
+        }
+        return Err(PluginError::DisallowedInterpreter(format!(
+            "{interpreter} (not found in SIP-protected macOS directories)"
+        )));
+    }
+    if matches!(interpreter, "python3" | "node") {
         for dir in MACOS_SEARCH_DIRS {
             let cand = Path::new(dir).join(interpreter);
             if let Some(canonical) = validate_unix_canonical_exe(&cand, MACOS_TRUSTED_ROOTS) {
@@ -563,33 +571,34 @@ fn resolve_platform_interpreter(interpreter: &str) -> Result<PathBuf, PluginErro
             Err(not_found())
         }
         "python3" => {
-            if let Some(p) = highest_toolcache_exe(
-                Path::new(r"C:\hostedtoolcache\windows\Python"),
-                r"x64\python.exe",
-            ) {
-                return Ok(p);
-            }
             for root in &pf_roots {
                 if let Some(p) = highest_python3_dir_exe(root) {
                     return Ok(p);
                 }
             }
-            if let Some(p) = highest_python3_dir_exe(Path::new(r"C:\")) {
+            let toolcache_root = Path::new(r"C:\hostedtoolcache");
+            if sparkflow_platform_windows::trusted_roots::is_privileged_directory(toolcache_root)
+                && let Some(p) = highest_toolcache_exe(
+                    &toolcache_root.join(r"windows\Python"),
+                    r"x64\python.exe",
+                )
+            {
                 return Ok(p);
             }
             Err(not_found())
         }
         "node" => {
-            if let Some(p) = highest_toolcache_exe(
-                Path::new(r"C:\hostedtoolcache\windows\node"),
-                r"x64\node.exe",
-            ) {
-                return Ok(p);
-            }
             for root in &pf_roots {
                 if let Some(p) = validate_windows_candidate(&root.join(r"nodejs\node.exe")) {
                     return Ok(p);
                 }
+            }
+            let toolcache_root = Path::new(r"C:\hostedtoolcache");
+            if sparkflow_platform_windows::trusted_roots::is_privileged_directory(toolcache_root)
+                && let Some(p) =
+                    highest_toolcache_exe(&toolcache_root.join(r"windows\node"), r"x64\node.exe")
+            {
+                return Ok(p);
             }
             Err(not_found())
         }
@@ -651,77 +660,53 @@ fn validate_interpreter_fmeta(path: &Path, fmeta: &fs::Metadata) -> Result<(), P
 }
 
 /// Opens `canonical_path` ONCE with OS no-follow flags (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`),
-/// validates handle `fstat`, captures `InterpreterFileIdentity`, and computes the SHA-256 digest
-/// strictly from that single opened handle (ZERO second `File::open`, ZERO mutable cache).
+/// validates handle `fstat`, captures `InterpreterFileIdentity` from that exact handle, and streams
+/// the full file into SHA-256 (ZERO `PermissionDenied` fallback, ZERO skipped middle bytes).
 pub(crate) fn hash_interpreter_single_handle(
     canonical_path: &Path,
 ) -> Result<(String, InterpreterFileIdentity), PluginError> {
-    match open_interpreter_nofollow(canonical_path) {
-        Ok(mut file) => {
-            let fmeta = file.metadata()?;
-            validate_interpreter_fmeta(canonical_path, &fmeta)?;
-            let identity = InterpreterFileIdentity::from_metadata(&fmeta);
-            if fmeta.len() <= MAX_FULL_INTERP_HASH_BYTES {
-                let mut buf = Vec::with_capacity(fmeta.len() as usize);
-                (&mut file)
-                    .take(MAX_FULL_INTERP_HASH_BYTES + 1)
-                    .read_to_end(&mut buf)?;
-                if buf.len() as u64 <= MAX_FULL_INTERP_HASH_BYTES {
-                    return Ok((format!("sha256:{}", sha256_hex(&buf)), identity));
-                }
-                let prefix = &buf[..LARGE_INTERP_PREFIX_BYTES.min(buf.len())];
-                let tail_len = LARGE_INTERP_PREFIX_BYTES as u64;
-                let tail_start = fmeta.len().saturating_sub(tail_len);
-                file.seek(SeekFrom::Start(tail_start))?;
-                let mut tail = Vec::with_capacity(LARGE_INTERP_PREFIX_BYTES);
-                (&mut file).take(tail_len).read_to_end(&mut tail)?;
-                return Ok((
-                    bounded_large_interp_digest(&identity, prefix, &tail),
-                    identity,
-                ));
-            }
-            let mut prefix = Vec::with_capacity(LARGE_INTERP_PREFIX_BYTES);
-            (&mut file)
-                .take(LARGE_INTERP_PREFIX_BYTES as u64)
-                .read_to_end(&mut prefix)?;
-            let tail_len = LARGE_INTERP_PREFIX_BYTES as u64;
-            let tail_start = fmeta.len().saturating_sub(tail_len);
-            file.seek(SeekFrom::Start(tail_start))?;
-            let mut tail = Vec::with_capacity(LARGE_INTERP_PREFIX_BYTES);
-            (&mut file).take(tail_len).read_to_end(&mut tail)?;
-            Ok((
-                bounded_large_interp_digest(&identity, &prefix, &tail),
-                identity,
-            ))
-        }
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            let meta = fs::symlink_metadata(canonical_path)?;
-            validate_interpreter_fmeta(canonical_path, &meta)?;
-            let identity = InterpreterFileIdentity::from_metadata(&meta);
-            let mut payload = Vec::with_capacity(160);
-            payload.extend_from_slice(b"sparkflow:interp-meta:v2\0");
-            payload.extend_from_slice(canonical_path.to_string_lossy().as_bytes());
-            payload.push(0);
-            identity.extend_digest_payload(&mut payload);
-            Ok((format!("sha256:{}", sha256_hex(&payload)), identity))
-        }
-        Err(err) => Err(PluginError::Io(err)),
+    let mut file = open_interpreter_nofollow(canonical_path)?;
+    let fmeta = file.metadata()?;
+    validate_interpreter_fmeta(canonical_path, &fmeta)?;
+    let expected_len = fmeta.len();
+    if expected_len > MAX_INTERPRETER_BYTES {
+        return Err(PluginError::Execution(format!(
+            "interpreter `{}` exceeds {MAX_INTERPRETER_BYTES} bytes",
+            canonical_path.display()
+        )));
     }
-}
-
-fn bounded_large_interp_digest(
-    identity: &InterpreterFileIdentity,
-    prefix: &[u8],
-    tail: &[u8],
-) -> String {
-    let mut payload = Vec::with_capacity(96 + prefix.len() + tail.len());
-    payload.extend_from_slice(b"sparkflow:interp-bounded:v2\0");
-    identity.extend_digest_payload(&mut payload);
-    payload.extend_from_slice(&(prefix.len() as u64).to_le_bytes());
-    payload.extend_from_slice(prefix);
-    payload.extend_from_slice(&(tail.len() as u64).to_le_bytes());
-    payload.extend_from_slice(tail);
-    format!("sha256:{}", sha256_hex(&payload))
+    let identity = InterpreterFileIdentity::from_file(&file, &fmeta)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_read: u64 = 0;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(PluginError::Io(err)),
+        };
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > MAX_INTERPRETER_BYTES {
+            return Err(PluginError::Execution(format!(
+                "interpreter `{}` grew past {MAX_INTERPRETER_BYTES} bytes while hashing",
+                canonical_path.display()
+            )));
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total_read != expected_len {
+        return Err(PluginError::Execution(format!(
+            "interpreter `{}` length changed while hashing ({total_read} != {expected_len})",
+            canonical_path.display()
+        )));
+    }
+    let mut digest = String::with_capacity(7 + 64);
+    digest.push_str("sha256:");
+    for byte in hasher.finalize() {
+        let _ = write!(&mut digest, "{byte:02x}");
+    }
+    Ok((digest, identity))
 }
 
 /// Extracts the declared interpreter from raw `workflow.toml` bytes.
@@ -1005,36 +990,21 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir_mode = fs::symlink_metadata(&mat_dir)
-                .expect("dir meta")
-                .permissions()
-                .mode()
-                & 0o777;
-            let file_mode = fs::symlink_metadata(&mat_path)
-                .expect("file meta")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(dir_mode, 0o700, "private script dir must be 0o700");
-            assert_eq!(file_mode, 0o600, "private script file must be 0o600");
+            let mode = |p: &Path| fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&mat_dir), mode(&mat_path)), (0o700, 0o600));
         }
         drop(materialized);
-        assert!(
-            !mat_path.exists(),
-            "frozen script file must be removed on drop"
-        );
-        assert!(
-            !mat_dir.exists(),
-            "frozen script dir must be removed on drop"
-        );
+        assert!(!mat_path.exists() && !mat_dir.exists());
     }
 
     #[test]
     fn same_size_preserved_mtime_binary_replacement_is_detected_immediately() {
         let tmp = tempfile::tempdir().expect("tmp");
         let bin = tmp.path().join("fake-interp");
-        let v1 = b"#!/bin/sh\necho VERSION_ONE_1111\n";
-        let v2 = b"#!/bin/sh\necho VERSION_TWO_2222\n";
+        let (v1, v2) = (
+            b"#!/bin/sh\necho VERSION_ONE_1111\n",
+            b"#!/bin/sh\necho VERSION_TWO_2222\n",
+        );
         assert_eq!(v1.len(), v2.len());
         fs::write(&bin, v1).expect("write v1");
         #[cfg(unix)]
@@ -1042,10 +1012,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
         }
-        let orig_mtime = fs::metadata(&bin)
-            .expect("meta v1")
-            .modified()
-            .expect("mtime v1");
+        let orig_mtime = fs::metadata(&bin).unwrap().modified().unwrap();
         let (d1, id1) = hash_interpreter_single_handle(&bin).expect("hash v1");
 
         // Overwrite with identical-length bytes AND restore exact original mtime.
@@ -1053,14 +1020,15 @@ mod tests {
         fs::OpenOptions::new()
             .write(true)
             .open(&bin)
-            .expect("open for mtime")
+            .unwrap()
             .set_modified(orig_mtime)
-            .expect("restore original mtime");
+            .unwrap();
 
         let meta2 = fs::metadata(&bin).expect("meta v2");
-        assert_eq!(meta2.len(), id1.len);
-        assert_eq!(modified_nanos(&meta2), id1.mtime_ns);
-
+        assert_eq!(
+            (meta2.len(), modified_nanos(&meta2)),
+            (id1.len, id1.mtime_ns)
+        );
         let (d2, _id2) = hash_interpreter_single_handle(&bin).expect("hash v2");
         assert_ne!(
             d1, d2,
@@ -1089,25 +1057,19 @@ mod tests {
 
         // (1) Expired deadline immediately returns TimedOut without blocking.
         let listener = socket(AddressFamily::UNIX, SocketType::STREAM, None).expect("socket");
-        let addr = SocketAddrUnix::new(&sock_path).expect("unix addr");
-        bind(&listener, &addr).expect("bind");
+        bind(&listener, &SocketAddrUnix::new(&sock_path).expect("addr")).expect("bind");
         listen(&listener, 1).expect("listen(1)");
-
-        let t0 = Instant::now();
-        let expired = Instant::now()
-            .checked_sub(Duration::from_millis(1))
-            .unwrap_or_else(Instant::now);
-        let err = connect_unix_stream_with_deadline(&sock_path, expired)
-            .expect_err("expired deadline must return TimedOut");
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let (t0, expired) = (Instant::now(), Instant::now() - Duration::from_millis(1));
+        assert_eq!(
+            connect_unix_stream_with_deadline(&sock_path, expired)
+                .expect_err("expired deadline must return TimedOut")
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
         assert!(t0.elapsed() < Duration::from_millis(50));
 
-        // (2) Saturate the unaccepted listen(1) backlog so subsequent connects hit
-        // EAGAIN/EINPROGRESS (Linux -> TimedOut) or immediate ECONNREFUSED (macOS/BSD),
-        // proving non-blocking connect NEVER hangs and a deadline-bounded retry returns
-        // TimedOut promptly.
-        let mut held_clients = Vec::new();
-        let mut saw_bounded_reject_or_timeout = false;
+        // (2) Saturate the unaccepted listen(1) backlog: non-blocking connect never hangs.
+        let (mut held_clients, mut saw_bounded_reject_or_timeout) = (Vec::new(), false);
         for _ in 0..128 {
             let start = Instant::now();
             match connect_unix_stream_with_deadline(&sock_path, start + Duration::from_millis(25)) {
@@ -1118,26 +1080,16 @@ mod tests {
                         io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused
                     ) =>
                 {
-                    assert!(
-                        start.elapsed() < Duration::from_millis(150),
-                        "backlog connect took too long: {:?}",
-                        start.elapsed()
-                    );
+                    assert!(start.elapsed() < Duration::from_millis(150));
                     saw_bounded_reject_or_timeout = true;
                     break;
                 }
                 Err(err) => panic!("unexpected connect error on full backlog: {err}"),
             }
         }
-        assert!(
-            saw_bounded_reject_or_timeout,
-            "expected TimedOut or ConnectionRefused on full-backlog socket (held {})",
-            held_clients.len()
-        );
-        // Simulate caller retry loop against the saturated socket under a 30ms deadline:
-        // must always terminate with TimedOut promptly on both Linux and macOS.
-        let retry_start = Instant::now();
-        let retry_deadline = retry_start + Duration::from_millis(30);
+        assert!(saw_bounded_reject_or_timeout);
+        let (retry_start, retry_deadline) =
+            (Instant::now(), Instant::now() + Duration::from_millis(30));
         let retry_err = loop {
             match connect_unix_stream_with_deadline(&sock_path, retry_deadline) {
                 Ok(stream) => held_clients.push(stream),
@@ -1145,23 +1097,15 @@ mod tests {
                 Err(_) => {
                     let rem = retry_deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
-                        break io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "unix connect deadline exceeded",
-                        );
+                        break io::Error::new(io::ErrorKind::TimedOut, "deadline exceeded");
                     }
                     std::thread::sleep(rem.min(Duration::from_millis(3)));
                 }
             }
         };
         assert_eq!(retry_err.kind(), io::ErrorKind::TimedOut);
-        assert!(
-            retry_start.elapsed() < Duration::from_millis(150),
-            "retry loop over stalled backlog took {:?}",
-            retry_start.elapsed()
-        );
-        drop(held_clients);
-        drop(listener);
+        assert!(retry_start.elapsed() < Duration::from_millis(150));
+        drop((held_clients, listener));
 
         // (3) Healthy accepting listener succeeds within deadline.
         let ok_path = tmp.path().join("ok.sock");
@@ -1179,5 +1123,70 @@ mod tests {
         client.read_exact(&mut buf).expect("read pong");
         assert_eq!(&buf, b"pong");
         srv.join().expect("join server");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_execute_only_interpreter_fails_closed_without_metadata_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let bin = tmp.path().join("exec-only-interp");
+        fs::write(&bin, b"#!/bin/sh\necho secret\n").expect("write");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o111)).expect("chmod 0111");
+        if fs::File::open(&bin).is_ok() {
+            let _ = fs::set_permissions(&bin, fs::Permissions::from_mode(0o600));
+            return;
+        }
+        let err = hash_interpreter_single_handle(&bin)
+            .expect_err("unreadable 0111 interpreter must fail closed");
+        let _ = fs::set_permissions(&bin, fs::Permissions::from_mode(0o600));
+        assert!(
+            matches!(err, PluginError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied fail-closed error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn streaming_sha256_detects_single_byte_mutation_in_middle_of_large_file() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let bin = tmp.path().join("large-interp");
+        let mut payload = vec![0x5A_u8; 5 * 1024 * 1024];
+        fs::write(&bin, &payload).expect("write 5 MiB");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let orig_mtime = fs::metadata(&bin).expect("meta").modified().expect("mtime");
+        let (d1, id1) = hash_interpreter_single_handle(&bin).expect("hash 1");
+        assert!(d1.starts_with("sha256:") && d1.len() == 71);
+
+        // Mutate a single byte dead-center at 2.5 MiB and restore original mtime.
+        payload[2_621_440] ^= 0x01;
+        fs::write(&bin, &payload).expect("write mutated 5 MiB");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&bin)
+            .expect("open")
+            .set_modified(orig_mtime)
+            .expect("restore mtime");
+
+        let (d2, id2) = hash_interpreter_single_handle(&bin).expect("hash 2");
+        assert_eq!(id1.len, id2.len);
+        assert_ne!(
+            d1, d2,
+            "1-byte middle mutation in 5 MiB file must change SHA-256"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sh_and_bash_resolve_strictly_to_sip_protected_paths() {
+        let sh = resolve_controlled_interpreter("sh").expect("sh");
+        let bin_sh = resolve_controlled_interpreter("/bin/sh").expect("/bin/sh");
+        let bash = resolve_controlled_interpreter("bash").expect("bash");
+        assert_eq!(sh.canonical_path, Path::new("/bin/sh"));
+        assert_eq!(bin_sh.canonical_path, Path::new("/bin/sh"));
+        assert_eq!(bash.canonical_path, Path::new("/bin/bash"));
     }
 }

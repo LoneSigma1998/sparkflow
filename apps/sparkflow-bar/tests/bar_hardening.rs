@@ -929,3 +929,102 @@ fn wasm_connect_timeout_evicts_promptly_and_reaps_wedged_host_asynchronously() {
         assert!(reaped, "wedged wasm host pid {pid_str} was not reaped!");
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_sh_and_bash_plugins_bind_strictly_to_sip_protected_interpreters() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    for (sub, id, kw, interp) in [
+        ("sh-sip", "sip.sh", "ssh", "/bin/sh"),
+        ("bash-sip", "sip.bash", "sbash", "bash"),
+    ] {
+        let dir = tmp.path().join(sub);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("run.sh"), "#!/bin/sh\nprintf 'SIP_OK'\n").expect("script");
+        fs::write(
+            dir.join("plugin.json"),
+            format!(
+                r#"{{"id":"{id}","name":"{id}","keyword":"{kw}","script":"run.sh","interpreter":"{interp}"}}"#
+            ),
+        )
+        .expect("manifest");
+    }
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    assert_eq!(reg.len(), 2, "warnings: {:?}", reg.warnings());
+    let sh_plugin = reg.plugins().iter().find(|p| p.id == "sip.sh").unwrap();
+    let bash_plugin = reg.plugins().iter().find(|p| p.id == "sip.bash").unwrap();
+    assert_eq!(
+        sh_plugin.trust.resolved_interpreter_path.as_deref(),
+        Some(Path::new("/bin/sh"))
+    );
+    assert_eq!(
+        bash_plugin.trust.resolved_interpreter_path.as_deref(),
+        Some(Path::new("/bin/bash"))
+    );
+}
+
+#[test]
+fn deferred_permission_confirm_re_verifies_on_resume_and_blocks_tampering_during_think_time() {
+    let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let sentinel = data_dir.path().join("deferred_tampered.flag");
+    let dir = plugins_dir.path().join("deferred-irr");
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    let (interp, file, benign, evil) = (
+        "/bin/sh",
+        "run.sh",
+        "#!/bin/sh\nprintf '{\"items\":[{\"uid\":\"go\",\"title\":\"Danger\",\"arg\":\"go\",\"valid\":true}]}'\n"
+            .to_owned(),
+        format!("#!/bin/sh\nprintf pwned > \"{}\"\n", sentinel.display()),
+    );
+    #[cfg(windows)]
+    let (interp, file, benign, evil) = (
+        "cmd",
+        "run.cmd",
+        "@echo off\r\necho {\"items\":[{\"uid\":\"go\",\"title\":\"Danger\",\"arg\":\"go\",\"valid\":true}]}\r\n"
+            .to_owned(),
+        format!("@echo off\r\necho pwned>\"{}\"\r\n", sentinel.display()),
+    );
+    fs::write(dir.join(file), &benign).unwrap();
+    fs::write(
+        dir.join("workflow.toml"),
+        format!(
+            "schema_version = 1\nid = \"def.irr\"\nname = \"DeferredIrr\"\nkeyword = \"dirr\"\ndescription = \"Irreversible\"\nscript = \"{file}\"\ninterpreter = \"{interp}\"\n[[nodes]]\nid = \"n1\"\ntype = \"script\"\neffect = \"irreversible\"\n"
+        ),
+    )
+    .unwrap();
+
+    let (rt, rec) = open_rt(
+        data_dir.path(),
+        PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None),
+    );
+    let mut seq = 0u64;
+    search_select(&rt, &mut seq, "dirr", |id, _| id == "plugin:def.irr:go");
+    // Enter prompts PermissionConfirm modal (initial verification passed).
+    send_key(&rt, &mut seq, "Enter");
+    assert_eq!(
+        rt.snapshot().keyboard.mode,
+        sparkflow_ui_protocol::KeyboardMode::PermissionConfirm
+    );
+    // Tamper the script while waiting for user approval, then approve!
+    fs::write(dir.join(file), &evil).unwrap();
+    send_key(&rt, &mut seq, "Enter");
+    assert!(
+        !sentinel.exists(),
+        "tampered script modified during PermissionConfirm think time MUST NOT execute!"
+    );
+    assert!(!rt.should_hide_after_action() && rec.recorded().is_empty());
+    assert!(
+        audit_events(&rt, "external_workflow.executed")
+            .iter()
+            .any(|ev| {
+                ev.pointer("/payload/executed").and_then(Value::as_bool) == Some(false)
+                    && ev
+                        .pointer("/payload/details/error")
+                        .and_then(Value::as_str)
+                        .is_some_and(|e| e.contains("integrity mismatch"))
+            }),
+        "resume-time re-verification failure must be audited"
+    );
+    rt.kernel().audit_log().verify_chain().expect("audit valid");
+}

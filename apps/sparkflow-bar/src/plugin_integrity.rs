@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -207,6 +208,8 @@ pub(crate) fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
 fn verify_package_files_and_interpreter(
     plugin: &InstalledPlugin,
 ) -> Result<Option<plugin_interpreter::ResolvedInterpreter>, PluginError> {
+    #[cfg(test)]
+    TEST_VERIFY_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     let mismatch =
         || PluginError::Execution("plugin package integrity mismatch (modified after scan)".into());
     let root_meta = fs::symlink_metadata(&plugin.root_dir).map_err(|_| mismatch())?;
@@ -275,6 +278,100 @@ fn verify_package_files_and_interpreter(
         return Ok(Some(resolved));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_verify_call_count() {
+    TEST_VERIFY_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_verify_call_count() -> usize {
+    TEST_VERIFY_CALLS.with(std::cell::Cell::get)
+}
+
+/// Unforgeable proof that package files and controlled interpreter were verified ONCE
+/// within `deadline`, avoiding duplicate disk/SHA-256 scans on immediate execution.
+pub(crate) struct PreVerifiedExecution {
+    plugin_id: String,
+    deadline: Instant,
+    budget_ms: u64,
+    resolved_interpreter: Option<plugin_interpreter::ResolvedInterpreter>,
+}
+
+impl PreVerifiedExecution {
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub(crate) fn budget_ms(&self) -> u64 {
+        self.budget_ms
+    }
+
+    pub(crate) fn matches_plugin(&self, plugin_id: &str) -> bool {
+        self.plugin_id == plugin_id
+    }
+
+    pub(crate) fn take_interpreter(
+        self,
+        plugin: &InstalledPlugin,
+        interpreter: &str,
+    ) -> Result<(Instant, u64, plugin_interpreter::ResolvedInterpreter), PluginError> {
+        if self.plugin_id != plugin.id {
+            return Err(PluginError::Execution(
+                "pre-verified execution token plugin_id mismatch".into(),
+            ));
+        }
+        let declared = match &plugin.kind {
+            PluginKind::ScriptFilter { interpreter: i, .. } => Some(i.as_str()),
+            PluginKind::Workflow {
+                script: Some(s), ..
+            } => Some(s.interpreter.as_str()),
+            PluginKind::Workflow { script: None, .. } | PluginKind::Wasm { .. } => None,
+        };
+        if declared == Some(interpreter)
+            && let Some(resolved) = self.resolved_interpreter
+        {
+            return Ok((self.deadline, self.budget_ms, resolved));
+        }
+        Err(PluginError::Execution(
+            "pre-verified execution token missing matching interpreter".into(),
+        ))
+    }
+}
+
+/// Verifies plugin package files and (for script plugins) controlled interpreter ONCE
+/// inside `deadline`, failing closed immediately if `deadline` is already exceeded.
+pub(crate) fn verify_plugin_for_execution(
+    plugin: &InstalledPlugin,
+    deadline: Instant,
+) -> Result<PreVerifiedExecution, PluginError> {
+    let rem_before = deadline.saturating_duration_since(Instant::now());
+    if rem_before.is_zero() {
+        return Err(PluginError::TimedOut {
+            timeout_ms: MAX_SCRIPT_TIMEOUT_MS,
+        });
+    }
+    let budget_ms = rem_before
+        .as_millis()
+        .clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
+    let resolved_interpreter = verify_package_files_and_interpreter(plugin)?;
+    if Instant::now() >= deadline {
+        return Err(PluginError::TimedOut {
+            timeout_ms: budget_ms,
+        });
+    }
+    Ok(PreVerifiedExecution {
+        plugin_id: plugin.id.clone(),
+        deadline,
+        budget_ms,
+        resolved_interpreter,
+    })
 }
 
 /// Re-verifies all frozen plugin package files on disk using strict no-follow metadata checks
