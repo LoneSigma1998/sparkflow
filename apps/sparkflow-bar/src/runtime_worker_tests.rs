@@ -671,3 +671,180 @@ fn r7_p1_19_paste_delivery_notice_increments_sequence_and_invokes_refresh() {
     );
     assert_eq!(after_next.keyboard.search_query, "sqrt(16)");
 }
+
+#[test]
+fn r7_p2_16_queue_saturation_notice_invokes_stored_refresh_callback() {
+    use super::runtime_queue::MAX_WORKER_DEQUE_LEN;
+    use sparkflow_core_kernel::{ActionError, ActionExecutor, ActionRequest, ExecutionOutcome};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct BlockingGateExecutor {
+        started: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+    impl ActionExecutor for BlockingGateExecutor {
+        fn execute(&self, _request: &ActionRequest) -> Result<ExecutionOutcome, ActionError> {
+            self.started.store(true, Ordering::Release);
+            while !self.release.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Ok(ExecutionOutcome::keep_open(true, "gate done"))
+        }
+    }
+
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let started = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let runtime = Arc::new(
+        KernelRuntime::open_with_executor_and_bridge(
+            KernelConfig::new(data_dir.path()),
+            Arc::new(BlockingGateExecutor {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+            Arc::new(WarmPluginBridge::with_options(
+                PluginRegistry::default(),
+                1,
+                None,
+            )),
+        )
+        .expect("runtime opens"),
+    );
+
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let saw_notice_on_repaint = Arc::new(AtomicBool::new(false));
+    let rt_ref = Arc::clone(&runtime);
+    let repaints_cb = Arc::clone(&repaints);
+    let saw_cb = Arc::clone(&saw_notice_on_repaint);
+    let ui_refresh = Arc::new(move || {
+        repaints_cb.fetch_add(1, Ordering::AcqRel);
+        if rt_ref
+            .snapshot()
+            .root
+            .children
+            .iter()
+            .any(|n| n.id == "queue-saturation-notice")
+        {
+            saw_cb.store(true, Ordering::Release);
+        }
+    });
+
+    // Register UI repaint callback and hold worker on a slow action.
+    runtime.dispatch_with_refresh(
+        UiIntent::new(
+            1,
+            UiIntentKind::Execute {
+                workflow_id: "text:copy:gate".into(),
+            },
+        ),
+        ui_refresh,
+    );
+    wait_until(|| started.load(Ordering::Acquire));
+
+    // Saturate the queue using callback-free ClipboardCapture commands so the ONLY way
+    // `saw_notice_on_repaint` becomes true is `publish_queue_saturation_notice` invoking
+    // the stored UI refresh callback AFTER publishing `queue-saturation-notice`!
+    for idx in 0..(MAX_WORKER_DEQUE_LEN + 24) {
+        runtime.enqueue_clipboard_capture(clipboard_capture(&format!("sat-{idx}")));
+    }
+    assert!(
+        runtime.saturated_drop_count() > 0,
+        "expected queue saturation drops"
+    );
+
+    release.store(true, Ordering::Release);
+    wait_until(|| saw_notice_on_repaint.load(Ordering::Acquire));
+    assert!(
+        saw_notice_on_repaint.load(Ordering::Acquire),
+        "publish_queue_saturation_notice must invoke the stored UI refresh callback after publishing queue-saturation-notice (repaints={})",
+        repaints.load(Ordering::Acquire)
+    );
+    assert!(
+        repaints.load(Ordering::Acquire) >= 2,
+        "expected initial action repaint + saturation notice repaint"
+    );
+}
+
+#[test]
+fn r7_p2_17_alloc_sequence_and_show_largetype_keep_sequence_watermarks_monotonic() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let runtime = KernelRuntime::open(KernelConfig::new(data_dir.path())).expect("runtime opens");
+
+    // 1. Advance `snapshot().sequence` ahead of `next_sequence` via background notices.
+    runtime.dispatch(UiIntent::new(
+        1,
+        UiIntentKind::SearchChanged {
+            query: "sqrt(9)".into(),
+        },
+    ));
+    let after_search_seq = runtime.snapshot().sequence;
+    for i in 0..2 {
+        let prev = runtime.snapshot().sequence;
+        runtime.report_paste_delivery_notice(format!("Notice {i}"), "copy only".into());
+        wait_until(|| runtime.snapshot().sequence > prev);
+    }
+    let snap_seq_after_notices = runtime.snapshot().sequence;
+    assert!(
+        snap_seq_after_notices >= after_search_seq + 2,
+        "notices must advance snapshot.sequence ahead of next_sequence"
+    );
+
+    // `show_largetype` at shell's next sequence (`2`) must still be accepted, advance
+    // `published_sequence`, and publish strictly monotonic snapshot sequences across show + dismiss!
+    runtime.dispatch(UiIntent::new(
+        2,
+        UiIntentKind::KeyPress {
+            key: "cmd+l".into(),
+        },
+    ));
+    let lt_snap = runtime.snapshot();
+    assert!(
+        lt_snap
+            .root
+            .children
+            .iter()
+            .any(|n| n.id == "largetype-overlay"),
+        "cmd+l must open Large Type overlay"
+    );
+    assert!(
+        lt_snap.sequence > snap_seq_after_notices,
+        "show_largetype must publish sequence > {snap_seq_after_notices}, got {}",
+        lt_snap.sequence
+    );
+
+    runtime.dispatch(UiIntent::new(
+        3,
+        UiIntentKind::KeyPress {
+            key: "escape".into(),
+        },
+    ));
+    let dismissed_snap = runtime.snapshot();
+    assert!(
+        dismissed_snap
+            .root
+            .children
+            .iter()
+            .all(|n| n.id != "largetype-overlay")
+    );
+    assert!(
+        dismissed_snap.sequence > lt_snap.sequence,
+        "dismiss_largetype must remain strictly monotonic (lt={}, dismissed={})",
+        lt_snap.sequence,
+        dismissed_snap.sequence
+    );
+
+    // 2. `KernelRuntime::alloc_sequence()` must clamp against `snapshot().sequence`
+    //    and never return `<= snapshot().sequence`!
+    let before_alloc_snap = runtime.snapshot().sequence;
+    let alloc_1 = runtime.alloc_sequence();
+    let alloc_2 = runtime.alloc_sequence();
+    assert!(
+        alloc_1 > before_alloc_snap,
+        "alloc_sequence() must exceed snapshot().sequence ({before_alloc_snap}), got {alloc_1}"
+    );
+    assert_eq!(
+        alloc_2,
+        alloc_1 + 1,
+        "consecutive alloc_sequence() calls must be strictly monotonic"
+    );
+}

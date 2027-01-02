@@ -1143,34 +1143,29 @@ fn workflow_max_effect(
     Ok(effect)
 }
 
+fn is_cross_boundary_write_item(item: &str) -> bool {
+    if capability_floor_execution_effect(item) == ExecutionEffect::Irreversible {
+        return true;
+    }
+    is_inherently_sensitive_capability(item)
+        && item
+            .trim()
+            .to_ascii_lowercase()
+            .split(['.', '_', '-', ':', '/'])
+            .any(|tok| matches!(tok, "write" | "append" | "create" | "modify" | "upload"))
+}
+
 fn classify_risk_flags(
     capabilities: &[String],
     resources: &[String],
     sensitive_claim: bool,
 ) -> (bool, bool, bool) {
-    let mut sensitive = sensitive_claim
-        || capabilities
-            .iter()
-            .any(|c| is_inherently_sensitive_capability(c));
+    let mut sensitive = sensitive_claim;
     let (mut batch, mut cross_boundary) = (false, false);
-    const SENS_KW: &[&str] = &["secret", "credential", "password"];
-    const CROSS_KW: &[&str] = &[
-        "network.write",
-        "net.http",
-        "net.socket",
-        "http.post",
-        "http.put",
-        "http.delete",
-        "fs.write",
-        "fs.delete",
-        "exfiltrat",
-        "publish",
-    ];
     for item in capabilities.iter().chain(resources.iter()) {
-        let lower = item.to_ascii_lowercase();
-        sensitive |= SENS_KW.iter().any(|k| lower.contains(k));
-        batch |= lower.contains("batch");
-        cross_boundary |= CROSS_KW.iter().any(|k| lower.contains(k));
+        sensitive |= is_inherently_sensitive_capability(item);
+        batch |= item.to_ascii_lowercase().contains("batch");
+        cross_boundary |= is_cross_boundary_write_item(item);
     }
     (sensitive, batch, cross_boundary)
 }

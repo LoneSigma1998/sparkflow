@@ -15,6 +15,7 @@ use runtime_auth::{
 };
 
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sparkflow_core_kernel::{
     ActionExecutor, ActionKind, ActionRequest, ExecutionEffect, ExecutionOutcome,
     ExternalAuthorization, GrantApprovalSource, SparkflowKernel, WorkflowTrustMetadata,
@@ -487,6 +488,48 @@ pub(super) fn execute_authorized_plugin(
     )
 }
 
+/// Returns lowercase hex SHA-256 of `raw` for zero-plaintext audit digests (`P1-10`).
+pub(super) fn sha256_str_hex(raw: &str) -> String {
+    hex::encode(Sha256::digest(raw.as_bytes()))
+}
+
+/// Strips `?query`, `#fragment`, and `userinfo@` from a URL before audit persistence (`P1-10`).
+pub(super) fn sanitize_audit_url(raw: &str) -> String {
+    let no_qf = raw.trim().split(['?', '#']).next().unwrap_or("");
+    if let Some((scheme, rest)) = no_qf.split_once("://") {
+        let (authority, path_rest) = rest
+            .split_once('/')
+            .map_or((rest, None), |(auth, path)| (auth, Some(path)));
+        let clean_authority = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        match path_rest {
+            Some(path) => format!("{scheme}://{clean_authority}/{path}"),
+            None => format!("{scheme}://{clean_authority}"),
+        }
+    } else {
+        no_qf.to_owned()
+    }
+}
+
+/// Redacts inline user payloads from `web:*`, `text:copy:*`, `calc:*`, and raw URL workflow IDs
+/// so plaintext search queries, secrets, and clipboard payloads never enter `audit.sqlite` (`P1-10`).
+pub(super) fn sanitize_audit_workflow_id(workflow_id: &str) -> String {
+    if let Some(rest) = workflow_id.strip_prefix("web:") {
+        return format!("web:{}", sanitize_audit_url(rest));
+    }
+    if workflow_id.starts_with("text:copy:") {
+        return "text:copy:<redacted>".into();
+    }
+    if workflow_id.starts_with("calc:") {
+        return "calc:<redacted>".into();
+    }
+    if workflow_id.starts_with("https://") || workflow_id.starts_with("http://") {
+        return sanitize_audit_url(workflow_id);
+    }
+    workflow_id.to_owned()
+}
+
 /// Strictly validates QuickLook against the owning plugin's canonical root directory.
 /// Rejects absolute paths, traversal, symlinks escaping `plugin.root_dir`, and non-HTTPS schemes.
 pub(super) fn execute_plugin_quicklook(
@@ -497,6 +540,7 @@ pub(super) fn execute_plugin_quicklook(
     meta: &PluginItemMeta,
     rejected_reason: Option<&str>,
 ) -> Option<ExecutionOutcome> {
+    let safe_wf_id = sanitize_audit_workflow_id(workflow_id);
     let raw = match meta.quicklook_url.as_deref() {
         Some(raw) => raw,
         None => {
@@ -504,7 +548,7 @@ pub(super) fn execute_plugin_quicklook(
             let _ = kernel.audit_log().append_value(
                 "plugin.quicklook.denied",
                 json!({
-                    "workflow_id": workflow_id,
+                    "workflow_id": safe_wf_id,
                     "plugin_id": meta.plugin_id,
                     "reason": reason,
                 }),
@@ -520,9 +564,10 @@ pub(super) fn execute_plugin_quicklook(
         let _ = kernel.audit_log().append_value(
             "plugin.quicklook.denied",
             json!({
-                "workflow_id": workflow_id,
+                "workflow_id": safe_wf_id,
                 "plugin_id": meta.plugin_id,
-                "raw_target": raw,
+                "target_sha256": sha256_str_hex(raw),
+                "target_len": raw.len(),
                 "reason": "missing_plugin_root",
             }),
         );
@@ -536,9 +581,10 @@ pub(super) fn execute_plugin_quicklook(
         let _ = kernel.audit_log().append_value(
             "plugin.quicklook.denied",
             json!({
-                "workflow_id": workflow_id,
+                "workflow_id": safe_wf_id,
                 "plugin_id": plugin.id,
-                "raw_target": raw,
+                "target_sha256": sha256_str_hex(raw),
+                "target_len": raw.len(),
                 "reason": "outside_plugin_root_or_symlink",
             }),
         );
@@ -549,7 +595,10 @@ pub(super) fn execute_plugin_quicklook(
     };
 
     let (kind, audited_target) = match resolved {
-        QuickLookResolved::HttpsUrl(url) => (ActionKind::OpenUrl { url: url.clone() }, url),
+        QuickLookResolved::HttpsUrl(url) => {
+            let sanitized = sanitize_audit_url(&url);
+            (ActionKind::OpenUrl { url }, sanitized)
+        }
         QuickLookResolved::LocalFile(canonical) => {
             let path = canonical.to_string_lossy().into_owned();
             (ActionKind::QuickLook { path: path.clone() }, path)
@@ -565,7 +614,7 @@ pub(super) fn execute_plugin_quicklook(
             let _ = kernel.audit_log().append_value(
                 "plugin.quicklook",
                 json!({
-                    "workflow_id": request.workflow_id,
+                    "workflow_id": format!("plugin:quicklook:{safe_wf_id}"),
                     "plugin_id": plugin.id,
                     "target": audited_target,
                 }),
@@ -1010,7 +1059,7 @@ pub(super) fn prepare_largetype_overlay(
     let _ = kernel.audit_log().append_value(
         "plugin.largetype.shown",
         json!({
-            "workflow_id": workflow_id,
+            "workflow_id": sanitize_audit_workflow_id(&workflow_id),
             "is_plugin": is_plugin,
             "modifier": modifier,
             "text_bytes": text.len(),

@@ -645,3 +645,62 @@ fn p0_2_shared_core_capability_table_floors_effect_and_marks_sensitive_even_when
         assert!(meta.capabilities.iter().any(|c| c == cap));
     }
 }
+
+#[test]
+fn r7_p1_4_normalized_capability_aliases_delegate_to_core_capability() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let cases = [
+        ("filesystem_write", ExecutionEffect::Reversible, true, true),
+        ("file-delete", ExecutionEffect::Irreversible, true, true),
+        ("net:ws", ExecutionEffect::Irreversible, true, true),
+        ("http.post", ExecutionEffect::Irreversible, true, true),
+        ("process_spawn", ExecutionEffect::Reversible, true, false),
+        ("shell/run", ExecutionEffect::Reversible, true, false),
+        ("secret:read", ExecutionEffect::Reversible, true, false),
+        ("payment-charge", ExecutionEffect::Irreversible, true, true),
+        ("publish.package", ExecutionEffect::Irreversible, true, true),
+        ("exfiltrate", ExecutionEffect::Irreversible, true, true),
+    ];
+    for (idx, (cap, _, _, _)) in cases.iter().enumerate() {
+        let id = format!("cap.alias.{idx}");
+        let dir = tmp.path().join(format!("alias-{idx}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{"id":"{id}","name":"{id}","keyword":"ca{idx}","wasm":"plugin.wasm","capabilities":[{{"name":"{cap}","parameters":[],"sensitive":false}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    assert_eq!(reg.len(), cases.len(), "warnings: {:?}", reg.warnings());
+    for (idx, (cap, expected_effect, expected_sensitive, expected_cross_boundary)) in
+        cases.iter().enumerate()
+    {
+        let id = format!("cap.alias.{idx}");
+        let p = reg.plugins().iter().find(|p| p.id == id).expect(&id);
+        assert_eq!(
+            p.trust.effect, *expected_effect,
+            "alias `{cap}` must floor to {expected_effect:?}"
+        );
+        assert_eq!(
+            p.trust.sensitive, *expected_sensitive,
+            "alias `{cap}` must set sensitive={expected_sensitive}"
+        );
+        assert_eq!(
+            p.trust.cross_boundary_write, *expected_cross_boundary,
+            "alias `{cap}` must set cross_boundary_write={expected_cross_boundary}"
+        );
+        assert!(requires_core_grant(p), "alias `{cap}` requires core grant");
+        let meta = p.trust_metadata().expect("trust_metadata");
+        assert_eq!(meta.sensitive, *expected_sensitive);
+        assert_eq!(meta.cross_boundary_write, *expected_cross_boundary);
+    }
+
+    // Batch flag remains accurate via normalized helpers without duplicate sensitivity tables.
+    let (sens, batch, cross) = classify_risk_flags(&["filesystem_write_batch".into()], &[], false);
+    assert!(sens && batch && cross);
+}

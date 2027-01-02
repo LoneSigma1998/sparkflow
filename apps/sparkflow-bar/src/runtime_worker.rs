@@ -33,7 +33,7 @@ use runtime_plugin_exec::{
     build_warning_notice_snapshot, clamp_rerun_duration, execute_authorized_plugin,
     execute_plugin_quicklook, find_owning_plugin, is_direct_builtin_workflow_id,
     prepare_largetype_overlay, prepare_plugin_invocation, record_rejected_quicklooks,
-    resolve_copy_for_modifier,
+    resolve_copy_for_modifier, sanitize_audit_workflow_id,
 };
 use runtime_queue::{PendingPluginBatch, signal_waiters};
 pub(crate) use runtime_queue::{
@@ -46,6 +46,7 @@ pub(crate) fn spawn_kernel_worker(
     bridge: Arc<WarmPluginBridge>,
     shared: Arc<SharedRuntimeState>,
     paste_notice_completions: Arc<Mutex<VecDeque<RuntimeCompletion>>>,
+    last_refresh_callback: Arc<Mutex<Option<RuntimeCompletion>>>,
 ) -> Result<JoinHandle<()>, KernelError> {
     let initial = shared.snapshot.load_full();
     let initial_seq = initial.sequence;
@@ -60,6 +61,7 @@ pub(crate) fn spawn_kernel_worker(
                 bridge,
                 shared,
                 paste_notice_completions,
+                last_refresh_callback,
                 active_search_sequence: None,
                 active_query: None,
                 published_sequence: initial_seq,
@@ -85,6 +87,7 @@ struct KernelWorker {
     bridge: Arc<WarmPluginBridge>,
     shared: Arc<SharedRuntimeState>,
     paste_notice_completions: Arc<Mutex<VecDeque<RuntimeCompletion>>>,
+    last_refresh_callback: Arc<Mutex<Option<RuntimeCompletion>>>,
     active_search_sequence: Option<u64>,
     active_query: Option<String>,
     published_sequence: u64,
@@ -569,11 +572,11 @@ impl KernelWorker {
     }
 
     fn dismiss_largetype(&mut self, seq: u64, done: RuntimeCompletion) {
+        self.published_sequence = self.published_sequence.max(seq);
         let outcome = Some(ExecutionOutcome::keep_open(false, "已关闭大字预览"));
         if let Some(prev) = self.largetype_restore.take() {
             let mut restored = (*prev).clone();
-            restored.sequence = seq.max(self.published_sequence);
-            self.published_sequence = self.published_sequence.max(restored.sequence);
+            restored.sequence = seq.max(self.published_snapshot_sequence.saturating_add(1));
             self.store_snapshot_with_outcome(Arc::new(restored), outcome, None);
         } else {
             self.shared
@@ -589,12 +592,13 @@ impl KernelWorker {
         modifier: Option<String>,
         done: RuntimeCompletion,
     ) {
+        self.published_sequence = self.published_sequence.max(seq);
+        let snap_seq = seq.max(self.published_snapshot_sequence.saturating_add(1));
         let selected = self.selected_plugin_meta(snap);
         if let Some(overlay) =
-            prepare_largetype_overlay(&self.kernel, snap, seq, selected, modifier)
+            prepare_largetype_overlay(&self.kernel, snap, snap_seq, selected, modifier)
         {
             self.largetype_restore = Some(Arc::new(snap.clone()));
-            self.published_sequence = self.published_sequence.max(overlay.sequence);
             self.store_snapshot_with_outcome(
                 overlay,
                 Some(ExecutionOutcome::keep_open(
@@ -908,7 +912,9 @@ impl KernelWorker {
         if self.executor.execute(&request).is_ok() {
             let _ = self.kernel.audit_log().append_value(
                 audit_event,
-                serde_json::json!({ "workflow_id": request.workflow_id }),
+                serde_json::json!({
+                    "workflow_id": sanitize_audit_workflow_id(&request.workflow_id)
+                }),
             );
         }
         self.shared
@@ -1063,6 +1069,14 @@ impl KernelWorker {
             "操作队列已满",
             "部分快速操作因队列达到上限已被安全拒绝，请稍后重试",
         );
+        if let Some(refresh) = self
+            .last_refresh_callback
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+        {
+            refresh();
+        }
     }
 
     fn publish_warning_notice(

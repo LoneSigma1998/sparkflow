@@ -575,10 +575,11 @@ fn r7_p1_5_bounded_queue_strict_order_preservation_and_saturation_feedback() {
             while !self.release.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(2));
             }
-            self.executed_ids
-                .lock()
-                .unwrap()
-                .push(request.workflow_id.clone());
+            let tag = match &request.kind {
+                sparkflow_core_kernel::ActionKind::CopyText { text, .. } => text.clone(),
+                _ => request.workflow_id.clone(),
+            };
+            self.executed_ids.lock().unwrap().push(tag);
             Ok(ExecutionOutcome::keep_open(true, "slow ok"))
         }
     }
@@ -672,16 +673,15 @@ fn r7_p1_5_bounded_queue_strict_order_preservation_and_saturation_feedback() {
     // Release slow executor and verify bounded queue, non-hanging callbacks, strict order,
     // and explicit saturation feedback!
     release.store(true, Ordering::Release);
-    wait_until(|| completions.load(Ordering::Acquire) == expected_callbacks);
+    wait_until(|| completions.load(Ordering::Acquire) >= expected_callbacks);
 
     assert!(
         runtime.max_observed_queue_len() <= MAX_WORKER_DEQUE_LEN,
         "queue exceeded MAX_WORKER_DEQUE_LEN: {}",
         runtime.max_observed_queue_len()
     );
-    assert_eq!(
-        completions.load(Ordering::Acquire),
-        expected_callbacks,
+    assert!(
+        completions.load(Ordering::Acquire) >= expected_callbacks,
         "every accepted or saturated action completion must be invoked so UI never hangs"
     );
     assert!(
@@ -689,12 +689,12 @@ fn r7_p1_5_bounded_queue_strict_order_preservation_and_saturation_feedback() {
         "burst of >128 mixed commands must trigger bounded saturation"
     );
 
-    // Executed IDs must appear in strictly increasing submission order!
+    // Executed copy payloads must appear in strictly increasing submission order!
     let ids = executed_ids.lock().unwrap().clone();
-    assert_eq!(ids.first().map(String::as_str), Some("text:copy:gate"));
+    assert_eq!(ids.first().map(String::as_str), Some("gate"));
     let step_nums: Vec<usize> = ids
         .iter()
-        .filter_map(|id| id.strip_prefix("text:copy:step-"))
+        .filter_map(|id| id.strip_prefix("step-"))
         .filter_map(|s| s.parse().ok())
         .collect();
     assert!(step_nums.len() >= 10, "expected executed steps: {ids:?}");
@@ -1117,5 +1117,338 @@ fn r7_p1_18_zero_raw_plaintext_in_audit_logs_and_loud_failure_on_audit_write_err
             .contains("插件已执行但审计记录写入失败，请核实状态"),
         "expected loud audit failure message, got: {}",
         fail_outcome.message
+    );
+}
+
+#[test]
+fn r7_p1_10_audit_redacts_web_query_text_copy_calc_and_quicklook_targets() {
+    use super::runtime_plugin_exec::{
+        execute_plugin_quicklook, prepare_largetype_overlay, sanitize_audit_url,
+        sanitize_audit_workflow_id, sha256_str_hex,
+    };
+    use crate::plugins::PluginItemMeta;
+    use sparkflow_core_kernel::ActionKind;
+    use sparkflow_ui_protocol::{List, ListItem, PrimitiveCommon, SemanticNode};
+
+    assert_eq!(
+        sanitize_audit_url(
+            "https://alice:TopSecretPass@docs.sparkflow.dev/guide?q=--api-key%3DSecret123#frag"
+        ),
+        "https://docs.sparkflow.dev/guide"
+    );
+    assert_eq!(
+        sanitize_audit_workflow_id(
+            "web:https://alice:TopSecretPass@google.com/search?q=--api-key%3DSecret123#top"
+        ),
+        "web:https://google.com/search"
+    );
+    assert_eq!(
+        sanitize_audit_workflow_id("text:copy:SuperSecretClipboardPayload999"),
+        "text:copy:<redacted>"
+    );
+    assert_eq!(
+        sanitize_audit_workflow_id("calc:1337+42"),
+        "calc:<redacted>"
+    );
+
+    let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (interp, file) = platform_interp_and_file();
+    write_script_plugin(
+        plugins_dir.path(),
+        "ql-audit",
+        "alfred-script.json",
+        &format!(
+            r#"{{"id":"ql.audit","name":"QlAudit","keyword":"qa","description":"QL","script":"{file}","interpreter":"{interp}","timeout_ms":500}}"#
+        ),
+        "#!/bin/sh\nprintf '{\"items\":[]}'\n",
+        "print('{\"items\":[]}')\n",
+    );
+    let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None);
+    let bridge = Arc::new(WarmPluginBridge::with_options(reg, 1, None));
+    let executor = Arc::new(RecordingExecutor::new());
+    let runtime = KernelRuntime::open_with_executor_and_bridge(
+        KernelConfig::new(data_dir.path()),
+        Arc::clone(&executor) as Arc<dyn ActionExecutor>,
+        Arc::clone(&bridge),
+    )
+    .expect("runtime opens");
+
+    let seq = AtomicUsize::new(1);
+    let next_seq = || seq.fetch_add(1, Ordering::Relaxed) as u64;
+    let send_search = |q: &str| {
+        runtime.dispatch(UiIntent::new(
+            next_seq(),
+            UiIntentKind::SearchChanged { query: q.into() },
+        ));
+    };
+    let send_key = |k: &str| {
+        runtime.dispatch(UiIntent::new(
+            next_seq(),
+            UiIntentKind::KeyPress { key: k.into() },
+        ));
+    };
+    send_search("g --api-key=Secret123");
+    for k in ["cmd+c", "cmd+l", "escape"] {
+        send_key(k);
+    }
+    send_search("9876543 + 1");
+    for k in ["cmd+c", "cmd+l"] {
+        send_key(k);
+    }
+
+    let kernel = runtime.kernel();
+    for raw_wf in [
+        "web:https://user:Pass123@example.com/search?q=--api-key%3DSecret123#frag",
+        "text:copy:SuperSecretClipboardPayload999",
+        "calc:9876544",
+    ] {
+        let mut snap = (*runtime.snapshot()).clone();
+        snap.keyboard.selected_index = 0;
+        snap.root.children.retain(|n| n.id != "results");
+        let mut results = SemanticNode::new(
+            "results",
+            "Results",
+            Component::List(List {
+                common: PrimitiveCommon::new("results", "Results"),
+                items: vec![raw_wf.into()],
+                selected_index: 0,
+                empty_label: "Empty".into(),
+            }),
+        );
+        results.children.push(SemanticNode::new(
+            raw_wf,
+            "Row",
+            Component::ListItem(ListItem {
+                common: PrimitiveCommon::new(raw_wf, "Row"),
+                title: "Preview".into(),
+                subtitle: None,
+                status: None,
+            }),
+        ));
+        snap.root.children.push(results);
+        assert!(prepare_largetype_overlay(&kernel, &snap, 50, None, None).is_some());
+    }
+
+    let allowed_url = "https://docs.sparkflow.dev/guide?token=--api-key%3DSecret123#sec";
+    let denied_escape = "../../private-vault/TopSecretEscapePath.pem";
+    let denied_missing = "/etc/shadow/MissingRootSecretPath";
+    let run_ql = |pid: &str, wf: &str, url: &str| {
+        let meta = PluginItemMeta {
+            plugin_id: pid.into(),
+            item_id: wf.into(),
+            valid: true,
+            quicklook_url: Some(url.into()),
+            ..Default::default()
+        };
+        execute_plugin_quicklook(&kernel, executor.as_ref(), &bridge, wf, &meta, None).unwrap()
+    };
+    assert!(run_ql("ql.audit", "plugin:ql.audit:row1", allowed_url).executed);
+    assert!(
+        executor
+            .recorded()
+            .iter()
+            .any(|r| matches!(&r.request.kind, ActionKind::OpenUrl { url } if url == allowed_url))
+    );
+    assert!(!run_ql("ql.audit", "plugin:ql.audit:row1", denied_escape).executed);
+    assert!(
+        !run_ql(
+            "missing.plugin",
+            "plugin:missing.plugin:row1",
+            denied_missing
+        )
+        .executed
+    );
+
+    let records = kernel.audit_log().query(&Default::default()).unwrap();
+    for rec in &records {
+        let s = serde_json::to_string(rec).unwrap();
+        for bad in [
+            "--api-key%3DSecret123",
+            "--api-key=Secret123",
+            "Secret123",
+            "TopSecretPass",
+            "Pass123",
+            "SuperSecretClipboardPayload999",
+            "9876544",
+            "TopSecretEscapePath.pem",
+            "MissingRootSecretPath",
+            "raw_target",
+        ] {
+            assert!(
+                !s.contains(bad),
+                "audit `{}` leaked `{bad}`: {s}",
+                rec.event_type
+            );
+        }
+    }
+    assert!(records.iter().any(|r| {
+        r.event_type == "list.copy_keep_open"
+            && r.payload["workflow_id"]
+                .as_str()
+                .is_some_and(|w| w.starts_with("web:") && !w.contains('?'))
+    }));
+    assert!(
+        records.iter().any(|r| r.event_type == "list.copy_keep_open"
+            && r.payload["workflow_id"] == "calc:<redacted>")
+    );
+    assert!(
+        records
+            .iter()
+            .any(|r| r.event_type == "plugin.largetype.shown"
+                && r.payload["workflow_id"] == "text:copy:<redacted>")
+    );
+    assert!(records.iter().any(|r| r.event_type == "plugin.quicklook"
+        && r.payload["target"] == "https://docs.sparkflow.dev/guide"));
+    for (raw, reason) in [
+        (denied_escape, "outside_plugin_root_or_symlink"),
+        (denied_missing, "missing_plugin_root"),
+    ] {
+        assert!(
+            records
+                .iter()
+                .any(|r| r.event_type == "plugin.quicklook.denied"
+                    && r.payload["reason"] == reason
+                    && r.payload["target_sha256"] == sha256_str_hex(raw)
+                    && r.payload["target_len"] == raw.len()
+                    && r.payload.get("raw_target").is_none())
+        );
+    }
+}
+
+#[test]
+fn r7_p1_11_open_smart_clipboard_canonical_hotkey_clears_largetype_confirm_and_rerun() {
+    use crate::runtime::is_open_smart_clipboard_key;
+    use sparkflow_ui_protocol::KeyboardMode;
+
+    for alias in [
+        "open-smart-clipboard",
+        "smart-clipboard-toggle",
+        "open_smart_clipboard",
+        "smart_clipboard_toggle",
+        "cmd+shift+v",
+        "⌘⇧v",
+    ] {
+        assert!(is_open_smart_clipboard_key(alias), "missing `{alias}`");
+    }
+
+    let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (interp, file) = platform_interp_and_file();
+    let rerun_flag = data_dir.path().join("rerun_flag.txt");
+    let rf = rerun_flag.to_string_lossy().replace('\\', "/");
+    write_script_plugin(
+        plugins_dir.path(),
+        "irr-sc",
+        "workflow.toml",
+        &format!(
+            "schema_version = 1\nid = \"irr.sc\"\nname = \"IrrSc\"\nkeyword = \"isc\"\nscript = \"{file}\"\ninterpreter = \"{interp}\"\n[[nodes]]\nid = \"step\"\ntype = \"script\"\neffect = \"irreversible\"\n"
+        ),
+        "#!/bin/sh\nprintf 'IRR_EXECUTED'\n",
+        "print('IRR_EXECUTED')\n",
+    );
+    write_script_plugin(
+        plugins_dir.path(),
+        "rerun-sc",
+        "alfred-script.json",
+        &format!(
+            r#"{{"id":"rerun.sc","name":"RerunSc","keyword":"rsc","description":"Rerun","script":"{file}","interpreter":"{interp}","timeout_ms":500}}"#
+        ),
+        &format!(
+            "#!/bin/sh\nif [ ! -f \"{rf}\" ]; then printf '{{\"rerun\":0.1,\"items\":[{{\"uid\":\"r1\",\"title\":\"R1\",\"arg\":\"R1\",\"valid\":true}}]}}'; else printf '{{\"items\":[{{\"uid\":\"r2\",\"title\":\"STALE\",\"arg\":\"R2\",\"valid\":true}}]}}'; fi\n"
+        ),
+        &format!(
+            "import os, sys\nsys.stdout.write('{{\"rerun\":0.1,\"items\":[{{\"uid\":\"r1\",\"title\":\"R1\",\"arg\":\"R1\",\"valid\":true}}]}}' if not os.path.exists({rf:?}) else '{{\"items\":[{{\"uid\":\"r2\",\"title\":\"STALE\",\"arg\":\"R2\",\"valid\":true}}]}}')\n"
+        ),
+    );
+
+    let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None);
+    let executor = Arc::new(RecordingExecutor::new());
+    let mut cfg = KernelConfig::new(data_dir.path());
+    cfg.clipboard_ttl = Duration::from_secs(86_400);
+    let runtime = KernelRuntime::open_with_executor_and_bridge(
+        cfg,
+        Arc::clone(&executor) as Arc<dyn ActionExecutor>,
+        Arc::new(WarmPluginBridge::with_options(reg, 2, None)),
+    )
+    .expect("runtime opens");
+    let ts = SystemTime::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or(UNIX_EPOCH);
+    let _ = runtime.ingest_clipboard_capture_at(
+        ClipboardCapture {
+            source_app: "Notes".into(),
+            source_bundle_id: None,
+            text: Some("CLIP_P1_11".into()),
+            media_path: None,
+            is_concealed: false,
+            is_transient: false,
+        },
+        ts,
+    );
+
+    let seq = AtomicUsize::new(1);
+    let send = |kind: UiIntentKind| {
+        let s = seq.fetch_add(1, Ordering::Relaxed) as u64;
+        runtime.dispatch(UiIntent::new(s, kind));
+    };
+    let key = |k: &str| send(UiIntentKind::KeyPress { key: k.into() });
+    let has_lt = || {
+        runtime
+            .snapshot()
+            .root
+            .children
+            .iter()
+            .any(|n| n.id == "largetype-overlay")
+    };
+
+    // 1. Active Large Type (`⌘L`) -> `"open-smart-clipboard"` clears `largetype_restore`; `Esc` exits cleanly.
+    send(UiIntentKind::SearchChanged {
+        query: "sqrt(9)".into(),
+    });
+    key("cmd+l");
+    assert!(has_lt());
+    key("open-smart-clipboard");
+    assert!(runtime.kernel().is_smart_clipboard_active() && !has_lt());
+    key("escape");
+    assert!(!runtime.kernel().is_smart_clipboard_active() && !has_lt());
+
+    // 2. Active `PermissionConfirm` -> `"open-smart-clipboard"` clears confirm & pending plugin!
+    send(UiIntentKind::Execute {
+        workflow_id: "plugin:irr.sc".into(),
+    });
+    assert_eq!(
+        runtime.snapshot().keyboard.mode,
+        KeyboardMode::PermissionConfirm
+    );
+    key("open-smart-clipboard");
+    assert!(runtime.kernel().is_smart_clipboard_active());
+    assert_eq!(runtime.snapshot().keyboard.mode, KeyboardMode::List);
+    runtime.dispatch_decision(0);
+    // `dispatch_decision` consumes one sequence via `alloc_sequence()`; advance local counter past it.
+    seq.fetch_max(runtime.snapshot().sequence as usize + 2, Ordering::Relaxed);
+    assert!(
+        executor.recorded().is_empty(),
+        "stale pending plugin must not execute"
+    );
+    key("escape");
+    assert!(!runtime.kernel().is_smart_clipboard_active());
+
+    // 3. Active `pending_rerun` -> `"open-smart-clipboard"` cancels rerun cleanly!
+    send(UiIntentKind::SearchChanged {
+        query: "rsc go".into(),
+    });
+    wait_until(|| {
+        collect_result_items(&runtime.snapshot())
+            .iter()
+            .any(|(_, id)| id == "plugin:rerun.sc:r1")
+    });
+    fs::write(&rerun_flag, b"after").unwrap();
+    key("open-smart-clipboard");
+    assert!(runtime.kernel().is_smart_clipboard_active());
+    thread::sleep(Duration::from_millis(220));
+    assert!(runtime.kernel().is_smart_clipboard_active());
+    assert!(
+        collect_result_items(&runtime.snapshot())
+            .iter()
+            .all(|(_, id)| !id.contains("rerun.sc"))
     );
 }
