@@ -180,6 +180,10 @@ pub enum KeyAction {
     CopySelection,
     /// Present the selected result or calculation in Alfred-style `⌘L` Large Type.
     LargeType,
+    /// Present the calculator's raw input expression (instead of its result) in
+    /// Alfred-style `⌘⌥L` Large Type, falling back to [`Self::LargeType`] for
+    /// non-calculator items.
+    LargeTypeRaw,
     /// Stage 1 of Escape: exit Confirm / Popover mode back to List mode.
     ExitModalMode,
     /// Stage 2a of Escape: in List mode with non-empty query, clear the search box.
@@ -248,8 +252,28 @@ pub fn classify_key_event(
                 }
             }
             KEY_CODE_P => KeyAction::KeyPress("cmd+p"),
+            KEY_CODE_S => KeyAction::KeyPress("cmd+s"),
             KEY_CODE_Y => KeyAction::KeyPress("cmd+y"),
             KEY_CODE_DELETE => KeyAction::KeyPress("cmd+backspace"),
+            _ => KeyAction::PassThrough,
+        };
+    }
+
+    // ⌘⌥L presents the calculator's raw expression in Large Type.
+    if modifiers.command
+        && modifiers.option
+        && !modifiers.control
+        && !modifiers.shift
+        && !modifiers.fn_key
+    {
+        return match key_code {
+            KEY_CODE_L => {
+                if mode == KeyboardMode::List && (!cursor.focused || cursor.selection_len == 0) {
+                    KeyAction::LargeTypeRaw
+                } else {
+                    KeyAction::PassThrough
+                }
+            }
             _ => KeyAction::PassThrough,
         };
     }
@@ -378,6 +402,7 @@ pub fn is_executable_key_action(action: KeyAction) -> bool {
         KeyAction::PassThrough
         | KeyAction::CopySelection
         | KeyAction::LargeType
+        | KeyAction::LargeTypeRaw
         | KeyAction::ExitModalMode
         | KeyAction::ClearSearch
         | KeyAction::HidePanel => false,
@@ -924,6 +949,7 @@ mod tests {
             (KEY_CODE_D, KeyModifiers::command(), "cmd+d", false),
             (KEY_CODE_K, KeyModifiers::command(), "cmd+k", false),
             (KEY_CODE_P, KeyModifiers::command(), "cmd+p", false),
+            (KEY_CODE_S, KeyModifiers::command(), "cmd+s", false),
             (KEY_CODE_Y, KeyModifiers::command(), "cmd+y", false),
             (
                 KEY_CODE_C,
@@ -1025,6 +1051,54 @@ mod tests {
             classify_key_event(
                 KEY_CODE_L,
                 KeyModifiers::command(),
+                normal,
+                KeyboardMode::PermissionConfirm,
+                false,
+                false,
+            ),
+            KeyAction::PassThrough
+        );
+
+        // ⌘⌥L triggers LargeTypeRaw in List mode (when no IME/selection conflict).
+        let cmd_opt = KeyModifiers {
+            command: true,
+            option: true,
+            ..KeyModifiers::none()
+        };
+        assert_eq!(
+            classify_key_event(
+                KEY_CODE_L,
+                cmd_opt,
+                normal,
+                KeyboardMode::List,
+                false,
+                false
+            ),
+            KeyAction::LargeTypeRaw
+        );
+        assert!(!is_executable_key_action(KeyAction::LargeTypeRaw));
+        assert_eq!(
+            classify_key_event(KEY_CODE_L, cmd_opt, ime, KeyboardMode::List, false, false),
+            KeyAction::PassThrough
+        );
+        assert_eq!(
+            classify_key_event(
+                KEY_CODE_L,
+                cmd_opt,
+                CursorState {
+                    selection_len: 2,
+                    ..normal
+                },
+                KeyboardMode::List,
+                false,
+                false,
+            ),
+            KeyAction::PassThrough
+        );
+        assert_eq!(
+            classify_key_event(
+                KEY_CODE_L,
+                cmd_opt,
                 normal,
                 KeyboardMode::PermissionConfirm,
                 false,

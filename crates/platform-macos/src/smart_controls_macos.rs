@@ -18,6 +18,8 @@ use crate::asset_loader::{MacAssetLoader, RedrawCallback};
 use crate::controls::BUTTON_TARGET_TAG_BASE;
 use crate::icons::BoundedIconCache;
 use crate::layout::PanelLayout;
+use crate::modifier_preview::is_clipboard_or_snippets_snapshot;
+use crate::preview::{HexColorSwatch, parse_hex_color_swatch};
 use crate::render_helpers::{
     all_components, color, label, label_styled, measure_badge_width, native_button,
     render_auxiliary_components, render_badge, render_media_preview, render_resource, style_view,
@@ -491,31 +493,49 @@ pub(crate) fn render_right(
         }
     }
     if let Some(code) = code_block {
-        let code_height = 48.0;
-        let code_y = next_y - code_height;
-        if code_y >= min_y {
-            let box_view = NSView::initWithFrame(
-                NSView::alloc(mtm),
-                NSRect::new(NSPoint::new(x, code_y), NSSize::new(width, code_height)),
-            );
-            style_view(&box_view, theme.surface_subtle, theme.border, 8.0, false);
-            box_view
-                .setAccessibilityLabel(Some(&NSString::from_str(&code.common.accessibility_label)));
-            container.addSubview(&box_view);
-            let text = label(
-                &code.code,
-                NSRect::new(
-                    NSPoint::new(x + 12.0, code_y + 15.0),
-                    NSSize::new(width - 24.0, 20.0),
-                ),
-                12.0,
-                theme.text,
-                "将执行的命令",
-                mtm,
-            );
-            text.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
-            container.addSubview(&text);
-            next_y = code_y - 12.0;
+        let swatch = (code.common.id == "detail-code"
+            || is_clipboard_or_snippets_snapshot(snapshot))
+        .then(|| parse_hex_color_swatch(&code.code))
+        .flatten();
+        if let Some(swatch) = swatch {
+            let swatch_h = if calendar_node.is_some() || is_confirm {
+                72.0
+            } else {
+                112.0
+            };
+            if next_y - swatch_h - 26.0 >= min_y {
+                next_y = render_hex_color_swatch(
+                    container, &swatch, x, next_y, width, swatch_h, theme, mtm,
+                );
+            }
+        } else {
+            let code_height = 48.0;
+            let code_y = next_y - code_height;
+            if code_y >= min_y {
+                let box_view = NSView::initWithFrame(
+                    NSView::alloc(mtm),
+                    NSRect::new(NSPoint::new(x, code_y), NSSize::new(width, code_height)),
+                );
+                style_view(&box_view, theme.surface_subtle, theme.border, 8.0, false);
+                box_view.setAccessibilityLabel(Some(&NSString::from_str(
+                    &code.common.accessibility_label,
+                )));
+                container.addSubview(&box_view);
+                let text = label(
+                    &code.code,
+                    NSRect::new(
+                        NSPoint::new(x + 12.0, code_y + 15.0),
+                        NSSize::new(width - 24.0, 20.0),
+                    ),
+                    12.0,
+                    theme.text,
+                    "将执行的命令",
+                    mtm,
+                );
+                text.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
+                container.addSubview(&text);
+                next_y = code_y - 12.0;
+            }
         }
     }
     if let Some(resources) = resource_list {
@@ -577,6 +597,59 @@ pub(crate) fn render_right(
             min_y,
         );
     }
+}
+
+/// Renders a refined rounded solid `#RRGGBB` Hex color swatch card plus its
+/// `"Hex Color: #RRGGBB"` info strip inside the clipboard right pane.
+#[allow(clippy::too_many_arguments)]
+fn render_hex_color_swatch(
+    container: &NSView,
+    swatch: &HexColorSwatch,
+    x: f64,
+    top_y: f64,
+    width: f64,
+    swatch_height: f64,
+    theme: PlainSurfaceTheme,
+    mtm: MainThreadMarker,
+) -> f64 {
+    let swatch_y = top_y - swatch_height;
+    let swatch_view = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(NSPoint::new(x, swatch_y), NSSize::new(width, swatch_height)),
+    );
+    let border = if swatch.color.is_dark() {
+        RgbColor::rgba(255, 255, 255, 0x2E)
+    } else {
+        RgbColor::rgba(15, 23, 42, 0x24)
+    };
+    style_view(&swatch_view, swatch.color, border, 12.0, false);
+    swatch_view.setAccessibilityLabel(Some(&NSString::from_str(&swatch.info_label)));
+    container.addSubview(&swatch_view);
+
+    let info_y = swatch_y - 24.0;
+    let info_bar = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(NSPoint::new(x, info_y), NSSize::new(width, 20.0)),
+    );
+    style_view(&info_bar, theme.surface_subtle, theme.border, 6.0, false);
+    container.addSubview(&info_bar);
+
+    let info_text = label(
+        &swatch.info_label,
+        NSRect::new(
+            NSPoint::new(x + 8.0, info_y + 2.0),
+            NSSize::new((width - 16.0).max(40.0), 16.0),
+        ),
+        11.5,
+        theme.text,
+        "Hex 色卡信息",
+        mtm,
+    );
+    info_text.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(11.5, 0.0)));
+    info_text.setAlignment(NSTextAlignment::Center);
+    container.addSubview(&info_text);
+
+    info_y - 10.0
 }
 
 /// Runs an offscreen main-thread AppKit E2E verification of Smart Clipboard

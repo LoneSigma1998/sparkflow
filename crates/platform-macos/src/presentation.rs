@@ -11,6 +11,34 @@ use sparkflow_ui_protocol::{
 
 use crate::layout::{PanelLayout, ScreenRect, panel_origin_for_screen};
 use crate::smart_controls::{CALENDAR_NODE_ID, SEARCH_ROW_CONTROL_IDS, collect_left_rail_chips};
+use crate::theme::RgbColor;
+
+/// Alfred 6 empirical main launcher panel window level (`NSStatusWindowLevel + 2 = 27`),
+/// sitting cleanly above menu bar dropdowns (`25`) and below Large Type (`102`).
+pub const PANEL_WINDOW_LEVEL: isize = 27;
+
+/// Minimum alpha byte (`3 / 255 ≈ 0.0118 >= 0.01`) enforced on frosted-glass
+/// backing layers to prevent macOS click-through and window shadow loss.
+pub const MIN_GLASS_ALPHA_U8: u8 = 3;
+
+/// Clamps `color.alpha` to at least [`MIN_GLASS_ALPHA_U8`] (`alpha >= 0.01`)
+/// for translucent frosted-glass panel surfaces.
+#[must_use]
+pub const fn ensure_hit_test_alpha(color: RgbColor) -> RgbColor {
+    let alpha = if color.alpha < MIN_GLASS_ALPHA_U8 {
+        MIN_GLASS_ALPHA_U8
+    } else {
+        color.alpha
+    };
+    RgbColor::rgba(color.red, color.green, color.blue, alpha)
+}
+
+/// Returns whether `PanelWindowDelegate::windowDidResignKey` must exempt the
+/// main launcher window from auto-hiding (active Large Type or Quick Look).
+#[must_use]
+pub const fn should_exempt_resign_key(large_type_visible: bool, quicklook_visible: bool) -> bool {
+    large_type_visible || quicklook_visible
+}
 
 /// Adaptive visual presentation of the macOS launcher window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,13 +241,35 @@ pub fn anchored_panel_frame(
     anchor_top_y: f64,
     dimensions: PanelDimensions,
 ) -> ScreenRect {
+    anchored_panel_frame_with_buffer(visible_frame, anchor_top_y, dimensions, 0.0)
+}
+
+/// Computes the AppKit window frame for `dimensions` plus an upward-growing
+/// `buffer_height` (e.g. `40.0pt` File Buffer strip above the search box).
+///
+/// Uses Alfred 6's top-anchor formula `origin.y = anchor_top_y - total_height + buffer_height`
+/// so adding or removing the `+40pt` File Buffer strip expands strictly upward
+/// while the search field's screen Y coordinate experiences **0.0pt displacement**.
+#[must_use]
+pub fn anchored_panel_frame_with_buffer(
+    visible_frame: ScreenRect,
+    anchor_top_y: f64,
+    dimensions: PanelDimensions,
+    buffer_height: f64,
+) -> ScreenRect {
+    let extra = if buffer_height.is_finite() && buffer_height > 0.0 {
+        buffer_height
+    } else {
+        0.0
+    };
+    let total_height = dimensions.height + extra;
     let horizontal_slack = (visible_frame.width - dimensions.width).max(0.0);
     let x = visible_frame.x + (horizontal_slack / 2.0).floor();
-    let raw_y = anchor_top_y - dimensions.height;
+    let raw_y = anchor_top_y - total_height + extra;
     let min_y = visible_frame.y;
-    let max_y = (visible_frame.y + visible_frame.height - dimensions.height).max(min_y);
+    let max_y = (visible_frame.y + visible_frame.height - total_height).max(min_y);
     let y = raw_y.clamp(min_y, max_y);
-    ScreenRect::new(x, y, dimensions.width, dimensions.height)
+    ScreenRect::new(x, y, dimensions.width, total_height)
 }
 
 /// Computes the vertical scrollbar thumb `(y, height)` in AppKit bottom-left
@@ -789,6 +839,54 @@ mod tests {
                 assert!(frame.y >= screen.y);
                 assert!(frame.y + frame.height <= screen.y + screen.height);
             }
+        }
+    }
+
+    #[test]
+    fn upward_buffer_strip_keeps_search_bar_screen_y_zero_displacement_and_polish_constants_hold() {
+        assert_eq!(PANEL_WINDOW_LEVEL, 27);
+        const {
+            assert!(PANEL_WINDOW_LEVEL < crate::large_type::LARGE_TYPE_WINDOW_LEVEL);
+        }
+
+        // Hit-test alpha guard guarantees >= 0.01 (MIN_GLASS_ALPHA_U8 = 3 -> 0.01176).
+        let transparent = ensure_hit_test_alpha(RgbColor::rgba(0, 0, 0, 0));
+        assert_eq!(transparent.alpha, MIN_GLASS_ALPHA_U8);
+        assert!(f64::from(transparent.alpha) / 255.0 >= 0.01);
+        assert_eq!(
+            ensure_hit_test_alpha(RgbColor::rgba(10, 20, 30, 0x33)),
+            RgbColor::rgba(10, 20, 30, 0x33)
+        );
+
+        // windowDidResignKey exemption covers both Large Type and Quick Look.
+        assert!(!should_exempt_resign_key(false, false));
+        assert!(should_exempt_resign_key(true, false));
+        assert!(should_exempt_resign_key(false, true));
+        assert!(should_exempt_resign_key(true, true));
+
+        // Adding +40pt upward File Buffer strip grows top edge by +40pt while
+        // keeping origin.y (and therefore search bar screen Y) at 0.0pt shift!
+        let screen = ScreenRect::new(0.0, 0.0, 1440.0, 875.0);
+        let anchor_top = anchor_top_y_for_screen(screen);
+        for dims in [
+            dimensions_for_mode(PanelPresentationMode::CompactBar, 0),
+            dimensions_for_mode(PanelPresentationMode::CompactList, 4),
+            dimensions_for_mode(PanelPresentationMode::DualPane, 7),
+        ] {
+            let without = anchored_panel_frame_with_buffer(screen, anchor_top, dims, 0.0);
+            let with = anchored_panel_frame_with_buffer(screen, anchor_top, dims, 40.0);
+
+            assert!((with.y - without.y).abs() < 1e-6, "origin.y must not shift");
+            assert!(
+                ((with.y + with.height) - (without.y + without.height) - 40.0).abs() < 1e-6,
+                "window top edge must grow upward by exactly +40pt"
+            );
+            // Search bar lives at a constant local Y offset inside `0..dims.height`,
+            // so its screen Y coordinate has strictly 0.0pt displacement.
+            let search_local_y = dims.height - 54.0;
+            let search_screen_y_before = without.y + search_local_y;
+            let search_screen_y_after = with.y + search_local_y;
+            assert!((search_screen_y_after - search_screen_y_before).abs() < 1e-6);
         }
     }
 }

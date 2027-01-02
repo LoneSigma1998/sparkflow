@@ -21,6 +21,10 @@ use sparkflow_ui_protocol::{KeyboardMode, UiIntent, UiIntentKind, UiStateSnapsho
 
 use crate::appkit_list::render_list;
 use crate::asset_loader::{MAX_CACHED_PREVIEWS, MacAssetLoader, RedrawCallback};
+use crate::buffer_strip::{
+    buffer_strip_height_for_items, extract_file_buffer_items, native::render_buffer_strip,
+    resolve_buffer_slot_click,
+};
 use crate::clipboard_monitor::{ClipboardMonitor, DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS};
 use crate::compact_list::{
     active_mode_str, apply_anchored_window_resize, apply_presentation_chrome, build_brand_mark,
@@ -29,26 +33,27 @@ use crate::compact_list::{
 use crate::controls::{PanelWindowDelegate, SearchDelegate, SparkflowPanel, StatusMenuTarget};
 use crate::diag_trace;
 use crate::events::{
-    EventMonitor, FocusTracker, RefreshSink, dismiss_intent, install_keyboard_monitor,
-    make_coalesced_redraw, make_main_refresh, open_studio_intent, read_cursor_state, search_intent,
+    EventMonitor, FocusTracker, RefreshSink, build_session_input_handlers,
+    install_keyboard_monitor, make_coalesced_redraw, make_main_refresh, open_studio_intent,
+    read_cursor_state,
 };
 use crate::hotkey::GlobalHotKey;
 use crate::icons::{BoundedIconCache, native::NativeIconResolver};
-use crate::large_type::{extract_large_type_text, native::LargeTypeSlot};
+use crate::large_type::native::LargeTypeSlot;
 use crate::layout::{PanelLayout, ScreenRect, ViewportWindow};
 use crate::metrics::RenderMetrics;
+use crate::modifier_preview::ModifierPreviewState;
 use crate::presentation::{
-    PanelPresentationMode, classify_presentation_mode, dimensions_for_mode, snapshot_result_count,
+    PANEL_WINDOW_LEVEL, PanelPresentationMode, classify_presentation_mode, dimensions_for_mode,
+    should_exempt_resign_key, snapshot_result_count,
 };
+use crate::quicklook::native::QuickLookSlot;
 use crate::render_helpers::*;
 use crate::session_state::{
-    SearchSyncGuard, SharedSequence, arm_pending_hide, clear_pending_hide,
-    open_smart_clipboard_intent, should_consume_pending_hide,
+    SearchSyncGuard, SharedSequence, arm_pending_hide, open_smart_clipboard_intent,
+    should_consume_pending_hide,
 };
-use crate::shortcuts::{
-    KeyAction, QuickSelectResolution, extract_copy_text, format_hotkey_display,
-    is_executable_key_action, quick_select_digit_from_key, resolve_viewport_quick_select,
-};
+use crate::shortcuts::format_hotkey_display;
 use crate::smart_controls::{
     ButtonTarget, ButtonTargetRegistry, PermissionDecisionTarget, collect_left_rail_chips,
     dispatch_button_target, layout_search_row, snapshot_has_dismissible_overlay,
@@ -66,12 +71,14 @@ pub enum PanelAction {
     Decision(usize),
     Chip(usize),
     Button(usize),
+    BufferItem(usize, bool),
 }
 
 pub(crate) struct RenderState {
     pub(crate) content: Retained<NSView>,
     pub(crate) effect_view: Option<Retained<NSVisualEffectView>>,
     pub(crate) surface_backdrop: Option<Retained<NSView>>,
+    pub(crate) buffer_strip: Retained<NSView>,
     pub(crate) search_controls: Retained<NSView>,
     pub(crate) brand_mark: Retained<NSView>,
     pub(crate) brand_mark_icon: Option<Retained<NSImageView>>,
@@ -92,11 +99,14 @@ pub(crate) struct RenderState {
     pub(crate) anchor_top_y: Cell<Option<f64>>,
     pub(crate) applied_presentation: Cell<Option<PanelPresentationMode>>,
     pub(crate) applied_panel_size: Cell<Option<(f64, f64)>>,
+    pub(crate) applied_buffer_height: Cell<f64>,
+    pub(crate) held_modifiers: Rc<RefCell<ModifierPreviewState>>,
     pub(crate) viewport: RefCell<ViewportWindow>,
     pub(crate) rendered_sequence: Cell<u64>,
     pub(crate) sequence: SharedSequence,
     pub(crate) search_sync: Rc<SearchSyncGuard>,
     pub(crate) large_type: LargeTypeSlot,
+    pub(crate) quicklook: QuickLookSlot,
     pub(crate) pending_hide_sequence: Rc<Cell<Option<u64>>>,
     pub(crate) icons: RefCell<NativeIconResolver>,
     pub(crate) asset_loader: Arc<MacAssetLoader>,
@@ -123,6 +133,8 @@ pub(crate) struct PanelSession {
 impl Drop for PanelSession {
     fn drop(&mut self) {
         self.state.large_type.dismiss();
+        self.state.quicklook.close();
+        self.state.held_modifiers.borrow_mut().reset();
         self.monitor.take();
         self.panel.setDelegate(None);
         unsafe {
@@ -382,6 +394,8 @@ pub fn run_resident_panel(
     let toggle_panel: Rc<dyn Fn()> = Rc::new(move || {
         if panel_for_hide.isVisible() {
             state_for_hide.large_type.dismiss();
+            state_for_hide.quicklook.close();
+            state_for_hide.held_modifiers.borrow_mut().reset();
             panel_for_hide.orderOut(None);
             state_for_hide.search_focused.set(false);
             restyle_search_focus(&state_for_hide, false);
@@ -399,6 +413,9 @@ pub fn run_resident_panel(
     let studio_sequence = session.state.sequence.clone();
     let on_open_studio: Rc<dyn Fn()> = Rc::new(move || {
         if panel_for_studio.isVisible() {
+            state_for_studio.large_type.dismiss();
+            state_for_studio.quicklook.close();
+            state_for_studio.held_modifiers.borrow_mut().reset();
             panel_for_studio.orderOut(None);
             state_for_studio.search_focused.set(false);
             diag_trace::panel_hide(active_mode_str(&state_for_studio));
@@ -632,6 +649,22 @@ fn build_interactive_session(
                     completion,
                 );
             }
+            PanelAction::BufferItem(index, option_held) => {
+                if let (Some(src), Some(sink)) = (&source_for_action, &sink_for_action) {
+                    let snap = src();
+                    action_sequence.sync_from_snapshot(snap.sequence);
+                    let items = extract_file_buffer_items(&snap.root);
+                    if let Some(item) = items.get(index)
+                        && let Some(key) = resolve_buffer_slot_click(option_held, &item.chip_id)
+                    {
+                        let sequence = action_sequence.next_sequence();
+                        sink(
+                            UiIntent::new(sequence, UiIntentKind::KeyPress { key }),
+                            completion,
+                        );
+                    }
+                }
+            }
         }
     });
 
@@ -655,10 +688,14 @@ fn build_interactive_session(
         mtm,
         Rc::new(move || {
             if let Some(state) = state_weak_for_resign.upgrade()
-                && !state.large_type.is_visible()
+                && !should_exempt_resign_key(
+                    state.large_type.is_visible(),
+                    state.quicklook.is_visible(),
+                )
                 && let Some(window) = state.content.window()
                 && window.isVisible()
             {
+                state.held_modifiers.borrow_mut().reset();
                 window.orderOut(None);
                 state.search_focused.set(false);
                 diag_trace::panel_hide(active_mode_str(&state));
@@ -720,153 +757,30 @@ fn build_interactive_session(
 
         let source_for_context = Arc::clone(&source);
         let seq_for_context = event_sequence.clone();
+        let state_weak_for_context: Weak<RenderState> = Rc::downgrade(&session.state);
         let current_key_context: Rc<dyn Fn() -> (KeyboardMode, bool)> = Rc::new(move || {
             let snap = source_for_context();
             seq_for_context.sync_from_snapshot(snap.sequence);
-            (snap.keyboard.mode, snapshot_has_dismissible_overlay(&snap))
+            let ql_open = state_weak_for_context
+                .upgrade()
+                .is_some_and(|st| st.quicklook.is_visible());
+            (
+                snap.keyboard.mode,
+                ql_open || snapshot_has_dismissible_overlay(&snap),
+            )
         });
 
-        let state_weak_for_keys: Weak<RenderState> = Rc::downgrade(&session.state);
-        let source_for_keys = Arc::clone(&source);
-        let sink_for_keys = Arc::clone(&sink);
-        let seq_for_keys = event_sequence.clone();
-        let completion_for_keys = Arc::clone(&completion);
-        let pending_for_keys = Rc::clone(&pending_hide_sequence);
-        let focus_for_keys = Rc::clone(&focus);
-
-        let on_key_action: Rc<dyn Fn(KeyAction)> = Rc::new(move |key_action| {
-            let Some(state) = state_weak_for_keys.upgrade() else {
-                return;
-            };
-            let next = || seq_for_keys.next_sequence();
-            match key_action {
-                KeyAction::PassThrough => {}
-                KeyAction::KeyPress(key) => {
-                    if let Some(digit) = quick_select_digit_from_key(key) {
-                        let latest = source_for_keys();
-                        seq_for_keys.sync_from_snapshot(latest.sequence);
-                        let viewport = *state.viewport.borrow();
-                        let rendered_seq = state.rendered_sequence.get();
-                        match resolve_viewport_quick_select(
-                            &latest,
-                            Some(rendered_seq),
-                            viewport,
-                            digit,
-                        ) {
-                            QuickSelectResolution::SmartClipboardCategory(cat_key) => {
-                                sink_for_keys(
-                                    UiIntent::new(
-                                        next(),
-                                        UiIntentKind::KeyPress {
-                                            key: cat_key.into(),
-                                        },
-                                    ),
-                                    Arc::clone(&completion_for_keys),
-                                );
-                            }
-                            QuickSelectResolution::ExecuteItem {
-                                global_index,
-                                item_id,
-                            } => {
-                                let select_seq = next();
-                                let exec_seq = next();
-                                arm_pending_hide(&pending_for_keys, exec_seq);
-                                sink_for_keys(
-                                    UiIntent::new(
-                                        select_seq,
-                                        UiIntentKind::Select {
-                                            index: global_index,
-                                        },
-                                    ),
-                                    Arc::new(|| {}),
-                                );
-                                sink_for_keys(
-                                    UiIntent::new(
-                                        exec_seq,
-                                        UiIntentKind::Execute {
-                                            workflow_id: item_id,
-                                        },
-                                    ),
-                                    Arc::clone(&completion_for_keys),
-                                );
-                            }
-                            QuickSelectResolution::Ignore => {}
-                        }
-                        return;
-                    }
-                    let seq = next();
-                    if matches!(key, "tab" | "enter" | "right" | "cmd+backspace")
-                        || key.ends_with("+enter")
-                    {
-                        state.search_sync.mark_programmatic_replace(seq);
-                    }
-                    if is_executable_key_action(key_action) {
-                        arm_pending_hide(&pending_for_keys, seq);
-                    }
-                    sink_for_keys(
-                        UiIntent::new(seq, UiIntentKind::KeyPress { key: key.into() }),
-                        Arc::clone(&completion_for_keys),
-                    );
-                }
-                KeyAction::OpenStudio => {
-                    let seq = next();
-                    arm_pending_hide(&pending_for_keys, seq);
-                    sink_for_keys(open_studio_intent(seq), Arc::clone(&completion_for_keys));
-                }
-                KeyAction::CopySelection => {
-                    let latest = source_for_keys();
-                    seq_for_keys.sync_from_snapshot(latest.sequence);
-                    if let Some(text) = extract_copy_text(&latest) {
-                        let _ = write_string_to_pasteboard(&text);
-                    }
-                }
-                KeyAction::LargeType => {
-                    let latest = source_for_keys();
-                    seq_for_keys.sync_from_snapshot(latest.sequence);
-                    if let Some(text) = extract_large_type_text(&latest) {
-                        let restore_window = state.content.window();
-                        let restore_search = Some(state.search.clone());
-                        state
-                            .large_type
-                            .show(&text, restore_window, restore_search, mtm);
-                    }
-                }
-                KeyAction::ExitModalMode => {
-                    let seq = next();
-                    state.search_sync.mark_programmatic_replace(seq);
-                    sink_for_keys(
-                        UiIntent::new(
-                            seq,
-                            UiIntentKind::KeyPress {
-                                key: "escape".into(),
-                            },
-                        ),
-                        Arc::clone(&completion_for_keys),
-                    );
-                }
-                KeyAction::ClearSearch => {
-                    let seq = next();
-                    state.search_sync.mark_programmatic_replace(seq);
-                    state.search.setStringValue(&NSString::from_str(""));
-                    state.hint.setHidden(state.search_focused.get());
-                    sink_for_keys(
-                        search_intent(seq, String::new()),
-                        Arc::clone(&completion_for_keys),
-                    );
-                }
-                KeyAction::HidePanel => {
-                    state.large_type.dismiss();
-                    clear_pending_hide(&pending_for_keys);
-                    if let Some(window) = state.content.window() {
-                        window.orderOut(None);
-                    }
-                    state.search_focused.set(false);
-                    diag_trace::panel_hide(active_mode_str(&state));
-                    focus_for_keys.restore_previous();
-                    sink_for_keys(dismiss_intent(next()), Arc::clone(&completion_for_keys));
-                }
-            }
-        });
+        let (on_key_action, on_flags_changed, on_any_key_down) = build_session_input_handlers(
+            Rc::downgrade(&session.state),
+            Arc::clone(&source),
+            Arc::clone(&sink),
+            event_sequence.clone(),
+            Arc::clone(&completion),
+            Rc::clone(&pending_hide_sequence),
+            Rc::clone(&focus),
+            mode,
+            mtm,
+        );
 
         let hint = session.state.hint.clone();
         let hint_visibility: Rc<dyn Fn(bool)> = Rc::new(move |hidden| hint.setHidden(hidden));
@@ -905,6 +819,8 @@ fn build_interactive_session(
             Rc::clone(&session.state.search_focused),
             current_key_context,
             on_key_action,
+            on_flags_changed,
+            on_any_key_down,
         );
     } else {
         refresh_session(&session.state, snapshot, mode, mtm);
@@ -931,17 +847,20 @@ fn make_session(
     let layout = PanelLayout::plain_surface();
     let initial_pres = classify_presentation_mode(snapshot, force_dual_pane);
     let initial_dims = dimensions_for_mode(initial_pres, snapshot_result_count(snapshot));
+    let initial_buffer_h =
+        buffer_strip_height_for_items(extract_file_buffer_items(&snapshot.root).len());
     let panel = SparkflowPanel::new(
         mtm,
         NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(initial_dims.width, initial_dims.height),
+            NSSize::new(initial_dims.width, initial_dims.height + initial_buffer_h),
         ),
         NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
         NSBackingStoreType::Buffered,
         action,
     );
     panel.setFloatingPanel(true);
+    panel.setLevel(PANEL_WINDOW_LEVEL);
     panel.setHasShadow(true);
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -993,6 +912,16 @@ fn make_session(
     content.setAccessibilityLabel(Some(&NSString::from_str("Sparkflow 主面板")));
     let (search_bg, search, hint, search_icon, divider) =
         render_search_static(&content, snapshot, theme, layout, mtm);
+    let buffer_strip = transparent_container(
+        &content,
+        NSRect::new(
+            NSPoint::new(0.0, initial_dims.height),
+            NSSize::new(initial_dims.width, initial_buffer_h),
+        ),
+        mtm,
+        "顶置文件缓冲区图标条",
+    );
+    buffer_strip.setHidden(initial_buffer_h <= 0.0);
     let (brand_mark, brand_mark_icon) = build_brand_mark(&content, theme, mtm);
     let compact_separator = transparent_container(
         &content,
@@ -1046,6 +975,7 @@ fn make_session(
         content: content.clone(),
         effect_view,
         surface_backdrop,
+        buffer_strip,
         search_controls,
         brand_mark,
         brand_mark_icon,
@@ -1066,11 +996,14 @@ fn make_session(
         anchor_top_y: Cell::new(None),
         applied_presentation: Cell::new(None),
         applied_panel_size: Cell::new(None),
+        applied_buffer_height: Cell::new(initial_buffer_h),
+        held_modifiers: Rc::new(RefCell::new(ModifierPreviewState::new())),
         viewport: RefCell::new(ViewportWindow::default_plain_surface()),
         rendered_sequence: Cell::new(snapshot.sequence),
         sequence,
         search_sync: Rc::new(SearchSyncGuard::new()),
         large_type: LargeTypeSlot::new(),
+        quicklook: QuickLookSlot::new(),
         pending_hide_sequence,
         icons: RefCell::new(NativeIconResolver::new()),
         asset_loader: Arc::new(MacAssetLoader::new()),
@@ -1150,6 +1083,8 @@ fn refresh_session_inner(
     let pres_mode = classify_presentation_mode(snapshot, state.force_dual_pane);
     let item_count = snapshot_result_count(snapshot);
     let dims = dimensions_for_mode(pres_mode, item_count);
+    let buffer_items = extract_file_buffer_items(&snapshot.root);
+    let buffer_height = buffer_strip_height_for_items(buffer_items.len());
 
     let theme = resolve_panel_theme(state.theme_mode, &snapshot.capabilities.theme, mtm);
     let window = state.content.window();
@@ -1162,12 +1097,14 @@ fn refresh_session_inner(
 
     let prev_mode = state.applied_presentation.get();
     let prev_size = state.applied_panel_size.get();
+    let prev_buffer_h = state.applied_buffer_height.get();
     let mode_changed = prev_mode != Some(pres_mode);
     let size_changed = prev_size != Some((dims.width, dims.height));
-    if (mode_changed || size_changed)
+    let buffer_changed = (prev_buffer_h - buffer_height).abs() > 0.5;
+    if (mode_changed || size_changed || buffer_changed)
         && let Some(window_ref) = window.as_deref()
     {
-        let top_y = apply_anchored_window_resize(state, window_ref, dims);
+        let top_y = apply_anchored_window_resize(state, window_ref, dims, buffer_height);
         if let Some(old_mode) = prev_mode
             && old_mode != pres_mode
         {
@@ -1175,7 +1112,7 @@ fn refresh_session_inner(
                 old_mode.as_str(),
                 pres_mode.as_str(),
                 dims.width,
-                dims.height,
+                dims.height + buffer_height,
                 top_y,
             );
         }
@@ -1184,13 +1121,22 @@ fn refresh_session_inner(
     state
         .applied_panel_size
         .set(Some((dims.width, dims.height)));
+    state.applied_buffer_height.set(buffer_height);
 
     let target_obj: Option<&AnyObject> = window.as_deref().map(AsRef::as_ref);
     let focused = state.search_focused.get();
     let theme_changed = state.applied_theme.get() != Some(theme);
     let focus_changed = state.applied_search_focused.get() != Some(focused);
-    if mode_changed || size_changed || theme_changed {
-        apply_presentation_chrome(state, pres_mode, dims, &row_layout, theme, focused);
+    if mode_changed || size_changed || buffer_changed || theme_changed {
+        apply_presentation_chrome(
+            state,
+            pres_mode,
+            dims,
+            buffer_height,
+            &row_layout,
+            theme,
+            focused,
+        );
         state.search.setTextColor(Some(&color(theme.text)));
         state.hint.setTextColor(Some(&color(theme.text_muted)));
         if let Some(icon) = &state.search_icon {
@@ -1227,6 +1173,7 @@ fn refresh_session_inner(
             || !query_is_empty,
     );
 
+    clear_container(&state.buffer_strip);
     clear_container(&state.search_controls);
     clear_container(&state.compact_list);
     clear_container(&state.left);
@@ -1241,6 +1188,17 @@ fn refresh_session_inner(
         .as_ref()
         .map(Arc::clone)
         .unwrap_or_else(|| Arc::new(|| {}));
+
+    render_buffer_strip(
+        state,
+        &buffer_items,
+        dims.width,
+        dims.height,
+        theme,
+        &redraw_cb,
+        mtm,
+    );
+    let held_mods = state.held_modifiers.borrow().active_modifiers();
 
     match pres_mode {
         PanelPresentationMode::CompactBar => {
@@ -1273,7 +1231,7 @@ fn refresh_session_inner(
                 mtm,
             );
             drop(preview_images);
-            render_footer(&state.footer, snapshot, theme, mtm);
+            render_footer(&state.footer, snapshot, held_mods, theme, mtm);
         }
     }
     drop(registry);
