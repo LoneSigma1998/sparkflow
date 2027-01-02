@@ -1,0 +1,516 @@
+//! Unit tests for `KernelWorker` (`P1-10`, `P1-11`, `P1-12`, `P1-13`):
+//! - Zero eager clipboard blob reads during `ArrowDown` / `ArrowUp` navigation
+//! - Exact committed record text on `⌘2` / `Execute` (never stale item #1)
+//! - Honest copy-only paste delivery notice publication & audit logging
+//! - Viewport-resolved stable `item_id` execution & stale/unknown ID rejection
+//! - Full Script Filter v2 chords (`fn+enter`, `alt+cmd+enter`, `alt+ctrl+enter`,
+//!   `cmd+shift+enter`, `ctrl+shift+enter`, `cmd+c`/`ctrl+c`, `cmd+y`/`ctrl+y`,
+//!   `cmd+l`/`ctrl+l` + `Esc`, and Smart Clipboard `ctrl+1..5` / `cmd+d` / `alt+up/down/left/right`).
+
+use std::fs;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sparkflow_core_kernel::{
+    ActionKind, ClipboardCapture, ClipboardOutcome, KernelConfig, RecordingExecutor,
+};
+use sparkflow_ui_protocol::{Component, UiIntent, UiIntentKind, UiLimits, validate_snapshot};
+
+use crate::plugin_merge::collect_result_items;
+use crate::plugins::{PluginRegistry, WarmPluginBridge};
+use crate::runtime::{BarRuntime, KernelRuntime};
+
+fn wait_until(mut pred: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && !pred() {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn clipboard_capture(text: &str) -> ClipboardCapture {
+    ClipboardCapture {
+        source_app: "Notes".into(),
+        source_bundle_id: None,
+        text: Some(text.into()),
+        media_path: None,
+        is_concealed: false,
+        is_transient: false,
+    }
+}
+
+fn seed_clipboard_record(runtime: &KernelRuntime, offset_secs: u64, text: &str) -> String {
+    let ts = SystemTime::now()
+        .checked_sub(Duration::from_secs(offset_secs))
+        .unwrap_or(UNIX_EPOCH);
+    match runtime
+        .ingest_clipboard_capture_at(clipboard_capture(text), ts)
+        .expect("ingest clipboard capture")
+    {
+        ClipboardOutcome::Stored(record) => record.id,
+        other => panic!("expected Stored clipboard record, got {other:?}"),
+    }
+}
+
+#[test]
+fn p1_11_smart_clipboard_quick_select_2_and_execute_paste_exact_record_never_stale() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = KernelConfig::new(data_dir.path());
+    cfg.clipboard_ttl = Duration::from_secs(86_400);
+    let runtime = KernelRuntime::open(cfg).expect("kernel runtime opens");
+
+    // Seed BETA older (row #2) and ALPHA newer (row #1).
+    let id_beta = seed_clipboard_record(&runtime, 20, "BETA");
+    let _id_alpha = seed_clipboard_record(&runtime, 10, "ALPHA");
+
+    // Open Smart Clipboard (row 0 = ALPHA is selected!).
+    runtime.dispatch(UiIntent::new(
+        1,
+        UiIntentKind::KeyPress {
+            key: "cmd+shift+v".into(),
+        },
+    ));
+    let items = collect_result_items(&runtime.snapshot());
+    assert!(
+        items.len() >= 2,
+        "expected at least 2 clipboard items, got {items:?}"
+    );
+    assert_eq!(runtime.snapshot().keyboard.selected_index, 0);
+
+    // 1. Pressing `⌘2` while row 0 ("ALPHA") is selected MUST paste "BETA" (NEVER stale "ALPHA")!
+    runtime.dispatch(UiIntent::new(
+        2,
+        UiIntentKind::KeyPress { key: "⌘2".into() },
+    ));
+    assert!(runtime.should_hide_after_action());
+    assert_eq!(
+        runtime.consume_paste_to_frontmost_text().as_deref(),
+        Some("BETA"),
+        "⌘2 must commit exact record #2 ('BETA'), never stale row #1 ('ALPHA')"
+    );
+    assert_eq!(
+        runtime.consume_paste_to_frontmost_text(),
+        None,
+        "paste text must be strictly one-shot"
+    );
+
+    // 2. Direct viewport-resolved `Execute { workflow_id: "clipboard:<id_beta>" }` also puts "BETA"!
+    runtime.dispatch(UiIntent::new(
+        3,
+        UiIntentKind::KeyPress {
+            key: "cmd+shift+v".into(),
+        },
+    ));
+    runtime.dispatch(UiIntent::new(
+        4,
+        UiIntentKind::Execute {
+            workflow_id: format!("clipboard:{id_beta}"),
+        },
+    ));
+    assert_eq!(
+        runtime.consume_paste_to_frontmost_text().as_deref(),
+        Some("BETA")
+    );
+}
+
+#[test]
+fn p1_11_smart_clipboard_arrow_navigation_performs_zero_blob_reads() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = KernelConfig::new(data_dir.path());
+    cfg.clipboard_ttl = Duration::from_secs(86_400);
+    let runtime = KernelRuntime::open(cfg).expect("kernel runtime opens");
+
+    let _ = seed_clipboard_record(&runtime, 30, "GAMMA");
+    let _ = seed_clipboard_record(&runtime, 20, "BETA");
+    let _ = seed_clipboard_record(&runtime, 10, "ALPHA");
+
+    runtime.dispatch(UiIntent::new(
+        1,
+        UiIntentKind::KeyPress {
+            key: "cmd+shift+v".into(),
+        },
+    ));
+
+    let kernel = runtime.kernel();
+    let reads_before = kernel.clipboard_blob_read_count();
+    for (seq, key) in (2_u64..).zip([
+        "ArrowDown",
+        "ArrowDown",
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowUp",
+        "ArrowUp",
+    ]) {
+        runtime.dispatch(UiIntent::new(
+            seq,
+            UiIntentKind::KeyPress { key: key.into() },
+        ));
+        assert_eq!(
+            runtime.consume_paste_to_frontmost_text(),
+            None,
+            "navigation must never queue paste text"
+        );
+    }
+    assert_eq!(
+        kernel.clipboard_blob_read_count(),
+        reads_before,
+        "ArrowDown/ArrowUp navigation through KernelRuntime must increment clipboard_blob_read_count by 0"
+    );
+}
+
+#[test]
+fn p1_12_paste_delivery_notice_updates_snapshot_and_audits() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let runtime = KernelRuntime::open(KernelConfig::new(data_dir.path())).expect("runtime opens");
+
+    runtime.report_paste_delivery_notice(
+        "已复制到剪贴板（未自动粘贴）".into(),
+        "缺少 macOS 辅助功能权限，请按 ⌘V 手动粘贴".into(),
+    );
+
+    wait_until(|| {
+        runtime
+            .snapshot()
+            .root
+            .children
+            .iter()
+            .any(|n| n.id == "paste-delivery-notice")
+    });
+    let snap = runtime.snapshot();
+    validate_snapshot(&snap, &UiLimits::default()).expect("notice snapshot must be protocol-valid");
+    let notice = snap
+        .root
+        .children
+        .iter()
+        .find_map(|n| match &n.component {
+            Component::Notice(notice) if n.id == "paste-delivery-notice" => Some(notice),
+            _ => None,
+        })
+        .expect("paste-delivery-notice node must exist");
+    assert!(notice.title.contains("未自动粘贴"));
+    assert!(notice.body.contains("辅助功能"));
+
+    let audit = runtime
+        .kernel()
+        .audit_log()
+        .query(&Default::default())
+        .expect("read audit log");
+    assert!(
+        audit
+            .iter()
+            .any(|r| r.event_type == "smart_clipboard.paste_delivery"),
+        "expected smart_clipboard.paste_delivery audit event"
+    );
+}
+
+#[test]
+fn p1_10_scrolled_stable_item_id_execution_and_stale_id_rejection() {
+    let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+
+    // Build a Script Filter emitting 14 rows so row #12 (index 11) is strictly past row 9!
+    let mut items_json = Vec::new();
+    for i in 1..=14_usize {
+        items_json.push(format!(
+            r#"{{"uid":"row-{i}","title":"Row {i}","subtitle":"Sub {i}","arg":"PAYLOAD_ROW_{i}","valid":true}}"#
+        ));
+    }
+    let payload = format!(r#"{{"items":[{}]}}"#, items_json.join(","));
+
+    #[cfg(unix)]
+    let (interp, file, body) = (
+        "/bin/sh",
+        "filter.sh",
+        format!("#!/bin/sh\nprintf '%s' '{payload}'\n"),
+    );
+    #[cfg(windows)]
+    let (interp, file, body) = {
+        let escaped = payload.replace('"', r#"\""#);
+        (
+            "cmd",
+            "filter.cmd",
+            format!("@echo off\r\necho {escaped}\r\n"),
+        )
+    };
+
+    let dir = plugins_dir.path().join("sf-scroll");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(file), body).unwrap();
+    fs::write(
+        dir.join("alfred-script.json"),
+        format!(
+            r#"{{"id":"sf.scroll","name":"ScrollFilter","keyword":"scr","description":"14 rows","script":"{file}","interpreter":"{interp}","timeout_ms":500}}"#
+        ),
+    )
+    .unwrap();
+
+    let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None);
+    assert_eq!(reg.len(), 1, "warnings: {:?}", reg.warnings());
+    let bridge = Arc::new(WarmPluginBridge::with_options(reg, 2, None));
+    let executor = Arc::new(RecordingExecutor::new());
+    let runtime = KernelRuntime::open_with_executor_and_bridge(
+        KernelConfig::new(data_dir.path()),
+        Arc::clone(&executor) as Arc<dyn sparkflow_core_kernel::ActionExecutor>,
+        bridge,
+    )
+    .expect("runtime opens");
+
+    runtime.dispatch(UiIntent::new(
+        1,
+        UiIntentKind::SearchChanged {
+            query: "scr list".into(),
+        },
+    ));
+    wait_until(|| collect_result_items(&runtime.snapshot()).len() >= 14);
+    let rows = collect_result_items(&runtime.snapshot());
+    let row_12_id = rows
+        .iter()
+        .find(|(_, id)| id.ends_with("row-12"))
+        .map(|(_, id)| id.clone())
+        .expect("row-12 must be present in merged snapshot");
+
+    // 1. Stale/unknown IDs MUST be rejected cleanly without executing row 0 or hiding!
+    for stale_id in ["", "stale:unknown-row-99", "plugin:sf.scroll:stale-row-99"] {
+        runtime.dispatch(UiIntent::new(
+            10 + stale_id.len() as u64,
+            UiIntentKind::Execute {
+                workflow_id: stale_id.into(),
+            },
+        ));
+        assert!(
+            !runtime.should_hide_after_action(),
+            "stale id `{stale_id}` must not hide panel"
+        );
+    }
+    assert!(
+        executor.recorded().is_empty(),
+        "stale/unknown IDs must NEVER fall back to executing row 0: {:?}",
+        executor.recorded()
+    );
+
+    // 2. Viewport-resolved stable ID for scrolled row #12 executes row #12's exact payload!
+    runtime.dispatch(UiIntent::new(
+        100,
+        UiIntentKind::Execute {
+            workflow_id: row_12_id,
+        },
+    ));
+    assert!(runtime.should_hide_after_action());
+    let recorded = executor.recorded();
+    assert!(
+        recorded.iter().any(
+            |req| matches!(&req.request.kind, ActionKind::CopyText { text, .. } if text == "PAYLOAD_ROW_12")
+        ),
+        "expected PAYLOAD_ROW_12 execution, got: {recorded:?}"
+    );
+}
+
+#[test]
+fn p1_13_full_script_filter_v2_chords_and_smart_clipboard_shortcuts() {
+    let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+
+    let sf_json = r#"{"items":[{"uid":"v2-1","title":"V2 Item","subtitle":"Main","arg":"DEFAULT_ARG","valid":true,"quicklookurl":"https://docs.sparkflow.dev/v2","text":{"copy":"PREFERRED_TEXT_COPY","largetype":"LARGE_TYPE_V2_TEXT"},"mods":{"fn":{"subtitle":"Fn action","arg":"FN_MOD_ARG","valid":true},"alt+cmd":{"subtitle":"Alt+Cmd action","arg":"ALT_CMD_ARG","valid":true},"alt+ctrl":{"subtitle":"Alt+Ctrl action","arg":"ALT_CTRL_ARG","valid":true},"cmd+shift":{"subtitle":"Cmd+Shift action","arg":"CMD_SHIFT_ARG","valid":true},"ctrl+shift":{"subtitle":"Ctrl+Shift action","arg":"CTRL_SHIFT_ARG","valid":true}}}]}"#;
+
+    #[cfg(unix)]
+    let (interp, file, body) = (
+        "/bin/sh",
+        "v2.sh",
+        format!("#!/bin/sh\nprintf '%s' '{sf_json}'\n"),
+    );
+    #[cfg(windows)]
+    let (interp, file, body) = {
+        let escaped = sf_json.replace('"', r#"\""#);
+        ("cmd", "v2.cmd", format!("@echo off\r\necho {escaped}\r\n"))
+    };
+
+    let dir = plugins_dir.path().join("sf-v2");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(file), body).unwrap();
+    fs::write(
+        dir.join("alfred-script.json"),
+        format!(
+            r#"{{"id":"sf.v2","name":"V2Filter","keyword":"v2","description":"V2 chords","script":"{file}","interpreter":"{interp}","timeout_ms":500}}"#
+        ),
+    )
+    .unwrap();
+
+    let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None);
+    assert_eq!(reg.len(), 1, "warnings: {:?}", reg.warnings());
+    let bridge = Arc::new(WarmPluginBridge::with_options(reg, 2, None));
+    let executor = Arc::new(RecordingExecutor::new());
+    let mut cfg = KernelConfig::new(data_dir.path());
+    cfg.clipboard_ttl = Duration::from_secs(86_400);
+    let runtime = KernelRuntime::open_with_executor_and_bridge(
+        cfg,
+        Arc::clone(&executor) as Arc<dyn sparkflow_core_kernel::ActionExecutor>,
+        bridge,
+    )
+    .expect("runtime opens");
+
+    let mut seq = 1_u64;
+    let load_v2 = |rt: &KernelRuntime, seq: &mut u64| {
+        let target_seq = *seq;
+        rt.dispatch(UiIntent::new(
+            target_seq,
+            UiIntentKind::SearchChanged {
+                query: "v2 go".into(),
+            },
+        ));
+        *seq += 1;
+        wait_until(|| {
+            collect_result_items(&rt.snapshot())
+                .iter()
+                .any(|(_, id)| id.contains("sf.v2"))
+        });
+        let rows = collect_result_items(&rt.snapshot());
+        let idx = rows
+            .iter()
+            .position(|(_, id)| id.contains("sf.v2"))
+            .expect("sf.v2 row present");
+        rt.dispatch(UiIntent::new(*seq, UiIntentKind::Select { index: idx }));
+        *seq += 1;
+    };
+
+    // 1. `cmd+c` and `ctrl+c` prefer plugin `text.copy` over `arg` (keep-open).
+    load_v2(&runtime, &mut seq);
+    for copy_key in ["cmd+c", "ctrl+c"] {
+        runtime.dispatch(UiIntent::new(
+            seq,
+            UiIntentKind::KeyPress {
+                key: copy_key.into(),
+            },
+        ));
+        seq += 1;
+        assert!(!runtime.should_hide_after_action());
+    }
+    let copy_hits = executor
+        .recorded()
+        .into_iter()
+        .filter(|r| matches!(&r.request.kind, ActionKind::CopyText { text, .. } if text == "PREFERRED_TEXT_COPY"))
+        .count();
+    assert_eq!(
+        copy_hits, 2,
+        "both cmd+c and ctrl+c must copy plugin text.copy (PREFERRED_TEXT_COPY)"
+    );
+
+    // 2. `cmd+y` and `ctrl+y` trigger QuickLook preview (keep-open).
+    for ql_key in ["cmd+y", "ctrl+y"] {
+        runtime.dispatch(UiIntent::new(
+            seq,
+            UiIntentKind::KeyPress { key: ql_key.into() },
+        ));
+        seq += 1;
+        assert!(!runtime.should_hide_after_action());
+    }
+    let ql_hits = executor
+        .recorded()
+        .into_iter()
+        .filter(|r| matches!(&r.request.kind, ActionKind::OpenUrl { url } if url == "https://docs.sparkflow.dev/v2"))
+        .count();
+    assert_eq!(
+        ql_hits, 2,
+        "both cmd+y and ctrl+y must trigger plugin QuickLook"
+    );
+
+    // 3. `ctrl+l` opens Large Type overlay and `escape` dismisses cleanly!
+    runtime.dispatch(UiIntent::new(
+        seq,
+        UiIntentKind::KeyPress {
+            key: "ctrl+l".into(),
+        },
+    ));
+    seq += 1;
+    let lt_snap = runtime.snapshot();
+    validate_snapshot(&lt_snap, &UiLimits::default()).expect("Large Type snapshot valid");
+    assert!(
+        lt_snap.root.children.iter().any(|n| {
+            matches!(&n.component, Component::CodeBlock(cb) if cb.code == "LARGE_TYPE_V2_TEXT")
+        }),
+        "ctrl+l must display plugin text.largetype overlay"
+    );
+    runtime.dispatch(UiIntent::new(
+        seq,
+        UiIntentKind::KeyPress {
+            key: "escape".into(),
+        },
+    ));
+    seq += 1;
+    assert!(
+        runtime
+            .snapshot()
+            .root
+            .children
+            .iter()
+            .all(|n| n.id != "largetype-overlay"),
+        "Esc must dismiss Large Type overlay cleanly"
+    );
+
+    // 4. All v2 modifier-enter chords (`fn+enter`, `alt+cmd+enter`, `alt+ctrl+enter`,
+    //    `cmd+shift+enter`, `ctrl+shift+enter`) execute their respective modifier payloads!
+    for (chord, expected_payload) in [
+        ("fn+enter", "FN_MOD_ARG"),
+        ("alt+cmd+enter", "ALT_CMD_ARG"),
+        ("alt+ctrl+enter", "ALT_CTRL_ARG"),
+        ("cmd+shift+enter", "CMD_SHIFT_ARG"),
+        ("ctrl+shift+enter", "CTRL_SHIFT_ARG"),
+    ] {
+        load_v2(&runtime, &mut seq);
+        runtime.dispatch(UiIntent::new(
+            seq,
+            UiIntentKind::KeyPress { key: chord.into() },
+        ));
+        seq += 1;
+        assert!(
+            runtime.should_hide_after_action(),
+            "{chord} should execute and hide"
+        );
+        let recorded = executor.recorded();
+        assert!(
+            recorded.iter().any(|r| {
+                matches!(&r.request.kind, ActionKind::CopyText { text, .. } if text == expected_payload)
+            }),
+            "{chord} must execute `{expected_payload}`, got: {recorded:?}"
+        );
+    }
+
+    // 5. Smart Clipboard shortcuts (`ctrl+1`..`ctrl+5`, `cmd+d`/`ctrl+d`, `alt+up/down/left/right`).
+    let _ = seed_clipboard_record(&runtime, 10, "SMART_CLIP_ROW");
+    runtime.dispatch(UiIntent::new(
+        seq,
+        UiIntentKind::KeyPress {
+            key: "cmd+shift+v".into(),
+        },
+    ));
+    seq += 1;
+    // Open category filter bar, then step `ctrl+2` (Text) and `ctrl+1` (All).
+    for sc_key in [
+        "cmd+f",
+        "ctrl+2",
+        "ctrl+1",
+        "cmd+d",
+        "alt+left",
+        "alt+right",
+        "alt+up",
+        "alt+down",
+        "ctrl+d",
+    ] {
+        runtime.dispatch(UiIntent::new(
+            seq,
+            UiIntentKind::KeyPress { key: sc_key.into() },
+        ));
+        seq += 1;
+        validate_snapshot(&runtime.snapshot(), &UiLimits::default())
+            .expect("Smart Clipboard snapshot remains valid");
+    }
+    assert!(
+        runtime.kernel().is_smart_clipboard_active(),
+        "Smart Clipboard remains active across category and calendar chords"
+    );
+    let state = runtime
+        .kernel()
+        .smart_clipboard_state()
+        .expect("smart clipboard state");
+    assert!(
+        !state.calendar_visible,
+        "cmd+d opened calendar and ctrl+d toggled it closed"
+    );
+}

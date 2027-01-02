@@ -3,12 +3,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use sparkflow_bar::ScreenshotMode;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use sparkflow_bar::studio::spawn_studio_on_demand_async;
 use sparkflow_bar::{
     BarRuntime, CliOptions, KernelRuntime, LocalSnapshotRuntime, ThemePreference,
     apply_theme_preference, cli_usage, cli_version, demo_snapshot,
 };
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use sparkflow_bar::{ScreenshotMode, spawn_studio_on_demand};
 use sparkflow_core_kernel::KernelConfig;
 
 #[cfg(target_os = "macos")]
@@ -120,12 +122,68 @@ fn resolve_dark_mode(theme: ThemePreference) -> bool {
     }
 }
 
-fn main() {
-    #[cfg(target_os = "windows")]
-    if let Some(dir) = sparkflow_platform_windows::trusted_roots::system_windows_dir() {
-        let _ = sparkflow_core_kernel::set_verified_windows_system_root(dir);
+#[cfg(target_os = "macos")]
+fn macos_paste_feedback(
+    result: Result<sparkflow_platform_macos::PasteDeliveryOutcome, String>,
+) -> Option<(&'static str, String)> {
+    use sparkflow_platform_macos::PasteDeliveryOutcome;
+    match result {
+        Ok(PasteDeliveryOutcome::Pasted) => None,
+        Ok(PasteDeliveryOutcome::CopiedOnlyNeedsAccessibility) => Some((
+            "已复制到剪贴板（未自动粘贴）",
+            "缺少 macOS 辅助功能权限，未发送 ⌘V；请按 ⌘V 手动粘贴或在系统设置中授权".into(),
+        )),
+        Ok(PasteDeliveryOutcome::CopiedOnlyForegroundLost) => Some((
+            "已复制到剪贴板（未自动粘贴）",
+            "前序应用未恢复前台焦点，未发送 ⌘V；请切换回目标应用后按 ⌘V 粘贴".into(),
+        )),
+        Err(error) => Some((
+            "剪贴板粘贴失败",
+            format!("未能写入或粘贴到前序应用: {error}"),
+        )),
     }
+}
 
+#[cfg(target_os = "windows")]
+fn windows_paste_feedback(
+    result: Result<sparkflow_platform_windows::PasteDeliveryOutcome, String>,
+) -> Option<(&'static str, String)> {
+    use sparkflow_platform_windows::PasteDeliveryOutcome;
+    match result {
+        Ok(PasteDeliveryOutcome::Pasted) => None,
+        Ok(PasteDeliveryOutcome::CopiedOnlyForegroundLost) => Some((
+            "已复制到剪贴板（未自动粘贴）",
+            "前序窗口未恢复前台焦点，未发送 Ctrl+V；请切换回目标窗口后按 Ctrl+V 粘贴".into(),
+        )),
+        Ok(PasteDeliveryOutcome::CopiedOnlyWriteFailed) => Some((
+            "剪贴板写入失败",
+            "无法写入 Windows 剪贴板，未执行粘贴".into(),
+        )),
+        Err(error) => Some((
+            "剪贴板粘贴失败",
+            format!("未能写入或粘贴到前序窗口: {error}"),
+        )),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn init_verified_windows_system_root() -> Result<(), String> {
+    let Some(dir) = sparkflow_platform_windows::trusted_roots::system_windows_dir() else {
+        return Err(
+            "GetSystemWindowsDirectoryW returned None; refusing unverified Windows system root"
+                .into(),
+        );
+    };
+    sparkflow_core_kernel::set_verified_windows_system_root(dir)
+        .map_err(|err| format!("set_verified_windows_system_root rejected system dir: {err}"))?;
+    sparkflow_core_kernel::verified_windows_system_root()
+        .map(|_| ())
+        .map_err(|err| {
+            format!("verified_windows_system_root unavailable after registration: {err}")
+        })
+}
+
+fn main() {
     let options = match CliOptions::parse(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(error) => {
@@ -140,6 +198,17 @@ fn main() {
     if options.show_version {
         println!("{}", cli_version());
         return;
+    }
+
+    #[cfg(target_os = "windows")]
+    if !options.demo
+        && options.screenshot.is_none()
+        && let Err(error) = init_verified_windows_system_root()
+    {
+        eprintln!(
+            "sparkflow-bar: fatal Windows security initialization error: {error}; refusing to run OS actions"
+        );
+        std::process::exit(1);
     }
 
     let data_dir = options.data_dir.clone().unwrap_or_else(default_data_dir);
@@ -228,9 +297,7 @@ fn main() {
             });
         let studio_data_dir = data_dir.clone();
         let open_studio: sparkflow_platform_macos::OpenStudioCallback = Arc::new(move || {
-            if let Err(error) = spawn_studio_on_demand(&studio_data_dir) {
-                eprintln!("sparkflow-bar: failed to launch sparkflow-studio: {error}");
-            }
+            spawn_studio_on_demand_async(studio_data_dir.clone());
         });
         let hide_runtime = Arc::clone(&runtime);
         let studio_launcher = Arc::clone(&open_studio);
@@ -238,10 +305,14 @@ fn main() {
             if hide_runtime.consume_open_studio_request() {
                 studio_launcher();
             }
-            if let Some(paste_text) = hide_runtime.consume_paste_to_frontmost_text()
-                && let Err(error) = sparkflow_platform_macos::paste_to_previous_app(&paste_text)
-            {
-                eprintln!("sparkflow-bar: paste_to_previous_app failed: {error}");
+            if let Some(paste_text) = hide_runtime.consume_paste_to_frontmost_text() {
+                let feedback_runtime = Arc::clone(&hide_runtime);
+                sparkflow_platform_macos::paste_to_previous_app_async(&paste_text, move |result| {
+                    if let Some((title, body)) = macos_paste_feedback(result) {
+                        eprintln!("sparkflow-bar: {title}: {body}");
+                        feedback_runtime.report_paste_delivery_notice(title.to_owned(), body);
+                    }
+                });
             }
             hide_runtime.should_hide_after_action()
         });
@@ -333,9 +404,7 @@ fn main() {
             });
         let studio_data_dir = data_dir.clone();
         let open_studio: sparkflow_platform_windows::OpenStudioCallback = Arc::new(move || {
-            if let Err(error) = spawn_studio_on_demand(&studio_data_dir) {
-                eprintln!("sparkflow-bar: failed to launch sparkflow-studio: {error}");
-            }
+            spawn_studio_on_demand_async(studio_data_dir.clone());
         });
         let hide_runtime = Arc::clone(&runtime);
         let studio_launcher = Arc::clone(&open_studio);
@@ -343,10 +412,13 @@ fn main() {
             if hide_runtime.consume_open_studio_request() {
                 studio_launcher();
             }
-            if let Some(paste_text) = hide_runtime.consume_paste_to_frontmost_text()
-                && let Err(error) = sparkflow_platform_windows::paste_to_previous_app(&paste_text)
-            {
-                eprintln!("sparkflow-bar: paste_to_previous_app failed: {error}");
+            if let Some(paste_text) = hide_runtime.consume_paste_to_frontmost_text() {
+                let result =
+                    sparkflow_platform_windows::paste_to_previous_app_detailed(&paste_text);
+                if let Some((title, body)) = windows_paste_feedback(result) {
+                    eprintln!("sparkflow-bar: {title}: {body}");
+                    hide_runtime.report_paste_delivery_notice(title.to_owned(), body);
+                }
             }
             hide_runtime.should_hide_after_action()
         });
@@ -508,5 +580,46 @@ mod tests {
             build_win_resident_options(&disabled, Arc::new(|| {}), Arc::new(|| false));
         assert_eq!(disabled_resident.secondary_hotkey, None);
         assert!(!disabled_resident.enable_hotkey);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_paste_feedback_surfaces_honest_copy_only_outcomes() {
+        use sparkflow_platform_macos::PasteDeliveryOutcome;
+        assert!(macos_paste_feedback(Ok(PasteDeliveryOutcome::Pasted)).is_none());
+        let (title, body) =
+            macos_paste_feedback(Ok(PasteDeliveryOutcome::CopiedOnlyNeedsAccessibility))
+                .expect("needs accessibility must surface copy-only feedback");
+        assert!(title.contains("未自动粘贴"));
+        assert!(body.contains("辅助功能"));
+        let (title, body) =
+            macos_paste_feedback(Ok(PasteDeliveryOutcome::CopiedOnlyForegroundLost))
+                .expect("foreground lost must surface copy-only feedback");
+        assert!(title.contains("未自动粘贴"));
+        assert!(body.contains("前台焦点"));
+        let (title, body) = macos_paste_feedback(Err("pasteboard busy".into()))
+            .expect("error must surface feedback");
+        assert!(title.contains("失败"));
+        assert!(body.contains("pasteboard busy"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_paste_feedback_surfaces_honest_copy_only_outcomes() {
+        use sparkflow_platform_windows::PasteDeliveryOutcome;
+        assert!(windows_paste_feedback(Ok(PasteDeliveryOutcome::Pasted)).is_none());
+        let (title, body) =
+            windows_paste_feedback(Ok(PasteDeliveryOutcome::CopiedOnlyForegroundLost))
+                .expect("foreground lost must surface copy-only feedback");
+        assert!(title.contains("未自动粘贴"));
+        assert!(body.contains("前台焦点"));
+        let (title, body) = windows_paste_feedback(Ok(PasteDeliveryOutcome::CopiedOnlyWriteFailed))
+            .expect("write failed must surface feedback");
+        assert!(title.contains("写入失败"));
+        assert!(body.contains("剪贴板"));
+        let (title, body) = windows_paste_feedback(Err("clipboard locked".into()))
+            .expect("error must surface feedback");
+        assert!(title.contains("失败"));
+        assert!(body.contains("clipboard locked"));
     }
 }

@@ -7,6 +7,11 @@
 //! cryptographic one-time session token passed exclusively via [`STUDIO_TOKEN_ENV`],
 //! and shuts down the listener and deletes its socket immediately when Studio exits.
 
+#[path = "studio_async.rs"]
+mod studio_async;
+
+pub use studio_async::spawn_studio_on_demand_async;
+
 use std::fs;
 use std::io;
 #[cfg(unix)]

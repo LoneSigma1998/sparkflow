@@ -1,17 +1,18 @@
 #[path = "runtime_plugin_exec.rs"]
 mod runtime_plugin_exec;
+#[path = "runtime_queue.rs"]
+mod runtime_queue;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 
-use arc_swap::ArcSwap;
 use sparkflow_core_kernel::{
-    ActionExecutor, ActionKind, ActionRequest, ClipboardCapture, ClipboardOutcome, ExecutionEffect,
-    ExecutionOutcome, KernelError, PermissionChoice, SparkflowKernel,
+    ActionExecutor, ActionKind, ActionRequest, ExecutionEffect, ExecutionOutcome, KernelError,
+    PermissionChoice, SparkflowKernel,
 };
 use sparkflow_core_search::SearchItem;
 use sparkflow_ui_protocol::{KeyboardMode, UiIntent, UiIntentKind, UiStateSnapshot};
@@ -20,7 +21,7 @@ use crate::plugin_merge::{
     collect_result_items, count_result_items, deduplicate_plugin_items, merge_plugin_items,
     merge_plugin_items_with_meta, resolve_plugin_autocomplete,
 };
-use crate::plugins::{PluginItemMeta, PluginQueryBatch, WarmPluginBridge};
+use crate::plugins::{PluginItemMeta, WarmPluginBridge};
 use crate::runtime::{
     RuntimeCompletion, decision_choice, is_open_smart_clipboard_key, is_quicklook_key,
     parse_largetype_key, parse_plugin_copy_key, parse_plugin_exec_modifier,
@@ -28,237 +29,16 @@ use crate::runtime::{
 };
 use runtime_plugin_exec::{
     ExternalDispatchResult, PLUGIN_INVOKE_TIMEOUT, PendingPluginInvocation, PreparedPluginAction,
-    ScheduledRerun, authorize_and_execute_plugin, clamp_rerun_duration, execute_authorized_plugin,
-    execute_plugin_quicklook, prepare_largetype_overlay, prepare_plugin_invocation,
+    ScheduledRerun, authorize_and_execute_plugin, build_paste_delivery_notice_snapshot,
+    clamp_rerun_duration, execute_authorized_plugin, execute_plugin_quicklook, find_owning_plugin,
+    is_direct_builtin_workflow_id, prepare_largetype_overlay, prepare_plugin_invocation,
     record_rejected_quicklooks, resolve_copy_for_modifier,
 };
-
-pub(crate) const WORKER_QUEUE_CAPACITY: usize = 64;
-const MAX_OVERFLOW_ACTIONS: usize = 16;
-pub(crate) const SYNC_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub(crate) struct SharedRuntimeState {
-    pub(crate) snapshot: ArcSwap<UiStateSnapshot>,
-    pub(crate) pending_hide: AtomicBool,
-    pub(crate) pending_open_studio: AtomicBool,
-    pub(crate) pending_paste_text: Mutex<Option<String>>,
-    pub(crate) shutting_down: AtomicBool,
-    pub(crate) rerun_generation: AtomicU64,
-    pub(crate) overflow: Mutex<OverflowBuffer>,
-}
-
-#[derive(Default)]
-pub(crate) struct OverflowBuffer {
-    pub(crate) latest_search: Option<QueuedIntent>,
-    pub(crate) actions: VecDeque<WorkerCommand>,
-    pub(crate) latest_clipboard: Option<ClipboardCapture>,
-    pub(crate) latest_plugin_batch: Option<PendingPluginBatch>,
-}
-
-pub(crate) struct PendingPluginBatch {
-    pub(crate) sequence: u64,
-    pub(crate) rerun_generation: u64,
-    pub(crate) batch: PluginQueryBatch,
-    pub(crate) completion: RuntimeCompletion,
-}
-
-pub(crate) struct QueuedIntent {
-    pub(crate) intent: UiIntent,
-    pub(crate) completion: RuntimeCompletion,
-    pub(crate) sync_done: Option<SyncSender<()>>,
-    pub(crate) extra_waiters: Vec<SyncSender<()>>,
-}
-
-impl QueuedIntent {
-    pub(crate) fn new(
-        intent: UiIntent,
-        completion: RuntimeCompletion,
-        sync_done: Option<SyncSender<()>>,
-    ) -> Self {
-        Self {
-            intent,
-            completion,
-            sync_done,
-            extra_waiters: Vec::new(),
-        }
-    }
-
-    pub(crate) fn is_search_changed(&self) -> bool {
-        matches!(self.intent.kind, UiIntentKind::SearchChanged { .. })
-    }
-
-    pub(crate) fn absorb_waiters_from(&mut self, mut other: Self) {
-        if let Some(tx) = other.sync_done.take() {
-            self.extra_waiters.push(tx);
-        }
-        self.extra_waiters.append(&mut other.extra_waiters);
-    }
-
-    pub(crate) fn signal_sync_waiters(&mut self) {
-        signal_waiters(
-            self.sync_done.take(),
-            std::mem::take(&mut self.extra_waiters),
-        );
-    }
-}
-
-fn signal_waiters(sync_done: Option<SyncSender<()>>, extra_waiters: Vec<SyncSender<()>>) {
-    if let Some(tx) = sync_done {
-        let _ = tx.try_send(());
-    }
-    for tx in extra_waiters {
-        let _ = tx.try_send(());
-    }
-}
-
-pub(crate) enum WorkerCommand {
-    Intent(QueuedIntent),
-    Confirm {
-        choice: PermissionChoice,
-        sequence: u64,
-        completion: RuntimeCompletion,
-        sync_done: Option<SyncSender<()>>,
-    },
-    ClipboardCapture(ClipboardCapture),
-    ClipboardCaptureAt {
-        capture: ClipboardCapture,
-        now: SystemTime,
-        reply: SyncSender<Result<ClipboardOutcome, KernelError>>,
-    },
-    PluginBatch(PendingPluginBatch),
-    WakeOverflow,
-    Shutdown,
-}
-
-impl SharedRuntimeState {
-    pub(crate) fn new(initial: Arc<UiStateSnapshot>) -> Self {
-        Self {
-            snapshot: ArcSwap::from(initial),
-            pending_hide: AtomicBool::new(false),
-            pending_open_studio: AtomicBool::new(false),
-            pending_paste_text: Mutex::new(None),
-            shutting_down: AtomicBool::new(false),
-            rerun_generation: AtomicU64::new(0),
-            overflow: Mutex::new(OverflowBuffer::default()),
-        }
-    }
-
-    pub(crate) fn sync_outcome(
-        &self,
-        outcome: Option<ExecutionOutcome>,
-        paste_text: Option<String>,
-    ) {
-        let Some(outcome) = outcome else {
-            self.set_keep_open();
-            return;
-        };
-        self.pending_hide
-            .store(outcome.should_hide_panel, Ordering::Release);
-        if outcome.open_studio {
-            self.pending_open_studio.store(true, Ordering::Release);
-        }
-        if let Ok(mut guard) = self.pending_paste_text.lock() {
-            *guard = outcome.paste_to_frontmost.then_some(paste_text).flatten();
-        }
-    }
-
-    pub(crate) fn set_keep_open(&self) {
-        self.pending_hide.store(false, Ordering::Release);
-        if let Ok(mut guard) = self.pending_paste_text.lock() {
-            *guard = None;
-        }
-    }
-
-    pub(crate) fn stash_overflow_command(&self, cmd: WorkerCommand) {
-        let Ok(mut overflow) = self.overflow.lock() else {
-            return;
-        };
-        match cmd {
-            WorkerCommand::Intent(mut queued) if queued.is_search_changed() => {
-                if let Some(mut prev) = overflow.latest_search.take() {
-                    if prev.intent.sequence > queued.intent.sequence {
-                        prev.absorb_waiters_from(queued);
-                        overflow.latest_search = Some(prev);
-                    } else {
-                        queued.absorb_waiters_from(prev);
-                        overflow.latest_search = Some(queued);
-                    }
-                } else {
-                    overflow.latest_search = Some(queued);
-                }
-            }
-            WorkerCommand::ClipboardCapture(capture) => {
-                overflow.latest_clipboard = Some(capture);
-            }
-            WorkerCommand::PluginBatch(batch) => {
-                let keep_new = overflow.latest_plugin_batch.as_ref().is_none_or(|prev| {
-                    batch.sequence > prev.sequence
-                        || (batch.sequence == prev.sequence
-                            && batch.rerun_generation >= prev.rerun_generation)
-                });
-                if keep_new {
-                    overflow.latest_plugin_batch = Some(batch);
-                }
-            }
-            WorkerCommand::WakeOverflow | WorkerCommand::Shutdown => {}
-            other => {
-                if overflow.actions.len() >= MAX_OVERFLOW_ACTIONS
-                    && let Some(evicted) = overflow.actions.pop_front()
-                {
-                    complete_on_disconnect(evicted);
-                }
-                overflow.actions.push_back(other);
-            }
-        }
-    }
-}
-
-pub(crate) fn enqueue_non_blocking(
-    tx: Option<&Arc<SyncSender<WorkerCommand>>>,
-    shared: &SharedRuntimeState,
-    cmd: WorkerCommand,
-) {
-    let Some(tx) = tx else {
-        complete_on_disconnect(cmd);
-        return;
-    };
-    match tx.try_send(cmd) {
-        Ok(()) => {}
-        Err(TrySendError::Full(cmd)) => {
-            shared.stash_overflow_command(cmd);
-            let _ = tx.try_send(WorkerCommand::WakeOverflow);
-        }
-        Err(TrySendError::Disconnected(cmd)) => {
-            complete_on_disconnect(cmd);
-        }
-    }
-}
-
-fn complete_on_disconnect(cmd: WorkerCommand) {
-    match cmd {
-        WorkerCommand::Intent(mut queued) => {
-            queued.signal_sync_waiters();
-            (queued.completion)();
-        }
-        WorkerCommand::Confirm {
-            completion,
-            sync_done,
-            ..
-        } => {
-            if let Some(tx) = sync_done {
-                let _ = tx.try_send(());
-            }
-            completion();
-        }
-        WorkerCommand::ClipboardCaptureAt { reply, .. } => {
-            let _ = reply.try_send(Err(KernelError::Poisoned));
-        }
-        WorkerCommand::ClipboardCapture(_)
-        | WorkerCommand::PluginBatch(_)
-        | WorkerCommand::WakeOverflow
-        | WorkerCommand::Shutdown => {}
-    }
-}
+use runtime_queue::{PendingPluginBatch, pop_coalesced, signal_waiters};
+pub(crate) use runtime_queue::{
+    QueuedIntent, SYNC_DISPATCH_TIMEOUT, SharedRuntimeState, WORKER_QUEUE_CAPACITY, WorkerCommand,
+    enqueue_non_blocking,
+};
 
 pub(crate) fn spawn_kernel_worker(
     kernel: Arc<SparkflowKernel>,
@@ -465,6 +245,19 @@ impl KernelWorker {
             }
             WorkerCommand::PluginBatch(batch) => {
                 self.handle_plugin_batch(batch);
+            }
+            WorkerCommand::PasteDeliveryNotice { title, body } => {
+                let current = self.shared.snapshot.load_full();
+                let next_seq = self.published_sequence.max(current.sequence);
+                if let Some(updated) =
+                    build_paste_delivery_notice_snapshot(&current, next_seq, &title, &body)
+                {
+                    self.shared.snapshot.store(updated);
+                }
+                let _ = self.kernel.audit_log().append_value(
+                    "smart_clipboard.paste_delivery",
+                    serde_json::json!({ "title": title, "body": body }),
+                );
             }
             WorkerCommand::WakeOverflow | WorkerCommand::Shutdown => {}
         }
@@ -703,7 +496,8 @@ impl KernelWorker {
         }
         self.pending_plugin_invocation = None;
         self.reset_from_kernel(None, eff_seq);
-        self.shared.sync_outcome(self.kernel.last_outcome(), None);
+        let paste = self.kernel.take_pending_paste_text();
+        self.shared.sync_outcome(self.kernel.last_outcome(), paste);
         completion();
     }
 
@@ -777,6 +571,10 @@ impl KernelWorker {
                 );
             }
             KeyboardMode::List if self.kernel.is_smart_clipboard_active() => {
+                if let Some(modifier) = parse_largetype_key(&kl) {
+                    self.show_largetype(sequence, snapshot, modifier, completion);
+                    return;
+                }
                 let routed = translate_smart_clipboard_chip_key(&kl)
                     .map(str::to_owned)
                     .unwrap_or(key);
@@ -935,16 +733,44 @@ impl KernelWorker {
     fn execute_item(&mut self, seq: u64, workflow_id: String, done: RuntimeCompletion) {
         self.cancel_rerun();
         self.largetype_restore = None;
-        if workflow_id.starts_with("plugin:") {
-            self.execute_plugin(seq, workflow_id, None, done);
-        } else {
-            self.pending_plugin_invocation = None;
-            self.dispatch_and_sync(
-                UiIntent::new(seq, UiIntentKind::Execute { workflow_id }),
-                true,
+        let trimmed = workflow_id.trim();
+        if trimmed.is_empty() {
+            self.shared.sync_outcome(
+                Some(ExecutionOutcome::keep_open(false, "无效条目 ID")),
+                None,
             );
             done();
+            return;
         }
+        if trimmed.starts_with("plugin:") {
+            self.execute_plugin(seq, trimmed.to_owned(), None, done);
+            return;
+        }
+        let snap = self.shared.snapshot.load_full();
+        if !snapshot_contains_workflow_id(&snap, trimmed) && !is_direct_builtin_workflow_id(trimmed)
+        {
+            self.pending_plugin_invocation = None;
+            self.shared.sync_outcome(
+                Some(ExecutionOutcome::keep_open(
+                    false,
+                    format!("条目已失效或不存在: {trimmed}"),
+                )),
+                None,
+            );
+            done();
+            return;
+        }
+        self.pending_plugin_invocation = None;
+        self.dispatch_and_sync(
+            UiIntent::new(
+                seq,
+                UiIntentKind::Execute {
+                    workflow_id: trimmed.to_owned(),
+                },
+            ),
+            true,
+        );
+        done();
     }
 
     fn execute_plugin(
@@ -959,12 +785,30 @@ impl KernelWorker {
         self.largetype_restore = None;
         self.pending_plugin_invocation = None;
 
-        let meta = self
-            .plugin_metas
-            .get(&workflow_id)
-            .cloned()
-            .or_else(|| self.bridge.item_meta(&workflow_id));
+        let snap = self.shared.snapshot.load_full();
+        let in_current_snapshot = snapshot_contains_workflow_id(&snap, &workflow_id);
+        let meta = self.plugin_metas.get(&workflow_id).cloned().or_else(|| {
+            in_current_snapshot
+                .then(|| self.bridge.item_meta(&workflow_id))
+                .flatten()
+        });
         let item = self.plugin_items.iter().find(|i| i.id == workflow_id);
+        if let Some(owning) =
+            find_owning_plugin(self.bridge.registry(), &workflow_id, meta.as_ref())
+        {
+            let is_bare_plugin = workflow_id == format!("plugin:{}", owning.id);
+            if !is_bare_plugin && !in_current_snapshot && meta.is_none() && item.is_none() {
+                self.shared.sync_outcome(
+                    Some(ExecutionOutcome::keep_open(
+                        false,
+                        format!("条目已失效或不存在: {workflow_id}"),
+                    )),
+                    None,
+                );
+                done();
+                return;
+            }
+        }
         let current_query = self.active_query.clone().unwrap_or_else(|| {
             self.shared
                 .snapshot
@@ -1050,13 +894,7 @@ impl KernelWorker {
 
     fn dispatch_and_sync(&mut self, intent: UiIntent, reset_overlay: bool) {
         let seq = intent.sequence;
-        let paste_candidate = matches!(
-            intent.kind,
-            UiIntentKind::Execute { .. } | UiIntentKind::KeyPress { .. }
-        )
-        .then(|| capture_smart_clipboard_paste_text(&self.kernel))
-        .flatten();
-        let _ = self.kernel.dispatch(intent);
+        let dispatch_result = self.kernel.dispatch(intent);
         let snap = self.kernel.snapshot();
         if reset_overlay
             || self.kernel.is_smart_clipboard_active()
@@ -1071,12 +909,23 @@ impl KernelWorker {
                 self.reset_from_kernel(None, seq);
             }
         }
-        let outcome = self.kernel.last_outcome();
-        let paste = outcome
-            .as_ref()
-            .filter(|o| o.paste_to_frontmost)
-            .and(paste_candidate);
-        self.shared.sync_outcome(outcome, paste);
+        match dispatch_result {
+            Ok(_) => {
+                let outcome = self.kernel.last_outcome();
+                let paste = self.kernel.take_pending_paste_text();
+                self.shared.sync_outcome(outcome, paste);
+            }
+            Err(err) => {
+                let _ = self.kernel.take_pending_paste_text();
+                self.shared.sync_outcome(
+                    Some(ExecutionOutcome::keep_open(
+                        false,
+                        format!("操作未执行: {err}"),
+                    )),
+                    None,
+                );
+            }
+        }
     }
 
     fn reset_from_kernel(&mut self, active_seq: Option<u64>, seq: u64) {
@@ -1125,63 +974,16 @@ impl KernelWorker {
     }
 }
 
-fn pop_coalesced(queue: &mut VecDeque<WorkerCommand>) -> Option<WorkerCommand> {
-    while let Some(front) = queue.pop_front() {
-        if matches!(front, WorkerCommand::WakeOverflow) {
-            continue;
-        }
-        let WorkerCommand::Intent(mut current) = front else {
-            return Some(front);
-        };
-        if !current.is_search_changed() {
-            return Some(WorkerCommand::Intent(current));
-        }
-        while is_queued_search(queue.front()) {
-            let next_cmd = queue.pop_front().expect("checked front");
-            if let WorkerCommand::Intent(mut newer) = next_cmd {
-                if newer.intent.sequence >= current.intent.sequence {
-                    newer.absorb_waiters_from(current);
-                    current = newer;
-                } else {
-                    current.absorb_waiters_from(newer);
-                }
-            }
-        }
-        return Some(WorkerCommand::Intent(current));
-    }
-    None
-}
-
-fn is_queued_search(cmd: Option<&WorkerCommand>) -> bool {
-    match cmd {
-        Some(WorkerCommand::WakeOverflow) => true,
-        Some(WorkerCommand::Intent(q)) => q.is_search_changed(),
-        _ => false,
-    }
-}
-
 fn workflow_id_at(snapshot: &UiStateSnapshot, index: usize) -> Option<String> {
     collect_result_items(snapshot)
         .get(index)
         .map(|(_, id)| id.clone())
 }
 
-fn capture_smart_clipboard_paste_text(kernel: &SparkflowKernel) -> Option<String> {
-    if !kernel.is_smart_clipboard_active() {
-        return None;
-    }
-    let snap = kernel.snapshot();
-    let id = workflow_id_at(&snap, snap.keyboard.selected_index)?;
-    if let Some(clip_id) = id.strip_prefix("clipboard:") {
-        return kernel.clipboard().paste_plain_text(clip_id).ok();
-    }
-    let snippet_id = id.strip_prefix("snippet:")?;
-    let latest = kernel.clipboard().latest_plain_text();
-    kernel
-        .snippets()
-        .ok()?
-        .expand(snippet_id, latest.as_deref(), None)
-        .map(|e| e.text)
+fn snapshot_contains_workflow_id(snapshot: &UiStateSnapshot, workflow_id: &str) -> bool {
+    collect_result_items(snapshot)
+        .iter()
+        .any(|(_, id)| id == workflow_id)
 }
 
 #[derive(Clone, Copy)]
@@ -1190,3 +992,7 @@ enum SelectionMove {
     Down,
     Absolute(usize),
 }
+
+#[cfg(test)]
+#[path = "runtime_worker_tests.rs"]
+mod tests;

@@ -54,6 +54,7 @@ pub trait BarRuntime: Send + Sync {
     fn consume_paste_to_frontmost_text(&self) -> Option<String> {
         None
     }
+    fn report_paste_delivery_notice(&self, _title: String, _body: String) {}
 }
 
 pub type RuntimeCompletion = Arc<dyn Fn() + Send + Sync + 'static>;
@@ -132,9 +133,12 @@ impl KernelRuntime {
         bridge: Arc<WarmPluginBridge>,
     ) -> Result<Self, KernelError> {
         #[cfg(target_os = "windows")]
-        if let Some(dir) = sparkflow_platform_windows::trusted_roots::system_windows_dir() {
-            let _ = sparkflow_core_kernel::set_verified_windows_system_root(dir);
-        }
+        verify_windows_system_root_with(
+            config.execute_os_actions,
+            sparkflow_platform_windows::trusted_roots::system_windows_dir,
+            sparkflow_core_kernel::set_verified_windows_system_root,
+            sparkflow_core_kernel::verified_windows_system_root,
+        )?;
         let kernel = Arc::new(SparkflowKernel::open_with_executor(
             config,
             Arc::clone(&executor),
@@ -309,6 +313,14 @@ impl BarRuntime for KernelRuntime {
     fn consume_paste_to_frontmost_text(&self) -> Option<String> {
         self.shared.pending_paste_text.lock().ok()?.take()
     }
+
+    fn report_paste_delivery_notice(&self, title: String, body: String) {
+        enqueue_non_blocking(
+            self.work_tx.as_ref(),
+            &self.shared,
+            WorkerCommand::PasteDeliveryNotice { title, body },
+        );
+    }
 }
 
 /// In-process snapshot adapter used by the native shells before Core is connected.
@@ -442,10 +454,54 @@ pub(crate) fn has_primary_shift_plus(kl: &str, suffix: &str) -> bool {
     )
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn verify_windows_system_root_with<FDir, FSet, FVerify>(
+    execute_os_actions: bool,
+    discover_dir: FDir,
+    register_root: FSet,
+    verify_registered: FVerify,
+) -> Result<(), KernelError>
+where
+    FDir: FnOnce() -> Option<std::path::PathBuf>,
+    FSet: FnOnce(std::path::PathBuf) -> Result<(), sparkflow_core_kernel::ActionError>,
+    FVerify: FnOnce() -> Result<std::path::PathBuf, sparkflow_core_kernel::ActionError>,
+{
+    let registration_err = match discover_dir() {
+        Some(dir) => match register_root(dir) {
+            Ok(()) => None,
+            Err(err) => {
+                eprintln!("sparkflow-bar: failed to register verified Windows system root: {err}");
+                Some(err)
+            }
+        },
+        None => {
+            let err = sparkflow_core_kernel::ActionError::ExecutionFailed(
+                "GetSystemWindowsDirectoryW returned None; refusing unverified Windows system root"
+                    .into(),
+            );
+            eprintln!("sparkflow-bar: {err}");
+            Some(err)
+        }
+    };
+
+    if !execute_os_actions {
+        return Ok(());
+    }
+
+    if let Some(err) = registration_err {
+        return Err(KernelError::Action(err));
+    }
+
+    verify_registered().map(|_| ()).map_err(|err| {
+        eprintln!("sparkflow-bar: verified Windows system root check failed: {err}");
+        KernelError::Action(err)
+    })
+}
+
 pub(crate) fn is_quicklook_key(kl: &str) -> bool {
     matches!(kl, "⌘p" | "⌘y" | "quicklook" | "quick_look")
         || kl.strip_suffix("+p").is_some_and(is_primary_mod)
-        || matches!(kl, "cmd+y" | "command+y" | "super+y" | "meta+y")
+        || kl.strip_suffix("+y").is_some_and(is_primary_mod)
 }
 
 pub(crate) fn is_open_smart_clipboard_key(kl: &str) -> bool {
@@ -471,7 +527,10 @@ pub(crate) fn parse_plugin_exec_modifier(kl: &str) -> Option<String> {
 }
 
 pub(crate) fn parse_plugin_copy_key(kl: &str) -> Option<Option<String>> {
-    if matches!(kl, "⇧⌘c" | "⌘⇧c") || has_primary_shift_plus(kl, "+c") {
+    if matches!(kl, "⇧⌘c" | "⌘⇧c" | "⌘c")
+        || has_primary_shift_plus(kl, "+c")
+        || kl.strip_suffix("+c").is_some_and(is_primary_mod)
+    {
         return Some(None);
     }
     let prefix = kl.strip_suffix("+c")?;
@@ -501,6 +560,10 @@ pub(crate) fn translate_smart_clipboard_chip_key(kl: &str) -> Option<&'static st
         "chip:sc-filter-snippet" => Some("cmd+5"),
         "chip:sc-date-chip" => Some("cmd+d"),
         "chip:sc-semantic-chip" => Some("cmd+k"),
+        "ctrl+y" | "control+y" => Some("cmd+y"),
+        "cmd+c" | "command+c" | "super+c" | "meta+c" | "ctrl+c" | "control+c" | "⌘c" => {
+            Some("shift+cmd+c")
+        }
         _ => None,
     }
 }
@@ -906,14 +969,104 @@ mod tests {
             parse_plugin_exec_modifier("shift+cmd+enter").as_deref(),
             Some("cmd+shift")
         );
+        assert_eq!(
+            parse_plugin_exec_modifier("cmd+shift+enter").as_deref(),
+            Some("cmd+shift")
+        );
+        assert_eq!(
+            parse_plugin_exec_modifier("ctrl+shift+enter").as_deref(),
+            Some("ctrl+shift")
+        );
+        assert_eq!(
+            parse_plugin_exec_modifier("alt+cmd+enter").as_deref(),
+            Some("alt+cmd")
+        );
+        assert_eq!(
+            parse_plugin_exec_modifier("alt+ctrl+enter").as_deref(),
+            Some("alt+ctrl")
+        );
         assert_eq!(parse_plugin_exec_modifier("shift+enter"), None);
+        assert_eq!(parse_plugin_copy_key("cmd+c"), Some(None));
+        assert_eq!(parse_plugin_copy_key("ctrl+c"), Some(None));
         assert_eq!(parse_plugin_copy_key("shift+cmd+c"), Some(None));
         assert_eq!(parse_plugin_copy_key("fn+c"), Some(Some("fn".into())));
+        assert!(is_quicklook_key("cmd+y"));
+        assert!(is_quicklook_key("ctrl+y"));
+        assert!(is_quicklook_key("ctrl+p"));
         assert_eq!(parse_largetype_key("cmd+l"), Some(None));
         assert_eq!(parse_largetype_key("ctrl+l"), Some(None));
         assert_eq!(parse_largetype_key("largetype"), Some(None));
         assert_eq!(parse_largetype_key("fn+l"), Some(Some("fn".into())));
         assert_eq!(parse_largetype_key("l"), None);
+        assert_eq!(translate_smart_clipboard_chip_key("ctrl+y"), Some("cmd+y"));
+        assert_eq!(
+            translate_smart_clipboard_chip_key("cmd+c"),
+            Some("shift+cmd+c")
+        );
+        assert_eq!(
+            translate_smart_clipboard_chip_key("ctrl+c"),
+            Some("shift+cmd+c")
+        );
+    }
+
+    #[test]
+    fn windows_system_root_registration_fails_closed_when_os_actions_enabled() {
+        use std::path::PathBuf;
+
+        // Missing directory fails closed when execute_os_actions=true.
+        assert!(
+            verify_windows_system_root_with(
+                true,
+                || None,
+                |_| Ok(()),
+                || Ok(PathBuf::from(r"C:\Windows")),
+            )
+            .is_err()
+        );
+
+        // Registration error fails closed when execute_os_actions=true.
+        assert!(
+            verify_windows_system_root_with(
+                true,
+                || Some(PathBuf::from(r"C:\Windows")),
+                |_| Err(ActionError::ExecutionFailed("invalid root".into())),
+                || Ok(PathBuf::from(r"C:\Windows")),
+            )
+            .is_err()
+        );
+
+        // Post-registration verification failure fails closed when execute_os_actions=true.
+        assert!(
+            verify_windows_system_root_with(
+                true,
+                || Some(PathBuf::from(r"C:\Windows")),
+                |_| Ok(()),
+                || Err(ActionError::ExecutionFailed("unverified".into())),
+            )
+            .is_err()
+        );
+
+        // Succeeds only when discovery, registration, and verification all pass.
+        assert!(
+            verify_windows_system_root_with(
+                true,
+                || Some(PathBuf::from(r"C:\Windows")),
+                |_| Ok(()),
+                || Ok(PathBuf::from(r"C:\Windows")),
+            )
+            .is_ok()
+        );
+
+        // Non-OS-action test mode logs but does not fail closed.
+        assert!(
+            verify_windows_system_root_with(
+                false,
+                || None,
+                |_| Ok(()),
+                || Err(ActionError::ExecutionFailed("unverified".into())),
+            )
+            .is_ok()
+        );
     }
 
     fn find_metric(node: &SemanticNode) -> Option<&str> {

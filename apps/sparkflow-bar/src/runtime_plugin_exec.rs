@@ -2,11 +2,16 @@
 //! presentation overlay, and cancellable rerun helpers for `KernelWorker`
 //! (`#![forbid(unsafe_code)]`).
 
+#[path = "runtime_auth.rs"]
+mod runtime_auth;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use runtime_auth::{build_auth_parameters, redacted_variable_audit};
+
+use serde_json::json;
 use sparkflow_core_kernel::{
     ActionExecutor, ActionKind, ActionRequest, ExecutionEffect, ExecutionOutcome,
     ExternalAuthorization, SparkflowKernel, WorkflowTrustMetadata,
@@ -90,24 +95,6 @@ pub(super) fn strip_keyword_prefix(query: &str, keyword: &str) -> String {
     } else {
         trimmed.to_owned()
     }
-}
-
-/// Builds canonical external authorization parameters binding exact invocation arguments
-/// and variable keys (without leaking raw values into capability binding descriptors).
-pub(super) fn build_auth_parameters(
-    plugin: &InstalledPlugin,
-    req: &PluginInvokeRequest,
-) -> (ExecutionEffect, String, Value) {
-    let (effect, resource, mut params) = plugin.primary_effect_and_resource();
-    let var_keys: Vec<&str> = req.variables.keys().map(String::as_str).collect();
-    if let Some(obj) = params.as_object_mut() {
-        obj.insert("query".into(), json!(req.query));
-        obj.insert("arg".into(), json!(req.arg));
-        obj.insert("args".into(), json!(req.args));
-        obj.insert("modifier".into(), json!(req.modifier));
-        obj.insert("variable_keys".into(), json!(var_keys));
-    }
-    (effect, resource, params)
 }
 
 fn should_invoke_script_filter(inv: &PendingPluginInvocation) -> bool {
@@ -207,6 +194,7 @@ fn finish_authorized_plugin(
                 res.message,
             ),
             Some(Err(err)) => {
+                let redacted = redacted_variable_audit(&inv.plugin, &inv.request);
                 let outcome = ExecutionOutcome::keep_open(false, format!("插件执行失败: {err}"));
                 let _ = kernel.record_external_execution(
                     &inv.workflow_id,
@@ -216,12 +204,17 @@ fn finish_authorized_plugin(
                         "plugin_id": inv.plugin.id,
                         "kind": kind_label(&inv.plugin.kind),
                         "grant_id": grant_id,
+                        "resource": redacted.resource,
                         "used_wasm_host": matches!(inv.plugin.kind, PluginKind::Wasm { .. }),
                         "error": err.to_string(),
                         "arg": inv.request.arg,
                         "args": inv.request.args,
                         "modifier": inv.request.modifier,
-                        "variables": inv.request.variables,
+                        "variable_keys": redacted.variable_keys,
+                        "variable_count": redacted.variable_count,
+                        "variable_values_sha256": redacted.variable_values_sha256,
+                        "invocation_inputs_sha256": redacted.invocation_inputs_sha256,
+                        "variables": redacted.redacted_variables,
                     }),
                 );
                 return outcome;
@@ -273,10 +266,12 @@ fn finish_authorized_plugin(
         ExecutionOutcome::keep_open(false, msg)
     };
 
+    let redacted = redacted_variable_audit(&inv.plugin, &inv.request);
     let details = json!({
         "plugin_id": inv.plugin.id,
         "kind": kind_label(&inv.plugin.kind),
         "grant_id": grant_id,
+        "resource": redacted.resource,
         "wasm_workflow_hash": inv.plugin.trust.wasm_workflow_hash,
         "resolved_interpreter_path": inv
             .plugin
@@ -292,7 +287,11 @@ fn finish_authorized_plugin(
         "arg": inv.request.arg,
         "args": inv.request.args,
         "modifier": inv.request.modifier,
-        "variables": inv.request.variables,
+        "variable_keys": redacted.variable_keys,
+        "variable_count": redacted.variable_count,
+        "variable_values_sha256": redacted.variable_values_sha256,
+        "invocation_inputs_sha256": redacted.invocation_inputs_sha256,
+        "variables": redacted.redacted_variables,
         "copy_error": copy_error,
     });
     let _ =
@@ -517,6 +516,53 @@ pub(super) fn build_largetype_snapshot(
     ));
     validate_snapshot(&next, &UiLimits::default()).ok()?;
     Some(Arc::new(next))
+}
+
+/// Builds a protocol-valid snapshot surfacing an honest copy-only paste delivery status
+/// (`P1-12`) without claiming auto-paste succeeded when Accessibility or foreground focus failed.
+pub(super) fn build_paste_delivery_notice_snapshot(
+    current: &UiStateSnapshot,
+    seq: u64,
+    title: &str,
+    body: &str,
+) -> Option<Arc<UiStateSnapshot>> {
+    let mut next = current.clone();
+    next.sequence = seq.max(current.sequence);
+    next.root
+        .children
+        .retain(|n| n.id != "paste-delivery-notice");
+    next.root.children.push(SemanticNode::new(
+        "paste-delivery-notice",
+        "剪贴板粘贴状态",
+        Component::Notice(Notice {
+            common: PrimitiveCommon::new("paste-delivery-notice", "剪贴板粘贴状态"),
+            tone: NoticeTone::Warning,
+            title: truncate_utf8(title.trim(), 256),
+            body: truncate_utf8(body.trim(), 512),
+        }),
+    ));
+    validate_snapshot(&next, &UiLimits::default()).ok()?;
+    Some(Arc::new(next))
+}
+
+/// Returns `true` when `workflow_id` is a recognized built-in / direct action identifier
+/// that may be dispatched even when it is not currently rendered as a list row.
+pub(super) fn is_direct_builtin_workflow_id(workflow_id: &str) -> bool {
+    matches!(workflow_id, "studio:open" | "daily_workflow")
+        || [
+            "sc:",
+            "system.",
+            "system:",
+            "text:copy:",
+            "calc:",
+            "app:",
+            "file:",
+            "web:",
+            "clipboard:",
+            "snippet:",
+        ]
+        .iter()
+        .any(|prefix| workflow_id.starts_with(prefix))
 }
 
 /// Resolves fallback Large Type text for a non-plugin list row from the snapshot tree.
