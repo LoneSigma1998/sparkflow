@@ -717,7 +717,7 @@ mod tests {
             assert!(is_executable_key_action(action));
         }
 
-        // ⌘L -> Large Type, ⌘Y -> Quick Look, ⌘C (no selection) -> cmd+c, ⌘C (selected) -> PassThrough.
+        // ⌘L -> native Large Type, ⌘Y -> Quick Look, ⌘C (no selection) -> cmd+c, ⌘C (selected) -> PassThrough.
         assert_eq!(
             classify_key_event(
                 KEY_CODE_L,
@@ -727,7 +727,7 @@ mod tests {
                 false,
                 false,
             ),
-            KeyAction::KeyPress("cmd+l")
+            KeyAction::LargeType
         );
         assert_eq!(
             classify_key_event(

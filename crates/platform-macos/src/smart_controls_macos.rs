@@ -6,8 +6,8 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSButton, NSButtonType, NSCellImagePosition, NSFont, NSImage, NSTextAlignment,
-    NSView,
+    NSAccessibility, NSButton, NSButtonType, NSCellImagePosition, NSFont, NSFontWeightLight,
+    NSFontWeightSemibold, NSImage, NSLineBreakMode, NSTextAlignment, NSView,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
@@ -19,13 +19,14 @@ use crate::controls::BUTTON_TARGET_TAG_BASE;
 use crate::icons::BoundedIconCache;
 use crate::layout::PanelLayout;
 use crate::render_helpers::{
-    all_components, color, label, native_button, render_auxiliary_components, render_badge,
-    render_media_preview, render_resource, style_view,
+    all_components, color, label, label_styled, measure_badge_width, native_button,
+    render_auxiliary_components, render_badge, render_media_preview, render_resource, style_view,
 };
 use crate::smart_controls::{
     ButtonTarget, ButtonTargetRegistry, CalendarButtonPlacement, PermissionDecisionTarget,
-    SearchRowControlSpec, SearchRowLayout, button_tooltip, collect_auxiliary_buttons,
-    collect_confirm_buttons, find_calendar_node, layout_calendar_card,
+    SearchRowControlSpec, SearchRowLayout, button_tooltip, code_block_duplicates_primary_metric,
+    collect_auxiliary_buttons, collect_confirm_buttons, find_calendar_node, layout_calendar_card,
+    layout_confirm_buttons, layout_right_header,
 };
 use crate::theme::{PlainSurfaceTheme, RgbColor};
 
@@ -382,46 +383,57 @@ pub(crate) fn render_right(
         })
     })
     .unwrap_or(snapshot.root.accessibility_label.as_str());
-    container.addSubview(&label(
-        heading,
-        NSRect::new(NSPoint::new(x, 384.0), NSSize::new(width - 82.0, 24.0)),
-        18.0,
-        theme.text,
-        "动作标题",
-        mtm,
-    ));
-    if let Some(risk) = components.iter().find_map(|component| match component {
+    let risk_badge = components.iter().find_map(|component| match component {
         Component::RiskBadge(value) => Some(value),
         _ => None,
-    }) {
+    });
+    let measured_badge_w = risk_badge.map(|risk| measure_badge_width(&risk.text, mtm));
+    let (heading_width, badge_placement) = layout_right_header(x, width, measured_badge_w);
+    // SAFETY: `NSFontWeightSemibold` is a static AppKit font weight constant.
+    let heading_weight = unsafe { NSFontWeightSemibold };
+    container.addSubview(&label_styled(
+        heading,
+        NSRect::new(NSPoint::new(x, 383.0), NSSize::new(heading_width, 26.0)),
+        18.0,
+        heading_weight,
+        theme.text,
+        "动作标题",
+        NSLineBreakMode::ByTruncatingTail,
+        mtm,
+    ));
+    if let (Some(risk), Some((badge_x, badge_w))) = (risk_badge, badge_placement) {
         render_badge(
-            container,
-            &risk.text,
-            risk.level,
-            x + width - 70.0,
-            382.0,
-            theme,
-            mtm,
+            container, &risk.text, risk.level, badge_x, 384.0, badge_w, theme, mtm,
         );
     }
-    if show_metric_primary
-        && let Some(metric) = components.iter().find_map(|component| match component {
-            Component::Metric(value) => Some(value),
-            _ => None,
+    let primary_metric = show_metric_primary
+        .then(|| {
+            components.iter().find_map(|component| match component {
+                Component::Metric(value) => Some(value),
+                _ => None,
+            })
         })
-    {
-        container.addSubview(&label(
+        .flatten();
+    if let Some(metric) = primary_metric {
+        let metric_view = label(
             &metric.value,
-            NSRect::new(NSPoint::new(x, 300.0), NSSize::new(width, 48.0)),
-            34.0,
+            NSRect::new(NSPoint::new(x, 296.0), NSSize::new(width, 52.0)),
+            40.0,
             theme.text,
             "计算结果",
             mtm,
-        ));
+        );
+        // SAFETY: `NSFontWeightLight` is a static AppKit font weight constant.
+        let digit_weight = unsafe { NSFontWeightLight };
+        metric_view.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+            40.0,
+            digit_weight,
+        )));
+        container.addSubview(&metric_view);
         if let Some(unit) = &metric.unit {
             container.addSubview(&label(
                 unit,
-                NSRect::new(NSPoint::new(x, 278.0), NSSize::new(width, 18.0)),
+                NSRect::new(NSPoint::new(x, 274.0), NSSize::new(width, 18.0)),
                 12.0,
                 theme.text_muted,
                 "结果单位",
@@ -430,16 +442,24 @@ pub(crate) fn render_right(
         }
     }
     let is_confirm = snapshot.keyboard.mode == KeyboardMode::PermissionConfirm;
-    let min_y = if is_confirm { 88.0 } else { 14.0 };
+    let min_y = if is_confirm { 76.0 } else { 18.0 };
     let code_block = components.iter().find_map(|component| match component {
-        Component::CodeBlock(value) => Some(value),
+        Component::CodeBlock(value)
+            if !code_block_duplicates_primary_metric(
+                show_metric_primary,
+                primary_metric.map(|metric| metric.value.as_str()),
+                &value.code,
+            ) =>
+        {
+            Some(value)
+        }
         _ => None,
     });
     let resource_list = components.iter().find_map(|component| match component {
         Component::ResourceList(value) => Some(value),
         _ => None,
     });
-    let mut next_y = if show_metric_primary { 268.0 } else { 372.0 };
+    let mut next_y = if show_metric_primary { 260.0 } else { 366.0 };
     if let Some(calendar) = calendar_node {
         next_y = render_calendar_card(
             container, calendar, x, next_y, width, theme, registry, target_obj, mtm,
@@ -513,13 +533,13 @@ pub(crate) fn render_right(
         let buttons = collect_confirm_buttons(snapshot);
         let decision_count = buttons.len().min(snapshot.keyboard.decision_count);
         let effective_total = snapshot.keyboard.decision_count.max(decision_count).max(2);
-        let total_width = (0..decision_count)
-            .map(|index| if index == 0 { 84.0 } else { 72.0 })
-            .sum::<f64>()
-            + 10.0 * decision_count.saturating_sub(1) as f64;
-        let mut x_button = (width - total_width).max(24.0);
-        for (index, button) in buttons.iter().enumerate().take(decision_count) {
-            let button_width = if index == 0 { 84.0 } else { 72.0 };
+        let placements = layout_confirm_buttons(x, width, decision_count);
+        for ((index, button), (x_button, button_width)) in buttons
+            .iter()
+            .enumerate()
+            .take(decision_count)
+            .zip(placements)
+        {
             let allowed = index.saturating_add(1) != effective_total;
             let slot =
                 registry.register(ButtonTarget::PermissionDecision(PermissionDecisionTarget {
@@ -529,8 +549,8 @@ pub(crate) fn render_right(
             let view = native_button(
                 &button.label,
                 NSRect::new(
-                    NSPoint::new(x_button, 42.0),
-                    NSSize::new(button_width, 33.0),
+                    NSPoint::new(x_button, 24.0),
+                    NSSize::new(button_width, 32.0),
                 ),
                 BUTTON_TARGET_TAG_BASE + slot as isize,
                 button.kind,
@@ -539,10 +559,9 @@ pub(crate) fn render_right(
                 mtm,
             );
             container.addSubview(&view);
-            x_button += button_width + 10.0;
         }
     }
-    let aux_top = next_y - 18.0;
+    let aux_top = next_y - 20.0;
     if aux_top >= min_y {
         let auxiliary_buttons = collect_auxiliary_buttons(snapshot);
         render_auxiliary_components(

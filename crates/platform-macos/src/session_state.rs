@@ -85,6 +85,119 @@ pub fn clear_pending_hide(pending_hide_sequence: &Cell<Option<u64>>) {
     pending_hide_sequence.set(None);
 }
 
+/// Tracks user-initiated search edits versus explicit programmatic query
+/// replacements (`ClearSearch`, directory `Tab` completion, `cb` / `⇧⌘V`
+/// Smart Clipboard hotkey, or button/Enter navigation) so `refresh_session`
+/// never clobbers live CJK IME composition or overwrites fresh user typing with
+/// stale out-of-order warm-plugin snapshots.
+#[derive(Debug, Default)]
+pub struct SearchSyncGuard {
+    latest_edit_seq: Cell<u64>,
+    programmatic_replace_seq: Cell<Option<u64>>,
+}
+
+impl SearchSyncGuard {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            latest_edit_seq: Cell::new(0),
+            programmatic_replace_seq: Cell::new(None),
+        }
+    }
+
+    /// Records a user typing event dispatched at `sequence`.
+    pub fn record_user_edit(&self, sequence: u64) {
+        self.latest_edit_seq
+            .set(self.latest_edit_seq.get().max(sequence));
+        self.programmatic_replace_seq.set(None);
+    }
+
+    /// Marks that an explicit programmatic query update (such as `Tab`
+    /// autocomplete, `ClearSearch`, or `open-smart-clipboard`) was dispatched
+    /// at `sequence` and should be reflected once `snapshot.sequence >= sequence`.
+    pub fn mark_programmatic_replace(&self, sequence: u64) {
+        self.latest_edit_seq
+            .set(self.latest_edit_seq.get().max(sequence));
+        self.programmatic_replace_seq.set(Some(sequence));
+    }
+
+    /// Decides whether `refresh_session` may call `NSTextField::setStringValue`
+    /// with `snapshot_query`.
+    #[must_use]
+    pub fn should_sync_search_field(
+        &self,
+        current_text: &str,
+        snapshot_query: &str,
+        snapshot_seq: u64,
+        has_marked_text: bool,
+        is_editing: bool,
+    ) -> bool {
+        // 1. Absolute CJK / Japanese IME guard: never touch the field while
+        //    marked composition text is active.
+        if has_marked_text {
+            return false;
+        }
+
+        // 2. Consume a satisfied programmatic replacement if the field already
+        //    matches (avoids resetting caret position unnecessarily).
+        if current_text == snapshot_query {
+            if let Some(req) = self.programmatic_replace_seq.get()
+                && snapshot_seq >= req
+            {
+                self.programmatic_replace_seq.set(None);
+            }
+            return false;
+        }
+
+        // 3. Explicit programmatic replacement (`ClearSearch`, `Tab`, `cb` hotkey)
+        //    once the runtime snapshot has reached or passed that sequence.
+        if let Some(req) = self.programmatic_replace_seq.get() {
+            if snapshot_seq >= req {
+                self.programmatic_replace_seq.set(None);
+                return true;
+            }
+            return false;
+        }
+
+        // 4. Drop stale out-of-order snapshots older than the user's last edit.
+        let latest_edit = self.latest_edit_seq.get();
+        if snapshot_seq < latest_edit {
+            return false;
+        }
+
+        // 5. While the field editor is actively editing after user input, never
+        //    let an unsolicited async warm-plugin refresh overwrite the buffer
+        //    or yank the caret back to the end.
+        if is_editing && latest_edit > 0 {
+            return false;
+        }
+
+        true
+    }
+}
+
+/// Formats a single clean, redacted startup diagnostic line emitted to stderr
+/// only when `SPARKFLOW_VERBOSE=1` is set.
+#[must_use]
+pub fn format_verbose_startup_line(
+    hotkey_display: &str,
+    hotkey_status: &str,
+    accessibility_trusted: bool,
+    clipboard_monitor_status: &str,
+    initial_refresh_ms: f64,
+) -> String {
+    format!(
+        "sparkflow-platform-macos: startup hotkey={hotkey_display} ({hotkey_status}) accessibility_trusted={accessibility_trusted} clipboard_monitor={clipboard_monitor_status} initial_refresh_ms={initial_refresh_ms:.3}"
+    )
+}
+
+/// Returns whether verbose startup diagnostics are enabled via `SPARKFLOW_VERBOSE`.
+#[must_use]
+pub fn is_verbose_enabled() -> bool {
+    std::env::var("SPARKFLOW_VERBOSE")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
 /// Evaluates whether an intent-completion refresh at `snapshot_sequence` should
 /// consume the armed `pending_hide_sequence` and run `should_hide_hook`.
 ///
@@ -216,5 +329,72 @@ mod tests {
         arm_pending_hide(&pending, 50);
         clear_pending_hide(&pending);
         assert!(!should_consume_pending_hide(&pending, 50));
+    }
+
+    #[test]
+    fn search_sync_guard_protects_ime_composition_from_all_overwrites() {
+        let guard = SearchSyncGuard::new();
+        // Even with programmatic replace armed and a newer sequence, active IME
+        // marked text must block `setStringValue`.
+        guard.mark_programmatic_replace(10);
+        assert!(!guard.should_sync_search_field("nihao", "", 10, true, true));
+        assert!(!guard.should_sync_search_field("nihao", "你好", 15, true, false));
+    }
+
+    #[test]
+    fn search_sync_guard_drops_stale_async_snapshots_and_preserves_typing() {
+        let guard = SearchSyncGuard::new();
+        // User types "s" (seq 1) -> "sp" (seq 2) -> "spa" (seq 3).
+        guard.record_user_edit(1);
+        guard.record_user_edit(2);
+        guard.record_user_edit(3);
+
+        // Out-of-order warm-plugin snapshot for "s" (seq 1) arrives -> MUST NOT overwrite "spa".
+        assert!(!guard.should_sync_search_field("spa", "s", 1, false, true));
+        assert!(!guard.should_sync_search_field("spa", "sp", 2, false, false));
+
+        // Async warm-plugin merge bumps seq to 4 but still carries old query "sp"
+        // while user is actively editing -> MUST NOT overwrite "spa".
+        assert!(!guard.should_sync_search_field("spa", "sp", 4, false, true));
+
+        // Matching query never triggers redundant setStringValue (preserves mid-string caret).
+        assert!(!guard.should_sync_search_field("spa", "spa", 3, false, true));
+    }
+
+    #[test]
+    fn search_sync_guard_allows_explicit_clear_search_tab_completion_and_cb_hotkey() {
+        let guard = SearchSyncGuard::new();
+        guard.record_user_edit(5);
+
+        // 1. Directory Tab completion dispatched at seq 6.
+        guard.mark_programmatic_replace(6);
+        // Stale seq 5 snapshot carrying "~/Doc" is ignored.
+        assert!(!guard.should_sync_search_field("~/Doc", "~/Doc", 5, false, true));
+        assert!(!guard.should_sync_search_field("~/Doc", "~/D", 5, false, true));
+        // Snapshot seq 6 with completed "~/Documents/" is applied!
+        assert!(guard.should_sync_search_field("~/Doc", "~/Documents/", 6, false, true));
+        // Programmatic flag is consumed after applying once.
+        assert!(!guard.should_sync_search_field("~/Documents/", "~/Doc", 7, false, true));
+
+        // 2. Explicit ClearSearch sets field to "" and marks seq 8.
+        guard.mark_programmatic_replace(8);
+        // Stale seq 7 carrying "~/Documents/" must NOT restore cleared text!
+        assert!(!guard.should_sync_search_field("", "~/Documents/", 7, false, true));
+        // Matching seq 8 carrying "" consumes the flag without redundant setStringValue.
+        assert!(!guard.should_sync_search_field("", "", 8, false, true));
+
+        // 3. Secondary clipboard hotkey (`cb` / `⇧⌘V`) at seq 9 updates field cleanly.
+        guard.mark_programmatic_replace(9);
+        assert!(guard.should_sync_search_field("old", "", 9, false, true));
+    }
+
+    #[test]
+    fn verbose_startup_line_is_single_line_and_redacted() {
+        let line = format_verbose_startup_line("⌥Space", "ok", true, "running", 1.2345);
+        assert!(!line.contains('\n'));
+        assert!(line.contains("hotkey=⌥Space (ok)"));
+        assert!(line.contains("accessibility_trusted=true"));
+        assert!(line.contains("clipboard_monitor=running"));
+        assert!(line.contains("initial_refresh_ms=1.234"));
     }
 }

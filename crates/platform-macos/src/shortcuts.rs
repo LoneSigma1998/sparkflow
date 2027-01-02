@@ -178,6 +178,8 @@ pub enum KeyAction {
     OpenStudio,
     /// Copy the current calculation result or selected item text/path to pasteboard.
     CopySelection,
+    /// Present the selected result or calculation in Alfred-style `⌘L` Large Type.
+    LargeType,
     /// Stage 1 of Escape: exit Confirm / Popover mode back to List mode.
     ExitModalMode,
     /// Stage 2a of Escape: in List mode with non-empty query, clear the search box.
@@ -238,7 +240,13 @@ pub fn classify_key_event(
             KEY_CODE_F => KeyAction::KeyPress("cmd+f"),
             KEY_CODE_D => KeyAction::KeyPress("cmd+d"),
             KEY_CODE_K => KeyAction::KeyPress("cmd+k"),
-            KEY_CODE_L => KeyAction::KeyPress("cmd+l"),
+            KEY_CODE_L => {
+                if mode == KeyboardMode::List && (!cursor.focused || cursor.selection_len == 0) {
+                    KeyAction::LargeType
+                } else {
+                    KeyAction::PassThrough
+                }
+            }
             KEY_CODE_P => KeyAction::KeyPress("cmd+p"),
             KEY_CODE_Y => KeyAction::KeyPress("cmd+y"),
             KEY_CODE_DELETE => KeyAction::KeyPress("cmd+backspace"),
@@ -369,6 +377,7 @@ pub fn is_executable_key_action(action: KeyAction) -> bool {
         KeyAction::OpenStudio => true,
         KeyAction::PassThrough
         | KeyAction::CopySelection
+        | KeyAction::LargeType
         | KeyAction::ExitModalMode
         | KeyAction::ClearSearch
         | KeyAction::HidePanel => false,
@@ -914,7 +923,6 @@ mod tests {
             (KEY_CODE_F, KeyModifiers::command(), "cmd+f", false),
             (KEY_CODE_D, KeyModifiers::command(), "cmd+d", false),
             (KEY_CODE_K, KeyModifiers::command(), "cmd+k", false),
-            (KEY_CODE_L, KeyModifiers::command(), "cmd+l", false),
             (KEY_CODE_P, KeyModifiers::command(), "cmd+p", false),
             (KEY_CODE_Y, KeyModifiers::command(), "cmd+y", false),
             (
@@ -973,6 +981,57 @@ mod tests {
                 KeyAction::PassThrough
             );
         }
+
+        // ⌘L triggers native LargeType in List mode (when no selection/IME conflict),
+        // and passes through during IME composition, search selection, or modal modes.
+        assert_eq!(
+            classify_key_event(
+                KEY_CODE_L,
+                KeyModifiers::command(),
+                normal,
+                KeyboardMode::List,
+                false,
+                false,
+            ),
+            KeyAction::LargeType
+        );
+        assert!(!is_executable_key_action(KeyAction::LargeType));
+        assert_eq!(
+            classify_key_event(
+                KEY_CODE_L,
+                KeyModifiers::command(),
+                ime,
+                KeyboardMode::List,
+                false,
+                false,
+            ),
+            KeyAction::PassThrough
+        );
+        assert_eq!(
+            classify_key_event(
+                KEY_CODE_L,
+                KeyModifiers::command(),
+                CursorState {
+                    selection_len: 2,
+                    ..normal
+                },
+                KeyboardMode::List,
+                false,
+                false,
+            ),
+            KeyAction::PassThrough
+        );
+        assert_eq!(
+            classify_key_event(
+                KEY_CODE_L,
+                KeyModifiers::command(),
+                normal,
+                KeyboardMode::PermissionConfirm,
+                false,
+                false,
+            ),
+            KeyAction::PassThrough
+        );
     }
 
     #[test]

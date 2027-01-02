@@ -3,7 +3,10 @@
 #![allow(deprecated)]
 
 use objc2::{MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSAccessibility, NSImageScaling, NSImageView, NSTextAlignment, NSView};
+use objc2_app_kit::{
+    NSAccessibility, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSImageScaling,
+    NSImageView, NSLineBreakMode, NSTextAlignment, NSView,
+};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{Component, KeyboardMode, ListItem, StatusState, UiStateSnapshot};
 
@@ -12,11 +15,11 @@ use crate::asset_loader::RedrawCallback;
 use crate::layout::{DEFAULT_VISIBLE_ROWS, PanelLayout, ViewportWindow};
 use crate::preview::layout_chip_bar;
 use crate::render_helpers::{
-    collect_components, find_left_list, first_status, label, render_chip_bar, status_color,
-    style_view, transparent_button,
+    collect_components, find_left_list, first_status, label, label_styled, render_chip_bar,
+    status_color, style_view, transparent_button,
 };
 use crate::shortcuts::list_row_shortcut_badge;
-use crate::smart_controls::collect_left_rail_chips;
+use crate::smart_controls::{collect_left_rail_chips, looks_like_path_text};
 use crate::theme::PlainSurfaceTheme;
 
 pub(crate) fn render_list(
@@ -115,28 +118,62 @@ pub(crate) fn render_list(
             container.addSubview(&icon);
         }
 
-        let title_y = if is_selected { y + 28.0 } else { y + 10.0 };
-        container.addSubview(&label(
+        let active_status =
+            status.filter(|state| *state != StatusState::Idle && global_index == status_row);
+        let row_badge = active_status
+            .is_none()
+            .then(|| list_row_shortcut_badge(snapshot, visible_row))
+            .flatten();
+
+        // Reserve at least 38pt on the right of the left rail (and 48pt when a
+        // ⌘1–⌘9 badge is rendered) so titles/subtitles never collide or half-clip.
+        let right_safety_margin = if row_badge.is_some() { 58.0 } else { 42.0 };
+        let text_x = 50.0;
+        let text_width =
+            (PanelLayout::plain_surface().left_width - text_x - right_safety_margin).max(120.0);
+
+        let title_y = if is_selected { y + 26.0 } else { y + 9.0 };
+        // SAFETY: `NSFontWeightSemibold` and `NSFontWeightMedium` are static AppKit weights.
+        let title_weight = unsafe {
+            if is_selected {
+                NSFontWeightSemibold
+            } else {
+                NSFontWeightMedium
+            }
+        };
+        container.addSubview(&label_styled(
             title,
-            NSRect::new(NSPoint::new(50.0, title_y), NSSize::new(178.0, 18.0)),
-            14.0,
+            NSRect::new(NSPoint::new(text_x, title_y), NSSize::new(text_width, 20.0)),
+            13.5,
+            title_weight,
             theme.text,
             "工作流项目",
+            NSLineBreakMode::ByTruncatingTail,
             mtm,
         ));
         if is_selected && let Some(subtitle) = detail.and_then(|item| item.subtitle.as_deref()) {
-            container.addSubview(&label(
+            let sub_frame =
+                NSRect::new(NSPoint::new(text_x, y + 7.0), NSSize::new(text_width, 16.0));
+            let sub_line_break = if looks_like_path_text(subtitle) {
+                NSLineBreakMode::ByTruncatingMiddle
+            } else {
+                NSLineBreakMode::ByTruncatingTail
+            };
+            // SAFETY: `NSFontWeightRegular` is a static AppKit font weight constant.
+            let sub_weight = unsafe { NSFontWeightRegular };
+            let sub_view = label_styled(
                 subtitle,
-                NSRect::new(NSPoint::new(50.0, y + 8.0), NSSize::new(178.0, 15.0)),
+                sub_frame,
                 11.5,
+                sub_weight,
                 theme.text_muted,
                 "选中工作流副信息",
+                sub_line_break,
                 mtm,
-            ));
+            );
+            container.addSubview(&sub_view);
         }
 
-        let active_status =
-            status.filter(|state| *state != StatusState::Idle && global_index == status_row);
         if let Some(dot_state) = active_status {
             let dot = NSView::initWithFrame(
                 NSView::alloc(mtm),
@@ -149,12 +186,12 @@ pub(crate) fn render_list(
             style_view(&dot, tint, tint, 3.0, false);
             dot.setAccessibilityLabel(Some(&NSString::from_str("工作流状态")));
             container.addSubview(&dot);
-        } else if let Some(badge) = list_row_shortcut_badge(snapshot, visible_row) {
+        } else if let Some(badge) = row_badge {
             let badge_view = label(
                 badge,
                 NSRect::new(
-                    NSPoint::new(232.0, y + height / 2.0 - 8.0),
-                    NSSize::new(32.0, 16.0),
+                    NSPoint::new(234.0, y + height / 2.0 - 8.0),
+                    NSSize::new(30.0, 16.0),
                 ),
                 11.0,
                 theme.text_muted,

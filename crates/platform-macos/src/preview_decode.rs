@@ -246,7 +246,46 @@ mod macos_imageio {
     unsafe extern "C" {
         fn CGImageGetWidth(image: CGImageRef) -> usize;
         fn CGImageGetHeight(image: CGImageRef) -> usize;
+        fn CGColorSpaceCreateDeviceRGB() -> CFTypeRef;
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: CFTypeRef,
+            bitmap_info: u32,
+        ) -> CFTypeRef;
+        fn CGContextSetInterpolationQuality(context: CFTypeRef, quality: i32);
+        fn CGContextDrawImage(context: CFTypeRef, rect: CGRect, image: CGImageRef);
+        fn CGBitmapContextCreateImage(context: CFTypeRef) -> CGImageRef;
     }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    /// `kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast` (standard RGBA8888).
+    const CG_BITMAP_INFO_RGBA: u32 = (2 << 12) | 1;
+    /// `kCGInterpolationHigh`.
+    const CG_INTERPOLATION_HIGH: i32 = 3;
 
     #[link(name = "ImageIO", kind = "framework")]
     unsafe extern "C" {
@@ -414,6 +453,61 @@ mod macos_imageio {
                 return None;
             }
 
+            encode_cgimage_to_png_inner(thumbnail.as_ptr(), MAX_CACHED_PREVIEW_BYTES)
+        }
+    }
+
+    /// Rasterizes an arbitrary `CGImageRef` (even a multi-rep 1024×1024 `.icns`
+    /// source) into a single exact `target_px × target_px` RGBA8 bitmap context
+    /// and encodes it to compact PNG bytes bounded by `max_bytes`.
+    ///
+    /// All CoreGraphics / CoreFoundation / ImageIO allocations are owned by
+    /// [`CfOwned`] RAII guards so zero objects leak.
+    pub(crate) fn rasterize_cgimage_to_png(
+        source_image: CGImageRef,
+        target_px: usize,
+        max_bytes: usize,
+    ) -> Option<Arc<[u8]>> {
+        if source_image.is_null() || target_px == 0 || max_bytes == 0 {
+            return None;
+        }
+        let bytes_per_row = target_px.checked_mul(4)?;
+        let buf_len = bytes_per_row.checked_mul(target_px)?;
+        let mut rgba = vec![0u8; buf_len];
+
+        // SAFETY: `rgba` lives for the entire lifetime of `ctx`; every created
+        // CF/CG object is released deterministically via `CfOwned`.
+        unsafe {
+            let color_space = CfOwned::new(CGColorSpaceCreateDeviceRGB())?;
+            let ctx = CfOwned::new(CGBitmapContextCreate(
+                rgba.as_mut_ptr().cast::<c_void>(),
+                target_px,
+                target_px,
+                8,
+                bytes_per_row,
+                color_space.as_ptr(),
+                CG_BITMAP_INFO_RGBA,
+            ))?;
+            CGContextSetInterpolationQuality(ctx.as_ptr(), CG_INTERPOLATION_HIGH);
+            let rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: target_px as f64,
+                    height: target_px as f64,
+                },
+            };
+            CGContextDrawImage(ctx.as_ptr(), rect, source_image);
+            let rasterized = CfOwned::new(CGBitmapContextCreateImage(ctx.as_ptr()))?;
+            encode_cgimage_to_png_inner(rasterized.as_ptr(), max_bytes)
+        }
+    }
+
+    unsafe fn encode_cgimage_to_png_inner(
+        image: CGImageRef,
+        max_bytes: usize,
+    ) -> Option<Arc<[u8]>> {
+        // SAFETY: Caller guarantees `image` is a valid non-null `CGImageRef`.
+        unsafe {
             let out_data = CfOwned::new(CFDataCreateMutable(null(), 0).cast_const())?;
             let png_uti = b"public.png";
             let cf_png_uti = CfOwned::new(CFStringCreateWithBytes(
@@ -432,13 +526,13 @@ mod macos_imageio {
                 )
                 .cast_const(),
             )?;
-            CGImageDestinationAddImage(dest.as_mut_ptr(), thumbnail.as_ptr(), null());
+            CGImageDestinationAddImage(dest.as_mut_ptr(), image, null());
             if !CGImageDestinationFinalize(dest.as_mut_ptr()) {
                 return None;
             }
 
             let out_len = usize::try_from(CFDataGetLength(out_data.as_ptr())).ok()?;
-            if out_len == 0 || out_len > MAX_CACHED_PREVIEW_BYTES {
+            if out_len == 0 || out_len > max_bytes {
                 return None;
             }
             let out_ptr = CFDataGetBytePtr(out_data.as_ptr());
@@ -450,6 +544,9 @@ mod macos_imageio {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos_imageio::rasterize_cgimage_to_png;
 
 #[cfg(test)]
 pub(crate) mod test_png {

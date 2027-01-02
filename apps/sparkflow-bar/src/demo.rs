@@ -164,9 +164,9 @@ pub fn demo_snapshot(mode: crate::ScreenshotMode) -> UiStateSnapshot {
         ),
         node(
             "action-card",
-            "待确认的高危命令",
+            action_title,
             Component::ActionCard(ActionCard {
-                common: common("action-card", "待确认的高危命令"),
+                common: common("action-card", action_title),
                 title: action_title.into(),
                 summary: action_summary.into(),
                 risk: action_risk,
@@ -192,9 +192,9 @@ pub fn demo_snapshot(mode: crate::ScreenshotMode) -> UiStateSnapshot {
         ),
         node(
             "risk-badge",
-            "高风险，需要确认",
+            risk_text,
             Component::RiskBadge(RiskBadge {
-                common: common("risk-badge", "高风险，需要确认"),
+                common: common("risk-badge", risk_text),
                 level: action_risk,
                 text: risk_text.into(),
             }),
@@ -335,12 +335,37 @@ pub fn demo_snapshot(mode: crate::ScreenshotMode) -> UiStateSnapshot {
         ),
         node(
             "notice",
-            "确认说明",
+            if matches!(mode, crate::ScreenshotMode::Confirm) {
+                "确认说明"
+            } else {
+                "操作提示"
+            },
             Component::Notice(Notice {
-                common: common("notice", "确认说明"),
-                title: "请确认后继续".into(),
-                body: "此操作会删除本机缓存文件，不会影响工作流配置。".into(),
-                tone: NoticeTone::Warning,
+                common: common(
+                    "notice",
+                    if matches!(mode, crate::ScreenshotMode::Confirm) {
+                        "确认说明"
+                    } else {
+                        "操作提示"
+                    },
+                ),
+                title: match mode {
+                    crate::ScreenshotMode::List => "快捷提示".into(),
+                    crate::ScreenshotMode::Calc => "计算提示".into(),
+                    crate::ScreenshotMode::Confirm => "请确认后继续".into(),
+                },
+                body: match mode {
+                    crate::ScreenshotMode::List => "按 ⌘L 大字预览，或按 ⌘1–9 快速执行".into(),
+                    crate::ScreenshotMode::Calc => "按 ⌘C 复制结果，按 ⌘L 全屏大字展示".into(),
+                    crate::ScreenshotMode::Confirm => {
+                        "此操作会删除本机缓存文件，不会影响工作流配置。".into()
+                    }
+                },
+                tone: if matches!(mode, crate::ScreenshotMode::Confirm) {
+                    NoticeTone::Warning
+                } else {
+                    NoticeTone::Info
+                },
             }),
         ),
     ];

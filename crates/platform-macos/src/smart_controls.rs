@@ -7,8 +7,8 @@
 //! non-macOS hosts while AppKit views stay thin in `smart_controls_macos.rs`.
 
 use sparkflow_ui_protocol::{
-    Button, ButtonKind, Chip, Component, KeyboardMode, SemanticNode, UiIntent, UiIntentKind,
-    UiStateSnapshot,
+    Button, ButtonKind, Chip, Component, FieldType, KeyboardMode, SemanticNode, UiIntent,
+    UiIntentKind, UiStateSnapshot,
 };
 
 pub use crate::calendar_grid::{
@@ -466,8 +466,205 @@ fn collect_confirm_buttons_rec<'a>(
     }
 }
 
+/// Minimum and maximum dynamic capsule widths for the right-pane `RiskBadge`.
+pub const RISK_BADGE_MIN_WIDTH: f64 = 56.0;
+pub const RISK_BADGE_MAX_WIDTH: f64 = 140.0;
+/// Horizontal padding (left + right = 20pt) inside the `RiskBadge` capsule.
+pub const RISK_BADGE_HORIZONTAL_PADDING: f64 = 20.0;
+/// Minimum horizontal gap between the right-pane heading and the `RiskBadge`.
+pub const RIGHT_HEADER_BADGE_GAP: f64 = 12.0;
+
+/// Computes an accurate fallback capsule width for a 11pt Medium `RiskBadge`
+/// label, clamped to `[56pt, 140pt]` so labels like `"纯计算 · 可直接复制"`
+/// never get chopped off at 70pt.
+#[must_use]
+pub fn compute_badge_width(text: &str) -> f64 {
+    let trimmed = text.trim();
+    let text_width: f64 = trimmed
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                match ch {
+                    ' ' | '.' | ',' | ':' | ';' | '!' | '|' | '\'' | 'i' | 'l' | 'I' => 4.2,
+                    'M' | 'W' | 'm' | 'w' => 8.8,
+                    _ => 6.6,
+                }
+            } else if ch == '·' {
+                5.4
+            } else {
+                11.4
+            }
+        })
+        .sum();
+    (text_width.ceil() + RISK_BADGE_HORIZONTAL_PADDING)
+        .clamp(RISK_BADGE_MIN_WIDTH, RISK_BADGE_MAX_WIDTH)
+}
+
+/// Computes `(heading_width, Option<(badge_x, badge_width)>)` for the right-pane
+/// header so the badge sits flush at `x + width` and the heading never overlaps it.
+#[must_use]
+pub fn layout_right_header(
+    x: f64,
+    width: f64,
+    measured_badge_width: Option<f64>,
+) -> (f64, Option<(f64, f64)>) {
+    let Some(raw_badge_w) = measured_badge_width else {
+        return (width, None);
+    };
+    let badge_w = raw_badge_w.clamp(RISK_BADGE_MIN_WIDTH, RISK_BADGE_MAX_WIDTH);
+    let badge_x = x + width - badge_w;
+    let heading_w = (width - badge_w - RIGHT_HEADER_BADGE_GAP).max(80.0);
+    (heading_w, Some((badge_x, badge_w)))
+}
+
+/// Returns `true` when `code` merely duplicates the primary `Metric` value
+/// already rendered in giant display type in the right pane (for example
+/// calculator result `"3072"` or comma-formatted `"3,072"`).
+#[must_use]
+pub fn code_block_duplicates_primary_metric(
+    show_metric_primary: bool,
+    metric_value: Option<&str>,
+    code: &str,
+) -> bool {
+    if !show_metric_primary {
+        return false;
+    }
+    let Some(metric) = metric_value else {
+        return false;
+    };
+    let metric_trimmed = metric.trim();
+    let code_trimmed = code.trim();
+    if metric_trimmed.is_empty() || code_trimmed.is_empty() {
+        return false;
+    }
+    if code_trimmed == metric_trimmed {
+        return true;
+    }
+    let strip_commas = |s: &str| s.chars().filter(|&c| c != ',').collect::<String>();
+    strip_commas(code_trimmed) == strip_commas(metric_trimmed)
+}
+
+/// Returns `true` when `button` is a `PermissionConfirm` decision control
+/// (e.g. `confirm-button`, `decision-session`, `permission_confirm`, `confirm:*`)
+/// that must ONLY appear in `KeyboardMode::PermissionConfirm`, never in the
+/// auxiliary metadata footer of `List` or `Calc` modes.
+#[must_use]
+pub fn is_permission_decision_button(button: &Button) -> bool {
+    button.action.starts_with("permission_")
+        || button.action.starts_with("confirm:")
+        || button.common.id.starts_with("confirm-")
+        || button.common.id.starts_with("decision-")
+}
+
+/// Computes right-aligned `(x, width)` frames for `PermissionConfirm` buttons
+/// flush with the right edge `card_x + card_width` of the right detail card.
+#[must_use]
+pub fn layout_confirm_buttons(
+    card_x: f64,
+    card_width: f64,
+    decision_count: usize,
+) -> Vec<(f64, f64)> {
+    if decision_count == 0 {
+        return Vec::new();
+    }
+    let gap = 10.0;
+    let total_width = (0..decision_count)
+        .map(|index| if index == 0 { 84.0 } else { 72.0 })
+        .sum::<f64>()
+        + gap * decision_count.saturating_sub(1) as f64;
+    let mut cursor_x = (card_x + card_width - total_width).max(card_x);
+    let mut placements = Vec::with_capacity(decision_count);
+    for index in 0..decision_count {
+        let button_width = if index == 0 { 84.0 } else { 72.0 };
+        placements.push((cursor_x, button_width));
+        cursor_x += button_width + gap;
+    }
+    placements
+}
+
+/// Returns `true` when `text` looks like a filesystem path or URI that should
+/// truncate in the middle (`NSLineBreakMode::ByTruncatingMiddle`) rather than
+/// chopping off the filename tail.
+#[must_use]
+pub fn looks_like_path_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.contains("://")
+        || trimmed.contains(" · ~/")
+        || trimmed.contains(" · /")
+}
+
+fn join_non_empty(left: &str, right: &str, sep: &str) -> Option<String> {
+    let left = left.trim();
+    let right = right.trim();
+    match (left.is_empty(), right.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(left.to_owned()),
+        (true, false) => Some(right.to_owned()),
+        (false, false) => Some(format!("{left}{sep}{right}")),
+    }
+}
+
+/// Formats an auxiliary right-pane semantic component into a single clean line
+/// `(text, is_path_like)` without ever emitting orphan `" ·"` separators for
+/// empty values.
+#[must_use]
+pub fn format_auxiliary_entry(
+    component: &Component,
+    show_metric_primary: bool,
+) -> Option<(String, bool)> {
+    match component {
+        Component::ActionCard(card) if card.common.id != CALENDAR_NODE_ID => {
+            join_non_empty(&card.title, &card.summary, " · ").map(|text| (text, false))
+        }
+        Component::Notice(notice) => {
+            join_non_empty(&notice.title, &notice.body, " · ").map(|text| (text, false))
+        }
+        Component::Form(form) => {
+            join_non_empty(&form.title, &form.submit_label, " · ").map(|text| (text, false))
+        }
+        Component::Field(field) => {
+            let is_path = field.input_type == FieldType::Path || looks_like_path_text(&field.value);
+            join_non_empty(&field.label, &field.value, ": ").map(|text| (text, is_path))
+        }
+        Component::Progress(progress) => {
+            let pct = format!("{:.0}%", progress.value * 100.0);
+            join_non_empty(&progress.label, &pct, " · ").map(|text| (text, false))
+        }
+        Component::Stream(stream) => {
+            let joined = stream
+                .lines
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            join_non_empty(&stream.label, &joined, " · ").map(|text| (text, false))
+        }
+        Component::Metric(metric) if !show_metric_primary => {
+            let val = metric.value.trim();
+            if val.is_empty() {
+                return None;
+            }
+            let value_with_unit = match metric
+                .unit
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            {
+                Some(unit) => format!("{val} {unit}"),
+                None => val.to_owned(),
+            };
+            join_non_empty(&metric.label, &value_with_unit, " · ").map(|text| (text, false))
+        }
+        _ => None,
+    }
+}
+
 /// Collects all non-confirm auxiliary `Component::Button` nodes that are not
-/// already rendered as search-row controls or inside `sc-calendar`.
+/// already rendered as search-row controls, inside `sc-calendar`, or reserved
+/// for `PermissionConfirm` decisions.
 #[must_use]
 pub fn collect_auxiliary_buttons(snapshot: &UiStateSnapshot) -> Vec<&Button> {
     let is_confirm = snapshot.keyboard.mode == KeyboardMode::PermissionConfirm;
@@ -499,7 +696,11 @@ fn collect_auxiliary_buttons_rec<'a>(
     if let Component::Button(button) = &node.component
         && !is_search_row_control_id(&button.common.id)
     {
-        if *skipped_confirm < skip_confirm_count {
+        if is_permission_decision_button(button) {
+            if *skipped_confirm < skip_confirm_count {
+                *skipped_confirm += 1;
+            }
+        } else if *skipped_confirm < skip_confirm_count {
             *skipped_confirm += 1;
         } else {
             out.push(button);
@@ -988,6 +1189,166 @@ mod tests {
         ));
         // Non-Notice component carrying common.id == "largetype-overlay".
         assert!(has_overlay(card("card-wrapper", LARGETYPE_OVERLAY_NODE_ID)));
+    }
+
+    #[test]
+    fn list_mode_never_collects_permission_decision_buttons_as_auxiliary() {
+        let mut snap = sample_smart_clipboard_snapshot(false, false, false, false);
+        snap.root.children.extend([
+            make_button(
+                "confirm-button",
+                "确认执行",
+                "确认执行",
+                "permission_confirm",
+                false,
+            ),
+            make_button(
+                "decision-session",
+                "本次会话",
+                "本次会话",
+                "permission_session",
+                false,
+            ),
+            make_button(
+                "decision-scoped",
+                "限定范围",
+                "限定范围",
+                "permission_scoped",
+                false,
+            ),
+            make_button(
+                "decision-reject",
+                "拒绝",
+                "拒绝",
+                "permission_reject",
+                false,
+            ),
+            make_button("aux-copy-json", "复制 JSON", "复制", "aux:copy-json", false),
+        ]);
+        let aux = collect_auxiliary_buttons(&snap);
+        assert_eq!(aux.len(), 1);
+        assert_eq!(aux[0].common.id, "aux-copy-json");
+    }
+
+    #[test]
+    fn confirm_buttons_align_flush_with_right_card_edge() {
+        let x = 24.0;
+        let width = PanelLayout::plain_surface().right_width() - 48.0;
+        let placements = layout_confirm_buttons(x, width, 4);
+        assert_eq!(placements.len(), 4);
+        let (last_x, last_w) = placements[3];
+        assert!(
+            ((last_x + last_w) - (x + width)).abs() < 1e-6,
+            "rightmost confirm button must align with card right edge {} (got {})",
+            x + width,
+            last_x + last_w
+        );
+        assert!(placements[0].0 >= x);
+    }
+
+    #[test]
+    fn format_auxiliary_entry_omits_empty_metric_and_orphan_separators() {
+        use sparkflow_ui_protocol::{Field, Metric};
+
+        let empty_metric = Component::Metric(Metric {
+            common: PrimitiveCommon::new("m1", "最近结果"),
+            label: "最近结果".into(),
+            value: String::new(),
+            unit: None,
+            trend: None,
+        });
+        assert_eq!(format_auxiliary_entry(&empty_metric, false), None);
+
+        let full_metric = Component::Metric(Metric {
+            common: PrimitiveCommon::new("m2", "待处理文件"),
+            label: "待处理文件".into(),
+            value: "42".into(),
+            unit: Some("files".into()),
+            trend: None,
+        });
+        assert_eq!(
+            format_auxiliary_entry(&full_metric, false),
+            Some(("待处理文件 · 42 files".into(), false))
+        );
+
+        let title_only_notice = Component::Notice(Notice {
+            common: PrimitiveCommon::new("n1", "提示"),
+            title: "仅标题".into(),
+            body: "   ".into(),
+            tone: NoticeTone::Info,
+        });
+        assert_eq!(
+            format_auxiliary_entry(&title_only_notice, false),
+            Some(("仅标题".into(), false))
+        );
+
+        let path_field = Component::Field(Field {
+            common: PrimitiveCommon::new("f1", "路径"),
+            name: "path".into(),
+            label: "路径".into(),
+            value: "~/Library/Caches/Sparkflow".into(),
+            input_type: FieldType::Path,
+            required: false,
+            options: Vec::new(),
+            error: None,
+        });
+        assert_eq!(
+            format_auxiliary_entry(&path_field, false),
+            Some(("路径: ~/Library/Caches/Sparkflow".into(), true))
+        );
+    }
+
+    #[test]
+    fn badge_width_scales_dynamically_and_shrinks_heading_without_overlap() {
+        let x = 24.0;
+        let width = PanelLayout::plain_surface().right_width() - 48.0;
+
+        let short_w = compute_badge_width("低风险");
+        assert!(short_w >= RISK_BADGE_MIN_WIDTH);
+        assert!(short_w <= 64.0);
+
+        let long_calc_label = "纯计算 · 可直接复制";
+        let calc_w = compute_badge_width(long_calc_label);
+        assert!(
+            calc_w > 100.0 && calc_w <= RISK_BADGE_MAX_WIDTH,
+            "badge width for '{long_calc_label}' must fit without truncation, got {calc_w}"
+        );
+
+        let ultra_long_w = compute_badge_width("这是一个非常非常非常长的自定义风险说明标签文字");
+        assert_eq!(ultra_long_w, RISK_BADGE_MAX_WIDTH);
+
+        let (heading_w, badge) = layout_right_header(x, width, Some(calc_w));
+        let (badge_x, badge_w) = badge.expect("badge placement");
+        assert!(((badge_x + badge_w) - (x + width)).abs() < 1e-6);
+        assert!(x + heading_w + RIGHT_HEADER_BADGE_GAP <= badge_x + 1e-6);
+
+        let (full_heading_w, no_badge) = layout_right_header(x, width, None);
+        assert_eq!(full_heading_w, width);
+        assert!(no_badge.is_none());
+    }
+
+    #[test]
+    fn code_block_deduplicates_identical_primary_metric_value() {
+        assert!(code_block_duplicates_primary_metric(
+            true,
+            Some("3072"),
+            "3072"
+        ));
+        assert!(code_block_duplicates_primary_metric(
+            true,
+            Some(" 3,072 "),
+            "3072"
+        ));
+        assert!(!code_block_duplicates_primary_metric(
+            true,
+            Some("3,072"),
+            "128 * 24"
+        ));
+        assert!(!code_block_duplicates_primary_metric(
+            false,
+            Some("3072"),
+            "3072"
+        ));
     }
 
     #[cfg(target_os = "macos")]
