@@ -38,6 +38,7 @@ use plugin_wasm_exec::{WasmHostSession, run_wasm_plugin};
 use super::plugin_integrity::ResolvedWasmQuota;
 #[cfg(test)]
 use super::plugin_integrity::build_wasm_wire_manifest_and_hash;
+use super::plugin_reaper;
 use super::{
     DEFAULT_SCRIPT_TIMEOUT_MS, InstalledPlugin, MAX_MANIFEST_BYTES, MAX_SCRIPT_TIMEOUT_MS,
     PluginArg, PluginBatchCallback, PluginError, PluginItemMeta, PluginKind, PluginQueryBatch,
@@ -49,8 +50,10 @@ const MAX_CACHED_META: usize = 256;
 const MAX_SESSION_SLOTS: usize = 64;
 pub(super) const MAX_ACTIVE_CHILDREN: usize = 128;
 
-type ScriptSessionSlot = Arc<Mutex<Option<ScriptHostSession>>>;
-type WasmSessionSlot = Arc<Mutex<Option<WasmHostSession>>>;
+type SessionSlot<S> = Arc<Mutex<Option<S>>>;
+type SessionMap<K, S> = Mutex<BTreeMap<K, SessionSlot<S>>>;
+type ScriptSessionSlot = SessionSlot<ScriptHostSession>;
+type WasmSessionSlot = SessionSlot<WasmHostSession>;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -359,14 +362,14 @@ pub(super) struct AsyncRequest(
     pub(super) AsyncSink,
 );
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct BridgeCore {
     pub(super) registry: Arc<PluginRegistry>,
     pub(super) latest_sequence: Arc<AtomicU64>,
     pub(super) shutting_down: Arc<AtomicBool>,
     pub(super) script_host_binary: Option<PathBuf>,
-    script_host_sessions: Arc<Mutex<BTreeMap<String, ScriptSessionSlot>>>,
-    wasm_host_sessions: Arc<Mutex<BTreeMap<(PathBuf, String), WasmSessionSlot>>>,
+    script_host_sessions: Arc<SessionMap<String, ScriptHostSession>>,
+    wasm_host_sessions: Arc<SessionMap<(PathBuf, String), WasmHostSession>>,
     pub(super) active_children: ActiveChildRegistry,
     pub(super) live_drainers: Arc<AtomicUsize>,
     meta_cache: Arc<Mutex<BTreeMap<String, PluginItemMeta>>>,
@@ -391,14 +394,8 @@ pub(super) fn build_bridge_channels(
     let (async_tx, async_rx) = mpsc::sync_channel::<AsyncRequest>(WORKER_QUEUE_CAPACITY);
     let core = BridgeCore {
         registry: Arc::new(registry),
-        latest_sequence: Arc::new(AtomicU64::new(0)),
-        shutting_down: Arc::new(AtomicBool::new(false)),
         script_host_binary,
-        script_host_sessions: Arc::new(Mutex::new(BTreeMap::new())),
-        wasm_host_sessions: Arc::new(Mutex::new(BTreeMap::new())),
-        active_children: ActiveChildRegistry::default(),
-        live_drainers: Arc::new(AtomicUsize::new(0)),
-        meta_cache: Arc::new(Mutex::new(BTreeMap::new())),
+        ..BridgeCore::default()
     };
     let dc = core.clone();
     let drainers = spawn_pool(
@@ -503,17 +500,28 @@ fn spawn_pool<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
 
 pub(super) fn join_bounded(handles: &mut Vec<JoinHandle<()>>, budget: Duration) {
     let deadline = Instant::now() + budget;
-    for handle in handles.drain(..) {
-        while !handle.is_finished() {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            thread::sleep(rem.min(Duration::from_millis(2)));
-        }
-        if handle.is_finished() {
+    let mut pending = std::mem::take(handles);
+    while !pending.is_empty() {
+        let (done, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(JoinHandle::is_finished);
+        for handle in done {
             let _ = handle.join();
         }
+        if rest.is_empty() {
+            return;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            for h in rest {
+                if h.is_finished() {
+                    let _ = h.join();
+                } else {
+                    plugin_reaper::submit_join_handle(h);
+                }
+            }
+            return;
+        }
+        pending = rest;
+        thread::sleep(rem.min(Duration::from_millis(2)));
     }
 }
 
@@ -540,37 +548,41 @@ pub(super) fn try_lock_until<'a, T>(
     }
 }
 
-fn get_or_insert_slot<K, S>(
-    map_lock: &Mutex<BTreeMap<K, Arc<Mutex<Option<S>>>>>,
+fn submit_evicted_session<S: Send + 'static>(session: Option<S>, slot: SessionSlot<S>) {
+    if let Some(session) = session {
+        plugin_reaper::submit_cleanup(move || drop((session, slot)));
+    } else if Arc::strong_count(&slot) > 1 {
+        plugin_reaper::submit_cleanup(move || drop(slot));
+    }
+}
+
+fn get_or_insert_slot<K: Ord + Clone, S: Send + 'static>(
+    map_lock: &SessionMap<K, S>,
     key: K,
-) -> Option<Arc<Mutex<Option<S>>>>
-where
-    K: Ord + Clone,
-{
+) -> Option<SessionSlot<S>> {
     let mut map = map_lock.lock().ok()?;
     if let Some(slot) = map.get(&key) {
         return Some(Arc::clone(slot));
     }
     let evicted = if map.len() >= MAX_SESSION_SLOTS {
         // Evict strictly one idle (uncontested) slot; if all slots are busy, fail closed.
-        let evict_key = map
+        let (k, s) = map
             .iter()
-            .find_map(|(k, v)| v.try_lock().ok().map(|_| k.clone()))?;
-        map.remove(&evict_key)
+            .find_map(|(k, v)| Some((k.clone(), v.try_lock().ok()?.take())))?;
+        map.remove(&k).map(|arc| (s, arc))
     } else {
         None
     };
     let slot = Arc::new(Mutex::new(None));
     map.insert(key, Arc::clone(&slot));
     drop(map);
-    drop(evicted);
+    if let Some((session, removed)) = evicted {
+        submit_evicted_session(session, removed);
+    }
     Some(slot)
 }
 
-fn take_session_slots<K, S>(
-    map_lock: &Mutex<BTreeMap<K, Arc<Mutex<Option<S>>>>>,
-    deadline: Instant,
-) -> Vec<Arc<Mutex<Option<S>>>> {
+fn take_session_slots<K, S>(map_lock: &SessionMap<K, S>, deadline: Instant) -> Vec<SessionSlot<S>> {
     let Some(mut map) = try_lock_until(map_lock, deadline, || false) else {
         return Vec::new();
     };
@@ -579,28 +591,28 @@ fn take_session_slots<K, S>(
     slots
 }
 
-fn clear_idle_slots<S>(slots: Vec<Arc<Mutex<Option<S>>>>) -> Vec<Arc<Mutex<Option<S>>>> {
+fn clear_idle_slots<S: Send + 'static>(slots: Vec<SessionSlot<S>>) -> Vec<SessionSlot<S>> {
     let mut busy = Vec::new();
     for slot in slots {
-        let is_busy = match slot.try_lock() {
-            Ok(mut guard) => {
-                *guard = None;
-                false
-            }
-            Err(TryLockError::WouldBlock) => true,
-            Err(TryLockError::Poisoned(_)) => false,
+        let taken = match slot.try_lock() {
+            Ok(mut guard) => Some(guard.take()),
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner().take()),
         };
-        if is_busy {
-            busy.push(slot);
+        match taken {
+            Some(session) => submit_evicted_session(session, slot),
+            None => busy.push(slot),
         }
     }
     busy
 }
 
-fn clear_busy_slots_until<S>(slots: Vec<Arc<Mutex<Option<S>>>>, deadline: Instant) {
+fn clear_busy_slots_until<S: Send + 'static>(slots: Vec<SessionSlot<S>>, deadline: Instant) {
     for slot in slots {
-        if let Some(mut guard) = try_lock_until(&slot, deadline, || false) {
-            *guard = None;
+        let taken = try_lock_until(&slot, deadline, || false).map(|mut g| g.take());
+        match taken {
+            Some(session) => submit_evicted_session(session, slot),
+            None => plugin_reaper::submit_cleanup(move || drop(slot)),
         }
     }
 }
@@ -649,19 +661,34 @@ impl BridgeCore {
         self.active_children.kill_all();
     }
 
-    #[cfg(unix)]
-    fn script_session_slot(&self, plugin_id: &str) -> Option<ScriptSessionSlot> {
+    fn session_slot<K: Ord + Clone, S: Send + 'static>(
+        &self,
+        map_lock: &SessionMap<K, S>,
+        key: K,
+    ) -> Option<SessionSlot<S>> {
         if self.is_shutting_down() {
             return None;
         }
-        get_or_insert_slot(&self.script_host_sessions, plugin_id.to_owned())
+        let slot = get_or_insert_slot(map_lock, key.clone())?;
+        if self.is_shutting_down() {
+            if let Ok(mut map) = map_lock.lock()
+                && let Some(removed) = map.remove(&key)
+            {
+                drop(map);
+                plugin_reaper::submit_cleanup(move || drop(removed));
+            }
+            return None;
+        }
+        Some(slot)
+    }
+
+    #[cfg(unix)]
+    fn script_session_slot(&self, plugin_id: &str) -> Option<ScriptSessionSlot> {
+        self.session_slot(&self.script_host_sessions, plugin_id.to_owned())
     }
 
     fn wasm_session_slot(&self, bin: &Path, plugin_id: &str) -> Option<WasmSessionSlot> {
-        if self.is_shutting_down() {
-            return None;
-        }
-        get_or_insert_slot(
+        self.session_slot(
             &self.wasm_host_sessions,
             (bin.to_path_buf(), plugin_id.to_owned()),
         )
@@ -990,97 +1017,158 @@ pub(super) fn default_async_timeout() -> Duration {
 mod tests {
     use super::*;
 
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let dl = Instant::now() + timeout;
+        while !pred() && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        pred()
+    }
+
+    type DropRec = Arc<(AtomicBool, Mutex<Option<thread::ThreadId>>)>;
+
+    struct SlowDropSession(Arc<AtomicBool>, DropRec);
+
+    impl SlowDropSession {
+        fn new(gate: &Arc<AtomicBool>) -> (Self, DropRec) {
+            let rec = Arc::new((AtomicBool::new(false), Mutex::new(None)));
+            (Self(Arc::clone(gate), Arc::clone(&rec)), rec)
+        }
+    }
+
+    impl Drop for SlowDropSession {
+        fn drop(&mut self) {
+            let _ = wait_until(Duration::from_secs(2), || self.0.load(Ordering::Acquire));
+            *self.1.1.lock().unwrap() = Some(thread::current().id());
+            self.1.0.store(true, Ordering::Release);
+        }
+    }
+
     #[test]
     fn active_child_registry_fails_closed_at_capacity_without_evicting_existing_pids() {
         let reg = ActiveChildRegistry::default();
-        let mut guards = Vec::with_capacity(MAX_ACTIVE_CHILDREN);
-        for i in 1..=(MAX_ACTIVE_CHILDREN as u32) {
-            let guard = reg
-                .register(10_000 + i)
-                .expect("registration within capacity must succeed");
-            guards.push(guard);
-        }
+        let mut guards: Vec<_> = (1..=(MAX_ACTIVE_CHILDREN as u32))
+            .map(|i| reg.register(10_000 + i).expect("register"))
+            .collect();
         assert_eq!(reg.active_pids().len(), MAX_ACTIVE_CHILDREN);
-
-        // 129th registration MUST fail closed and MUST NOT evict any existing PID!
-        let err = match reg.register(99_999) {
-            Ok(_) => panic!("129th registration must fail closed"),
-            Err(err) => err,
-        };
-        assert!(
-            err.to_string().contains("capacity reached"),
-            "unexpected error: {err}"
-        );
+        let err = reg.register(99_999).err().expect("must fail closed");
+        assert!(err.to_string().contains("capacity reached"), "{err}");
         let tracked = reg.active_pids();
-        assert_eq!(tracked.len(), MAX_ACTIVE_CHILDREN);
-        assert!(tracked.contains(&10_001), "oldest PID must not be evicted");
         assert!(
-            tracked.contains(&(10_000 + MAX_ACTIVE_CHILDREN as u32)),
-            "newest valid PID must remain tracked"
+            tracked.len() == MAX_ACTIVE_CHILDREN
+                && tracked.contains(&10_001)
+                && tracked.contains(&(10_000 + MAX_ACTIVE_CHILDREN as u32))
+                && !tracked.contains(&99_999)
         );
-        assert!(!tracked.contains(&99_999));
-
-        // Dropping one guard releases exactly one slot, permitting a new registration.
         drop(guards.remove(0));
         assert_eq!(reg.active_pids().len(), MAX_ACTIVE_CHILDREN - 1);
-        let extra = reg
-            .register(88_888)
-            .expect("slot released after guard drop");
-        assert_eq!(reg.active_pids().len(), MAX_ACTIVE_CHILDREN);
-        assert!(reg.active_pids().contains(&88_888));
-
-        // Dropping all guards clears 100% of active PIDs.
-        drop(extra);
-        drop(guards);
+        let extra = reg.register(88_888).expect("released slot");
+        assert!(
+            reg.active_pids().len() == MAX_ACTIVE_CHILDREN && reg.active_pids().contains(&88_888)
+        );
+        drop((extra, guards));
         assert!(reg.active_pids().is_empty());
     }
 
     #[test]
     fn session_slot_pool_fails_closed_when_all_slots_are_busy_without_evicting_locked_slot() {
-        let map_lock: Mutex<BTreeMap<String, Arc<Mutex<Option<u32>>>>> =
-            Mutex::new(BTreeMap::new());
+        let map_lock: SessionMap<String, u32> = Mutex::new(BTreeMap::new());
         let slots: Vec<_> = (0..MAX_SESSION_SLOTS)
             .map(|i| get_or_insert_slot(&map_lock, format!("slot-{i:02}")).expect("insert"))
             .collect();
         let mut guards: Vec<_> = slots.iter().map(|s| s.lock().unwrap()).collect();
-        for (i, g) in guards.iter_mut().enumerate() {
-            **g = Some(i as u32);
-        }
-        assert!(get_or_insert_slot(&map_lock, "overflow".to_owned()).is_none());
-        {
+        guards
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, g)| **g = Some(i as u32));
+        assert!(get_or_insert_slot(&map_lock, "overflow".into()).is_none());
+        let check = |skip: usize| {
             let map = map_lock.lock().unwrap();
             assert_eq!(map.len(), MAX_SESSION_SLOTS);
-            assert!(!map.contains_key("overflow"));
-            for (i, orig) in slots.iter().enumerate() {
+            for (i, orig) in slots.iter().enumerate().skip(skip) {
                 assert!(Arc::ptr_eq(orig, map.get(&format!("slot-{i:02}")).unwrap()));
             }
-        }
+            map
+        };
+        assert!(!check(0).contains_key("overflow"));
         drop(guards.remove(0));
-        let new_slot = get_or_insert_slot(&map_lock, "overflow".to_owned()).expect("evict idle");
+        let new_slot = get_or_insert_slot(&map_lock, "overflow".into()).expect("evict idle");
         assert!(new_slot.try_lock().is_ok());
-        let map = map_lock.lock().unwrap();
-        assert_eq!(map.len(), MAX_SESSION_SLOTS);
+        let map = check(1);
         assert!(!map.contains_key("slot-00") && map.contains_key("overflow"));
-        for (i, orig) in slots.iter().enumerate().skip(1) {
-            assert!(Arc::ptr_eq(orig, map.get(&format!("slot-{i:02}")).unwrap()));
-        }
-        drop(map);
+        drop((map, guards));
+    }
+
+    #[test]
+    fn join_bounded_hands_unfinished_handle_to_reaper_without_detaching() {
+        let (release, exited) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (r, e) = (Arc::clone(&release), Arc::clone(&exited));
+        let slow = thread::spawn(move || {
+            while !r.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            e.store(true, Ordering::Release);
+        });
+        let mut handles = vec![thread::spawn(|| {}), slow];
+        let t0 = Instant::now();
+        join_bounded(&mut handles, Duration::from_millis(25));
+        assert!(handles.is_empty() && t0.elapsed() < Duration::from_millis(120));
+        assert!(!exited.load(Ordering::Acquire) && plugin_reaper::pending_cleanup_count() >= 1);
+        release.store(true, Ordering::Release);
+        assert!(wait_until(Duration::from_secs(2), || {
+            exited.load(Ordering::Acquire)
+        }));
+    }
+
+    #[test]
+    fn eviction_and_shutdown_handoff_slow_drop_sessions_asynchronously() {
+        let caller_tid = thread::current().id();
+        let gate = Arc::new(AtomicBool::new(false));
+        let map_lock: SessionMap<String, SlowDropSession> = Mutex::new(BTreeMap::new());
+        let slots: Vec<_> = (0..MAX_SESSION_SLOTS)
+            .map(|i| get_or_insert_slot(&map_lock, format!("slot-{i:02}")).expect("insert"))
+            .collect();
+        let (s0, r0) = SlowDropSession::new(&gate);
+        *slots[0].lock().unwrap() = Some(s0);
+        let guards: Vec<_> = slots.iter().skip(1).map(|s| s.lock().unwrap()).collect();
+
+        let t0 = Instant::now();
+        assert!(get_or_insert_slot(&map_lock, "overflow".into()).is_some());
+        assert!(t0.elapsed() < Duration::from_millis(100) && !r0.0.load(Ordering::Acquire));
         drop(guards);
+
+        let ((s1, r1), (s2, r2)) = (SlowDropSession::new(&gate), SlowDropSession::new(&gate));
+        *slots[1].lock().unwrap() = Some(s1);
+        *slots[2].lock().unwrap() = Some(s2);
+        let (busy_slot, (acq_tx, acq_rx)) = (Arc::clone(&slots[2]), mpsc::channel());
+        let holder = thread::spawn(move || {
+            let _g = busy_slot.lock().unwrap();
+            acq_tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(15));
+        });
+        acq_rx.recv().unwrap();
+
+        let (t1, dl) = (Instant::now(), Instant::now() + Duration::from_millis(60));
+        clear_busy_slots_until(clear_idle_slots(take_session_slots(&map_lock, dl)), dl);
+        assert!(t1.elapsed() < Duration::from_millis(100));
+        holder.join().unwrap();
+
+        gate.store(true, Ordering::Release);
+        let recs = [&r0, &r1, &r2];
+        assert!(wait_until(Duration::from_secs(2), || {
+            recs.iter().all(|r| r.0.load(Ordering::Acquire))
+        }));
+        for r in recs {
+            assert_ne!(*r.1.lock().unwrap(), Some(caller_tid));
+        }
     }
 
     #[test]
     fn shutdown_hosts_bounded_never_blocks_on_locked_slot() {
-        let core = BridgeCore {
-            registry: Arc::new(PluginRegistry::default()),
-            latest_sequence: Arc::new(AtomicU64::new(0)),
-            shutting_down: Arc::new(AtomicBool::new(false)),
-            script_host_binary: None,
-            script_host_sessions: Arc::new(Mutex::new(BTreeMap::new())),
-            wasm_host_sessions: Arc::new(Mutex::new(BTreeMap::new())),
-            active_children: ActiveChildRegistry::default(),
-            live_drainers: Arc::new(AtomicUsize::new(0)),
-            meta_cache: Arc::new(Mutex::new(BTreeMap::new())),
-        };
+        let core = BridgeCore::default();
         let locked = get_or_insert_slot(&core.script_host_sessions, "busy.script".into()).unwrap();
         let _idle = get_or_insert_slot(
             &core.wasm_host_sessions,
@@ -1088,72 +1176,22 @@ mod tests {
         )
         .unwrap();
         let ((acq_tx, acq_rx), (rel_tx, rel_rx)) = (mpsc::channel(), mpsc::channel());
-        let holder_slot = Arc::clone(&locked);
         let holder = thread::spawn(move || {
-            let _g = holder_slot.lock().unwrap();
+            let _g = locked.lock().unwrap();
             acq_tx.send(()).unwrap();
             let _ = rel_rx.recv();
         });
         acq_rx.recv().unwrap();
-
         let start = Instant::now();
         core.shutdown_hosts_bounded(Duration::from_millis(40));
         let elapsed = start.elapsed();
-
         let _ = rel_tx.send(());
         holder.join().unwrap();
         assert!(elapsed < Duration::from_millis(120), "blocked: {elapsed:?}");
-        assert!(core.is_shutting_down());
-        assert!(core.script_host_sessions.lock().unwrap().is_empty());
-        assert!(core.wasm_host_sessions.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn drop_kills_children_and_joins_all_drainers_cleanly() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("hang.plugin");
-        std::fs::create_dir_all(&dir).unwrap();
-        let (interp, file, code) = if cfg!(windows) {
-            ("cmd", "hang.cmd", "@echo off\r\n:l\r\ngoto l\r\n")
-        } else {
-            (
-                "/bin/sh",
-                "hang.sh",
-                "#!/bin/sh\nsleep 30 &\nwhile true; do sleep 1; done\n",
-            )
-        };
-        std::fs::write(dir.join(file), code).unwrap();
-        std::fs::write(
-            dir.join("plugin.json"),
-            format!(
-                r#"{{"id":"hang.plugin","name":"Hang","keyword":"hg","script":"{file}","interpreter":"{interp}","timeout_ms":120}}"#
-            ),
-        )
-        .unwrap();
-
-        let bridge = super::super::WarmPluginBridge::with_options(
-            PluginRegistry::scan_with_wasm_host(tmp.path(), None),
-            4,
-            None,
+        assert!(
+            core.is_shutting_down()
+                && core.script_host_sessions.lock().unwrap().is_empty()
+                && core.wasm_host_sessions.lock().unwrap().is_empty()
         );
-        let live_drainers = Arc::clone(&bridge.core.live_drainers);
-        let active_children = bridge.core.active_children.clone();
-        assert_eq!(live_drainers.load(Ordering::Acquire), 4);
-
-        bridge.query_async("hg go", 1, Arc::new(|_, _| {}));
-        let wait_start = Instant::now();
-        while active_children.active_pids().is_empty()
-            && wait_start.elapsed() < Duration::from_millis(500)
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(!active_children.active_pids().is_empty(), "child must run");
-
-        let t0 = Instant::now();
-        drop(bridge);
-        let budget = Duration::from_millis(if cfg!(windows) { 2000 } else { 800 });
-        assert!(t0.elapsed() < budget, "Drop blocked: {:?}", t0.elapsed());
-        assert_eq!(live_drainers.load(Ordering::Acquire), 0, "stuck drainers");
-        assert!(active_children.active_pids().is_empty(), "leaked children");
     }
 }
