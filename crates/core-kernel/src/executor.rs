@@ -1376,6 +1376,9 @@ fn resolve_terminal_dir(path: &str) -> String {
 }
 
 fn trash_destination(path: &str, trash_subpath: &str) -> Result<String, ActionError> {
+    use std::sync::atomic::AtomicU64;
+    static TRASH_COUNTER: AtomicU64 = AtomicU64::new(1);
+
     let file_name = Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
@@ -1388,9 +1391,10 @@ fn trash_destination(path: &str, trash_subpath: &str) -> Result<String, ActionEr
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
+    let seq = TRASH_COUNTER.fetch_add(1, Ordering::Relaxed);
     Ok(home
         .join(trash_subpath)
-        .join(format!("{stamp}-{file_name}"))
+        .join(format!("{stamp}-{seq}-{file_name}"))
         .to_string_lossy()
         .into_owned())
 }

@@ -119,6 +119,31 @@ impl SystemCommand {
         }
     }
 
+    /// Clean human-facing Chinese subtitle for `ListItem.subtitle` (never leaks raw
+    /// pinyin or alias index tokens into the UI).
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::LockScreen => "系统命令 · 立即锁定屏幕",
+            Self::Sleep => "系统命令 · 使设备进入休眠状态",
+            Self::SleepDisplays => "系统命令 · 关闭显示器并保持后台运行",
+            Self::OpenTrash => "系统命令 · 在访达中打开废纸篓",
+            Self::EmptyTrash => "系统命令 · 永久清空废纸篓（需确认）",
+            Self::ToggleMute => "系统命令 · 切换系统静音状态",
+            Self::VolumeUp => "系统命令 · 调高系统输出音量",
+            Self::VolumeDown => "系统命令 · 调低系统输出音量",
+            Self::QuitApplication => "系统命令 · 退出当前前台应用（需确认）",
+            Self::QuitAll => "系统命令 · 退出全部运行中应用（需确认）",
+            Self::OpenClipboardHistory => "内置功能 · 打开智能剪贴板历史",
+            Self::OpenSnippets => "内置功能 · 打开动态文本片段",
+            Self::ScreenSaver => "系统命令 · 启动屏幕保护程序",
+            Self::Restart => "系统命令 · 重新启动计算机（需确认）",
+            Self::Shutdown => "系统命令 · 关闭计算机电源（需确认）",
+            Self::Logout => "系统命令 · 注销当前登录会话（需确认）",
+            Self::EjectAll => "系统命令 · 安全推出所有可移除磁盘",
+            Self::HideAll => "系统命令 · 隐藏其他运行中的应用窗口",
+        }
+    }
+
     pub fn effect(self) -> EffectLevel {
         match self {
             Self::EmptyTrash
@@ -196,7 +221,6 @@ pub fn default_app_roots() -> Vec<PathBuf> {
         PathBuf::from("/Applications"),
         PathBuf::from("/System/Applications"),
         PathBuf::from("/System/Library/CoreServices/Finder.app"),
-        PathBuf::from("/System/Library/PreferencePanes"),
     ];
     if let Some(home) = std::env::var_os("HOME") {
         roots.push(PathBuf::from(home).join("Applications"));

@@ -4,7 +4,11 @@
 //! - Clipboard quick-clear mode (`clear` -> 5m / 15m / all with confirmation)
 
 use sparkflow_core_search::SearchItem;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 #[cfg(target_os = "macos")]
 use std::{
@@ -13,11 +17,12 @@ use std::{
     process::{Command, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
 };
 
 pub const MAX_DYNAMIC_ITEMS: usize = 24;
 pub const MAX_APP_NAME_BYTES: usize = 128;
+pub const RUNNING_APPS_CACHE_TTL: Duration = Duration::from_secs(2);
+pub const VOLUMES_CACHE_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunningApp {
@@ -69,14 +74,85 @@ impl RunningAppsProvider for StaticRunningAppsProvider {
     }
 }
 
+#[derive(Debug)]
+struct TtlCacheEntry<T> {
+    fetched_at: Instant,
+    items: Vec<T>,
+}
+
+/// TTL-caching decorator around any [`RunningAppsProvider`] (defaults to 2s TTL)
+/// so keystroke bursts never spawn repeated `osascript` subprocesses.
+pub struct CachedRunningAppsProvider {
+    inner: Arc<dyn RunningAppsProvider>,
+    ttl: Duration,
+    cache: Mutex<Option<TtlCacheEntry<RunningApp>>>,
+}
+
+impl CachedRunningAppsProvider {
+    pub fn new(inner: Arc<dyn RunningAppsProvider>) -> Self {
+        Self::with_ttl(inner, RUNNING_APPS_CACHE_TTL)
+    }
+
+    pub fn with_ttl(inner: Arc<dyn RunningAppsProvider>, ttl: Duration) -> Self {
+        Self {
+            inner,
+            ttl,
+            cache: Mutex::new(None),
+        }
+    }
+
+    pub fn running_apps_at(&self, now: Instant) -> Vec<RunningApp> {
+        if let Ok(guard) = self.cache.lock()
+            && let Some(entry) = guard.as_ref()
+            && now.saturating_duration_since(entry.fetched_at) < self.ttl
+        {
+            return entry.items.clone();
+        }
+        let fresh = self.inner.running_apps();
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = Some(TtlCacheEntry {
+                fetched_at: now,
+                items: fresh.clone(),
+            });
+        }
+        fresh
+    }
+}
+
+impl RunningAppsProvider for CachedRunningAppsProvider {
+    fn running_apps(&self) -> Vec<RunningApp> {
+        self.running_apps_at(Instant::now())
+    }
+}
+
 /// Production macOS provider reading regular foreground-capable GUI apps via
-/// parameterized `/usr/bin/osascript` with a bounded timeout.
+/// parameterized `/usr/bin/osascript` with a bounded timeout and a 2-second
+/// in-memory TTL cache so keystrokes never repeatedly spawn `osascript`.
+///
+/// Desktop shells should still prefer injecting a pure in-memory `NSWorkspace`
+/// provider via `KernelConfig::with_running_apps_provider`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OsRunningAppsProvider;
 
 impl RunningAppsProvider for OsRunningAppsProvider {
     fn running_apps(&self) -> Vec<RunningApp> {
-        query_os_running_apps()
+        static CACHE: OnceLock<Mutex<Option<TtlCacheEntry<RunningApp>>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        let now = Instant::now();
+        if let Ok(guard) = cache.lock()
+            && let Some(entry) = guard.as_ref()
+            && now.saturating_duration_since(entry.fetched_at) < RUNNING_APPS_CACHE_TTL
+        {
+            return entry.items.clone();
+        }
+        let fresh = query_os_running_apps();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(TtlCacheEntry {
+                fetched_at: Instant::now(),
+                items: fresh.clone(),
+            });
+        }
+        fresh
     }
 }
 
@@ -144,6 +220,9 @@ fn query_os_running_apps() -> Vec<RunningApp> {
 }
 
 /// Validates a target app process name for `quit` / `forcequit` / `hide`.
+///
+/// Strictly rejects path separators, leading `-`, control/NUL characters, and
+/// glob wildcards (`*`, `?`, `[`, `]`) to prevent Windows `taskkill /IM *` injection.
 pub fn validate_app_process_name(name: &str) -> Result<String, &'static str> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_APP_NAME_BYTES {
@@ -152,9 +231,13 @@ pub fn validate_app_process_name(name: &str) -> Result<String, &'static str> {
     if trimmed.starts_with('-')
         || trimmed.contains('/')
         || trimmed.contains('\\')
+        || trimmed.contains('*')
+        || trimmed.contains('?')
+        || trimmed.contains('[')
+        || trimmed.contains(']')
         || trimmed.chars().any(|ch| ch == '\0' || ch.is_control())
     {
-        return Err("application name contains forbidden path or control characters");
+        return Err("application name contains forbidden path, wildcard, or control characters");
     }
     Ok(trimmed.to_owned())
 }
@@ -205,14 +288,76 @@ impl VolumesProvider for StaticVolumesProvider {
     }
 }
 
+/// TTL-caching decorator around any [`VolumesProvider`] (defaults to 3s TTL)
+/// so keystroke bursts never re-run `/Volumes` `canonicalize` or `Backups.backupdb` probes.
+pub struct CachedVolumesProvider {
+    inner: Arc<dyn VolumesProvider>,
+    ttl: Duration,
+    cache: Mutex<Option<TtlCacheEntry<MountedVolume>>>,
+}
+
+impl CachedVolumesProvider {
+    pub fn new(inner: Arc<dyn VolumesProvider>) -> Self {
+        Self::with_ttl(inner, VOLUMES_CACHE_TTL)
+    }
+
+    pub fn with_ttl(inner: Arc<dyn VolumesProvider>, ttl: Duration) -> Self {
+        Self {
+            inner,
+            ttl,
+            cache: Mutex::new(None),
+        }
+    }
+
+    pub fn mounted_volumes_at(&self, now: Instant) -> Vec<MountedVolume> {
+        if let Ok(guard) = self.cache.lock()
+            && let Some(entry) = guard.as_ref()
+            && now.saturating_duration_since(entry.fetched_at) < self.ttl
+        {
+            return entry.items.clone();
+        }
+        let fresh = self.inner.mounted_volumes();
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = Some(TtlCacheEntry {
+                fetched_at: now,
+                items: fresh.clone(),
+            });
+        }
+        fresh
+    }
+}
+
+impl VolumesProvider for CachedVolumesProvider {
+    fn mounted_volumes(&self) -> Vec<MountedVolume> {
+        self.mounted_volumes_at(Instant::now())
+    }
+}
+
 /// Production macOS provider enumerating ejectable `/Volumes/*` mount points while
-/// strictly excluding system root (`Macintosh HD`) and Time Machine volumes.
+/// strictly excluding system root (`Macintosh HD`) and Time Machine volumes, backed
+/// by a 3-second in-memory TTL cache so keystrokes never repeat disk probes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OsVolumesProvider;
 
 impl VolumesProvider for OsVolumesProvider {
     fn mounted_volumes(&self) -> Vec<MountedVolume> {
-        scan_os_volumes()
+        static CACHE: OnceLock<Mutex<Option<TtlCacheEntry<MountedVolume>>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(None));
+        let now = Instant::now();
+        if let Ok(guard) = cache.lock()
+            && let Some(entry) = guard.as_ref()
+            && now.saturating_duration_since(entry.fetched_at) < VOLUMES_CACHE_TTL
+        {
+            return entry.items.clone();
+        }
+        let fresh = scan_os_volumes();
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some(TtlCacheEntry {
+                fetched_at: Instant::now(),
+                items: fresh.clone(),
+            });
+        }
+        fresh
     }
 }
 
@@ -252,9 +397,8 @@ fn scan_os_volumes() -> Vec<MountedVolume> {
     Vec::new()
 }
 
-/// Returns `true` if the volume is a protected macOS boot, APFS system, or
-/// Time Machine volume that MUST NEVER be ejected.
-pub fn is_protected_volume(name: &str, path: &Path) -> bool {
+/// Pure in-memory check for protected macOS boot, APFS system, or Time Machine volume names/paths.
+fn is_protected_volume_name(name: &str, path: &Path) -> bool {
     let lower_name = name.trim().to_ascii_lowercase();
     let lower_path = path.to_string_lossy().to_ascii_lowercase();
     if lower_name.is_empty()
@@ -275,14 +419,19 @@ pub fn is_protected_volume(name: &str, path: &Path) -> bool {
     {
         return true;
     }
-    if lower_name.contains("macintosh hd")
+    lower_name.contains("macintosh hd")
         || lower_name.contains("time machine")
         || lower_name.contains("timemachine")
         || lower_name.contains("backups.backupdb")
         || lower_path.contains("timemachine")
         || lower_path.contains("time machine")
         || lower_path.contains("backups.backupdb")
-    {
+}
+
+/// Returns `true` if the volume is a protected macOS boot, APFS system, or
+/// Time Machine volume that MUST NEVER be ejected.
+pub fn is_protected_volume(name: &str, path: &Path) -> bool {
+    if is_protected_volume_name(name, path) {
         return true;
     }
     // Check if the directory itself looks like a Time Machine backup volume.
@@ -294,8 +443,13 @@ pub fn is_protected_volume(name: &str, path: &Path) -> bool {
     false
 }
 
-/// Validates a `/Volumes/<name>` target path before issuing `diskutil eject`.
-pub fn validate_eject_volume_path(raw: &str) -> Result<String, &'static str> {
+/// Returns `true` if `path` resolves via `canonicalize` to filesystem root (`/`).
+pub(crate) fn resolves_to_filesystem_root(path: &Path) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|canon| canon == Path::new("/"))
+}
+
+/// Pure in-memory lexical validation for `/Volumes/<name>` paths (zero disk IO).
+fn validate_eject_volume_path_lexical(raw: &str) -> Result<(&str, &str), &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.contains('\0')
@@ -310,7 +464,19 @@ pub fn validate_eject_volume_path(raw: &str) -> Result<String, &'static str> {
     if rest.is_empty() || rest.contains('/') || rest.contains('\\') {
         return Err("volume path must be a direct child of /Volumes/");
     }
+    Ok((trimmed, rest))
+}
+
+/// Validates a `/Volumes/<name>` target path before issuing `diskutil eject`.
+///
+/// Rejects root symlinks (`canonicalize(path) == "/"`) as well as protected
+/// system and Time Machine volumes.
+pub fn validate_eject_volume_path(raw: &str) -> Result<String, &'static str> {
+    let (trimmed, rest) = validate_eject_volume_path_lexical(raw)?;
     let path = Path::new(trimmed);
+    if resolves_to_filesystem_root(path) {
+        return Err("refusing to eject root filesystem volume");
+    }
     if is_protected_volume(rest, path) {
         return Err("refusing to eject protected system or Time Machine volume");
     }
@@ -360,9 +526,18 @@ pub fn dynamic_app_mode_items(
     filter: &str,
     provider: &dyn RunningAppsProvider,
 ) -> Vec<SearchItem> {
+    let apps = provider.running_apps();
+    dynamic_app_mode_items_from_slice(mode, filter, &apps)
+}
+
+pub(crate) fn dynamic_app_mode_items_from_slice(
+    mode: DynamicAppMode,
+    filter: &str,
+    apps: &[RunningApp],
+) -> Vec<SearchItem> {
     let needle = filter.to_ascii_lowercase();
     let mut items = Vec::new();
-    for app in provider.running_apps() {
+    for app in apps {
         let Ok(clean_name) = validate_app_process_name(&app.name) else {
             continue;
         };
@@ -420,14 +595,22 @@ pub fn dynamic_app_mode_items(
 }
 
 pub fn dynamic_eject_mode_items(filter: &str, provider: &dyn VolumesProvider) -> Vec<SearchItem> {
+    let volumes = provider.mounted_volumes();
+    dynamic_eject_mode_items_from_slice(filter, &volumes)
+}
+
+pub(crate) fn dynamic_eject_mode_items_from_slice(
+    filter: &str,
+    volumes: &[MountedVolume],
+) -> Vec<SearchItem> {
     let needle = filter.to_ascii_lowercase();
     let mut items = Vec::new();
-    for vol in provider.mounted_volumes() {
-        if is_protected_volume(&vol.name, &vol.path) {
+    for vol in volumes {
+        if is_protected_volume_name(&vol.name, &vol.path) {
             continue;
         }
         let path_str = vol.path.to_string_lossy().into_owned();
-        if validate_eject_volume_path(&path_str).is_err() {
+        if validate_eject_volume_path_lexical(&path_str).is_err() {
             continue;
         }
         if !needle.is_empty()
@@ -465,19 +648,19 @@ pub fn clipboard_clear_mode_items(filter: &str) -> Vec<SearchItem> {
         (
             "clipboard:clear:5m",
             "清空最近 5 分钟剪贴板",
-            "删除最近 5 分钟内采集的剪贴板记录及对应加密 Blob (clear 5m)",
+            "不可逆批量操作 · 删除最近 5 分钟未置顶记录及加密 Blob，需四按钮确认 (clear 5m)",
             "5 5m 5min minutes 分钟 最近",
         ),
         (
             "clipboard:clear:15m",
             "清空最近 15 分钟剪贴板",
-            "删除最近 15 分钟内采集的剪贴板记录及对应加密 Blob (clear 15m)",
+            "不可逆批量操作 · 删除最近 15 分钟未置顶记录及加密 Blob，需四按钮确认 (clear 15m)",
             "15 15m 15min minutes 分钟 最近",
         ),
         (
             "clipboard:clear:all",
             "清空全部剪贴板历史",
-            "不可逆操作 · 销毁全部剪贴板记录与加密 Blob，需四按钮确认 (clear all)",
+            "不可逆批量操作 · 销毁全部剪贴板记录与加密 Blob，需四按钮确认 (clear all)",
             "all 全部 清空",
         ),
     ];

@@ -15,6 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_PLACEHOLDER_EXPANSION_BYTES: usize = 64 * 1024;
 pub const MAX_SNIPPET_RECURSION_DEPTH: usize = 4;
+/// Global cap on total placeholder token evaluations across an entire
+/// `expand_template` invocation (prevents `$O(B^4)$` Billion-Laughs DoS).
+pub const MAX_PLACEHOLDER_EVALS: usize = 512;
 
 /// Runtime inputs for deterministic or live placeholder expansion.
 #[derive(Clone, Debug)]
@@ -67,7 +70,8 @@ pub struct PlaceholderExpansion {
 }
 
 /// Expands all supported Alfred 6 dynamic placeholders in `template` within
-/// strict output-size (`64 KiB`) and recursion-depth (`4`) bounds.
+/// strict output-size (`64 KiB`), recursion-depth (`4`), cycle-detection, and
+/// global evaluation-step (`512`) bounds.
 pub fn expand_template(template: &str, ctx: &PlaceholderContext<'_>) -> PlaceholderExpansion {
     let mut rng = PlaceholderRng::from_seed(ctx.rng_seed);
     let mut output = String::with_capacity(
@@ -77,7 +81,17 @@ pub fn expand_template(template: &str, ctx: &PlaceholderContext<'_>) -> Placehol
             .min(MAX_PLACEHOLDER_EXPANSION_BYTES),
     );
     let mut cursor_offset = None;
-    expand_into(template, ctx, 0, &mut rng, &mut output, &mut cursor_offset);
+    let mut remaining_evals = MAX_PLACEHOLDER_EVALS;
+    expand_into(
+        template,
+        ctx,
+        0,
+        &[],
+        &mut remaining_evals,
+        &mut rng,
+        &mut output,
+        &mut cursor_offset,
+    );
     let resolved_cursor = cursor_offset.unwrap_or(output.len()).min(output.len());
     PlaceholderExpansion {
         text: output,
@@ -85,10 +99,13 @@ pub fn expand_template(template: &str, ctx: &PlaceholderContext<'_>) -> Placehol
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_into(
     template: &str,
     ctx: &PlaceholderContext<'_>,
     depth: usize,
+    visited: &[&str],
+    remaining_evals: &mut usize,
     rng: &mut PlaceholderRng,
     output: &mut String,
     cursor_offset: &mut Option<usize>,
@@ -99,11 +116,21 @@ fn expand_into(
         if remaining.as_bytes()[0] == b'{'
             && let Some(end_rel) = remaining.find('}')
         {
+            if *remaining_evals == 0 {
+                return;
+            }
             let end = scan_pos + end_rel;
             let raw_token = &template[scan_pos + 1..end];
-            if let Some(resolved) =
-                evaluate_token(raw_token, ctx, depth, rng, output.len(), cursor_offset)
-            {
+            if let Some(resolved) = evaluate_token(
+                raw_token,
+                ctx,
+                depth,
+                visited,
+                remaining_evals,
+                rng,
+                output.len(),
+                cursor_offset,
+            ) {
                 if !push_bounded(output, &resolved) {
                     return;
                 }
@@ -173,40 +200,52 @@ fn apply_modifiers(mut value: String, modifiers: &[Modifier]) -> String {
     value
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_token(
     raw_token: &str,
     ctx: &PlaceholderContext<'_>,
     depth: usize,
+    visited: &[&str],
+    remaining_evals: &mut usize,
     rng: &mut PlaceholderRng,
     current_offset: usize,
     cursor_offset: &mut Option<usize>,
 ) -> Option<String> {
+    if *remaining_evals == 0 {
+        return None;
+    }
     let (base, modifiers) = split_modifiers(raw_token);
     if base.is_empty() {
         return None;
     }
 
     if base.eq_ignore_ascii_case("cursor") && modifiers.is_empty() {
+        *remaining_evals = remaining_evals.saturating_sub(1);
         cursor_offset.get_or_insert(current_offset);
         return Some(ctx.cursor_value.unwrap_or_default().to_owned());
     }
     if base.eq_ignore_ascii_case("cursor_offset") && modifiers.is_empty() {
+        *remaining_evals = remaining_evals.saturating_sub(1);
         return Some(current_offset.to_string());
     }
 
     if let Some(date_val) = evaluate_datetime_token(base, ctx.now_secs, ctx.tz_offset_secs) {
+        *remaining_evals = remaining_evals.saturating_sub(1);
         return Some(apply_modifiers(date_val, &modifiers));
     }
 
     if let Some(clip_val) = evaluate_clipboard_token(base, ctx.clipboard_history) {
+        *remaining_evals = remaining_evals.saturating_sub(1);
         return Some(apply_modifiers(clip_val, &modifiers));
     }
 
     if let Some(rand_val) = evaluate_random_token(base, rng) {
+        *remaining_evals = remaining_evals.saturating_sub(1);
         return Some(apply_modifiers(rand_val, &modifiers));
     }
 
-    if let Some(snip_val) = evaluate_snippet_token(base, ctx, depth, rng) {
+    if let Some(snip_val) = evaluate_snippet_token(base, ctx, depth, visited, remaining_evals, rng)
+    {
         return Some(apply_modifiers(snip_val, &modifiers));
     }
 
@@ -226,12 +265,18 @@ fn evaluate_snippet_token(
     base: &str,
     ctx: &PlaceholderContext<'_>,
     depth: usize,
+    visited: &[&str],
+    remaining_evals: &mut usize,
     rng: &mut PlaceholderRng,
 ) -> Option<String> {
     let kw = strip_ascii_prefix_ignore_case(base, "snippet:")?.trim();
     if kw.is_empty() {
         return None;
     }
+    if *remaining_evals == 0 {
+        return Some(String::new());
+    }
+    *remaining_evals = remaining_evals.saturating_sub(1);
     if depth >= MAX_SNIPPET_RECURSION_DEPTH {
         return Some(String::new());
     }
@@ -244,12 +289,27 @@ fn evaluate_snippet_token(
                 .iter()
                 .find(|s| s.keyword.eq_ignore_ascii_case(kw) || s.id.eq_ignore_ascii_case(kw))
         })?;
+    if visited.iter().any(|active| {
+        active.eq_ignore_ascii_case(&target.keyword)
+            || active.eq_ignore_ascii_case(&target.id)
+            || active.eq_ignore_ascii_case(kw)
+    }) {
+        return Some(String::new());
+    }
+    let mut next_visited = Vec::with_capacity(visited.len() + 2);
+    next_visited.extend_from_slice(visited);
+    next_visited.push(target.keyword.as_str());
+    if !target.id.eq_ignore_ascii_case(&target.keyword) {
+        next_visited.push(target.id.as_str());
+    }
     let mut nested = String::new();
     let mut nested_cursor = None;
     expand_into(
         &target.template,
         ctx,
         depth + 1,
+        &next_visited,
+        remaining_evals,
         rng,
         &mut nested,
         &mut nested_cursor,

@@ -161,16 +161,15 @@ pub fn find_system_settings_pane(workflow_id: &str) -> Option<&'static SystemSet
 }
 
 /// Resolves a `settings:<extension_id>` workflow ID into a strictly whitelisted
-/// `x-apple.systempreferences:com.apple.*` deep-link URL.
+/// `x-apple.systempreferences:com.apple.*` deep-link URL by exact-matching the
+/// 24 built-in [`SYSTEM_SETTINGS_PANES`] entries.
 pub fn resolve_system_settings_url(workflow_id: &str) -> Result<String, ActionError> {
-    let trimmed = workflow_id.trim();
-    let Some(ext_id) = trimmed.strip_prefix(SYSTEM_SETTINGS_WORKFLOW_PREFIX) else {
+    let Some(pane) = find_system_settings_pane(workflow_id) else {
         return Err(ActionError::InvalidUrl(
-            "system settings workflow_id must start with 'settings:'".into(),
+            "system settings workflow_id must match one of the 24 whitelisted panes".into(),
         ));
     };
-    let candidate = format!("x-apple.systempreferences:{ext_id}");
-    validate_system_settings_url(&candidate)
+    validate_system_settings_url(&pane.deep_link_url())
 }
 
 /// Builds search items for all 24 macOS System Settings panes.
@@ -253,10 +252,14 @@ mod tests {
 
     #[test]
     fn whitelist_rejects_injection_and_non_apple_schemes() {
-        assert!(
-            resolve_system_settings_url("settings:com.apple.BluetoothSettings.extension").is_ok()
+        assert_eq!(
+            resolve_system_settings_url("settings:com.apple.BluetoothSettings")
+                .expect("valid pane"),
+            "x-apple.systempreferences:com.apple.BluetoothSettings"
         );
         for bad in [
+            "settings:com.apple.BluetoothSettings.extension",
+            "settings:com.apple.ArbitraryPane",
             "settings:com.evil.Settings",
             "settings:com.apple.",
             "settings:com.apple.foo;rm -rf /",

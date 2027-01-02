@@ -669,13 +669,13 @@ fn clipboard_clear_cmd_s_snippet_and_unified_placeholders_work_end_to_end() {
     assert_eq!(cur.text, "Hello !");
     assert_eq!(cur.cursor_offset, 6);
 
-    // Nested snippet expansion + cycle guard (max depth 4, terminates cleanly!)
+    // Nested snippet expansion + immediate visited-stack cycle guard (`CARBON-P1-5`)
     assert_eq!(
         expand_template("{snippet:sig.uppercase}", &ctx).text,
         "BEST REGARDS, ALICE"
     );
     let cyc = expand_template("{snippet:cyc_a}", &ctx);
-    assert!(cyc.text.len() < 64 && cyc.text.starts_with("A(B(A(B("));
+    assert_eq!(cyc.text, "A(B())");
 
     // 2. End-to-end `clear` command (5m + all with PermissionConfirm + blob destruction)
     // and Smart Clipboard `cmd+s` snippet promotion + persistence across kernel restart
@@ -761,6 +761,7 @@ fn clipboard_clear_cmd_s_snippet_and_unified_placeholders_work_end_to_end() {
                 "clipboard:clear:all"
             ]
         );
+        // `clipboard:clear:5m` MUST enter 4-button PermissionConfirm (`CARBON-P1-6`)
         kernel
             .dispatch(UiIntent::new(
                 5,
@@ -768,7 +769,21 @@ fn clipboard_clear_cmd_s_snippet_and_unified_placeholders_work_end_to_end() {
                     key: "Enter".into(),
                 },
             ))
-            .expect("clear 5m");
+            .expect("clear 5m enters confirm");
+        assert_eq!(
+            kernel.snapshot().keyboard.mode,
+            KeyboardMode::PermissionConfirm
+        );
+        assert_eq!(
+            kernel
+                .clipboard()
+                .paste_plain_text(&rec_rec.id)
+                .expect("still present pre-confirm"),
+            "recent snippet candidate"
+        );
+        kernel
+            .confirm_pending(6, PermissionChoice::AllowOnce)
+            .expect("confirm clear 5m");
         assert!(kernel.clipboard().paste_plain_text(&rec_rec.id).is_err());
         assert_eq!(
             kernel
@@ -781,7 +796,7 @@ fn clipboard_clear_cmd_s_snippet_and_unified_placeholders_work_end_to_end() {
         // `clipboard:clear:all` MUST enter PermissionConfirm and destroy remaining blob on confirm
         kernel
             .dispatch(UiIntent::new(
-                6,
+                7,
                 UiIntentKind::Execute {
                     workflow_id: "clipboard:clear:all".into(),
                 },
@@ -799,7 +814,7 @@ fn clipboard_clear_cmd_s_snippet_and_unified_placeholders_work_end_to_end() {
             "old note payload"
         );
         kernel
-            .confirm_pending(7, PermissionChoice::AllowOnce)
+            .confirm_pending(8, PermissionChoice::AllowOnce)
             .expect("confirm clear all");
         assert!(kernel.clipboard().paste_plain_text(&old_rec.id).is_err());
         assert!(

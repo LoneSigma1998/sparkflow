@@ -226,6 +226,15 @@ pub fn read_bundle_localized_name(bundle_path: &Path) -> Option<String> {
 }
 
 fn read_bounded_file(path: &Path) -> Option<Vec<u8>> {
+    // Reject symlinks, FIFOs, sockets, and oversized files BEFORE opening to
+    // prevent blocking indefinitely on a FIFO or escaping the bundle directory.
+    let symlink_meta = std::fs::symlink_metadata(path).ok()?;
+    if symlink_meta.file_type().is_symlink()
+        || !symlink_meta.file_type().is_file()
+        || symlink_meta.len() > MAX_LOCALIZATION_FILE_BYTES
+    {
+        return None;
+    }
     let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_LOCALIZATION_FILE_BYTES {

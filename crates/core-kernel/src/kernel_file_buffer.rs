@@ -6,7 +6,7 @@ use crate::{
     executor::{ActionKind, ActionRequest, ExecutionEffect, ExecutionOutcome},
     file_buffer::{FileBufferHotkey, extract_item_file_path},
     kernel::{KernelError, MutableState, PendingExecution, PopoverSession, SparkflowKernel},
-    kernel_helpers::file_buffer_trash_authorization_request,
+    kernel_helpers::file_buffer_authorization_request,
     universal_actions::filter_contextual_actions,
 };
 use sparkflow_core_capability::AuthorizationDecision;
@@ -235,8 +235,11 @@ impl SparkflowKernel {
         None
     }
 
-    /// Executes a `file_buffer:*` batch action. `file_buffer:trash` is strictly
-    /// irreversible + batch and always requires 4-button `PermissionConfirm`.
+    /// Executes a `file_buffer:*` action (`open`, `reveal`, `copy_paths`, `trash`).
+    ///
+    /// Every action routes through `CapabilityBroker` (obeying `KillSwitch`),
+    /// forces `batch: true` whenever `paths.len() > 1`, and requires 4-button
+    /// `PermissionConfirm` for batch operations and all `file_buffer:trash` requests.
     pub(crate) fn execute_file_buffer_action_locked(
         &self,
         mutable: &mut MutableState,
@@ -253,9 +256,66 @@ impl SparkflowKernel {
             return Ok("file_buffer:empty".into());
         }
 
+        let request = file_buffer_authorization_request(workflow_id, &paths)?;
+        let decision =
+            self.authorize_with_expired_eviction_locked(mutable, workflow_id, &request)?;
+        match decision {
+            AuthorizationDecision::Allowed => {
+                let action =
+                    self.run_authorized_file_buffer_action_locked(mutable, workflow_id, &paths)?;
+                self.audit.append_value(
+                    "kernel.execute",
+                    serde_json::json!({
+                        "workflow_id": request.resource,
+                        "count": paths.len(),
+                    }),
+                )?;
+                Ok(action)
+            }
+            AuthorizationDecision::RequiresConfirmation { .. } => {
+                let query = mutable.reducer.state().search_query.clone();
+                let confirm_target = request.resource.clone();
+                let label = match workflow_id {
+                    "file_buffer:open" => format!("批量打开 ({} 项)", paths.len()),
+                    "file_buffer:reveal" => format!("批量访达显示 ({} 项)", paths.len()),
+                    "file_buffer:copy_paths" => format!("批量复制路径 ({} 项)", paths.len()),
+                    "file_buffer:trash" => format!("批量移到废纸篓 ({} 项)", paths.len()),
+                    _ => format!("批量文件操作 ({} 项)", paths.len()),
+                };
+                mutable.pending = Some(PendingExecution {
+                    workflow_id: workflow_id.to_owned(),
+                    request,
+                    return_selected_index,
+                    display_title: Some(label.clone()),
+                    external: None,
+                    batch_paths: Some(paths),
+                });
+                mutable.reducer = KeyboardReducer::new(
+                    KeyboardState::permission_confirm(4).with_search_query(query),
+                );
+                mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                    false,
+                    format!("需要确认{label} {confirm_target}"),
+                ));
+                Ok(format!("confirm:{confirm_target}"))
+            }
+            AuthorizationDecision::Denied(reason) => Err(KernelError::Snapshot(format!(
+                "capability denied: {reason:?}"
+            ))),
+        }
+    }
+
+    /// Executes an already-authorized `file_buffer:*` action (`open`, `reveal`,
+    /// `copy_paths`, or `trash`) either directly or after 4-button confirmation.
+    pub(crate) fn run_authorized_file_buffer_action_locked(
+        &self,
+        mutable: &mut MutableState,
+        workflow_id: &str,
+        paths: &[PathBuf],
+    ) -> Result<String, KernelError> {
         match workflow_id {
             "file_buffer:open" => {
-                for path in &paths {
+                for path in paths {
                     let req = ActionRequest {
                         workflow_id: format!("file:open:{}", path.display()),
                         kind: ActionKind::OpenFile {
@@ -265,13 +325,6 @@ impl SparkflowKernel {
                     };
                     self.executor.execute(&req)?;
                 }
-                self.audit.append_value(
-                    "kernel.execute",
-                    serde_json::json!({
-                        "workflow_id": "file_buffer:open",
-                        "count": paths.len(),
-                    }),
-                )?;
                 if mutable.file_buffer.clear_after_action() {
                     mutable.file_buffer.clear();
                 }
@@ -282,7 +335,7 @@ impl SparkflowKernel {
                 Ok(format!("execute:file_buffer:open:{}", paths.len()))
             }
             "file_buffer:reveal" => {
-                for path in &paths {
+                for path in paths {
                     let req = ActionRequest {
                         workflow_id: format!("file:reveal:{}", path.display()),
                         kind: ActionKind::RevealFile {
@@ -292,13 +345,6 @@ impl SparkflowKernel {
                     };
                     self.executor.execute(&req)?;
                 }
-                self.audit.append_value(
-                    "kernel.execute",
-                    serde_json::json!({
-                        "workflow_id": "file_buffer:reveal",
-                        "count": paths.len(),
-                    }),
-                )?;
                 if mutable.file_buffer.clear_after_action() {
                     mutable.file_buffer.clear();
                 }
@@ -323,13 +369,6 @@ impl SparkflowKernel {
                     effect: ExecutionEffect::Pure,
                 };
                 let outcome = self.executor.execute(&req)?;
-                self.audit.append_value(
-                    "kernel.execute",
-                    serde_json::json!({
-                        "workflow_id": "file_buffer:copy_paths",
-                        "count": paths.len(),
-                    }),
-                )?;
                 if mutable.file_buffer.clear_after_action() {
                     mutable.file_buffer.clear();
                 }
@@ -337,82 +376,31 @@ impl SparkflowKernel {
                 Ok(format!("execute:file_buffer:copy_paths:{}", paths.len()))
             }
             "file_buffer:trash" => {
-                let request = file_buffer_trash_authorization_request(&paths)?;
-                let grant_id = mutable
-                    .active_grants
-                    .get(&request.resource)
-                    .cloned()
-                    .unwrap_or_else(|| format!("active:{}", request.resource));
-                let decision = self.authorize_with_broker_pub(&grant_id, &request)?;
-                match decision {
-                    AuthorizationDecision::Allowed => {
-                        self.run_authorized_batch_trash_locked(mutable, &paths)?;
-                        self.audit.append_value(
-                            "kernel.execute",
-                            serde_json::json!({
-                                "workflow_id": request.resource,
-                                "count": paths.len(),
-                            }),
-                        )?;
-                        Ok(format!("execute:{}", request.resource))
-                    }
-                    AuthorizationDecision::RequiresConfirmation { .. } => {
-                        let query = mutable.reducer.state().search_query.clone();
-                        let confirm_target = request.resource.clone();
-                        mutable.pending = Some(PendingExecution {
-                            workflow_id: "file_buffer:trash".into(),
-                            request,
-                            return_selected_index,
-                            display_title: Some(format!("批量移到废纸篓 ({} 项)", paths.len())),
-                            external: None,
-                            batch_paths: Some(paths),
-                        });
-                        mutable.reducer = KeyboardReducer::new(
-                            KeyboardState::permission_confirm(4).with_search_query(query),
-                        );
-                        mutable.last_outcome = Some(ExecutionOutcome::keep_open(
-                            false,
-                            format!("需要确认批量移到废纸篓 {confirm_target}"),
-                        ));
-                        Ok(format!("confirm:{confirm_target}"))
-                    }
-                    AuthorizationDecision::Denied(reason) => Err(KernelError::Snapshot(format!(
-                        "capability denied: {reason:?}"
-                    ))),
+                for path in paths {
+                    let req = ActionRequest {
+                        workflow_id: format!("file:trash:{}", path.display()),
+                        kind: ActionKind::TrashFile {
+                            path: path.to_string_lossy().into_owned(),
+                        },
+                        effect: ExecutionEffect::Irreversible,
+                    };
+                    self.executor.execute(&req)?;
                 }
+                if mutable.file_buffer.clear_after_action() {
+                    mutable.file_buffer.clear();
+                } else {
+                    mutable.file_buffer.remove_paths(paths);
+                }
+                mutable.last_outcome = Some(ExecutionOutcome::hidden(format!(
+                    "已批量移到废纸篓 {} 个文件",
+                    paths.len()
+                )));
+                Ok(format!("execute:file_buffer:trash:{}", paths.len()))
             }
             _ => Err(KernelError::Snapshot(format!(
                 "unknown file_buffer action: {workflow_id}"
             ))),
         }
-    }
-
-    /// Executes an already-authorized batch trash after 4-button confirmation.
-    pub(crate) fn run_authorized_batch_trash_locked(
-        &self,
-        mutable: &mut MutableState,
-        paths: &[PathBuf],
-    ) -> Result<(), KernelError> {
-        for path in paths {
-            let req = ActionRequest {
-                workflow_id: format!("file:trash:{}", path.display()),
-                kind: ActionKind::TrashFile {
-                    path: path.to_string_lossy().into_owned(),
-                },
-                effect: ExecutionEffect::Irreversible,
-            };
-            self.executor.execute(&req)?;
-        }
-        if mutable.file_buffer.clear_after_action() {
-            mutable.file_buffer.clear();
-        } else {
-            mutable.file_buffer.remove_paths(paths);
-        }
-        mutable.last_outcome = Some(ExecutionOutcome::hidden(format!(
-            "已批量移到废纸篓 {} 个文件",
-            paths.len()
-        )));
-        Ok(())
     }
 
     /// Handles List-mode ergonomic shortcuts:

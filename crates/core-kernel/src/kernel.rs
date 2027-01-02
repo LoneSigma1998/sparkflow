@@ -6,7 +6,10 @@ use crate::executor::{
     ActionExecutor, ActionKind, ExecutionOutcome, NoopExecutor, OsActionExecutor,
 };
 use crate::files::is_path_navigation_query;
-pub use crate::kernel_config::{KernelConfig, KernelError, KernelEvent, PermissionChoice};
+use crate::kernel_config::BoundedActiveGrants;
+pub use crate::kernel_config::{
+    KernelConfig, KernelError, KernelEvent, MAX_ACTIVE_GRANTS, PermissionChoice,
+};
 use crate::kernel_helpers::{
     BUILTIN_POLICY_VERSION, BUILTIN_SIGNER, authorization_request, build_action_request,
     build_trust_binding, find_system_command, is_allowed_builtin_capability, parse_key,
@@ -14,8 +17,8 @@ use crate::kernel_helpers::{
     unix_seconds, validate_authorization_request,
 };
 use crate::search_modes::{
-    FrecencyTable, evaluate_search, load_keyword_latches, persist_keyword_latch,
-    should_record_keyword_latch, studio_search_item,
+    FrecencyTable, PrewarmedSearch, evaluate_search, load_keyword_latches, persist_keyword_latch,
+    should_record_keyword_latch, strip_mode_prefix, studio_search_item,
 };
 use crate::universal_actions::{ContextualAction, contextual_actions_for_item};
 use crate::{
@@ -23,16 +26,19 @@ use crate::{
     bookmarks::BookmarkIndex,
     calculator::Calculator,
     clipboard::ClipboardVault,
-    dictionary::{DictionaryLookupFn, SpellCheckFn},
+    dictionary::{DictionaryCache, SpellCheckFn, parse_dictionary_query},
     dynamic_commands::{
         NoopRunningAppsProvider, NoopVolumesProvider, OsRunningAppsProvider, OsVolumesProvider,
-        RunningAppsProvider, VolumesProvider,
+        RunningAppsProvider, VolumesProvider, parse_dynamic_app_query, parse_eject_query,
     },
     file_buffer::{FileBuffer as StagedFileBuffer, parse_file_buffer_hotkey},
     files::{FileBuffer, FileManager},
     query_history::{HistoryNavigation, QueryHistory},
     snippets::{Snippet, SnippetStore, load_persisted_snippets},
-    spotlight::{NoopSpotlightProvider, OsSpotlightProvider, SpotlightEngine, SpotlightProvider},
+    spotlight::{
+        NoopSpotlightProvider, OsSpotlightProvider, SpotlightEngine, SpotlightProvider,
+        parse_spotlight_query,
+    },
     system_settings::system_settings_search_items,
     universal_actions::ActionCatalog,
     web_search::WebSearch,
@@ -40,7 +46,7 @@ use crate::{
 use arc_swap::ArcSwap;
 use sparkflow_core_audit::AuditLog;
 use sparkflow_core_capability::{
-    AuthorizationDecision, AuthorizationRequest, CapabilityBroker, Policy, Signature,
+    AuthorizationDecision, AuthorizationRequest, CapabilityBroker, DenialReason, Policy, Signature,
 };
 use sparkflow_core_index::{BlobStore, DatabaseSet};
 use sparkflow_core_search::{SearchEngine, SearchItem};
@@ -49,9 +55,11 @@ use sparkflow_ui_protocol::{
     UiIntent, UiIntentKind, UiLimits, UiStateSnapshot, validate_snapshot,
 };
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
 };
 
@@ -84,7 +92,7 @@ pub(crate) struct MutableState {
     pub(crate) query_history: QueryHistory,
     pub(crate) last_browsed_dir: Option<PathBuf>,
     pub(crate) current_items: Vec<SearchItem>,
-    pub(crate) active_grants: HashMap<String, String>,
+    pub(crate) active_grants: BoundedActiveGrants,
     pub(crate) active_external_grants: crate::external_workflow::BoundedExternalGrants,
     pub(crate) approved_external: Option<crate::external_workflow::ApprovedExternalExecution>,
     pub(crate) frecency: FrecencyTable,
@@ -110,10 +118,12 @@ pub struct SparkflowKernel {
     pub(crate) actions: Mutex<ActionCatalog>,
     spotlight: SpotlightEngine,
     bookmarks: BookmarkIndex,
-    dictionary_lookup: Option<DictionaryLookupFn>,
+    dictionary: DictionaryCache,
     spell_check: Option<SpellCheckFn>,
     running_apps: Arc<dyn RunningAppsProvider>,
     volumes: Arc<dyn VolumesProvider>,
+    latest_sequence: AtomicU64,
+    in_popover_mode: AtomicBool,
     calculator: Calculator,
     pub(crate) theme: ThemeTokens,
 }
@@ -210,7 +220,10 @@ impl SparkflowKernel {
             None => Vec::new(),
         };
         let bookmarks = BookmarkIndex::new(bookmark_sources);
-        let dictionary_lookup = config.dictionary_lookup.clone();
+        if config.execute_os_actions && bookmarks.has_sources() {
+            let _ = bookmarks.warm_background();
+        }
+        let dictionary = DictionaryCache::new(config.dictionary_lookup.clone());
         let spell_check = config.spell_check.clone();
         let running_apps: Arc<dyn RunningAppsProvider> =
             if let Some(provider) = config.running_apps_provider.clone() {
@@ -242,7 +255,7 @@ impl SparkflowKernel {
                 query_history: QueryHistory::new(),
                 last_browsed_dir: None,
                 current_items: initial_items,
-                active_grants: HashMap::new(),
+                active_grants: BoundedActiveGrants::default(),
                 active_external_grants: crate::external_workflow::BoundedExternalGrants::default(),
                 approved_external: None,
                 frecency,
@@ -263,10 +276,12 @@ impl SparkflowKernel {
             actions: Mutex::new(crate::universal_actions::built_in_actions()),
             spotlight: SpotlightEngine::new(spotlight_provider),
             bookmarks,
-            dictionary_lookup,
+            dictionary,
             spell_check,
             running_apps,
             volumes,
+            latest_sequence: AtomicU64::new(0),
+            in_popover_mode: AtomicBool::new(false),
             calculator: Calculator,
             theme,
         };
@@ -428,6 +443,7 @@ impl SparkflowKernel {
         let _ = mutable
             .sequencer
             .accept(&UiIntent::new(sequence, UiIntentKind::Dismiss));
+        self.sync_latest_sequence(mutable.sequencer.latest_sequence());
         let mut snapshot = (*self.snapshot()).clone();
         crate::ui::attach_file_buffer_chips(&mut snapshot, &buffer.paths);
         snapshot.sequence = sequence;
@@ -447,6 +463,7 @@ impl SparkflowKernel {
         let _ = mutable
             .sequencer
             .accept(&UiIntent::new(sequence, UiIntentKind::Dismiss));
+        self.sync_latest_sequence(mutable.sequencer.latest_sequence());
         let query = mutable.reducer.state().search_query.clone();
         let mut next = snapshot_for(
             sequence,
@@ -461,7 +478,23 @@ impl SparkflowKernel {
         self.publish(next, sequence, "focus_status".into())
     }
 
+    pub(crate) fn sync_latest_sequence(&self, seq: u64) {
+        self.latest_sequence.store(seq, Ordering::Release);
+    }
+
     pub fn dispatch(&self, intent: UiIntent) -> Result<KernelEvent, KernelError> {
+        // Pre-warm potentially slow cold-path providers (dictionary, Spotlight,
+        // bookmarks, running apps, volumes) completely OUTSIDE `mutable.lock()`
+        // so hot-path readers/intents never block on disk or subprocess IO (`CARBON-P0-4`).
+        let prewarmed = if let UiIntentKind::SearchChanged { query } = &intent.kind
+            && intent.sequence > self.latest_sequence.load(Ordering::Acquire)
+            && !self.in_popover_mode.load(Ordering::Acquire)
+        {
+            Some(self.prewarm_cold_search_unlocked(query))
+        } else {
+            None
+        };
+
         let mut mutable = self.mutable.lock().map_err(|_| KernelError::Poisoned)?;
         let latest = mutable.sequencer.latest_sequence();
         if !mutable.sequencer.accept(&intent) {
@@ -470,6 +503,8 @@ impl SparkflowKernel {
                 latest,
             });
         }
+        self.latest_sequence
+            .store(mutable.sequencer.latest_sequence(), Ordering::Release);
         let sequence = intent.sequence;
         mutable.last_outcome = None;
         self.clear_pending_paste_text();
@@ -481,7 +516,7 @@ impl SparkflowKernel {
                     self.apply_popover_filter_locked(&mut mutable, query)
                 } else {
                     mutable.query_history.reset_cursor();
-                    self.apply_search_locked(&mut mutable, query)?;
+                    self.apply_search_locked_with_prewarm(&mut mutable, query, prewarmed)?;
                     "search_changed".to_owned()
                 }
             }
@@ -543,13 +578,53 @@ impl SparkflowKernel {
             }
         };
         let next = self.build_snapshot_locked(&mutable, sequence);
+        self.in_popover_mode.store(
+            mutable.reducer.state().mode == KeyboardMode::PopoverForm && mutable.popover.is_some(),
+            Ordering::Release,
+        );
         self.publish(next, sequence, action)
+    }
+
+    fn prewarm_cold_search_unlocked(&self, query: &str) -> PrewarmedSearch {
+        let mut prewarmed = PrewarmedSearch::default();
+        let trimmed = query.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('>')
+            || is_path_navigation_query(trimmed)
+            || crate::smart_clipboard::extract_smart_clipboard_query(trimmed).is_some()
+        {
+            return prewarmed;
+        }
+        if let Some(file_query) = parse_spotlight_query(trimmed) {
+            prewarmed.spotlight_items = Some(
+                self.spotlight
+                    .search_items(file_query.mode, file_query.term),
+            );
+        } else if let Some(word) = parse_dictionary_query(trimmed) {
+            prewarmed.dictionary_items = Some(self.dictionary.mode_items(word));
+        } else if let Some(keyword) = strip_mode_prefix(trimmed, "bm") {
+            prewarmed.bookmark_items = Some(self.bookmarks.search_items(keyword));
+        } else if parse_dynamic_app_query(query).is_some() {
+            prewarmed.running_apps = Some(self.running_apps.running_apps());
+        } else if parse_eject_query(query).is_some() {
+            prewarmed.volumes = Some(self.volumes.mounted_volumes());
+        }
+        prewarmed
     }
 
     pub(crate) fn apply_search_locked(
         &self,
         mutable: &mut MutableState,
         query: &str,
+    ) -> Result<(), KernelError> {
+        self.apply_search_locked_with_prewarm(mutable, query, None)
+    }
+
+    fn apply_search_locked_with_prewarm(
+        &self,
+        mutable: &mut MutableState,
+        query: &str,
+        prewarmed: Option<PrewarmedSearch>,
     ) -> Result<(), KernelError> {
         let snippets = self
             .snippets
@@ -593,12 +668,13 @@ impl SparkflowKernel {
                 &web,
                 self.calculator,
                 &self.spotlight,
-                self.dictionary_lookup.as_ref(),
+                &self.dictionary,
                 self.spell_check.as_ref(),
                 &self.bookmarks,
                 self.running_apps.as_ref(),
                 self.volumes.as_ref(),
                 mutable.last_browsed_dir.as_deref(),
+                prewarmed,
             );
         }
         mutable.reducer = KeyboardReducer::new(
@@ -973,13 +1049,8 @@ impl SparkflowKernel {
         }
 
         let request = authorization_request(workflow_id)?;
-        let grant_id = mutable
-            .active_grants
-            .get(&request.resource)
-            .or_else(|| mutable.active_grants.get(workflow_id))
-            .cloned()
-            .unwrap_or_else(|| format!("active:{}", request.resource));
-        let decision = self.authorize_with_broker(&grant_id, &request)?;
+        let decision =
+            self.authorize_with_expired_eviction_locked(mutable, workflow_id, &request)?;
         match decision {
             AuthorizationDecision::Allowed => {
                 self.run_authorized_action_locked(
@@ -1020,12 +1091,29 @@ impl SparkflowKernel {
         }
     }
 
-    pub(crate) fn authorize_with_broker_pub(
+    pub(crate) fn authorize_with_expired_eviction_locked(
         &self,
-        grant_id: &str,
+        mutable: &mut MutableState,
+        workflow_id: &str,
         request: &AuthorizationRequest,
     ) -> Result<AuthorizationDecision, KernelError> {
-        self.authorize_with_broker(grant_id, request)
+        let grant_id = mutable
+            .active_grants
+            .get(&request.resource)
+            .or_else(|| mutable.active_grants.get(workflow_id))
+            .cloned()
+            .unwrap_or_else(|| format!("active:{}", request.resource));
+        let decision = self.authorize_with_broker(&grant_id, request)?;
+        if matches!(
+            decision,
+            AuthorizationDecision::Denied(DenialReason::ExpiredGrant)
+        ) {
+            mutable.active_grants.remove(&request.resource);
+            mutable.active_grants.remove(workflow_id);
+            let fresh_grant_id = format!("active:{}", request.resource);
+            return self.authorize_with_broker(&fresh_grant_id, request);
+        }
+        Ok(decision)
     }
 
     fn authorize_with_broker(
@@ -1206,7 +1294,11 @@ impl SparkflowKernel {
                         .insert(request.resource.clone(), grant_id);
                 }
                 if let Some(paths) = batch_paths {
-                    self.run_authorized_batch_trash_locked(mutable, &paths)?;
+                    let _ = self.run_authorized_file_buffer_action_locked(
+                        mutable,
+                        &workflow_id,
+                        &paths,
+                    )?;
                 } else {
                     self.run_authorized_action_locked(
                         mutable,
@@ -1261,8 +1353,15 @@ impl SparkflowKernel {
         let _ = mutable
             .sequencer
             .accept(&UiIntent::new(sequence, UiIntentKind::Dismiss));
+        self.sync_latest_sequence(mutable.sequencer.latest_sequence());
+        self.latest_sequence
+            .store(mutable.sequencer.latest_sequence(), Ordering::Release);
         let action = self.complete_permission_locked(&mut mutable, sequence, choice)?;
         let next = self.build_snapshot_locked(&mutable, sequence);
+        self.in_popover_mode.store(
+            mutable.reducer.state().mode == KeyboardMode::PopoverForm && mutable.popover.is_some(),
+            Ordering::Release,
+        );
         self.publish(next, sequence, action)
     }
 

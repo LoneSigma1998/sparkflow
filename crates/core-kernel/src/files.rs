@@ -299,10 +299,44 @@ fn is_windows_drive_path(value: &str) -> bool {
         && matches!(bytes[2], b'\\' | b'/')
 }
 
+/// Normalizes leading Chinese IME fullwidth tilde (`～`) to `~` and fullwidth
+/// slash (`／`) to `/` when a query starts with a path navigation prefix.
+pub fn normalize_path_navigation_query(query: &str) -> String {
+    let trimmed = query.trim();
+    if trimmed.starts_with('～') || trimmed.starts_with('／') {
+        let mut out = String::with_capacity(trimmed.len());
+        let mut chars = trimmed.chars();
+        if let Some(first) = chars.next() {
+            match first {
+                '～' => out.push('~'),
+                '／' => out.push('/'),
+                other => out.push(other),
+            }
+        }
+        for ch in chars {
+            if ch == '／' {
+                out.push('/');
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else if (trimmed.starts_with('~')
+        || trimmed.starts_with('/')
+        || is_windows_drive_path(trimmed))
+        && trimmed.contains('／')
+    {
+        trimmed.replace('／', "/")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Returns true when the query triggers Alfred-style live filesystem navigation
-/// (`/`, `~`, or Windows drive paths such as `C:\` / `C:/`).
+/// (`/`, `~`, fullwidth Chinese IME `／` / `～`, or Windows drive paths such as `C:\` / `C:/`).
 pub fn is_path_navigation_query(query: &str) -> bool {
-    let trimmed = query.trim_start();
+    let normalized = normalize_path_navigation_query(query);
+    let trimmed = normalized.trim_start();
     trimmed.starts_with('/')
         || trimmed == "~"
         || trimmed.starts_with("~/")
@@ -310,11 +344,12 @@ pub fn is_path_navigation_query(query: &str) -> bool {
         || is_windows_drive_path(trimmed)
 }
 
-/// Reads bounded directory entries for live `/`, `~`, or Windows drive navigation
-/// with directory-first ordering, case-insensitive prefix filtering, and
-/// fail-safe degradation on traversal or missing paths.
+/// Reads bounded directory entries for live `/`, `~`, fullwidth `／`/`～`, or
+/// Windows drive navigation with directory-first ordering, case-insensitive
+/// prefix filtering, and fail-safe degradation on traversal or missing paths.
 pub fn browse_directory_query(query: &str, limit: usize) -> Option<DirectoryBrowseResult> {
-    let trimmed = query.trim();
+    let normalized = normalize_path_navigation_query(query);
+    let trimmed = normalized.as_str();
     if !is_path_navigation_query(trimmed) {
         return None;
     }
@@ -371,7 +406,8 @@ pub fn browse_directory_query(query: &str, limit: usize) -> Option<DirectoryBrow
 /// - `~/` -> `None`
 /// - `/Users/alice/doc` (no trailing slash) -> `None`
 pub fn parent_directory_query(query: &str) -> Option<String> {
-    let trimmed = query.trim();
+    let normalized = normalize_path_navigation_query(query);
+    let trimmed = normalized.as_str();
     if !is_path_navigation_query(trimmed) {
         return None;
     }
@@ -552,7 +588,7 @@ pub fn directory_search_items(entries: &[DirectoryEntry]) -> Vec<SearchItem> {
             item.source = if entry.is_dir {
                 "directory".into()
             } else {
-                "files".into()
+                format!("files:{}", entry.size)
             };
             item.last_used_unix_ms = entry.modified_at.saturating_mul(1000);
             item
@@ -569,7 +605,7 @@ pub fn file_search_items(entries: &[FileEntry]) -> Vec<SearchItem> {
                 entry.name.clone(),
                 entry.path.to_string_lossy(),
             );
-            item.source = "files".into();
+            item.source = format!("files:{}", entry.size);
             item.last_used_unix_ms = entry.modified_at.saturating_mul(1000);
             item
         })

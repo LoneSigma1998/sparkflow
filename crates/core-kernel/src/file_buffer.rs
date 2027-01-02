@@ -183,7 +183,12 @@ impl FileBuffer {
     }
 }
 
-/// Normalizes a local filesystem path and rejects NUL bytes or `..` traversal.
+/// Normalizes a local filesystem path without dereferencing leaf symlinks,
+/// and rejects empty paths, NUL bytes, or `..` traversal.
+///
+/// Only the existing `parent()` directory is canonicalized (when present) while
+/// preserving the exact leaf filename, so `file_buffer:trash` on a symlink
+/// removes ONLY the symlink and never its target file (`CARBON-P1-7`).
 pub fn normalize_local_path(path: &Path) -> Result<PathBuf, &'static str> {
     let raw = path.to_string_lossy();
     let trimmed = raw.trim();
@@ -191,20 +196,26 @@ pub fn normalize_local_path(path: &Path) -> Result<PathBuf, &'static str> {
         return Err("invalid empty or NUL file path");
     }
     let candidate = Path::new(trimmed);
-    if candidate
-        .components()
-        .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err("parent traversal '..' is forbidden in file buffer");
+    let mut lexical = PathBuf::new();
+    for component in candidate.components() {
+        match component {
+            Component::ParentDir => {
+                return Err("parent traversal '..' is forbidden in file buffer");
+            }
+            Component::CurDir => continue,
+            other => lexical.push(other.as_os_str()),
+        }
     }
-    if let Ok(canonical) = fs::canonicalize(candidate) {
-        return Ok(canonical);
-    }
-    let normalized: PathBuf = candidate.components().collect();
-    if normalized.as_os_str().is_empty() {
+    if lexical.as_os_str().is_empty() {
         return Err("invalid empty normalized path");
     }
-    Ok(normalized)
+    if let (Some(parent), Some(file_name)) = (lexical.parent(), lexical.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return Ok(canon_parent.join(file_name));
+    }
+    Ok(lexical)
 }
 
 /// Extracts a local filesystem path from a `SearchItem` if it represents a file or app bundle.

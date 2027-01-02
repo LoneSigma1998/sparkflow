@@ -60,6 +60,8 @@ mod tests_smart_clipboard_ui;
 mod tests_wave2b_alfred_parity;
 #[cfg(test)]
 mod tests_wave3b_alfred_parity;
+#[cfg(test)]
+mod tests_wave4b_security_perf;
 
 pub use app_localization::{
     BundleLocalization, MAX_LOCALIZATION_FILE_BYTES, decode_strings_bytes, parse_dot_strings_name,
@@ -72,8 +74,8 @@ pub use apps_and_system::{
 };
 pub use bookmarks::{
     BOOKMARK_CACHE_TTL, BookmarkEntry, BookmarkIndex, MAX_BOOKMARK_FILE_BYTES,
-    default_bookmark_sources, default_bookmark_sources_for_home, is_safe_bookmark_url,
-    parse_chromium_bookmarks_json, read_bookmark_file,
+    MAX_TOTAL_BOOKMARK_BYTES, default_bookmark_sources, default_bookmark_sources_for_home,
+    is_safe_bookmark_url, parse_chromium_bookmarks_json, read_bookmark_file,
 };
 pub use calculator::{
     CalculationResult, Calculator, CalculatorError, evaluate, evaluate_expression,
@@ -83,15 +85,16 @@ pub use clipboard::{
     ClipboardError, ClipboardOutcome, ClipboardRecord, ClipboardVault, clipboard_entry_from_core,
 };
 pub use dictionary::{
-    DictionaryLookupFn, MAX_DICTIONARY_WORD_BYTES, SpellCheckFn, dictionary_mode_items,
-    parse_dictionary_query, parse_spell_query, spell_mode_items,
+    DictionaryLookupFn, MAX_DICTIONARY_CACHE_ENTRIES, MAX_DICTIONARY_WORD_BYTES, SpellCheckFn,
+    dictionary_mode_items, parse_dictionary_query, parse_spell_query, spell_mode_items,
 };
 pub use dynamic_commands::{
-    DynamicAppMode, MAX_APP_NAME_BYTES, MAX_DYNAMIC_ITEMS, MountedVolume, NoopRunningAppsProvider,
-    NoopVolumesProvider, OsRunningAppsProvider, OsVolumesProvider, RunningApp, RunningAppsProvider,
-    StaticRunningAppsProvider, StaticVolumesProvider, VolumesProvider, clipboard_clear_mode_items,
-    dynamic_app_mode_items, dynamic_eject_mode_items, is_protected_volume,
-    parse_clipboard_clear_query, parse_dynamic_app_query, parse_eject_query,
+    CachedRunningAppsProvider, CachedVolumesProvider, DynamicAppMode, MAX_APP_NAME_BYTES,
+    MAX_DYNAMIC_ITEMS, MountedVolume, NoopRunningAppsProvider, NoopVolumesProvider,
+    OsRunningAppsProvider, OsVolumesProvider, RUNNING_APPS_CACHE_TTL, RunningApp,
+    RunningAppsProvider, StaticRunningAppsProvider, StaticVolumesProvider, VOLUMES_CACHE_TTL,
+    VolumesProvider, clipboard_clear_mode_items, dynamic_app_mode_items, dynamic_eject_mode_items,
+    is_protected_volume, parse_clipboard_clear_query, parse_dynamic_app_query, parse_eject_query,
     validate_app_process_name, validate_eject_volume_path,
 };
 pub use executor::{
@@ -112,13 +115,15 @@ pub use file_buffer::{
 pub use files::{
     DirectoryBrowseResult, DirectoryEntry, FileBuffer, FileEntry, FileError, FileManager,
     MAX_DIR_BROWSE_ITEMS, browse_directory_query, directory_search_items, file_search_items,
-    is_path_navigation_query, parent_directory_query,
+    is_path_navigation_query, normalize_path_navigation_query, parent_directory_query,
 };
-pub use kernel::{KernelConfig, KernelError, KernelEvent, PermissionChoice, SparkflowKernel};
-pub use kernel_helpers::WorkflowTrustMetadata;
+pub use kernel::{
+    KernelConfig, KernelError, KernelEvent, MAX_ACTIVE_GRANTS, PermissionChoice, SparkflowKernel,
+};
+pub use kernel_helpers::{WorkflowTrustMetadata, sanitize_audit_workflow_id};
 pub use placeholders::{
-    MAX_PLACEHOLDER_EXPANSION_BYTES, MAX_SNIPPET_RECURSION_DEPTH, PlaceholderContext,
-    PlaceholderExpansion, expand_template,
+    MAX_PLACEHOLDER_EVALS, MAX_PLACEHOLDER_EXPANSION_BYTES, MAX_SNIPPET_RECURSION_DEPTH,
+    PlaceholderContext, PlaceholderExpansion, expand_template,
 };
 pub use query_history::{
     HistoryNavigation, MAX_QUERY_HISTORY_ENTRIES, MAX_QUERY_HISTORY_ITEM_BYTES, QueryHistory,
@@ -130,8 +135,8 @@ pub use smart_clipboard::{
     is_blocked_password_manager, redact_sensitive_text,
 };
 pub use snippets::{
-    ExpandedSnippet, MAX_EXPANSION_BYTES, Snippet, SnippetStore, expand_snippet,
-    snippet_search_items, snippets_from_map,
+    ExpandedSnippet, MAX_EXPANSION_BYTES, MAX_PERSISTED_SNIPPETS, Snippet, SnippetStore,
+    expand_snippet, snippet_search_items, snippets_from_map,
 };
 pub use sparkflow_core_capability::{
     GrantApprovalSource, capability_floor_effect, is_inherently_sensitive_capability,

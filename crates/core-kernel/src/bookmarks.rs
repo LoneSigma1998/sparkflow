@@ -12,11 +12,16 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
 pub const MAX_BOOKMARK_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_TOTAL_BOOKMARK_BYTES: u64 = 16 * 1024 * 1024;
 pub const BOOKMARK_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_BOOKMARK_ENTRIES: usize = 16_384;
 const MAX_BOOKMARK_FOLDER_DEPTH: usize = 32;
@@ -33,15 +38,21 @@ pub struct BookmarkEntry {
 #[derive(Debug, Default)]
 struct BookmarkCache {
     loaded_at: Option<Instant>,
-    entries: Vec<BookmarkEntry>,
+    entries: Arc<[BookmarkEntry]>,
     reload_count: u64,
 }
 
 #[derive(Debug)]
-pub struct BookmarkIndex {
+struct BookmarkIndexInner {
     sources: Vec<PathBuf>,
     ttl: Duration,
     cache: Mutex<BookmarkCache>,
+    refreshing: AtomicBool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BookmarkIndex {
+    inner: Arc<BookmarkIndexInner>,
 }
 
 impl BookmarkIndex {
@@ -51,60 +62,159 @@ impl BookmarkIndex {
 
     pub fn with_ttl(sources: Vec<PathBuf>, ttl: Duration) -> Self {
         Self {
-            sources,
-            ttl,
-            cache: Mutex::new(BookmarkCache::default()),
+            inner: Arc::new(BookmarkIndexInner {
+                sources,
+                ttl,
+                cache: Mutex::new(BookmarkCache::default()),
+                refreshing: AtomicBool::new(false),
+            }),
         }
     }
 
-    pub fn search_items(&self, keyword: &str) -> Vec<SearchItem> {
-        self.search_items_at(keyword, Instant::now())
+    pub fn has_sources(&self) -> bool {
+        !self.inner.sources.is_empty()
     }
 
+    /// Spawns at most one background thread to load/refresh bookmark sources
+    /// off the hot path (single-flight deduplicated).
+    pub fn warm_background(&self) -> bool {
+        if self.inner.sources.is_empty() {
+            return false;
+        }
+        if self
+            .inner
+            .refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let inner = Arc::clone(&self.inner);
+        let spawned = thread::Builder::new()
+            .name("sf-bookmarks-warm".into())
+            .spawn(move || {
+                let merged = load_all_bookmark_sources(&inner.sources);
+                if let Ok(mut cache) = inner.cache.lock() {
+                    cache.entries = merged.into();
+                    cache.loaded_at = Some(Instant::now());
+                    cache.reload_count = cache.reload_count.saturating_add(1);
+                }
+                inner.refreshing.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.inner.refreshing.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    pub fn search_items(&self, keyword: &str) -> Vec<SearchItem> {
+        self.search_items_nonblocking_at(keyword, Instant::now())
+    }
+
+    /// Synchronous time-parameterized lookup used by deterministic tests.
+    /// Reads files outside the cache mutex so readers never contend on disk IO.
     pub fn search_items_at(&self, keyword: &str, now: Instant) -> Vec<SearchItem> {
-        let entries = self.snapshot_entries_at(now);
+        let entries = self.snapshot_entries_sync_at(now);
+        rank_bookmarks(&entries, keyword)
+    }
+
+    /// Hot-path non-blocking stale-while-revalidate lookup:
+    /// - Fresh cache -> immediate in-memory return (zero disk IO)
+    /// - Expired cache -> returns stale entries immediately (zero blocking) and
+    ///   triggers a single-flight background refresh thread
+    /// - Cold cache -> if a background warmup is already in-flight, returns empty
+    ///   immediately; otherwise loads outside the cache lock (intended to be called
+    ///   outside `mutable.lock()`).
+    pub fn search_items_nonblocking_at(&self, keyword: &str, now: Instant) -> Vec<SearchItem> {
+        let entries = self.snapshot_entries_nonblocking_at(now);
         rank_bookmarks(&entries, keyword)
     }
 
     #[cfg(test)]
     pub fn reload_count(&self) -> u64 {
-        self.cache
+        self.inner
+            .cache
             .lock()
             .map(|guard| guard.reload_count)
             .unwrap_or(0)
     }
 
-    fn snapshot_entries_at(&self, now: Instant) -> Vec<BookmarkEntry> {
-        let Ok(mut cache) = self.cache.lock() else {
-            return Vec::new();
-        };
-        let cache_valid = cache
-            .loaded_at
-            .is_some_and(|loaded| now.saturating_duration_since(loaded) < self.ttl);
-        if !cache_valid {
-            let mut merged = Vec::new();
-            let mut seen_urls = HashSet::new();
-            for path in &self.sources {
-                if merged.len() >= MAX_BOOKMARK_ENTRIES {
-                    break;
-                }
-                if let Some(parsed) = read_bookmark_file(path) {
-                    for entry in parsed {
-                        if merged.len() >= MAX_BOOKMARK_ENTRIES {
-                            break;
-                        }
-                        if seen_urls.insert(entry.url.clone()) {
-                            merged.push(entry);
-                        }
-                    }
-                }
-            }
-            cache.entries = merged;
+    fn snapshot_entries_sync_at(&self, now: Instant) -> Arc<[BookmarkEntry]> {
+        if let Ok(cache) = self.inner.cache.lock()
+            && cache
+                .loaded_at
+                .is_some_and(|loaded| now.saturating_duration_since(loaded) < self.inner.ttl)
+        {
+            return Arc::clone(&cache.entries);
+        }
+        let merged: Arc<[BookmarkEntry]> = load_all_bookmark_sources(&self.inner.sources).into();
+        if let Ok(mut cache) = self.inner.cache.lock() {
+            cache.entries = Arc::clone(&merged);
             cache.loaded_at = Some(now);
             cache.reload_count = cache.reload_count.saturating_add(1);
         }
-        cache.entries.clone()
+        merged
     }
+
+    fn snapshot_entries_nonblocking_at(&self, now: Instant) -> Arc<[BookmarkEntry]> {
+        let state = {
+            let Ok(cache) = self.inner.cache.lock() else {
+                return Arc::from([]);
+            };
+            match cache.loaded_at {
+                Some(loaded) if now.saturating_duration_since(loaded) < self.inner.ttl => {
+                    return Arc::clone(&cache.entries);
+                }
+                Some(_) => Some(Arc::clone(&cache.entries)),
+                None => None,
+            }
+        };
+        if let Some(stale) = state {
+            // Stale-while-revalidate: never block the hot path when TTL expires.
+            let _ = self.warm_background();
+            return stale;
+        }
+        if self.inner.refreshing.load(Ordering::Acquire) {
+            return Arc::from([]);
+        }
+        self.snapshot_entries_sync_at(now)
+    }
+}
+
+fn load_all_bookmark_sources(sources: &[PathBuf]) -> Vec<BookmarkEntry> {
+    let mut merged = Vec::new();
+    let mut seen_urls = HashSet::new();
+    let mut total_bytes: u64 = 0;
+    for path in sources {
+        if merged.len() >= MAX_BOOKMARK_ENTRIES || total_bytes >= MAX_TOTAL_BOOKMARK_BYTES {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            if meta.len() > MAX_BOOKMARK_FILE_BYTES
+                || total_bytes.saturating_add(meta.len()) > MAX_TOTAL_BOOKMARK_BYTES
+            {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(meta.len());
+        } else {
+            continue;
+        }
+        if let Some(parsed) = read_bookmark_file(path) {
+            for entry in parsed {
+                if merged.len() >= MAX_BOOKMARK_ENTRIES {
+                    break;
+                }
+                if seen_urls.insert(entry.url.clone()) {
+                    merged.push(entry);
+                }
+            }
+        }
+    }
+    merged
 }
 
 /// Returns default Chromium-family `Bookmarks` file locations for interactive runs.

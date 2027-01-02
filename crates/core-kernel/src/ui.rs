@@ -29,6 +29,8 @@ pub(crate) fn list_snapshot(
     let rows = items
         .iter()
         .map(|item| {
+            let subtitle = clean_list_subtitle(item);
+            let status = clean_item_status(&item.source);
             SemanticNode::new(
                 item.id.clone(),
                 non_empty_label(&item.title, "结果项"),
@@ -38,8 +40,8 @@ pub(crate) fn list_snapshot(
                         non_empty_label(&item.title, "结果项"),
                     ),
                     title: item.title.clone(),
-                    subtitle: Some(truncate_utf8(&item.content, 240)),
-                    status: Some(item.source.clone()),
+                    subtitle: Some(truncate_utf8(&subtitle, 240)),
+                    status: Some(status),
                 }),
             )
         })
@@ -388,32 +390,26 @@ fn detail_nodes_for_item(
                 "path".to_owned(),
                 path.to_owned(),
             )
-        } else if item.id == "clipboard:clear:all" {
+        } else if item.id.starts_with("clipboard:clear:") {
+            let is_all = item.id == "clipboard:clear:all";
             (
                 item.title.clone(),
-                "不可逆清空全部剪贴板历史，按 Enter 后需四按钮确认".to_owned(),
+                if is_all {
+                    "不可逆清空全部剪贴板历史，按 Enter 后需四按钮确认".to_owned()
+                } else {
+                    "不可逆批量清理未置顶剪贴板记录及加密 Blob，按 Enter 后需四按钮确认".to_owned()
+                },
                 RiskLevel::Critical,
                 "需确认".to_owned(),
                 vec![Resource {
-                    name: "全部剪贴板条目及加密 Blob".into(),
+                    name: if is_all {
+                        "全部剪贴板条目及加密 Blob".into()
+                    } else {
+                        format!("{}（保护置顶条目）", item.title)
+                    },
                     kind: "clipboard".into(),
                     scope: "安全策略".into(),
                     sensitive: true,
-                }],
-                "text".to_owned(),
-                item.content.clone(),
-            )
-        } else if item.id.starts_with("clipboard:clear:") {
-            (
-                item.title.clone(),
-                "Enter 立即清理并销毁对应加密 Blob".to_owned(),
-                RiskLevel::Low,
-                "剪贴板清理".to_owned(),
-                vec![Resource {
-                    name: item.title.clone(),
-                    kind: "clipboard".into(),
-                    scope: "定时清理".into(),
-                    sensitive: false,
                 }],
                 "text".to_owned(),
                 item.content.clone(),
@@ -446,12 +442,13 @@ fn detail_nodes_for_item(
             .or_else(|| item.id.strip_prefix("file:"))
         {
             let is_reveal = item.id.starts_with("file:reveal:");
-            let is_dir = item.source == "directory" || Path::new(path).is_dir();
+            // Pure in-memory directory & file-size projection: zero disk IO during selection_move!
+            let is_dir = item.source == "directory" || path.ends_with('/') || path.ends_with('\\');
             let (badge, summary, info_label) = if is_reveal {
                 (
                     "访达定位",
                     "Enter 在访达显示 · → 通用动作",
-                    file_size_or_dir(path, is_dir),
+                    projected_file_size_or_dir(&item.source, is_dir),
                 )
             } else if is_dir {
                 (
@@ -463,7 +460,7 @@ fn detail_nodes_for_item(
                 (
                     "本地文件",
                     "Enter 打开 · → 动作 · ⌥↑ 暂存",
-                    file_size_or_dir(path, false),
+                    projected_file_size_or_dir(&item.source, false),
                 )
             };
             (
@@ -879,6 +876,36 @@ fn format_calculator_equation(
     }
 }
 
+/// Formats a clean human-readable `ListItem.subtitle` without exposing raw
+/// pinyin/alias search index tokens (`SearchItem.content` retains full aliases
+/// for matching, while the UI only renders the clean path or Chinese summary).
+fn clean_list_subtitle(item: &SearchItem) -> String {
+    if let Some(path) = item.id.strip_prefix("app:")
+        && !item.id.starts_with("app:quit:")
+        && !item.id.starts_with("app:forcequit:")
+        && !item.id.starts_with("app:hide:")
+    {
+        return path.to_owned();
+    }
+    if item.id.starts_with("settings:") {
+        return "系统设置 · 按 Enter 打开对应设置面板".to_owned();
+    }
+    if let Some(command) = find_system_command(&item.id) {
+        return command.subtitle().to_owned();
+    }
+    item.content.clone()
+}
+
+/// Strips projected byte-size metadata (`"files:<bytes>"` -> `"files"`) before
+/// exposing `ListItem.status` to UI shells.
+fn clean_item_status(source: &str) -> String {
+    if source.starts_with("files:") {
+        "files".to_owned()
+    } else {
+        source.to_owned()
+    }
+}
+
 fn parent_directory_label(path: &str) -> String {
     Path::new(path)
         .parent()
@@ -888,13 +915,18 @@ fn parent_directory_label(path: &str) -> String {
         .unwrap_or_else(|| "/".to_owned())
 }
 
-fn file_size_or_dir(path: &str, is_dir: bool) -> String {
+/// Pure in-memory file size / directory label projected from `SearchItem.source`
+/// (zero `std::fs::metadata` or `Path::is_dir` calls on the UI/selection hot path).
+fn projected_file_size_or_dir(source: &str, is_dir: bool) -> String {
     if is_dir {
         return "文件夹".into();
     }
-    std::fs::metadata(path)
-        .map(|meta| format_byte_size(meta.len()))
-        .unwrap_or_else(|_| "文件".into())
+    if let Some(size_str) = source.strip_prefix("files:")
+        && let Ok(bytes) = size_str.parse::<u64>()
+    {
+        return format_byte_size(bytes);
+    }
+    "文件".into()
 }
 
 fn url_host_label(url: &str) -> String {
