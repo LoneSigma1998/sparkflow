@@ -165,16 +165,54 @@ pub fn allowed_plugin_runtime_env_keys(env: &BTreeMap<String, String>) -> BTreeS
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn sanitized_environment(
     controlled_path: &str,
     explicit: &BTreeMap<String, String>,
     allowed_sensitive: &BTreeSet<String>,
 ) -> BTreeMap<String, String> {
+    sanitized_environment_with_sandbox(controlled_path, explicit, allowed_sensitive, false)
+}
+
+pub(crate) fn sanitized_environment_with_sandbox(
+    controlled_path: &str,
+    explicit: &BTreeMap<String, String>,
+    allowed_sensitive: &BTreeSet<String>,
+    read_only_sandbox: bool,
+) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     result.insert(String::from("PATH"), controlled_path.to_owned());
     for (key, value) in explicit {
         if key != "PATH" && (!is_sensitive_env(key) || allowed_sensitive.contains(key)) {
+            if read_only_sandbox
+                && (key.eq_ignore_ascii_case("TMPDIR")
+                    || key.eq_ignore_ascii_case("TEMP")
+                    || key.eq_ignore_ascii_case("TMP"))
+            {
+                continue;
+            }
             result.insert(key.clone(), value.clone());
+        }
+    }
+    if read_only_sandbox {
+        result.insert(String::from("PYTHONDONTWRITEBYTECODE"), String::from("1"));
+        #[cfg(unix)]
+        {
+            result.insert(
+                String::from("TMPDIR"),
+                String::from("/nonexistent/sparkflow-ro-tmp"),
+            );
+        }
+        #[cfg(windows)]
+        {
+            result.insert(
+                String::from("TEMP"),
+                String::from(r"\\.\NUL\sparkflow-ro-tmp"),
+            );
+            result.insert(
+                String::from("TMP"),
+                String::from(r"\\.\NUL\sparkflow-ro-tmp"),
+            );
         }
     }
     result

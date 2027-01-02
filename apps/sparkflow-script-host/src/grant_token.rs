@@ -9,20 +9,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sparkflow_core_capability::EffectClass;
 use sparkflow_script_runtime::FileIdentity;
-#[cfg(unix)]
 use std::collections::BTreeMap;
 
 use crate::HostError;
-#[cfg(unix)]
 use crate::trust::{AuthorizedExecutionSpec, DEFAULT_POLICY_VERSION};
 
 /// Maximum lifetime allowed for an HMAC-signed Core grant token (60 seconds).
 pub const MAX_CORE_GRANT_TTL_MS: u64 = 60_000;
-#[cfg(unix)]
 const MAX_NONCE_LEN: usize = 128;
-#[cfg(unix)]
 const MAX_GRANT_ID_LEN: usize = 128;
-#[cfg(unix)]
 const MAX_USED_NONCES: usize = 1024;
 const MAC_KEY_DOMAIN: &[u8] = b"sparkflow.script-host.grant-mac.v1\0";
 
@@ -73,7 +68,6 @@ pub fn derive_grant_mac_key(session_token_hex: &str) -> Result<[u8; 32], HostErr
 
 /// Builds `CoreGrantClaims` bound to every security dimension of an
 /// `AuthorizedExecutionSpec`.
-#[cfg(unix)]
 pub fn build_core_grant_claims(
     grant_id: impl Into<String>,
     authorized: &AuthorizedExecutionSpec,
@@ -117,7 +111,6 @@ pub fn sign_core_grant_token(
 /// Verifies an incoming `CoreGrantToken` against the server's per-launch MAC
 /// key, the freshly verified `AuthorizedExecutionSpec`, wall-clock expiry, and
 /// single-use nonce replay table.
-#[cfg(unix)]
 pub(crate) fn verify_core_grant_token(
     mac_key: &[u8; 32],
     token: &CoreGrantToken,
@@ -194,7 +187,6 @@ pub(crate) fn verify_core_grant_token(
     Ok(())
 }
 
-#[cfg(unix)]
 fn validate_token_identifier(value: &str, max_len: usize, field: &str) -> Result<(), HostError> {
     if value.is_empty()
         || value != value.trim()
@@ -227,7 +219,6 @@ pub(crate) fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-#[cfg(unix)]
 fn ct_eq_32(left: &[u8; 32], right: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {

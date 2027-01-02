@@ -1,28 +1,21 @@
-use super::HostError;
-#[cfg(unix)]
 use super::helpers::{read_frame, write_frame};
-#[cfg(unix)]
-use super::{AUTHORIZATION_DENIED_CODE, HANDSHAKE_TIMEOUT, MAX_FRAME_BYTES, Request, Response};
-#[cfg(unix)]
-use super::{AlfredResponse, ScriptOutput, ScriptSpec};
-#[cfg(unix)]
+use super::transport::HostStream;
+use super::{
+    AUTHORIZATION_DENIED_CODE, AlfredResponse, HANDSHAKE_TIMEOUT, HostError, MAX_FRAME_BYTES,
+    Request, Response, ScriptOutput, ScriptSpec,
+};
 use sparkflow_script_runtime::{AlfredLimits, parse_alfred_filter};
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 #[derive(Debug)]
 pub struct ScriptHostClient {
-    #[cfg(unix)]
-    stream: UnixStream,
-    #[cfg(unix)]
+    stream: HostStream,
     max_frame_bytes: usize,
 }
 
 impl ScriptHostClient {
-    #[cfg(unix)]
     pub fn connect(path: impl AsRef<Path>, token: &str) -> Result<Self, HostError> {
-        let mut stream = UnixStream::connect(path)?;
+        let mut stream = HostStream::connect(path.as_ref())?;
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         write_frame(
@@ -45,12 +38,6 @@ impl ScriptHostClient {
         }
     }
 
-    #[cfg(not(unix))]
-    pub fn connect(_path: impl AsRef<Path>, _token: &str) -> Result<Self, HostError> {
-        Err(HostError::UnsupportedPlatform)
-    }
-
-    #[cfg(unix)]
     pub fn try_clone(&self) -> Result<Self, HostError> {
         Ok(Self {
             stream: self.stream.try_clone()?,
@@ -58,13 +45,11 @@ impl ScriptHostClient {
         })
     }
 
-    #[cfg(unix)]
     fn request(&mut self, request: Request) -> Result<Response, HostError> {
         write_frame(&mut self.stream, self.max_frame_bytes, &request)?;
         read_frame(&mut self.stream, self.max_frame_bytes)
     }
 
-    #[cfg(unix)]
     fn map_error_response(message: String, code: Option<String>, denied: bool) -> HostError {
         if denied || code.as_deref() == Some(AUTHORIZATION_DENIED_CODE) {
             HostError::CapabilityDenied(message)
@@ -73,7 +58,6 @@ impl ScriptHostClient {
         }
     }
 
-    #[cfg(unix)]
     pub fn ping(&mut self) -> Result<(), HostError> {
         match self.request(Request::Ping)? {
             Response::Pong => Ok(()),
@@ -93,7 +77,6 @@ impl ScriptHostClient {
         }
     }
 
-    #[cfg(unix)]
     pub fn run_oneshot(
         &mut self,
         request_id: impl Into<String>,
@@ -105,7 +88,6 @@ impl ScriptHostClient {
         })
     }
 
-    #[cfg(unix)]
     pub fn query_alfred_filter(
         &mut self,
         request_id: impl Into<String>,
@@ -138,7 +120,6 @@ impl ScriptHostClient {
         }
     }
 
-    #[cfg(unix)]
     pub fn query_persistent_worker(
         &mut self,
         worker_id: impl Into<String>,
@@ -171,7 +152,6 @@ impl ScriptHostClient {
         }
     }
 
-    #[cfg(unix)]
     pub fn cancel(&mut self, request_id: impl Into<String>) -> Result<(), HostError> {
         write_frame(
             &mut self.stream,
@@ -182,7 +162,6 @@ impl ScriptHostClient {
         )
     }
 
-    #[cfg(unix)]
     fn result(&mut self, request: Request) -> Result<ScriptOutput, HostError> {
         match self.request(request)? {
             Response::Result { output, .. } => Ok(output),

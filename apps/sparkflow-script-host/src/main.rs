@@ -1,6 +1,6 @@
 use sparkflow_script_host::{HostConfig, ScriptHostServer};
+use sparkflow_script_runtime::stdin_is_pipe_or_socket;
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::sync::Arc;
 
 fn main() {
@@ -10,18 +10,6 @@ fn main() {
     }
 }
 
-#[cfg(unix)]
-fn stdin_is_pipe_or_socket() -> bool {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: fstat on stdin fd 0 only inspects file descriptor metadata.
-    if unsafe { libc::fstat(libc::STDIN_FILENO, &mut st) } != 0 {
-        return false;
-    }
-    let kind = st.st_mode & libc::S_IFMT;
-    kind == libc::S_IFIFO || kind == libc::S_IFSOCK
-}
-
-#[cfg(unix)]
 fn spawn_stdin_eof_monitor(server: Arc<ScriptHostServer>) {
     if !stdin_is_pipe_or_socket() {
         return;
@@ -60,14 +48,7 @@ fn run() -> Result<(), sparkflow_script_host::HostError> {
         "token": token,
     });
     println!("{endpoint}");
-    #[cfg(unix)]
-    {
-        let server = Arc::new(server);
-        spawn_stdin_eof_monitor(Arc::clone(&server));
-        server.serve()
-    }
-    #[cfg(not(unix))]
-    {
-        server.serve()
-    }
+    let server = Arc::new(server);
+    spawn_stdin_eof_monitor(Arc::clone(&server));
+    server.serve()
 }

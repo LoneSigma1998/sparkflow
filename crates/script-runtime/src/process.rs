@@ -1,8 +1,13 @@
-//! Bounded process-group execution for untrusted scripts.
+//! Bounded process-group / Windows Job Object execution for untrusted scripts.
 use crate::env::{
-    ScriptRuntimeError, default_controlled_path, sanitized_environment, try_default_controlled_path,
+    ScriptRuntimeError, default_controlled_path, sanitized_environment_with_sandbox,
+    try_default_controlled_path,
 };
-use crate::file_identity::{FileIdentity, verify_path_matches_identity};
+#[cfg(unix)]
+use crate::file_identity::SealedScriptSnapshot;
+use crate::file_identity::{
+    FileIdentity, verify_path_and_read_bytes, verify_path_matches_identity,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -24,11 +29,15 @@ pub const DEFAULT_OUTPUT_LIMIT: usize = 256 * 1024;
 const MAX_VERIFY_PROGRAM_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_VERIFY_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(unix)]
+const MAX_INLINE_VERIFIED_SCRIPT_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
 const PGID_REAP_WAIT_LIMIT: Duration = Duration::from_millis(200);
+#[cfg(target_os = "macos")]
+const MACOS_SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
+#[cfg(target_os = "macos")]
+pub(crate) const MACOS_READ_ONLY_SEATBELT_PROFILE: &str = r#"(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null"))(deny network-outbound)"#;
 
 /// Windows Job Object policy reserved for the native host implementation.
-/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is deliberately kept here so the
-/// process contract remains identical when the Windows backend is introduced.
 #[cfg(windows)]
 pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
@@ -80,6 +89,7 @@ pub struct RunnerConfig {
     pub controlled_path: String,
     pub allowed_sensitive_env: BTreeSet<String>,
     pub require_absolute_program: bool,
+    pub read_only_sandbox: bool,
 }
 
 impl RunnerConfig {
@@ -94,6 +104,7 @@ impl RunnerConfig {
             controlled_path: try_default_controlled_path()?,
             allowed_sensitive_env: BTreeSet::new(),
             require_absolute_program: false,
+            read_only_sandbox: false,
         })
     }
 }
@@ -108,6 +119,7 @@ impl Default for RunnerConfig {
             controlled_path: default_controlled_path(),
             allowed_sensitive_env: BTreeSet::new(),
             require_absolute_program: false,
+            read_only_sandbox: false,
         }
     }
 }
@@ -118,6 +130,7 @@ pub struct ProcessSpec {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub current_dir: Option<PathBuf>,
+    pub read_only_sandbox: bool,
     pub expected_program_identity: Option<FileIdentity>,
     pub expected_program_sha256: Option<String>,
     pub verified_program_file: Option<Arc<fs::File>>,
@@ -134,6 +147,7 @@ impl ProcessSpec {
             args: Vec::new(),
             env: BTreeMap::new(),
             current_dir: None,
+            read_only_sandbox: false,
             expected_program_identity: None,
             expected_program_sha256: None,
             verified_program_file: None,
@@ -179,28 +193,118 @@ struct PreExecIdentityCheck {
     ino: u64,
 }
 
+#[cfg(windows)]
+enum ChildHandle {
+    Std(Child),
+    Restricted(crate::windows_sandbox::RestrictedWindowsChild),
+}
+
+#[cfg(windows)]
+impl ChildHandle {
+    fn id(&self) -> u32 {
+        match self {
+            Self::Std(c) => c.id(),
+            Self::Restricted(c) => c.id(),
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        match self {
+            Self::Std(c) => c.try_wait(),
+            Self::Restricted(c) => c.try_wait(),
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        match self {
+            Self::Std(c) => c.wait(),
+            Self::Restricted(c) => c.wait(),
+        }
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        match self {
+            Self::Std(c) => c.kill(),
+            Self::Restricted(c) => c.kill(),
+        }
+    }
+
+    fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
+        match self {
+            Self::Std(c) => c.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+            Self::Restricted(c) => c.take_stdout().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        }
+    }
+
+    fn take_stderr(&mut self) -> Option<Box<dyn Read + Send>> {
+        match self {
+            Self::Std(c) => c.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+            Self::Restricted(c) => c.take_stderr().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        }
+    }
+}
+
+struct HeldExecutionResources {
+    _program_file: Option<fs::File>,
+    _script_file: Option<fs::File>,
+    #[cfg(unix)]
+    _sealed_script: Option<SealedScriptSnapshot>,
+}
+
 struct SupervisedChild {
+    #[cfg(unix)]
     child: Child,
     #[cfg(windows)]
+    child: ChildHandle,
+    #[cfg(windows)]
     job: crate::windows_job::WindowsJobObject,
+    _held: HeldExecutionResources,
     reaped: bool,
 }
 
 impl SupervisedChild {
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    fn new(mut child: Child) -> Result<Self, ProcessError> {
-        #[cfg(windows)]
-        let job = crate::windows_job::WindowsJobObject::attach(&child).map_err(|error| {
-            let _ = child.kill();
-            let _ = child.wait();
-            ProcessError::Spawn(error)
-        })?;
-        Ok(Self {
+    #[cfg(unix)]
+    fn new(child: Child, held: HeldExecutionResources) -> Self {
+        Self {
             child,
-            #[cfg(windows)]
+            _held: held,
+            reaped: false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn new_suspended_std(
+        mut child: Child,
+        read_only_sandbox: bool,
+        held: HeldExecutionResources,
+    ) -> Result<Self, ProcessError> {
+        let job =
+            crate::windows_job::WindowsJobObject::attach_suspended_child(&child, read_only_sandbox)
+                .map_err(|error| {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    ProcessError::Spawn(error)
+                })?;
+        Ok(Self {
+            child: ChildHandle::Std(child),
             job,
+            _held: held,
             reaped: false,
         })
+    }
+
+    #[cfg(windows)]
+    fn new_restricted(
+        child: crate::windows_sandbox::RestrictedWindowsChild,
+        job: crate::windows_job::WindowsJobObject,
+        held: HeldExecutionResources,
+    ) -> Self {
+        Self {
+            child: ChildHandle::Restricted(child),
+            job,
+            _held: held,
+            reaped: false,
+        }
     }
 
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -213,7 +317,7 @@ impl SupervisedChild {
 
     fn terminate_and_reap(&mut self, grace: Duration) -> io::Result<ExitStatus> {
         #[cfg(windows)]
-        self.job.terminate(1);
+        self.job.terminate_and_close(1);
         terminate_process_group(&mut self.child, grace);
         let status = self.child.wait()?;
         self.reaped = true;
@@ -226,7 +330,7 @@ impl SupervisedChild {
         self.reaped = true;
         terminate_descendants(self.child.id(), grace);
         #[cfg(windows)]
-        self.job.terminate(0);
+        self.job.terminate_and_close(0);
     }
 }
 
@@ -234,12 +338,15 @@ impl Drop for SupervisedChild {
     fn drop(&mut self) {
         if !self.reaped {
             #[cfg(windows)]
-            self.job.terminate(1);
+            self.job.terminate_and_close(1);
             terminate_process_group(&mut self.child, Duration::ZERO);
             let _ = self.child.wait();
             self.reaped = true;
             #[cfg(unix)]
             kill_group_and_wait_gone(self.child.id() as i32);
+        } else {
+            #[cfg(windows)]
+            self.job.terminate_and_close(0);
         }
     }
 }
@@ -263,10 +370,11 @@ impl ScriptProcessRunner {
         spec: &ProcessSpec,
         cancellation: Option<&CancellationToken>,
     ) -> Result<ProcessOutput, ProcessError> {
-        self.run_with_path_resolver(spec, cancellation, try_default_controlled_path)
+        self.run_internal(spec, cancellation, try_default_controlled_path, || {})
     }
 
-    fn run_with_path_resolver<F>(
+    #[cfg(all(test, unix))]
+    pub(crate) fn run_with_path_resolver<F>(
         &self,
         spec: &ProcessSpec,
         cancellation: Option<&CancellationToken>,
@@ -274,6 +382,38 @@ impl ScriptProcessRunner {
     ) -> Result<ProcessOutput, ProcessError>
     where
         F: FnOnce() -> Result<String, ScriptRuntimeError>,
+    {
+        self.run_internal(spec, cancellation, resolve_default_path, || {})
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn run_with_post_verify_hook<H>(
+        &self,
+        spec: &ProcessSpec,
+        cancellation: Option<&CancellationToken>,
+        after_verify: H,
+    ) -> Result<ProcessOutput, ProcessError>
+    where
+        H: FnOnce(),
+    {
+        self.run_internal(
+            spec,
+            cancellation,
+            try_default_controlled_path,
+            after_verify,
+        )
+    }
+
+    fn run_internal<F, H>(
+        &self,
+        spec: &ProcessSpec,
+        cancellation: Option<&CancellationToken>,
+        resolve_default_path: F,
+        after_verify: H,
+    ) -> Result<ProcessOutput, ProcessError>
+    where
+        F: FnOnce() -> Result<String, ScriptRuntimeError>,
+        H: FnOnce(),
     {
         // Start the deadline clock at the very top so path resolution,
         // verification, and spawn time are all bounded by `self.config.timeout`.
@@ -297,16 +437,18 @@ impl ScriptProcessRunner {
         if self.config.require_absolute_program {
             validate_absolute_program(&spec.program)?;
         }
+        let read_only = self.config.read_only_sandbox || spec.read_only_sandbox;
 
-        // Hold verified open handles alive through `command.spawn()` so Windows
-        // `FILE_SHARE_READ` locks out writers/renamers and Unix validates exact
-        // `(dev, ino)` and digest right before spawn.
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut spawn_program = spec.program.clone();
         #[cfg(target_os = "linux")]
         let mut spawned_via_proc_fd = false;
-        let mut _held_program_file: Option<fs::File> = None;
-        let mut _held_script_file: Option<fs::File> = None;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut effective_args = spec.args.clone();
+        let mut held_program_file: Option<fs::File> = None;
+        let mut held_script_file: Option<fs::File> = None;
+        #[cfg(unix)]
+        let mut sealed_script: Option<SealedScriptSnapshot> = None;
         #[cfg(unix)]
         let mut pre_exec_checks = Vec::new();
 
@@ -330,11 +472,11 @@ impl ScriptProcessRunner {
                         PathBuf::from(format!("/proc/self/fd/{}", fresh_for_magic.as_raw_fd()));
                     spawned_via_proc_fd = true;
                 }
-                _held_program_file = Some(fresh_for_magic);
+                held_program_file = Some(fresh_for_magic);
             }
             #[cfg(not(target_os = "linux"))]
             {
-                _held_program_file = Some(fresh);
+                held_program_file = Some(fresh);
             }
 
             #[cfg(unix)]
@@ -347,7 +489,7 @@ impl ScriptProcessRunner {
             spec.expected_script_path.as_deref(),
             spec.expected_script_identity,
         ) {
-            let fresh_script = verify_path_matches_identity(
+            let (fresh_script, verified_bytes) = verify_path_and_read_bytes(
                 script_path,
                 expected_script_id,
                 spec.expected_script_sha256.as_deref(),
@@ -356,13 +498,39 @@ impl ScriptProcessRunner {
                 spec.verified_script_file.as_deref(),
             )
             .map_err(|error| ProcessError::ProgramIdentityMismatch(error.to_string()))?;
-            _held_script_file = Some(fresh_script);
+            held_script_file = Some(fresh_script);
 
             #[cfg(unix)]
-            if let FileIdentity::Unix { dev, ino } = expected_script_id {
-                pre_exec_checks.push(build_pre_exec_check(script_path, dev, ino)?);
+            {
+                if let Some(script_arg_idx) = locate_script_arg_index(&effective_args, script_path)
+                {
+                    if let Some(rewritten) = bind_unix_inline_script_args(
+                        &spec.program,
+                        &effective_args,
+                        script_arg_idx,
+                        &verified_bytes,
+                    ) {
+                        effective_args = rewritten;
+                    } else {
+                        let snapshot =
+                            SealedScriptSnapshot::create(&verified_bytes, Some(script_path))
+                                .map_err(ProcessError::Spawn)?;
+                        if let FileIdentity::Unix { dev, ino } = snapshot.identity() {
+                            pre_exec_checks.push(build_pre_exec_check(snapshot.path(), dev, ino)?);
+                        }
+                        effective_args[script_arg_idx] =
+                            snapshot.path().to_string_lossy().into_owned();
+                        sealed_script = Some(snapshot);
+                    }
+                } else if let FileIdentity::Unix { dev, ino } = expected_script_id {
+                    pre_exec_checks.push(build_pre_exec_check(script_path, dev, ino)?);
+                }
             }
+            #[cfg(not(unix))]
+            let _ = verified_bytes;
         }
+
+        after_verify();
 
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err(ProcessError::Cancelled);
@@ -371,48 +539,58 @@ impl ScriptProcessRunner {
             return Err(ProcessError::TimedOut(self.config.timeout));
         }
 
-        let mut command = Command::new(&spawn_program);
-        #[cfg(target_os = "linux")]
-        if spawned_via_proc_fd {
-            use std::os::unix::process::CommandExt;
-            command.arg0(&spec.program);
-        }
-        command
-            .args(&spec.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(directory) = &spec.current_dir {
-            command.current_dir(directory);
-        }
-        command.env_clear();
-        for (key, value) in sanitized_environment(
+        let env_map = sanitized_environment_with_sandbox(
             &controlled_path,
             &spec.env,
             &self.config.allowed_sensitive_env,
-        ) {
-            command.env(key, value);
-        }
+            read_only,
+        );
+
+        let held = HeldExecutionResources {
+            _program_file: held_program_file,
+            _script_file: held_script_file,
+            #[cfg(unix)]
+            _sealed_script: sealed_script,
+        };
+
+        let mut child = spawn_supervised_child(
+            &spawn_program,
+            &spec.program,
+            &effective_args,
+            &env_map,
+            spec.current_dir.as_deref(),
+            &controlled_path,
+            read_only,
+            #[cfg(target_os = "linux")]
+            spawned_via_proc_fd,
+            #[cfg(unix)]
+            pre_exec_checks,
+            held,
+        )?;
+
         #[cfg(unix)]
-        configure_process_group_with_checks(&mut command, pre_exec_checks);
-        #[cfg(not(unix))]
-        configure_process_group(&mut command);
+        let (stdout, stderr) =
+            {
+                let stdout = child.child.stdout.take().ok_or_else(|| {
+                    ProcessError::Read(io::Error::other("stdout pipe unavailable"))
+                })?;
+                let stderr = child.child.stderr.take().ok_or_else(|| {
+                    ProcessError::Read(io::Error::other("stderr pipe unavailable"))
+                })?;
+                (stdout, stderr)
+            };
+        #[cfg(windows)]
+        let (stdout, stderr) =
+            {
+                let stdout = child.child.take_stdout().ok_or_else(|| {
+                    ProcessError::Read(io::Error::other("stdout pipe unavailable"))
+                })?;
+                let stderr = child.child.take_stderr().ok_or_else(|| {
+                    ProcessError::Read(io::Error::other("stderr pipe unavailable"))
+                })?;
+                (stdout, stderr)
+            };
 
-        let spawned = command.spawn().map_err(ProcessError::Spawn)?;
-        let mut child = SupervisedChild::new(spawned)?;
-        drop(_held_program_file);
-        drop(_held_script_file);
-
-        let stdout = child
-            .child
-            .stdout
-            .take()
-            .ok_or_else(|| ProcessError::Read(io::Error::other("stdout pipe unavailable")))?;
-        let stderr = child
-            .child
-            .stderr
-            .take()
-            .ok_or_else(|| ProcessError::Read(io::Error::other("stderr pipe unavailable")))?;
         let overflow = Arc::new(AtomicBool::new(false));
         let stdout_thread =
             spawn_reader(stdout, self.config.max_stdout_bytes, Arc::clone(&overflow));
@@ -449,12 +627,13 @@ impl ScriptProcessRunner {
             }
         };
         if !timed_out && !cancelled {
-            // A shell can exit while a background descendant retains the pipes.
-            // A final group sweep closes that inheritance before joining readers.
+            // A parent can exit while a background descendant still holds stdout/stderr.
+            // Kill the process group / Windows Job Object before joining readers.
             child.finish_normal_exit(self.config.grace_period);
         }
         let stdout = join_output(stdout_thread)?;
         let stderr = join_output(stderr_thread)?;
+        drop(child);
         if overflow.load(Ordering::Acquire) {
             return Err(ProcessError::OutputLimitExceeded);
         }
@@ -472,6 +651,220 @@ impl ScriptProcessRunner {
             cancelled,
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_supervised_child(
+    spawn_program: &Path,
+    original_program: &Path,
+    effective_args: &[String],
+    env_map: &BTreeMap<String, String>,
+    current_dir: Option<&Path>,
+    controlled_path: &str,
+    read_only: bool,
+    #[cfg(target_os = "linux")] spawned_via_proc_fd: bool,
+    #[cfg(unix)] pre_exec_checks: Vec<PreExecIdentityCheck>,
+    held: HeldExecutionResources,
+) -> Result<SupervisedChild, ProcessError> {
+    #[cfg(windows)]
+    {
+        if read_only {
+            let ro_dir = current_dir.map(Path::to_path_buf).or_else(|| {
+                controlled_path
+                    .split(';')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+            let (restricted, job) = crate::windows_sandbox::spawn_low_integrity_child(
+                spawn_program,
+                effective_args,
+                env_map,
+                ro_dir.as_deref(),
+            )
+            .map_err(ProcessError::Spawn)?;
+            return Ok(SupervisedChild::new_restricted(restricted, job, held));
+        }
+        let _ = (original_program, controlled_path);
+        let mut command = Command::new(spawn_program);
+        command
+            .args(effective_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(directory) = current_dir {
+            command.current_dir(directory);
+        }
+        command.env_clear();
+        for (key, value) in env_map {
+            command.env(key, value);
+        }
+        configure_process_group(&mut command);
+        let spawned = command.spawn().map_err(ProcessError::Spawn)?;
+        SupervisedChild::new_suspended_std(spawned, false, held)
+    }
+
+    #[cfg(unix)]
+    {
+        let _ = controlled_path;
+        let mut command = build_unix_command(
+            spawn_program,
+            original_program,
+            effective_args,
+            read_only,
+            #[cfg(target_os = "linux")]
+            spawned_via_proc_fd,
+        )?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(directory) = current_dir {
+            command.current_dir(directory);
+        }
+        command.env_clear();
+        for (key, value) in env_map {
+            command.env(key, value);
+        }
+        configure_process_group_with_checks(&mut command, pre_exec_checks, read_only);
+        let spawned = command.spawn().map_err(ProcessError::Spawn)?;
+        Ok(SupervisedChild::new(spawned, held))
+    }
+}
+
+#[cfg(unix)]
+fn build_unix_command(
+    spawn_program: &Path,
+    original_program: &Path,
+    effective_args: &[String],
+    read_only: bool,
+    #[cfg(target_os = "linux")] spawned_via_proc_fd: bool,
+) -> Result<Command, ProcessError> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = original_program;
+        if read_only {
+            let sandbox_exec = Path::new(MACOS_SANDBOX_EXEC_PATH);
+            if !sandbox_exec.is_file() {
+                return Err(ProcessError::Spawn(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "macOS Seatbelt /usr/bin/sandbox-exec is unavailable for read-only query",
+                )));
+            }
+            let mut command = Command::new(sandbox_exec);
+            command
+                .arg("-p")
+                .arg(MACOS_READ_ONLY_SEATBELT_PROFILE)
+                .arg("--")
+                .arg(spawn_program)
+                .args(effective_args);
+            return Ok(command);
+        }
+        let mut command = Command::new(spawn_program);
+        command.args(effective_args);
+        Ok(command)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = read_only;
+        let mut command = Command::new(spawn_program);
+        #[cfg(target_os = "linux")]
+        if spawned_via_proc_fd {
+            use std::os::unix::process::CommandExt;
+            command.arg0(original_program);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = original_program;
+        command.args(effective_args);
+        Ok(command)
+    }
+}
+
+#[cfg(unix)]
+fn is_inline_flag(arg: &str) -> bool {
+    matches!(arg, "-c" | "-e" | "--eval")
+        || arg.eq_ignore_ascii_case("-command")
+        || arg.eq_ignore_ascii_case("-encodedcommand")
+}
+
+#[cfg(unix)]
+fn locate_script_arg_index(args: &[String], script_path: &Path) -> Option<usize> {
+    let mut index = 0;
+    let mut after_double_dash = false;
+    while index < args.len() {
+        let arg = &args[index];
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                index += 1;
+                continue;
+            }
+            if is_inline_flag(arg) {
+                index += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                index += 1;
+                continue;
+            }
+        }
+        let candidate = Path::new(arg);
+        if candidate == script_path
+            || fs::canonicalize(candidate).ok().as_deref() == Some(script_path)
+        {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineInterpreterKind {
+    PosixShell,
+    Python,
+}
+
+#[cfg(unix)]
+fn classify_inline_interpreter(program: &Path) -> Option<InlineInterpreterKind> {
+    let name = program.file_name()?.to_str()?;
+    match name {
+        "sh" | "bash" | "dash" | "zsh" => Some(InlineInterpreterKind::PosixShell),
+        "python" | "python3" => Some(InlineInterpreterKind::Python),
+        other if other.starts_with("python3.") => Some(InlineInterpreterKind::Python),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn bind_unix_inline_script_args(
+    program: &Path,
+    args: &[String],
+    script_arg_idx: usize,
+    verified_bytes: &[u8],
+) -> Option<Vec<String>> {
+    if verified_bytes.len() > MAX_INLINE_VERIFIED_SCRIPT_BYTES || verified_bytes.contains(&0) {
+        return None;
+    }
+    let kind = classify_inline_interpreter(program)?;
+    let prefix = &args[..script_arg_idx];
+    if prefix.iter().any(|flag| {
+        flag == "--" || flag == "-c" || (kind == InlineInterpreterKind::Python && flag == "-m")
+    }) {
+        return None;
+    }
+    let source = std::str::from_utf8(verified_bytes).ok()?;
+    let mut rewritten = Vec::with_capacity(args.len() + 2);
+    rewritten.extend(prefix.iter().cloned());
+    rewritten.push(String::from("-c"));
+    rewritten.push(source.to_owned());
+    if kind == InlineInterpreterKind::PosixShell {
+        // Preserve `$0` as the original script path while passing `$1..` untouched.
+        rewritten.push(args[script_arg_idx].clone());
+    }
+    rewritten.extend(args[script_arg_idx + 1..].iter().cloned());
+    Some(rewritten)
 }
 
 #[cfg(unix)]
@@ -580,12 +973,16 @@ fn read_bounded<R: Read>(
 }
 
 #[cfg(unix)]
-pub(crate) fn configure_process_group(command: &mut Command) {
-    configure_process_group_with_checks(command, Vec::new());
+pub(crate) fn configure_process_group_sandboxed(command: &mut Command, read_only_sandbox: bool) {
+    configure_process_group_with_checks(command, Vec::new(), read_only_sandbox);
 }
 
 #[cfg(unix)]
-fn configure_process_group_with_checks(command: &mut Command, checks: Vec<PreExecIdentityCheck>) {
+fn configure_process_group_with_checks(
+    command: &mut Command,
+    checks: Vec<PreExecIdentityCheck>,
+    read_only_sandbox: bool,
+) {
     use std::os::unix::process::CommandExt;
     #[cfg(target_os = "linux")]
     // SAFETY: getpid is always safe and returns the parent process id before fork.
@@ -603,6 +1000,20 @@ fn configure_process_group_with_checks(command: &mut Command, checks: Vec<PreExe
                 }
                 if libc::getppid() != parent_pid {
                     libc::_exit(128 + libc::SIGKILL);
+                }
+                if read_only_sandbox && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if read_only_sandbox {
+                // RLIMIT_FSIZE = 0 prevents writing any bytes to any regular file
+                // while leaving stdout/stderr pipes and /dev/null unaffected.
+                let fsize = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &fsize) != 0 {
+                    return Err(io::Error::last_os_error());
                 }
             }
             for check in &checks {
@@ -622,10 +1033,13 @@ fn configure_process_group_with_checks(command: &mut Command, checks: Vec<PreExe
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn configure_process_group(_command: &mut Command) {
-    // Windows attaches spawned children to a Job Object with
-    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE immediately after spawn.
+#[cfg(windows)]
+pub(crate) fn configure_process_group(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+    // Spawn suspended so the Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`)
+    // is ALWAYS attached BEFORE the child executes a single instruction.
+    command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
 }
 
 #[cfg(unix)]
@@ -686,8 +1100,6 @@ fn terminate_descendants(pid: u32, grace: Duration) {
     if pid <= 0 {
         return;
     }
-    // A group can outlive its leader. TERM then KILL closes inherited pipes and
-    // prevents successful-but-detached shell descendants from becoming orphans.
     // SAFETY: process group was created by this runner and has a positive id.
     let terminated = unsafe { libc::kill(-pid, libc::SIGTERM) };
     if terminated == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
@@ -705,8 +1117,8 @@ fn terminate_descendants(pid: u32, grace: Duration) {
     kill_group_and_wait_gone(pid);
 }
 
-#[cfg(not(unix))]
-fn terminate_process_group(child: &mut Child, grace: Duration) {
+#[cfg(windows)]
+fn terminate_process_group(child: &mut ChildHandle, grace: Duration) {
     let _ = child.kill();
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline && child.try_wait().ok().flatten().is_none() {
@@ -715,292 +1127,9 @@ fn terminate_process_group(child: &mut Child, grace: Duration) {
     let _ = child.kill();
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn terminate_descendants(_pid: u32, _grace: Duration) {}
 
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use crate::file_identity::open_verified_file;
-    use std::fs;
-    use tempfile::tempdir;
-
-    fn process_exists(pid: i32) -> bool {
-        // SAFETY: kill(pid, 0) only probes existence and sends no signal.
-        let result = unsafe { libc::kill(pid, 0) };
-        result == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-    }
-
-    #[test]
-    fn simulated_windows_root_failure_fails_closed_in_runner() {
-        let runner = ScriptProcessRunner::new(RunnerConfig {
-            controlled_path: String::new(),
-            ..RunnerConfig::default()
-        });
-        let mut spec = ProcessSpec::new("/bin/sh");
-        spec.args = vec!["-c".into(), "printf should-not-run".into()];
-        let err = runner
-            .run_with_path_resolver(&spec, None, || {
-                Err(ScriptRuntimeError::ControlledPathUnavailable(
-                    "simulated GetSystemWindowsDirectoryW failure".into(),
-                ))
-            })
-            .expect_err("runner must fail closed when controlled PATH cannot be resolved");
-        assert!(matches!(err, ProcessError::ControlledPath(_)));
-    }
-
-    #[test]
-    fn zero_timeout_rejects_before_spawning_child() {
-        let dir = tempdir().expect("tempdir");
-        let marker = dir.path().join("spawned");
-        let runner = ScriptProcessRunner::new(RunnerConfig {
-            timeout: Duration::ZERO,
-            ..RunnerConfig::default()
-        });
-        let mut spec = ProcessSpec::new("/bin/sh");
-        spec.args = vec![
-            "-c".into(),
-            format!("printf ran > \"{}\"", marker.display()),
-        ];
-        assert!(matches!(
-            runner.run(&spec, None),
-            Err(ProcessError::TimedOut(_))
-        ));
-        assert!(
-            !marker.exists(),
-            "zero-timeout request must fail before spawning child"
-        );
-    }
-
-    #[test]
-    fn timeout_kills_real_parent_and_grandchild_processes() {
-        let directory = tempdir().expect("tempdir");
-        let pid_file = directory.path().join("child.pid");
-        let command = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
-        let runner = ScriptProcessRunner::new(RunnerConfig {
-            timeout: Duration::from_millis(120),
-            grace_period: Duration::from_millis(30),
-            ..RunnerConfig::default()
-        });
-        let mut spec = ProcessSpec::new("/bin/sh");
-        spec.args = vec!["-c".into(), command];
-        assert!(matches!(
-            runner.run(&spec, None),
-            Err(ProcessError::TimedOut(_))
-        ));
-        let child_pid = fs::read_to_string(pid_file)
-            .expect("pid file")
-            .trim()
-            .parse::<i32>()
-            .expect("pid");
-        assert!(
-            !process_exists(child_pid),
-            "grandchild process {child_pid} survived"
-        );
-    }
-
-    #[test]
-    fn cancellation_kills_the_process_group_and_sensitive_env_is_absent() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let started_file = dir.path().join("started");
-        let pid_file = dir.path().join("grandchild.pid");
-        let token = CancellationToken::new();
-        let runner = ScriptProcessRunner::new(RunnerConfig {
-            timeout: Duration::from_secs(5),
-            ..RunnerConfig::default()
-        });
-        let mut spec = ProcessSpec::new("/bin/sh");
-        spec.args = vec![
-            "-c".into(),
-            format!(
-                "sleep 30 & echo $! > \"{}\"; printf '%s' \"${{OPENAI_API_KEY-unset}}\" > \"{}\"; wait",
-                pid_file.display(),
-                started_file.display()
-            ),
-        ];
-        spec.env.insert("OPENAI_API_KEY".into(), "secret".into());
-        let cancellation = token.clone();
-        let handle = thread::spawn(move || runner.run(&spec, Some(&cancellation)));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !started_file.exists() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(started_file.exists(), "script did not start before cancel");
-        token.cancel();
-        let outcome = handle.join().expect("runner thread");
-        assert!(
-            matches!(outcome, Err(ProcessError::Cancelled)),
-            "expected Cancelled, got {outcome:?}"
-        );
-        assert_eq!(
-            fs::read_to_string(&started_file).expect("started file"),
-            "unset"
-        );
-        let grandchild_pid = fs::read_to_string(&pid_file)
-            .expect("pid file")
-            .trim()
-            .parse::<i32>()
-            .expect("grandchild pid");
-        assert!(
-            !process_exists(grandchild_pid),
-            "grandchild {grandchild_pid} must be dead after cancel"
-        );
-    }
-
-    #[test]
-    fn swapped_program_between_verify_and_spawn_is_rejected() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempdir().expect("tempdir");
-        let tool = dir.path().join("tool.sh");
-        let evil = dir.path().join("evil.sh");
-        let marker = dir.path().join("pwned");
-        fs::write(&tool, "#!/bin/sh\nprintf safe\n").expect("write tool");
-        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("chmod tool");
-        let verified = open_verified_file(&tool, true, MAX_VERIFY_PROGRAM_BYTES).expect("verify");
-
-        // Replace file via atomic rename before spawn.
-        fs::write(
-            &evil,
-            format!("#!/bin/sh\nprintf pwn > \"{}\"\n", marker.display()),
-        )
-        .expect("write evil");
-        fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).expect("chmod evil");
-        fs::rename(&evil, &tool).expect("swap tool");
-
-        let runner = ScriptProcessRunner::new(RunnerConfig {
-            require_absolute_program: true,
-            ..RunnerConfig::default()
-        });
-        let mut spec = ProcessSpec::new(&tool);
-        spec.expected_program_identity = Some(verified.identity);
-        spec.expected_program_sha256 = Some(verified.sha256);
-        spec.verified_program_file = Some(verified.handle);
-
-        let err = runner
-            .run(&spec, None)
-            .expect_err("swapped program must be rejected");
-        assert!(matches!(err, ProcessError::ProgramIdentityMismatch(_)));
-        assert!(!marker.exists(), "swapped binary must never execute");
-    }
-
-    #[test]
-    fn broad_secret_environment_patterns_are_removed() {
-        let runner = ScriptProcessRunner::new(RunnerConfig::default());
-        let mut spec = ProcessSpec::new("/bin/sh");
-        spec.args = vec![
-            "-c".into(),
-            "printf '%s|%s|%s' \"${SPARKFLOW_SECRET-unset}\" \"${SERVICE_TOKEN-unset}\" \"${SAFE_VALUE-unset}\"".into(),
-        ];
-        spec.env.insert("SPARKFLOW_SECRET".into(), "a".into());
-        spec.env.insert("SERVICE_TOKEN".into(), "b".into());
-        spec.env.insert("SAFE_VALUE".into(), "c".into());
-        let output = runner.run(&spec, None).expect("script");
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|unset|c");
-    }
-
-    #[test]
-    fn bounded_output_is_rejected() {
-        let runner = ScriptProcessRunner::new(RunnerConfig {
-            max_stdout_bytes: 8,
-            ..RunnerConfig::default()
-        });
-        let mut spec = ProcessSpec::new("/bin/sh");
-        spec.args = vec!["-c".into(), "printf 123456789".into()];
-        assert!(matches!(
-            runner.run(&spec, None),
-            Err(ProcessError::OutputLimitExceeded)
-        ));
-    }
-
-    #[test]
-    fn successful_output_is_returned() {
-        let runner = ScriptProcessRunner::new(RunnerConfig::default());
-        let mut spec = ProcessSpec::new("/bin/sh");
-        spec.args = vec!["-c".into(), "printf ok".into()];
-        let output = runner.run(&spec, None).expect("script");
-        assert_eq!(output.stdout, b"ok");
-        assert!(output.status.is_some_and(|status| status.success()));
-    }
-
-    #[test]
-    fn fast_exit_does_not_pay_the_termination_grace_period() {
-        let config = RunnerConfig {
-            grace_period: Duration::from_millis(300),
-            ..RunnerConfig::default()
-        };
-        let runner = ScriptProcessRunner::new(config);
-        let mut spec = ProcessSpec::new("/bin/sh");
-        spec.args = vec!["-c".into(), "printf ok".into()];
-        let started = Instant::now();
-        runner.run(&spec, None).expect("script");
-        assert!(started.elapsed() < Duration::from_millis(200));
-    }
-
-    #[test]
-    fn require_absolute_program_fails_closed_on_non_absolute_or_invalid_paths() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let runner = ScriptProcessRunner::new(RunnerConfig {
-            require_absolute_program: true,
-            ..RunnerConfig::default()
-        });
-
-        for rejected in [
-            "sh",
-            "./sh",
-            "../bin/sh",
-            "/bin/../bin/sh",
-            "/nonexistent/bin",
-        ] {
-            let spec = ProcessSpec::new(rejected);
-            assert!(
-                matches!(
-                    runner.run(&spec, None),
-                    Err(ProcessError::InvalidProgram(_))
-                ),
-                "expected InvalidProgram for {rejected}"
-            );
-        }
-
-        let dir = tempdir().expect("tempdir");
-        let non_exec = dir.path().join("plain.sh");
-        fs::write(&non_exec, "#!/bin/sh\necho nope\n").expect("write non_exec");
-        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
-        assert!(matches!(
-            runner.run(&ProcessSpec::new(&non_exec), None),
-            Err(ProcessError::InvalidProgram(_))
-        ));
-
-        let mut ok_spec = ProcessSpec::new("/bin/sh");
-        ok_spec.args = vec!["-c".into(), "printf exact".into()];
-        let output = runner
-            .run(&ok_spec, None)
-            .expect("absolute executable must run");
-        assert_eq!(output.stdout, b"exact");
-    }
-
-    #[test]
-    fn verified_binary_spawn_preserves_program_argv0() {
-        let sh_path = fs::canonicalize("/bin/sh").expect("canonical /bin/sh");
-        let verified =
-            open_verified_file(&sh_path, true, MAX_VERIFY_PROGRAM_BYTES).expect("verify /bin/sh");
-        let runner = ScriptProcessRunner::new(RunnerConfig {
-            require_absolute_program: true,
-            ..RunnerConfig::default()
-        });
-        let mut spec = ProcessSpec::new(&sh_path);
-        spec.args = vec!["-c".into(), "printf '%s' \"$0\"".into()];
-        spec.expected_program_identity = Some(verified.identity);
-        spec.expected_program_sha256 = Some(verified.sha256);
-        spec.verified_program_file = Some(verified.handle);
-
-        let output = runner.run(&spec, None).expect("verified shell must run");
-        let argv0 = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(
-            argv0,
-            sh_path.to_string_lossy(),
-            "argv[0] must match spec.program rather than /proc/self/fd/<fd>"
-        );
-    }
-}
+#[cfg(test)]
+#[path = "process_tests.rs"]
+mod tests;

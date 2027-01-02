@@ -18,12 +18,14 @@ use sparkflow_core_capability::{
     Signature, TrustBinding,
 };
 use sparkflow_script_runtime::{
-    FileIdentity, VerifiedFile, open_verified_file, try_default_controlled_path,
+    FileIdentity, VerifiedFile, open_nofollow_readonly, open_verified_file,
+    try_default_controlled_path,
 };
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -356,17 +358,41 @@ pub fn resolve_controlled_program(
         if let Some(canonical) = try_resolve_candidate(&dir.join(program))? {
             return Ok(canonical);
         }
+        #[cfg(windows)]
+        if Path::new(program).extension().is_none() {
+            for ext in ["exe", "cmd", "bat", "com"] {
+                if let Some(canonical) =
+                    try_resolve_candidate(&dir.join(format!("{program}.{ext}")))?
+                {
+                    return Ok(canonical);
+                }
+            }
+        }
     }
     Err(denied(format!(
         "script program `{program}` not found in controlled PATH"
     )))
 }
 
+fn is_executable_metadata(meta: &fs::Metadata) -> bool {
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn try_resolve_candidate(candidate: &Path) -> Result<Option<PathBuf>, HostError> {
     let Ok(meta) = fs::metadata(candidate) else {
         return Ok(None);
     };
-    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+    if !is_executable_metadata(&meta) {
         return Ok(None);
     }
     let canonical = fs::canonicalize(candidate).map_err(|e| {
@@ -421,7 +447,7 @@ fn validate_canonical_executable(path: &Path) -> Result<(), HostError> {
             path.display()
         ))
     })?;
-    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+    if !is_executable_metadata(&meta) {
         return Err(denied(format!(
             "resolved script program `{}` is not a regular executable file",
             path.display()
@@ -430,10 +456,22 @@ fn validate_canonical_executable(path: &Path) -> Result<(), HostError> {
     Ok(())
 }
 
+fn is_symlink_loop_error(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 fn open_verified_program(path: &Path) -> Result<VerifiedFile, HostError> {
     match open_verified_file(path, true, MAX_PROGRAM_DIGEST_BYTES) {
         Ok(verified) => Ok(verified),
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+        Err(error) if is_symlink_loop_error(&error) => {
             Err(denied(format!("program `{}` is a symlink", path.display())))
         }
         Err(error) => Err(denied(format!(
@@ -443,7 +481,7 @@ fn open_verified_program(path: &Path) -> Result<VerifiedFile, HostError> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn compute_program_digest(path: &Path) -> Result<String, HostError> {
     open_verified_program(path).map(|verified| verified.sha256)
 }
@@ -520,7 +558,7 @@ fn verify_script_target(
             })
         }
         Err(error) if error.kind() == ErrorKind::InvalidData => Err(denied(error.to_string())),
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+        Err(error) if is_symlink_loop_error(&error) => {
             Err(denied("script file must be a regular non-symlink file"))
         }
         Err(_) => Ok(VerifiedScriptTarget {
@@ -578,17 +616,16 @@ fn read_bounded_regular_file(
             return Err(denied("file must be a regular non-symlink file"));
         }
     }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    if forbid_symlink {
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if forbid_symlink && error.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(denied("file must be a regular non-symlink file"));
+    let file = if forbid_symlink {
+        match open_nofollow_readonly(path) {
+            Ok(file) => file,
+            Err(error) if is_symlink_loop_error(&error) => {
+                return Err(denied("file must be a regular non-symlink file"));
+            }
+            Err(error) => return Err(HostError::Io(error)),
         }
-        Err(error) => return Err(HostError::Io(error)),
+    } else {
+        fs::OpenOptions::new().read(true).open(path)?
     };
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -660,6 +697,6 @@ fn validate_policy_version(policy_version: Option<&str>) -> Result<String, HostE
     Ok(raw.to_owned())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "trust_tests.rs"]
 mod tests;

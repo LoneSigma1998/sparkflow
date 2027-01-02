@@ -1,86 +1,59 @@
-//! Isolated Unix-domain-socket host for external scripts.
+//! Isolated local-IPC host for external scripts (Unix Domain Socket on
+//! macOS/Linux, hardened Named Pipe on Windows).
 //!
 //! The transport authenticates once per connection with a one-time token and
 //! uses bounded length-prefixed JSON frames. Script execution is strictly
-//! separated into read-only pure queries (`QueryAlfredFilter` / explicit
-//! `effect = "pure"` + `request_mode = "query"`) and explicitly authorized
-//! non-pure executions requiring a valid pre-registered grant or HMAC-signed
-//! Core grant token. Request deadlines start at request receipt before trust
-//! verification, hashing, and spawn.
+//! separated into OS-sandboxed read-only pure queries (`QueryAlfredFilter` /
+//! explicit `effect = "pure"` + `request_mode = "query"`) and explicitly
+//! authorized non-pure executions requiring a valid pre-registered grant or
+//! HMAC-signed Core grant token. Request deadlines start at request receipt
+//! before trust verification, hashing, and spawn.
 
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
 use serde_json::Value;
-#[cfg(unix)]
 use sparkflow_core_audit::AuditLog;
-#[cfg(unix)]
-use sparkflow_core_capability::CapabilityBroker;
-use sparkflow_core_capability::EffectClass;
-#[cfg(unix)]
+use sparkflow_core_capability::{CapabilityBroker, EffectClass};
 use sparkflow_core_protocol::SessionToken;
-use sparkflow_script_runtime::default_controlled_path;
-#[cfg(unix)]
 use sparkflow_script_runtime::{
     AlfredLimits, AlfredResponse, CancellationToken, FrameMode, PersistentJsonRpcWorker,
     PersistentWorkerConfig, ProcessSpec, RunnerConfig, ScriptProcessRunner,
-    allowed_plugin_runtime_env_keys, parse_alfred_filter,
+    allowed_plugin_runtime_env_keys, default_controlled_path, parse_alfred_filter,
 };
 use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::fs;
-#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(unix)]
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-#[cfg(unix)]
 mod auth;
 mod client;
 mod grant_token;
-#[cfg(unix)]
 mod helpers;
-#[cfg(unix)]
 mod sha256;
-#[cfg(unix)]
+mod transport;
 mod trust;
 
 pub use client::ScriptHostClient;
-#[cfg(unix)]
-pub use grant_token::build_core_grant_claims;
-#[cfg(unix)]
 use grant_token::verify_core_grant_token;
 pub use grant_token::{
-    CoreGrantClaims, CoreGrantToken, MAX_CORE_GRANT_TTL_MS, derive_grant_mac_key,
-    sign_core_grant_token,
+    CoreGrantClaims, CoreGrantToken, MAX_CORE_GRANT_TTL_MS, build_core_grant_claims,
+    derive_grant_mac_key, sign_core_grant_token,
 };
-#[cfg(unix)]
 use helpers::{
-    build_persistent_worker_config, ensure_private_socket_dir, execute, now_ms, read_frame,
-    read_request_frame, remove_stale_socket, unique_suffix, write_frame,
+    build_persistent_worker_config, execute, now_ms, read_frame, read_request_frame, write_frame,
 };
-#[cfg(unix)]
+use transport::{HostListener, HostStream};
 pub use trust::{
     AuthorizedExecutionSpec, DEFAULT_LOCAL_SIGNER, DEFAULT_POLICY_VERSION,
     SCRIPT_EXECUTE_CAPABILITY, build_authorized_execution_spec,
     build_authorized_execution_spec_with_path, build_script_authorization_request,
     build_script_trust_binding, resolve_controlled_program,
 };
-#[cfg(unix)]
 use trust::{
     broker_for_binding, build_authorized_execution_spec_for_effect, trust_binding_from_request,
 };
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
@@ -88,20 +61,15 @@ pub const QUERY_TIMEOUT: Duration = Duration::from_millis(120);
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const AUTHORIZATION_DENIED_CODE: &str = "authorization_denied";
 pub const TIMEOUT_ERROR_CODE: &str = "timeout";
-#[cfg(unix)]
 const MAX_ACTIVE_REQUESTS: usize = 8;
-#[cfg(unix)]
 const MAX_WORKERS: usize = 8;
-#[cfg(unix)]
 const MAX_GRANTS: usize = 256;
-#[cfg(unix)]
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-#[cfg(unix)]
 static HOST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum HostError {
-    #[error("host is supported only on Unix in this build")]
+    #[error("host is not supported on this platform")]
     UnsupportedPlatform,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -189,6 +157,8 @@ pub struct ScriptSpec {
     pub cross_boundary_write: bool,
     #[serde(default)]
     pub grant_token: Option<CoreGrantToken>,
+    #[serde(default)]
+    pub read_only_sandbox: bool,
 }
 
 fn default_enabled() -> bool {
@@ -216,6 +186,7 @@ impl ScriptSpec {
             batch: false,
             cross_boundary_write: false,
             grant_token: None,
+            read_only_sandbox: false,
         }
     }
 }
@@ -229,7 +200,6 @@ pub struct ScriptOutput {
     pub timed_out: bool,
 }
 
-#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EndpointKind {
     AlfredQuery,
@@ -237,7 +207,6 @@ enum EndpointKind {
     OneshotExecute,
 }
 
-#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Request {
@@ -263,7 +232,6 @@ enum Request {
     },
 }
 
-#[cfg(unix)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Response {
@@ -290,7 +258,6 @@ enum Response {
     },
 }
 
-#[cfg(unix)]
 impl Response {
     fn error(request_id: Option<String>, message: impl Into<String>) -> Self {
         Self::Error {
@@ -329,14 +296,12 @@ impl Response {
     }
 }
 
-#[cfg(unix)]
 struct WorkerEntry {
     worker: PersistentJsonRpcWorker,
     fingerprint: String,
     last_used: Instant,
 }
 
-#[cfg(unix)]
 struct HostState {
     grant_brokers: BTreeMap<String, CapabilityBroker>,
     used_nonces: BTreeMap<String, u64>,
@@ -345,10 +310,8 @@ struct HostState {
     active_requests: BTreeMap<String, CancellationToken>,
 }
 
-#[cfg(unix)]
 struct CancelAllGuard<'a>(&'a ScriptHostServer);
 
-#[cfg(unix)]
 impl Drop for CancelAllGuard<'_> {
     fn drop(&mut self) {
         self.0.cancel_all();
@@ -356,28 +319,19 @@ impl Drop for CancelAllGuard<'_> {
 }
 
 pub struct ScriptHostServer {
-    #[cfg(unix)]
-    listener: UnixListener,
+    listener: HostListener,
     socket_path: PathBuf,
-    #[cfg(unix)]
     token: SessionToken,
-    #[cfg(unix)]
     grant_mac_key: [u8; 32],
-    #[cfg(unix)]
     config: HostConfig,
-    #[cfg(unix)]
     state: Arc<Mutex<HostState>>,
-    #[cfg(unix)]
     active_slots: AtomicU64,
-    #[cfg(unix)]
     shutdown: Arc<AtomicBool>,
 }
 
 impl ScriptHostServer {
-    /// Binds a private socket and returns the plaintext token exactly once.
-    /// The caller should pass the token to the child process through a pipe or
-    /// inherited launch argument, then erase its own copy after connecting.
-    #[cfg(unix)]
+    /// Binds a private local IPC endpoint (Unix Domain Socket on Unix, Named
+    /// Pipe on Windows) and returns the plaintext one-time session token once.
     pub fn bind(config: HostConfig) -> Result<(Self, String), HostError> {
         if config.max_frame_bytes == 0 || config.max_frame_bytes > MAX_FRAME_BYTES {
             return Err(HostError::Protocol("invalid frame limit".into()));
@@ -390,18 +344,8 @@ impl ScriptHostServer {
                 "controlled_path must not be empty".into(),
             ));
         }
-        let parent = config.parent_dir.clone().unwrap_or_else(|| {
-            std::env::temp_dir().join(format!(
-                "sfsh-{}-{}",
-                std::process::id(),
-                (unique_suffix() as u64).wrapping_add(HOST_COUNTER.fetch_add(1, Ordering::Relaxed))
-            ))
-        });
-        let parent = ensure_private_socket_dir(&parent)?;
-        let socket_path = parent.join("host.sock");
-        remove_stale_socket(&socket_path)?;
-        let listener = UnixListener::bind(&socket_path)?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+        let counter = HOST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let (listener, socket_path) = HostListener::bind(config.parent_dir.as_deref(), counter)?;
         let (token_text, token) = SessionToken::generate()
             .map_err(|error| HostError::Authentication(error.to_string()))?;
         let grant_mac_key = derive_grant_mac_key(&token_text)?;
@@ -428,11 +372,6 @@ impl ScriptHostServer {
         ))
     }
 
-    #[cfg(not(unix))]
-    pub fn bind(_config: HostConfig) -> Result<(Self, String), HostError> {
-        Err(HostError::UnsupportedPlatform)
-    }
-
     pub fn new(config: HostConfig) -> Result<(Self, String), HostError> {
         Self::bind(config)
     }
@@ -442,22 +381,22 @@ impl ScriptHostServer {
     }
 
     /// Signals the host to stop accepting requests, immediately cancels every
-    /// active child process group and persistent worker, and wakes `serve()`.
-    #[cfg(unix)]
+    /// active child process group / Windows Job Object and persistent worker,
+    /// and wakes `serve()`.
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.cancel_all();
-        // Wake a blocking `listener.accept()` cleanly if running.
-        let _ = UnixStream::connect(&self.socket_path);
+        self.listener.wake_for_shutdown(&self.socket_path);
     }
 
     /// Accepts authenticated clients until shutdown or listener error. Invalid
     /// probes are dropped and the loop continues, preventing one bad client
     /// from becoming a denial of service for the real client.
-    #[cfg(unix)]
     pub fn serve(&self) -> Result<(), HostError> {
         while !self.shutdown.load(Ordering::Acquire) {
-            let (stream, _) = self.listener.accept()?;
+            let Some(stream) = self.listener.accept()? else {
+                break;
+            };
             if self.shutdown.load(Ordering::Acquire) {
                 break;
             }
@@ -471,9 +410,11 @@ impl ScriptHostServer {
         Ok(())
     }
 
-    #[cfg(unix)]
     pub fn serve_once(&self) -> Result<(), HostError> {
-        let (stream, _) = self.listener.accept()?;
+        let Some(stream) = self.listener.accept()? else {
+            self.cancel_all();
+            return Ok(());
+        };
         if self.shutdown.load(Ordering::Acquire) {
             self.cancel_all();
             return Ok(());
@@ -481,8 +422,7 @@ impl ScriptHostServer {
         self.handle_connection(stream)
     }
 
-    #[cfg(unix)]
-    fn handle_connection(&self, mut stream: UnixStream) -> Result<(), HostError> {
+    fn handle_connection(&self, mut stream: HostStream) -> Result<(), HostError> {
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let request: Request = read_frame(&mut stream, self.config.max_frame_bytes)?;
         let Request::Handshake { token } = request else {
@@ -507,7 +447,7 @@ impl ScriptHostServer {
         std::thread::scope(|scope| -> Result<(), HostError> {
             // Dropped when the read loop exits (EOF, reset, shutdown, or error),
             // BEFORE `std::thread::scope` joins worker threads, so active child
-            // process groups are immediately SIGKILLed and reaped before exit.
+            // process groups / jobs are immediately killed and reaped before exit.
             let _cancel_on_exit = CancelAllGuard(self);
             while let Some(request) =
                 read_request_frame(&mut stream, self.config.max_frame_bytes, &self.shutdown)?
@@ -548,7 +488,6 @@ impl ScriptHostServer {
         Ok(())
     }
 
-    #[cfg(unix)]
     fn try_acquire_slot(&self) -> bool {
         loop {
             let current = self.active_slots.load(Ordering::Acquire);
@@ -565,12 +504,10 @@ impl ScriptHostServer {
         }
     }
 
-    #[cfg(unix)]
     fn release_slot(&self) {
         self.active_slots.fetch_sub(1, Ordering::AcqRel);
     }
 
-    #[cfg(unix)]
     fn dispatch(&self, request: Request, request_started: Instant) -> Response {
         match request {
             Request::Ping => Response::Pong,
@@ -593,7 +530,6 @@ impl ScriptHostServer {
         }
     }
 
-    #[cfg(unix)]
     fn compute_deadline(&self, spec: &ScriptSpec, request_started: Instant) -> Option<Instant> {
         let budget = spec
             .timeout_ms
@@ -610,7 +546,16 @@ impl ScriptHostServer {
         Some(deadline)
     }
 
-    #[cfg(unix)]
+    fn enforce_read_only_sandbox(
+        spec: &ScriptSpec,
+        endpoint: EndpointKind,
+        effect: EffectClass,
+    ) -> bool {
+        spec.read_only_sandbox
+            || endpoint == EndpointKind::AlfredQuery
+            || (effect == EffectClass::Pure && spec.request_mode == Some(RequestMode::Query))
+    }
+
     fn run(
         &self,
         request_id: String,
@@ -634,6 +579,8 @@ impl ScriptHostServer {
                 "script timed out during verification/authorization",
             );
         }
+        let read_only_sandbox =
+            Self::enforce_read_only_sandbox(&spec, endpoint, authorized.request.effect);
         let token = match self.begin_request(&request_id) {
             Ok(token) => token,
             Err(response) => return response,
@@ -644,6 +591,7 @@ impl ScriptHostServer {
             deadline,
             self.config.max_output_bytes,
             &self.config.controlled_path,
+            read_only_sandbox,
             Some(&token),
         ) {
             Ok(output) => output,
@@ -667,6 +615,7 @@ impl ScriptHostServer {
             "program_identity": authorized.program_identity,
             "script_identity": authorized.script_identity,
             "effect": authorized.request.effect,
+            "read_only_sandbox": read_only_sandbox,
             "workflow_hash": authorized.request.workflow_hash,
             "dependency_lock_hash": authorized.request.dependency_lock_hash,
             "signer": authorized.request.signer,
@@ -685,7 +634,6 @@ impl ScriptHostServer {
         }
     }
 
-    #[cfg(unix)]
     fn run_persistent(
         &self,
         request_id: String,
@@ -712,6 +660,11 @@ impl ScriptHostServer {
                 "script worker timed out during authorization",
             );
         }
+        let read_only_sandbox = Self::enforce_read_only_sandbox(
+            &spec,
+            EndpointKind::PersistentWorker,
+            authorized.request.effect,
+        );
         let token = match self.begin_request(&request_id) {
             Ok(token) => token,
             Err(response) => return response,
@@ -726,6 +679,7 @@ impl ScriptHostServer {
             &authorized.program_digest,
             &spec.args,
             &spec.env,
+            read_only_sandbox,
             binding_digest,
         )) {
             Ok(value) => value,
@@ -743,6 +697,7 @@ impl ScriptHostServer {
                     &authorized,
                     self.config.max_frame_bytes,
                     self.config.controlled_path.clone(),
+                    read_only_sandbox,
                 );
                 match PersistentJsonRpcWorker::spawn_config_with_env(worker_config, &spec.env) {
                     Ok(worker) => worker,
@@ -789,6 +744,7 @@ impl ScriptHostServer {
                 "worker_id": worker_id,
                 "program": resolved_program_str,
                 "program_identity": authorized.program_identity,
+                "read_only_sandbox": read_only_sandbox,
             });
             let _ = state.audit.append("script_worker_query", &audit_payload);
         }
@@ -804,7 +760,6 @@ impl ScriptHostServer {
         }
     }
 
-    #[cfg(unix)]
     fn take_worker(
         &self,
         worker_id: &str,
@@ -827,7 +782,6 @@ impl ScriptHostServer {
         }))
     }
 
-    #[cfg(unix)]
     fn return_worker(
         &self,
         worker_id: String,
@@ -851,7 +805,6 @@ impl ScriptHostServer {
         }
     }
 
-    #[cfg(unix)]
     fn begin_request(&self, request_id: &str) -> Result<CancellationToken, Response> {
         let mut state = self.state.lock().map_err(|_| {
             Response::error(Some(request_id.to_owned()), "host state lock poisoned")
@@ -871,14 +824,12 @@ impl ScriptHostServer {
         Ok(token)
     }
 
-    #[cfg(unix)]
     fn end_request(&self, request_id: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.active_requests.remove(request_id);
         }
     }
 
-    #[cfg(unix)]
     fn cancel(&self, request_id: String) -> Response {
         let found = self
             .state
@@ -896,7 +847,6 @@ impl ScriptHostServer {
         }
     }
 
-    #[cfg(unix)]
     fn cancel_all(&self) {
         if let Ok(mut state) = self.state.lock() {
             for token in state.active_requests.values() {
@@ -909,28 +859,9 @@ impl ScriptHostServer {
     }
 }
 
-#[cfg(unix)]
 impl Drop for ScriptHostServer {
     fn drop(&mut self) {
         self.cancel_all();
-        let _ = fs::remove_file(&self.socket_path);
-        if self
-            .socket_path
-            .file_name()
-            .is_some_and(|name| name == "host.sock")
-            && let Some(parent) = self.socket_path.parent()
-            && parent
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("sfsh-"))
-        {
-            let _ = fs::remove_dir(parent);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl ScriptHostServer {
-    pub fn serve(&self) -> Result<(), HostError> {
-        Err(HostError::UnsupportedPlatform)
+        HostListener::cleanup_endpoint(&self.socket_path);
     }
 }

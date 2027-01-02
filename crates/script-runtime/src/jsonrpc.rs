@@ -1,11 +1,13 @@
 //! Length-bounded JSON-RPC framing and reusable script workers.
+#[cfg(not(unix))]
+use crate::process::configure_process_group;
 use crate::{
     env::{
-        ScriptRuntimeError, default_controlled_path, sanitized_environment,
+        ScriptRuntimeError, default_controlled_path, sanitized_environment_with_sandbox,
         try_default_controlled_path,
     },
     file_identity::{FileIdentity, verify_path_matches_identity},
-    process::{CancellationToken, configure_process_group, validate_absolute_program},
+    process::{CancellationToken, validate_absolute_program},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -213,6 +215,7 @@ pub struct PersistentWorkerConfig {
     pub controlled_path: String,
     pub allowed_sensitive_env: BTreeSet<String>,
     pub require_absolute_program: bool,
+    pub read_only_sandbox: bool,
     pub expected_program_identity: Option<FileIdentity>,
     pub expected_program_sha256: Option<String>,
     pub verified_program_file: Option<Arc<fs::File>>,
@@ -228,6 +231,7 @@ impl PersistentWorkerConfig {
             controlled_path: default_controlled_path(),
             allowed_sensitive_env: BTreeSet::new(),
             require_absolute_program: false,
+            read_only_sandbox: false,
             expected_program_identity: None,
             expected_program_sha256: None,
             verified_program_file: None,
@@ -243,6 +247,7 @@ impl PersistentWorkerConfig {
             controlled_path: try_default_controlled_path()?,
             allowed_sensitive_env: BTreeSet::new(),
             require_absolute_program: false,
+            read_only_sandbox: false,
             expected_program_identity: None,
             expected_program_sha256: None,
             verified_program_file: None,
@@ -258,7 +263,8 @@ struct WorkerResponse {
 pub struct PersistentJsonRpcWorker {
     child: Mutex<Child>,
     #[cfg(windows)]
-    job: crate::windows_job::WindowsJobObject,
+    job: Mutex<crate::windows_job::WindowsJobObject>,
+    _held_program_file: Option<fs::File>,
     stdin: Mutex<std::process::ChildStdin>,
     responses: Mutex<Receiver<Result<WorkerResponse, JsonRpcError>>>,
     query_lock: Mutex<()>,
@@ -333,7 +339,7 @@ impl PersistentJsonRpcWorker {
                 ))
             })?;
         }
-        let mut _held_program_file = None;
+        let mut held_program_file = None;
         if let Some(expected_id) = config.expected_program_identity {
             let fresh = verify_path_matches_identity(
                 Path::new(&config.program),
@@ -343,25 +349,51 @@ impl PersistentJsonRpcWorker {
                 128 * 1024 * 1024,
                 config.verified_program_file.as_deref(),
             )?;
-            _held_program_file = Some(fresh);
+            held_program_file = Some(fresh);
         }
-        let mut command = Command::new(&config.program);
+        #[cfg(target_os = "macos")]
+        let mut command = if config.read_only_sandbox {
+            let mut cmd = Command::new("/usr/bin/sandbox-exec");
+            cmd.arg("-p")
+                .arg(crate::process::MACOS_READ_ONLY_SEATBELT_PROFILE)
+                .arg("--")
+                .arg(&config.program)
+                .args(&config.args);
+            cmd
+        } else {
+            let mut cmd = Command::new(&config.program);
+            cmd.args(&config.args);
+            cmd
+        };
+        #[cfg(not(target_os = "macos"))]
+        let mut command = {
+            let mut cmd = Command::new(&config.program);
+            cmd.args(&config.args);
+            cmd
+        };
         command
-            .args(&config.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         command.env_clear();
-        for (key, value) in
-            sanitized_environment(&controlled_path, env, &config.allowed_sensitive_env)
-        {
+        for (key, value) in sanitized_environment_with_sandbox(
+            &controlled_path,
+            env,
+            &config.allowed_sensitive_env,
+            config.read_only_sandbox,
+        ) {
             command.env(key, value);
         }
+        #[cfg(unix)]
+        crate::process::configure_process_group_sandboxed(&mut command, config.read_only_sandbox);
+        #[cfg(not(unix))]
         configure_process_group(&mut command);
         let mut child = command.spawn()?;
-        drop(_held_program_file);
         #[cfg(windows)]
-        let job = match crate::windows_job::WindowsJobObject::attach(&child) {
+        let job = match crate::windows_job::WindowsJobObject::attach_suspended_child(
+            &child,
+            config.read_only_sandbox,
+        ) {
             Ok(job) => job,
             Err(error) => {
                 let _ = child.kill();
@@ -382,7 +414,8 @@ impl PersistentJsonRpcWorker {
         Ok(Self {
             child: Mutex::new(child),
             #[cfg(windows)]
-            job,
+            job: Mutex::new(job),
+            _held_program_file: held_program_file,
             stdin: Mutex::new(stdin),
             responses: Mutex::new(receiver),
             query_lock: Mutex::new(()),
@@ -480,7 +513,9 @@ impl PersistentJsonRpcWorker {
         #[cfg(all(test, unix))]
         self.terminate_executions.fetch_add(1, Ordering::AcqRel);
         #[cfg(windows)]
-        self.job.terminate(1);
+        if let Ok(mut job) = self.job.lock() {
+            job.terminate_and_close(1);
+        }
         if let Ok(mut child) = self.child.lock() {
             #[cfg(unix)]
             let pid = child.id() as i32;

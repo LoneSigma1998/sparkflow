@@ -1,15 +1,8 @@
 use super::*;
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
-#[cfg(unix)]
-use std::sync::atomic::AtomicBool;
+use crate::transport::HostStream;
 
-#[cfg(unix)]
 const IDLE_POLL_SLICE: Duration = Duration::from_millis(50);
 
-#[cfg(unix)]
 pub(super) fn write_frame<T: Serialize>(
     stream: &mut impl Write,
     max: usize,
@@ -25,7 +18,6 @@ pub(super) fn write_frame<T: Serialize>(
     Ok(())
 }
 
-#[cfg(unix)]
 pub(super) fn read_frame<T: for<'de> Deserialize<'de>>(
     stream: &mut impl Read,
     max: usize,
@@ -45,9 +37,8 @@ pub(super) fn read_frame<T: for<'de> Deserialize<'de>>(
 /// closed, while waking promptly when `shutdown` is requested or the peer
 /// disconnects. Once a prefix byte has arrived, all remaining frame bytes are
 /// deadline-bound so a slowloris cannot hold the connection forever.
-#[cfg(unix)]
 pub(super) fn read_request_frame(
-    stream: &mut UnixStream,
+    stream: &mut HostStream,
     max: usize,
     shutdown: &AtomicBool,
 ) -> Result<Option<Request>, HostError> {
@@ -98,9 +89,8 @@ pub(super) fn read_request_frame(
         .map_err(HostError::Json)
 }
 
-#[cfg(unix)]
 fn read_deadline(
-    stream: &mut UnixStream,
+    stream: &mut HostStream,
     data: &mut [u8],
     deadline: Instant,
 ) -> Result<(), HostError> {
@@ -136,7 +126,6 @@ fn read_deadline(
     Ok(())
 }
 
-#[cfg(unix)]
 pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -145,14 +134,12 @@ pub(super) fn now_ms() -> u64 {
         })
 }
 
-#[cfg(unix)]
 pub(super) fn unique_suffix() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos())
 }
 
-#[cfg(unix)]
 pub(super) fn script_resource(program: &str) -> Result<String, HostError> {
     let normalized = program.trim().replace('\\', "/");
     if normalized.is_empty() || normalized.contains('\0') {
@@ -161,113 +148,10 @@ pub(super) fn script_resource(program: &str) -> Result<String, HostError> {
     Ok(format!("script://{}", normalized.trim_start_matches('/')))
 }
 
-#[cfg(unix)]
-pub(super) fn ensure_private_socket_dir(parent: &Path) -> Result<PathBuf, HostError> {
-    let normalized: PathBuf = parent.components().collect();
-    if normalized.as_os_str().is_empty() {
-        return Err(HostError::Protocol(
-            "socket parent must be a real directory".into(),
-        ));
-    }
-    match fs::symlink_metadata(&normalized) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(HostError::Protocol(
-                    "socket parent must be a real directory".into(),
-                ));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&normalized)
-            {
-                Ok(()) => {}
-                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(create_err) => return Err(create_err.into()),
-            }
-        }
-        Err(error) => return Err(error.into()),
-    }
-
-    // Re-open with O_NOFOLLOW | O_DIRECTORY so a symlink swap or racing creator
-    // cannot bypass ownership/mode checks, and tighten mode via fchmod on the fd.
-    let dir = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(&normalized)
-        .map_err(|error| {
-            if matches!(
-                error.raw_os_error(),
-                Some(libc::ELOOP) | Some(libc::ENOTDIR)
-            ) {
-                HostError::Protocol("socket parent must be a real directory".into())
-            } else {
-                HostError::Io(error)
-            }
-        })?;
-    let metadata = dir.metadata()?;
-    if !metadata.is_dir() {
-        return Err(HostError::Protocol(
-            "socket parent must be a real directory".into(),
-        ));
-    }
-    // SAFETY: geteuid only reads the current process credentials.
-    if metadata.uid() != unsafe { libc::geteuid() } {
-        return Err(HostError::Protocol("socket parent owner mismatch".into()));
-    }
-    if (metadata.mode() & 0o777) != 0o700 {
-        // SAFETY: `dir` is a valid open directory fd verified with O_NOFOLLOW | O_DIRECTORY.
-        if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
-            return Err(HostError::Io(std::io::Error::last_os_error()));
-        }
-    }
-    Ok(normalized)
-}
-
-#[cfg(unix)]
-pub(super) fn remove_stale_socket(path: &Path) -> Result<(), HostError> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.file_type().is_socket() {
-                return Err(HostError::Protocol(
-                    "socket path is not a stale Unix socket".into(),
-                ));
-            }
-            match UnixStream::connect(path) {
-                Ok(_) => {
-                    return Err(HostError::Protocol(
-                        "an active script host already owns the socket".into(),
-                    ));
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionRefused
-                            | std::io::ErrorKind::NotFound
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::ConnectionAborted
-                    ) => {}
-                Err(error) => return Err(error.into()),
-            }
-            fs::remove_file(path)?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(super) fn remove_stale_socket(_path: &Path) -> Result<(), HostError> {
-    Err(HostError::UnsupportedPlatform)
-}
-
-#[cfg(unix)]
 pub(crate) fn build_process_spec(
     spec: &ScriptSpec,
     authorized: &AuthorizedExecutionSpec,
+    read_only_sandbox: bool,
 ) -> ProcessSpec {
     let mut process = ProcessSpec::new(authorized.resolved_program.clone());
     process.args = spec.args.clone();
@@ -275,6 +159,7 @@ pub(crate) fn build_process_spec(
         process.args.push(query.clone());
     }
     process.env = spec.env.clone();
+    process.read_only_sandbox = read_only_sandbox;
     process.expected_program_identity = Some(authorized.program_identity);
     process.expected_program_sha256 = Some(authorized.program_digest.clone());
     process.verified_program_file = Some(Arc::clone(&authorized.verified_program_file));
@@ -289,12 +174,12 @@ pub(crate) fn build_process_spec(
     process
 }
 
-#[cfg(unix)]
 pub(crate) fn build_runner_config(
     spec: &ScriptSpec,
     timeout: Duration,
     max_output: usize,
     controlled_path: &str,
+    read_only_sandbox: bool,
 ) -> RunnerConfig {
     RunnerConfig {
         timeout,
@@ -303,17 +188,18 @@ pub(crate) fn build_runner_config(
         controlled_path: controlled_path.to_owned(),
         allowed_sensitive_env: allowed_plugin_runtime_env_keys(&spec.env),
         require_absolute_program: true,
+        read_only_sandbox,
         ..RunnerConfig::default()
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn build_persistent_worker_config(
     resolved_program: String,
     spec: &ScriptSpec,
     authorized: &AuthorizedExecutionSpec,
     max_frame_bytes: usize,
     controlled_path: String,
+    read_only_sandbox: bool,
 ) -> PersistentWorkerConfig {
     PersistentWorkerConfig {
         program: resolved_program,
@@ -323,31 +209,33 @@ pub(crate) fn build_persistent_worker_config(
         controlled_path,
         allowed_sensitive_env: allowed_plugin_runtime_env_keys(&spec.env),
         require_absolute_program: true,
+        read_only_sandbox,
         expected_program_identity: Some(authorized.program_identity),
         expected_program_sha256: Some(authorized.program_digest.clone()),
         verified_program_file: Some(Arc::clone(&authorized.verified_program_file)),
     }
 }
 
-#[cfg(unix)]
 pub(super) fn execute(
     spec: &ScriptSpec,
     authorized: &AuthorizedExecutionSpec,
     deadline: Instant,
     max_output: usize,
     controlled_path: &str,
+    read_only_sandbox: bool,
     cancellation: Option<&CancellationToken>,
 ) -> Result<ScriptOutput, HostError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(HostError::Execution("script timed out before spawn".into()));
     }
-    let process = build_process_spec(spec, authorized);
+    let process = build_process_spec(spec, authorized, read_only_sandbox);
     let runner = ScriptProcessRunner::new(build_runner_config(
         spec,
         remaining,
         max_output,
         controlled_path,
+        read_only_sandbox,
     ));
     let output = runner
         .run(&process, cancellation)
