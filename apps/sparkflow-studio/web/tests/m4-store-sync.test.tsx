@@ -76,8 +76,10 @@ describe('M4 store, E2EE sync, and signed updates', () => {
     await waitFor(() => {
       expect(screen.getByText('1 remaining')).toBeInTheDocument();
       expect(screen.getByRole('button', {name: 'Save Manual Merge'})).toBeEnabled();
+      expect((screen.getByLabelText('Manual merge JSON') as HTMLTextAreaElement).value).toContain('density');
     });
     fireEvent.change(screen.getByLabelText('Manual merge JSON'), {target: {value: '{invalid'}});
+    expect(screen.getByLabelText('Manual merge JSON')).toHaveValue('{invalid');
     fireEvent.click(screen.getByRole('button', {name: 'Save Manual Merge'}));
     await waitFor(() => expect(screen.getByText('Manual merge JSON must be valid JSON.')).toBeInTheDocument());
     expect((await bridge.call('sync.list_conflicts', {})).conflicts).toHaveLength(1);

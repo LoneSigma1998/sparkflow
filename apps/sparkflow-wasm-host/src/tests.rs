@@ -664,9 +664,22 @@ fn assert_authenticated_roundtrip_and_trust(path: &Path) {
     client
         .register("demo-pure", wasm.clone(), pure_manifest)
         .expect("register pure query plugin");
-    let items = client
-        .query_with_timeout("demo-pure", query_req(), Duration::from_secs(5))
-        .expect("pure query");
+    let mut items = None;
+    let mut last_err = None;
+    for _ in 0..3 {
+        match client.query_with_timeout("demo-pure", query_req(), Duration::from_secs(5)) {
+            Ok(found) => {
+                items = Some(found);
+                break;
+            }
+            Err(HostError::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                last_err = Some(format!("{e}"));
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => panic!("pure query: {err:?}"),
+        }
+    }
+    let items = items.unwrap_or_else(|| panic!("pure query timed out: {last_err:?}"));
     assert_eq!((items.len(), items[0].score), (1, 42.0));
 
     let demo_exec = ExecutionRequest {

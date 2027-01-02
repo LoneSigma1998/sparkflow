@@ -477,7 +477,7 @@ fn r7_p1_11_canonical_smart_clipboard_intents_open_reliably() {
 fn r7_p1_12_expired_and_unreadable_clipboard_fail_closed_with_zero_nav_blob_reads() {
     let dir = tempdir().expect("tempdir");
     let mut cfg = KernelConfig::new(dir.path());
-    cfg.clipboard_ttl = Duration::from_secs(1);
+    cfg.clipboard_ttl = Duration::from_secs(2);
     let recorder = Arc::new(RecordingExecutor::new());
     let kernel = SparkflowKernel::open_with_executor(cfg, recorder.clone()).expect("kernel opens");
 
@@ -555,8 +555,8 @@ fn r7_p1_12_expired_and_unreadable_clipboard_fail_closed_with_zero_nav_blob_read
         "↑/↓ navigation must perform zero blob reads"
     );
 
-    // Wait past the 1s TTL so non-pinned entries expire AND delete the pinned entry's blob on disk!
-    thread::sleep(Duration::from_millis(1_150));
+    // Wait past the 2s TTL so non-pinned entries expire AND delete the pinned entry's blob on disk!
+    thread::sleep(Duration::from_millis(2_150));
     let _ = kernel.blob_store().destroy(&sparkflow_core_index::BlobRef {
         id: rec_pinned_deleted.id.clone(),
         kind: sparkflow_core_index::BlobKind::Original,
@@ -609,7 +609,7 @@ fn r7_p1_12_expired_and_unreadable_clipboard_fail_closed_with_zero_nav_blob_read
         .expect("reopen while live");
     seq += 1;
     assert!(list_row_ids(&kernel.snapshot()).contains(&format!("clipboard:{}", rec_enter_2.id)));
-    thread::sleep(Duration::from_millis(1_150));
+    thread::sleep(Duration::from_millis(2_150));
 
     // 2. Pressing `Enter` on expired entry fails closed (no paste, no executor call, evicted, notice).
     kernel

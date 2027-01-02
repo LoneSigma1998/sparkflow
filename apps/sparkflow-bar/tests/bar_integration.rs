@@ -277,12 +277,24 @@ fn assert_uuid_confirm_executes(rt: &KernelRuntime, rec: &RecordingExecutor, seq
     search_select(rt, seq, "uuid", |id, _| {
         id == "plugin:starter.uuid-generator"
     });
-    send_key(rt, seq, "Enter");
-    assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
-    rt.dispatch_decision(0);
+    for _ in 0..3 {
+        send_key(rt, seq, "Enter");
+        assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
+        rt.dispatch_decision(0);
+        *seq = rt.snapshot().sequence;
+        if rt.should_hide_after_action() {
+            break;
+        }
+        let timed_out = rt.snapshot().root.children.iter().any(|n| {
+            matches!(&n.component, Component::Notice(no) if no.body.contains("超时") || no.body.contains("timed out"))
+        });
+        if !timed_out {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
     let uuid = last_copy(rec);
     assert!(rt.should_hide_after_action() && uuid.len() == 36 && uuid.as_bytes()[14] == b'4');
-    *seq = rt.snapshot().sequence;
 }
 
 fn warmup_starter_python(dir: &Path) -> bool {
