@@ -3,6 +3,8 @@
 
 #[path = "plugin_exec.rs"]
 mod plugin_exec;
+#[path = "plugin_fs.rs"]
+mod plugin_fs;
 #[path = "plugin_integrity.rs"]
 mod plugin_integrity;
 #[path = "plugin_invoke.rs"]
@@ -11,8 +13,8 @@ mod plugin_invoke;
 pub(crate) mod plugin_reaper;
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
@@ -38,6 +40,11 @@ pub use plugin_invoke::{
     PackageTrustInfo, PluginInvokeRequest, PluginInvokeResult, WorkflowCapabilityIr,
     WorkflowEdgeIr, WorkflowIrMeta, WorkflowNodeIr, WorkflowResourceIr,
 };
+
+pub(crate) use plugin_fs::read_bounded;
+#[cfg(test)]
+use plugin_fs::read_bounded_file;
+use plugin_fs::resolve_safe_path;
 
 use plugin_exec::{
     AsyncRequest, AsyncSink, BridgeChannels, BridgeCore, ExecTask, StdoutJob, WasmManifestRaw,
@@ -627,93 +634,6 @@ pub(crate) fn non_empty(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn resolve_safe_path(plugin_dir: &Path, raw: &str) -> Result<PathBuf, PluginError> {
-    let err = || PluginError::UnsafePath(raw.to_owned());
-    if raw.is_empty()
-        || raw.contains(['\0', '*', '?'])
-        || raw.starts_with(['/', '\\'])
-        || raw.as_bytes().get(1) == Some(&b':')
-    {
-        return Err(err());
-    }
-    let (mut cur, mut depth) = (plugin_dir.to_path_buf(), 0usize);
-    for comp in Path::new(raw).components() {
-        let Component::Normal(part) = comp else {
-            return Err(err());
-        };
-        depth += 1;
-        cur.push(part);
-        if fs::symlink_metadata(&cur)
-            .map_err(|_| err())?
-            .file_type()
-            .is_symlink()
-        {
-            return Err(err());
-        }
-    }
-    let meta = fs::symlink_metadata(&cur).map_err(|_| err())?;
-    if depth == 0 || meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(err());
-    }
-    let (root, target) = (fs::canonicalize(plugin_dir)?, fs::canonicalize(&cur)?);
-    target.starts_with(&root).then_some(target).ok_or_else(err)
-}
-
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
-const O_NOFOLLOW: i32 = 0x8000;
-#[cfg(all(
-    target_os = "linux",
-    not(any(target_arch = "arm", target_arch = "aarch64"))
-))]
-const O_NOFOLLOW: i32 = 0x20000;
-
-#[cfg(unix)]
-fn open_regular_nofollow(path: &Path, raw: &str) -> Result<fs::File, PluginError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| match e.raw_os_error() {
-            Some(40) if cfg!(target_os = "linux") => PluginError::UnsafePath(raw.to_owned()),
-            Some(62) if cfg!(not(target_os = "linux")) => PluginError::UnsafePath(raw.to_owned()),
-            Some(31) if cfg!(target_os = "freebsd") => PluginError::UnsafePath(raw.to_owned()),
-            _ => PluginError::Io(e),
-        })
-}
-
-#[cfg(windows)]
-fn open_regular_nofollow(path: &Path, raw: &str) -> Result<fs::File, PluginError> {
-    let sm = fs::symlink_metadata(path).map_err(|_| PluginError::UnsafePath(raw.to_owned()))?;
-    if sm.file_type().is_symlink() || !sm.is_file() {
-        return Err(PluginError::UnsafePath(raw.to_owned()));
-    }
-    Ok(fs::File::open(path)?)
-}
-
-fn read_bounded_file(path: &Path, raw: &str, max: usize) -> Result<Vec<u8>, PluginError> {
-    let too_big = || PluginError::InvalidManifest(format!("exceeds {max}"));
-    let file = open_regular_nofollow(path, raw)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(PluginError::UnsafePath(raw.to_owned()));
-    }
-    let len = meta.len();
-    if len > max as u64 {
-        return Err(too_big());
-    }
-    let mut buf = Vec::with_capacity(len as usize);
-    file.take(max as u64 + 1).read_to_end(&mut buf)?;
-    (buf.len() <= max).then_some(buf).ok_or_else(too_big)
-}
-
-pub(crate) fn read_bounded(root: &Path, name: &str, max: usize) -> Result<Vec<u8>, PluginError> {
-    let path = resolve_safe_path(root, name)?;
-    read_bounded_file(&path, name, max)
-}
-
 fn find_sibling_binary(name: &str) -> Option<PathBuf> {
     let dir = env::current_exe().ok()?.parent()?.to_path_buf();
     let cand = dir.join(format!("{name}{}", if cfg!(windows) { ".exe" } else { "" }));
@@ -1206,5 +1126,36 @@ mod tests {
                 Err(PluginError::UnsafePath(_))
             ));
         }
+    }
+
+    #[test]
+    fn drop_kills_children_and_joins_all_drainers_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        add_script(
+            tmp.path(),
+            "hang.plugin",
+            "hg",
+            "#!/bin/sh\nsleep 30 &\nwhile true; do sleep 1; done\n",
+            "@echo off\r\n:l\r\ngoto l\r\n",
+            Some(120),
+        );
+        let bridge = bridge_for(tmp.path());
+        let live_drainers = Arc::clone(&bridge.core.live_drainers);
+        let active_children = bridge.core.active_children.clone();
+        assert_eq!(live_drainers.load(Ordering::Acquire), 4);
+        bridge.query_async("hg go", 1, Arc::new(|_, _| {}));
+        let start = Instant::now();
+        while active_children.active_pids().is_empty()
+            && start.elapsed() < Duration::from_millis(500)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!active_children.active_pids().is_empty(), "child must run");
+        let t0 = Instant::now();
+        drop(bridge);
+        let budget = Duration::from_millis(if cfg!(windows) { 2000 } else { 800 });
+        assert!(t0.elapsed() < budget, "Drop blocked: {:?}", t0.elapsed());
+        assert_eq!(live_drainers.load(Ordering::Acquire), 0, "stuck drainers");
+        assert!(active_children.active_pids().is_empty(), "leaked children");
     }
 }
