@@ -36,6 +36,8 @@ mod tests_m6;
 #[cfg(test)]
 mod tests_round6_hardening;
 #[cfg(test)]
+mod tests_round7_hardening;
+#[cfg(test)]
 mod tests_smart_clipboard;
 #[cfg(test)]
 mod tests_smart_clipboard_ui;
@@ -58,7 +60,9 @@ pub use executor::{
     trusted_windows_system_exe, try_trusted_windows_system_exe, validate_https_url, validate_path,
     validate_windows_system_executable, verified_windows_system_root,
 };
-pub use external_workflow::{ApprovedExternalExecution, ExternalAuthorization};
+pub use external_workflow::{
+    ApprovedExternalExecution, ExternalAuthorization, ExternalWorkflowTrust,
+};
 pub use files::{
     DirectoryBrowseResult, DirectoryEntry, FileBuffer, FileEntry, FileError, FileManager,
     MAX_DIR_BROWSE_ITEMS, browse_directory_query, directory_search_items, file_search_items,
@@ -73,6 +77,9 @@ pub use smart_clipboard::{
 };
 pub use snippets::{
     ExpandedSnippet, Snippet, SnippetStore, expand_snippet, snippet_search_items, snippets_from_map,
+};
+pub use sparkflow_core_capability::{
+    GrantApprovalSource, capability_floor_effect, is_inherently_sensitive_capability,
 };
 pub use universal_actions::{
     ActionCatalog, ActionOrigin, ContextualAction, FocusStatus, ResourceKind, UniversalAction,

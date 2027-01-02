@@ -15,12 +15,15 @@ use sparkflow_core_search::SearchItem;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
-pub(crate) use crate::smart_clipboard_semantic::is_open_smart_clipboard_hotkey;
 pub use crate::smart_clipboard_semantic::{
     HybridSemanticScore, hybrid_semantic_score, redact_sensitive_text,
+};
+pub(crate) use crate::smart_clipboard_semantic::{
+    PrecomputedSemanticDoc, PreparedSemanticQuery, is_open_smart_clipboard_hotkey,
 };
 pub(crate) use crate::smart_clipboard_time::{
     days_in_month, first_weekday_of_month, now_unix_secs, parse_iso_calendar_day,
@@ -314,22 +317,43 @@ pub(crate) struct SmartClipboardNotice {
     pub is_warning: bool,
 }
 
+#[derive(Clone, Debug)]
+struct CachedPreviewEntry {
+    entry: SmartClipboardEntry,
+    semantic_doc: Arc<PrecomputedSemanticDoc>,
+}
+
 /// Bounded in-memory preview cache for Smart Clipboard items so `↑`/`↓` selection switches
-/// and view filter updates never re-read SQLite or Encrypted Blob Store.
+/// and view filter updates never re-read SQLite or Encrypted Blob Store, and redacted
+/// semantic documents are precomputed once on insert/update (`P1-20`).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SmartClipboardPreviewCache {
-    entries: HashMap<String, SmartClipboardEntry>,
+    entries: HashMap<String, CachedPreviewEntry>,
     order: VecDeque<String>,
 }
 
 impl SmartClipboardPreviewCache {
     pub fn get(&self, record_id: &str) -> Option<&SmartClipboardEntry> {
-        self.entries.get(record_id)
+        self.entries.get(record_id).map(|item| &item.entry)
+    }
+
+    pub fn get_semantic_doc(&self, record_id: &str) -> Option<&PrecomputedSemanticDoc> {
+        self.entries
+            .get(record_id)
+            .map(|item| item.semantic_doc.as_ref())
     }
 
     pub fn insert(&mut self, record_id: String, entry: SmartClipboardEntry) {
+        let combined = format!(
+            "{} {} {}",
+            entry.title, entry.source_app, entry.preview_text
+        );
+        let cached = CachedPreviewEntry {
+            entry,
+            semantic_doc: Arc::new(PrecomputedSemanticDoc::from_text(&combined)),
+        };
         if let Some(existing) = self.entries.get_mut(&record_id) {
-            *existing = entry;
+            *existing = cached;
             return;
         }
         while self.entries.len() >= MAX_PREVIEW_CACHE_ENTRIES {
@@ -339,7 +363,7 @@ impl SmartClipboardPreviewCache {
             self.entries.remove(&oldest);
         }
         self.order.push_back(record_id.clone());
-        self.entries.insert(record_id, entry);
+        self.entries.insert(record_id, cached);
     }
 
     pub fn remove(&mut self, record_id: &str) {
@@ -447,12 +471,8 @@ impl SmartClipboardSession {
     pub fn ensure_calendar_initialized(&mut self) {
         if self.calendar_year == 0 || !(1..=12).contains(&self.calendar_month) {
             self.sync_calendar_to_active_date();
-        }
-        if self.calendar_focused_day.is_none() {
-            self.calendar_focused_day = Some(
-                self.selected_calendar_day()
-                    .unwrap_or_else(|| self.local_today_ymd()),
-            );
+        } else if self.valid_visible_focused_day().is_none() {
+            self.sync_calendar_focus_to_visible_month();
         }
     }
 
@@ -465,6 +485,47 @@ impl SmartClipboardSession {
         self.calendar_focused_day = Some(day);
     }
 
+    /// Synchronizes `calendar_focused_day` into a valid selectable day inside the currently
+    /// displayed `(calendar_year, calendar_month)` (`P1-16`).
+    pub fn sync_calendar_focus_to_visible_month(&mut self) {
+        if self.calendar_year == 0 || !(1..=12).contains(&self.calendar_month) {
+            self.sync_calendar_to_active_date();
+            return;
+        }
+        let today = self.local_today_ymd();
+        if (self.calendar_year, self.calendar_month) > (today.0, today.1) {
+            self.calendar_focused_day = None;
+            return;
+        }
+        let preferred_day = self
+            .calendar_focused_day
+            .map(|(_, _, day)| day)
+            .or_else(|| self.selected_calendar_day().map(|(_, _, day)| day))
+            .unwrap_or(today.2);
+        let max_day = days_in_month(self.calendar_year, self.calendar_month);
+        let mut day = preferred_day.clamp(1, max_day);
+        if (self.calendar_year, self.calendar_month) == (today.0, today.1) {
+            day = day.min(today.2);
+        }
+        self.calendar_focused_day = Some((self.calendar_year, self.calendar_month, day));
+    }
+
+    /// Returns `Some((year, month, day))` ONLY if `calendar_focused_day` is a valid,
+    /// non-future selectable day in the currently displayed `(calendar_year, calendar_month)`.
+    pub fn valid_visible_focused_day(&self) -> Option<(i32, u32, u32)> {
+        let (year, month, day) = self.calendar_focused_day?;
+        if year != self.calendar_year || month != self.calendar_month {
+            return None;
+        }
+        if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+            return None;
+        }
+        if (year, month, day) > self.local_today_ymd() {
+            return None;
+        }
+        Some((year, month, day))
+    }
+
     /// Steps the focused calendar day by `delta` days (`±1` or `±7`), clamped at local today,
     /// and synchronizes `(calendar_year, calendar_month)` across month/year boundaries.
     pub fn step_calendar_focus(&mut self, delta: i64) -> (i32, u32, u32) {
@@ -472,7 +533,7 @@ impl SmartClipboardSession {
         let today_days =
             days_from_civil(i64::from(today.0), i64::from(today.1), i64::from(today.2));
         let base = self
-            .calendar_focused_day
+            .valid_visible_focused_day()
             .or_else(|| self.selected_calendar_day())
             .unwrap_or(today);
         let base_days = days_from_civil(i64::from(base.0), i64::from(base.1), i64::from(base.2));
@@ -507,6 +568,7 @@ impl SmartClipboardSession {
             self.calendar_year = year;
             self.calendar_month = month as u32;
         }
+        self.sync_calendar_focus_to_visible_month();
     }
 
     pub fn days_with_entries_in_month(&self, year: i32, month: u32) -> HashSet<u32> {
@@ -575,6 +637,39 @@ impl SmartClipboardSession {
         self.cached_latest_plain_text = None;
         self.preview_cache.clear();
         self.notice = None;
+    }
+
+    pub fn evict_expired_entries(&mut self, now: u64) {
+        let mut expired_ids = Vec::new();
+        for entry in &self.cached_vault_entries {
+            if !entry.pinned
+                && entry.expires_at > 0
+                && entry.expires_at <= now
+                && let Some(id) = entry.record_id.as_deref()
+            {
+                expired_ids.push(id.to_owned());
+            }
+        }
+        for id in expired_ids {
+            self.preview_cache.remove(&id);
+        }
+        self.cached_vault_entries
+            .retain(|entry| entry.pinned || entry.expires_at == 0 || entry.expires_at > now);
+        self.entries
+            .retain(|entry| entry.pinned || entry.expires_at == 0 || entry.expires_at > now);
+        self.cached_latest_plain_text = self
+            .cached_vault_entries
+            .iter()
+            .find(|entry| entry.kind == ClipboardItemKind::Text)
+            .or_else(|| self.cached_vault_entries.first())
+            .map(|entry| entry.copy_payload.clone());
+    }
+
+    pub fn invalidate_all_clipboard_cache(&mut self) {
+        self.preview_cache.clear();
+        self.cached_vault_entries.clear();
+        self.cached_vault_generation = None;
+        self.cached_latest_plain_text = None;
     }
 
     pub fn invalidate_record(&mut self, record_id: &str) {
@@ -668,20 +763,13 @@ impl SmartClipboardSession {
                 }
             }
             self.preview_cache.retain_ids(&live_ids);
-            self.cached_latest_plain_text = hydrated
-                .iter()
-                .find(|entry| entry.kind == ClipboardItemKind::Text)
-                .or_else(|| hydrated.first())
-                .map(|entry| entry.copy_payload.clone());
             self.cached_vault_entries = hydrated;
             self.cached_vault_generation = Some(vault_generation);
         }
+        self.evict_expired_entries(now);
 
         let mut candidates = Vec::new();
         for entry in &self.cached_vault_entries {
-            if !entry.pinned && entry.expires_at > 0 && entry.expires_at <= now {
-                continue;
-            }
             if !self.category.matches(entry.kind) {
                 continue;
             }
@@ -723,12 +811,20 @@ impl SmartClipboardSession {
 
         let mut ranked = Vec::new();
         if semantic_mode {
+            let prepared = PreparedSemanticQuery::new(&self.keyword);
             for mut entry in candidates {
-                let combined = format!(
-                    "{} {} {}",
-                    entry.title, entry.source_app, entry.preview_text
-                );
-                let score = hybrid_semantic_score(&self.keyword, &combined, entry.created_at, now);
+                let score = if let Some(rec_id) = entry.record_id.as_deref()
+                    && let Some(cached_doc) = self.preview_cache.get_semantic_doc(rec_id)
+                {
+                    prepared.score_precomputed(cached_doc, entry.created_at, now)
+                } else {
+                    let combined = format!(
+                        "{} {} {}",
+                        entry.title, entry.source_app, entry.preview_text
+                    );
+                    let doc = PrecomputedSemanticDoc::from_text(&combined);
+                    prepared.score_precomputed(&doc, entry.created_at, now)
+                };
                 if self.keyword.is_empty() || score.matched {
                     entry.score = score.total;
                     ranked.push(entry);
@@ -826,6 +922,7 @@ pub(crate) fn infer_mime_from_path(path: &Path) -> Option<&'static str> {
         "webp" => Some("image/webp"),
         "gif" => Some("image/gif"),
         "heic" => Some("image/heic"),
+        "bmp" => Some("image/bmp"),
         "mp4" => Some("video/mp4"),
         "mov" => Some("video/quicktime"),
         "mkv" => Some("video/x-matroska"),
@@ -838,7 +935,7 @@ pub(crate) fn infer_mime_from_path(path: &Path) -> Option<&'static str> {
 fn kind_from_path(path: &Path) -> Option<ClipboardItemKind> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "heic" => Some(ClipboardItemKind::Image),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "heic" | "bmp" => Some(ClipboardItemKind::Image),
         "mp4" | "mov" | "mkv" | "webm" | "m4v" => Some(ClipboardItemKind::Video),
         _ => None,
     }
@@ -899,10 +996,8 @@ fn entry_from_clipboard_record(
             .unwrap_or_else(|| format!("{} · {}", kind.label(), content_type)),
         _ => single_line_excerpt(&copy_payload, 72),
     };
-    let file_size_bytes = media_path
-        .as_deref()
-        .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-        .unwrap_or(record.byte_len as u64);
+    // P1-13: Never stat untrusted clipboard media paths from Core; store record metadata only.
+    let file_size_bytes = record.byte_len as u64;
     let char_count = copy_payload.chars().count();
     let line_count = copy_payload.lines().count().max(1);
     SmartClipboardEntry {

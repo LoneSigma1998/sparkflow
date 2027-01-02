@@ -4,12 +4,14 @@ use crate::{
     executor::{ExecutionEffect, ExecutionOutcome},
     kernel::{KernelError, MutableState, PendingExecution, PermissionChoice, SparkflowKernel},
     kernel_helpers::{
-        WorkflowTrustMetadata, build_trust_binding, external_authorization_request, unix_seconds,
+        WorkflowTrustMetadata, build_trust_binding, effective_external_signer,
+        execution_effect_from_class, external_authorization_request, unix_seconds,
         validate_external_trust_metadata,
     },
 };
 use sparkflow_core_capability::{
-    AuthorizationDecision, AuthorizationRequest, CapabilityBroker, DenialReason, Policy, Signature,
+    AuthorizationDecision, AuthorizationRequest, CapabilityBroker, DenialReason,
+    GrantApprovalSource, Policy, Signature,
 };
 use sparkflow_ui_protocol::{
     KeyboardReducer, KeyboardState, UiIntent, UiIntentKind, UiLimits, UiStateSnapshot,
@@ -23,12 +25,15 @@ use std::{
 const MAX_EXTERNAL_BROKERS: usize = 256;
 const MAX_EXTERNAL_GRANTS: usize = 1_024;
 
+pub type ExternalWorkflowTrust = WorkflowTrustMetadata;
+
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum ExternalAuthorization {
     Authorized {
         grant_id: String,
         audit_event_id: String,
+        approval_source: GrantApprovalSource,
     },
     ConfirmationRequired {
         snapshot: UiStateSnapshot,
@@ -43,6 +48,7 @@ pub struct ApprovedExternalExecution {
     pub resource: String,
     pub raw_parameters: serde_json::Value,
     pub grant_id: String,
+    pub approval_source: GrantApprovalSource,
     pub choice: PermissionChoice,
     pub workflow_hash: String,
     pub dependency_lock_hash: String,
@@ -61,6 +67,7 @@ pub(crate) struct PendingExternalWorkflow {
 pub(crate) struct ActiveExternalGrant {
     pub(crate) grant_id: String,
     pub(crate) policy_version: String,
+    pub(crate) approval_source: GrantApprovalSource,
 }
 
 #[derive(Debug, Default)]
@@ -95,8 +102,8 @@ impl BoundedExternalGrants {
 
 #[derive(Debug, Default)]
 pub(crate) struct ExternalBrokerPool {
-    brokers: HashMap<(String, String), CapabilityBroker>,
-    order: VecDeque<(String, String)>,
+    brokers: HashMap<(String, String, bool), CapabilityBroker>,
+    order: VecDeque<(String, String, bool)>,
 }
 
 impl ExternalBrokerPool {
@@ -105,8 +112,13 @@ impl ExternalBrokerPool {
         signer: &str,
         policy_version: &str,
         workflow_hash: &str,
+        verified_signature: bool,
     ) -> &mut CapabilityBroker {
-        let key = (signer.to_owned(), policy_version.to_owned());
+        let key = (
+            signer.to_owned(),
+            policy_version.to_owned(),
+            verified_signature,
+        );
         if !self.brokers.contains_key(&key) {
             if self.brokers.len() >= MAX_EXTERNAL_BROKERS
                 && let Some(oldest) = self.order.pop_front()
@@ -116,13 +128,17 @@ impl ExternalBrokerPool {
             let broker = CapabilityBroker::new(
                 Signature {
                     signer: signer.to_owned(),
-                    algorithm: "external-trust".into(),
+                    algorithm: if verified_signature {
+                        "verified-external-trust".into()
+                    } else {
+                        "unverified-local".into()
+                    },
                     value: workflow_hash.to_owned(),
                 },
                 Policy {
                     version: policy_version.to_owned(),
                     allow_pure: true,
-                    allow_reversible: true,
+                    allow_reversible: verified_signature,
                     sensitive_capabilities: Vec::new(),
                 },
             );
@@ -132,6 +148,22 @@ impl ExternalBrokerPool {
         self.brokers
             .get_mut(&key)
             .expect("external broker inserted")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn signature_for(
+        &self,
+        signer: &str,
+        policy_version: &str,
+        verified_signature: bool,
+    ) -> Option<Signature> {
+        self.brokers
+            .get(&(
+                signer.to_owned(),
+                policy_version.to_owned(),
+                verified_signature,
+            ))
+            .map(|broker| broker.signature().clone())
     }
 }
 
@@ -209,7 +241,11 @@ impl SparkflowKernel {
                     "capability denied: BindingMismatch".into(),
                 ));
             }
-            let decision = self.authorize_external_with_pool(&existing.grant_id, &request)?;
+            let decision = self.authorize_external_with_pool(
+                &existing.grant_id,
+                &request,
+                trust.verified_signature,
+            )?;
             match decision {
                 AuthorizationDecision::Allowed => {
                     let record = self.audit.append_value(
@@ -217,17 +253,20 @@ impl SparkflowKernel {
                         serde_json::json!({
                             "workflow_id": trimmed_id,
                             "signer": request.signer,
+                            "verified_signature": trust.verified_signature,
                             "policy_version": request.policy_version,
                             "workflow_hash": request.workflow_hash,
                             "dependency_lock_hash": request.dependency_lock_hash,
                             "resource": request.resource,
                             "grant_id": existing.grant_id,
+                            "approval_source": existing.approval_source,
                             "reused_grant": true,
                         }),
                     )?;
                     return Ok(ExternalAuthorization::Authorized {
                         grant_id: existing.grant_id,
                         audit_event_id: record.id.to_string(),
+                        approval_source: existing.approval_source,
                     });
                 }
                 AuthorizationDecision::Denied(DenialReason::ExpiredGrant)
@@ -240,6 +279,7 @@ impl SparkflowKernel {
                         serde_json::json!({
                             "workflow_id": trimmed_id,
                             "signer": request.signer,
+                            "verified_signature": trust.verified_signature,
                             "policy_version": request.policy_version,
                             "workflow_hash": request.workflow_hash,
                             "dependency_lock_hash": request.dependency_lock_hash,
@@ -255,7 +295,11 @@ impl SparkflowKernel {
         }
 
         let static_grant_id = format!("external-static:{seq}:{}", request.resource);
-        let decision = self.authorize_external_with_pool(&static_grant_id, &request)?;
+        let decision = self.authorize_external_with_pool(
+            &static_grant_id,
+            &request,
+            trust.verified_signature,
+        )?;
         match decision {
             AuthorizationDecision::Allowed => {
                 let record = self.audit.append_value(
@@ -263,17 +307,20 @@ impl SparkflowKernel {
                     serde_json::json!({
                         "workflow_id": trimmed_id,
                         "signer": request.signer,
+                        "verified_signature": trust.verified_signature,
                         "policy_version": request.policy_version,
                         "workflow_hash": request.workflow_hash,
                         "dependency_lock_hash": request.dependency_lock_hash,
                         "resource": request.resource,
                         "grant_id": static_grant_id,
+                        "approval_source": GrantApprovalSource::StaticAllowed,
                         "reused_grant": false,
                     }),
                 )?;
                 Ok(ExternalAuthorization::Authorized {
                     grant_id: static_grant_id,
                     audit_event_id: record.id.to_string(),
+                    approval_source: GrantApprovalSource::StaticAllowed,
                 })
             }
             AuthorizationDecision::RequiresConfirmation { reason } => {
@@ -282,6 +329,7 @@ impl SparkflowKernel {
                     serde_json::json!({
                         "workflow_id": trimmed_id,
                         "signer": request.signer,
+                        "verified_signature": trust.verified_signature,
                         "policy_version": request.policy_version,
                         "workflow_hash": request.workflow_hash,
                         "dependency_lock_hash": request.dependency_lock_hash,
@@ -291,6 +339,7 @@ impl SparkflowKernel {
                 )?;
                 let query = mutable.reducer.state().search_query.clone();
                 let return_selected_index = mutable.reducer.state().selected_index;
+                let effective_effect = execution_effect_from_class(request.effect);
                 mutable.pending = Some(PendingExecution {
                     workflow_id: trimmed_id.to_owned(),
                     request,
@@ -298,7 +347,7 @@ impl SparkflowKernel {
                     display_title: None,
                     external: Some(PendingExternalWorkflow {
                         trust: trust.clone(),
-                        effect,
+                        effect: effective_effect,
                         resource: trimmed_resource.to_owned(),
                         raw_parameters,
                     }),
@@ -322,6 +371,7 @@ impl SparkflowKernel {
                     serde_json::json!({
                         "workflow_id": trimmed_id,
                         "signer": request.signer,
+                        "verified_signature": trust.verified_signature,
                         "policy_version": request.policy_version,
                         "workflow_hash": request.workflow_hash,
                         "dependency_lock_hash": request.dependency_lock_hash,
@@ -357,11 +407,13 @@ impl SparkflowKernel {
         let (workflow_hash, dependency_lock_hash) =
             validate_external_trust_metadata(workflow_id, trust)?;
         let trimmed_id = workflow_id.trim();
+        let effective_signer = effective_external_signer(&trust.signer, trust.verified_signature);
         self.audit.append_value(
             "external_workflow.executed",
             serde_json::json!({
                 "workflow_id": trimmed_id,
-                "signer": trust.signer.trim(),
+                "signer": effective_signer,
+                "verified_signature": trust.verified_signature,
                 "policy_version": trust.policy_version.trim(),
                 "workflow_hash": workflow_hash,
                 "dependency_lock_hash": dependency_lock_hash,
@@ -375,10 +427,24 @@ impl SparkflowKernel {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn external_broker_signature(
+        &self,
+        signer: &str,
+        policy_version: &str,
+        verified_signature: bool,
+    ) -> Option<Signature> {
+        self.external_brokers
+            .lock()
+            .ok()
+            .and_then(|pool| pool.signature_for(signer, policy_version, verified_signature))
+    }
+
     fn authorize_external_with_pool(
         &self,
         grant_id: &str,
         request: &AuthorizationRequest,
+        verified_signature: bool,
     ) -> Result<AuthorizationDecision, KernelError> {
         let mut pool = self
             .external_brokers
@@ -388,6 +454,7 @@ impl SparkflowKernel {
             &request.signer,
             &request.policy_version,
             &request.workflow_hash,
+            verified_signature,
         );
         broker.register_capability(request.capability.clone());
         Ok(broker.authorize(grant_id, request, unix_seconds()))
@@ -402,10 +469,12 @@ impl SparkflowKernel {
         request: AuthorizationRequest,
         ext: PendingExternalWorkflow,
     ) -> Result<(), KernelError> {
+        let verified_signature = ext.trust.verified_signature;
         if matches!(choice, PermissionChoice::Reject) {
             let _ = self.authorize_external_with_pool(
                 &format!("rejected:{sequence}:{}", request.resource),
                 &request,
+                verified_signature,
             )?;
             self.audit.append_value(
                 "capability.rejected",
@@ -413,6 +482,7 @@ impl SparkflowKernel {
                     "action": request.resource,
                     "workflow_id": workflow_id,
                     "signer": request.signer,
+                    "verified_signature": verified_signature,
                     "policy_version": request.policy_version,
                     "workflow_hash": request.workflow_hash,
                     "dependency_lock_hash": request.dependency_lock_hash,
@@ -442,7 +512,7 @@ impl SparkflowKernel {
         let binding = trust_binding
             .grant_binding()
             .map_err(|error| KernelError::Snapshot(format!("{error:?}")))?;
-        let grant_id = format!("confirm-{sequence}-{}", request.resource);
+        let grant_id = format!("user-grant-{sequence}-{}", request.resource);
         {
             let mut pool = self
                 .external_brokers
@@ -452,6 +522,7 @@ impl SparkflowKernel {
                 &request.signer,
                 &request.policy_version,
                 &request.workflow_hash,
+                verified_signature,
             );
             broker.register_capability(request.capability.clone());
             match choice {
@@ -486,6 +557,7 @@ impl SparkflowKernel {
                 ActiveExternalGrant {
                     grant_id: grant_id.clone(),
                     policy_version: request.policy_version.clone(),
+                    approval_source: GrantApprovalSource::UserApproved,
                 },
             );
         }
@@ -495,9 +567,11 @@ impl SparkflowKernel {
                 "action": request.resource,
                 "workflow_id": workflow_id,
                 "signer": request.signer,
+                "verified_signature": verified_signature,
                 "policy_version": request.policy_version,
                 "choice": format!("{choice:?}"),
                 "grant_id": grant_id,
+                "approval_source": GrantApprovalSource::UserApproved,
                 "workflow_hash": request.workflow_hash,
                 "dependency_lock_hash": request.dependency_lock_hash,
                 "external": true,
@@ -510,6 +584,7 @@ impl SparkflowKernel {
             resource: ext.resource,
             raw_parameters: ext.raw_parameters,
             grant_id,
+            approval_source: GrantApprovalSource::UserApproved,
             choice,
             workflow_hash: request.workflow_hash,
             dependency_lock_hash: request.dependency_lock_hash,

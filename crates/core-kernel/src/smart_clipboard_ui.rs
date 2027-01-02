@@ -230,7 +230,7 @@ fn build_month_calendar_node(session: &SmartClipboardSession) -> SemanticNode {
     };
     let month_label = format!("{year:04}年{month:02}月");
     let selected_day = session.selected_calendar_day();
-    let focused_day = session.calendar_focused_day;
+    let focused_day = session.valid_visible_focused_day();
     let days_with_entries = session.days_with_entries_in_month(year, month);
     let total_days = days_in_month(year, month);
     let first_weekday = first_weekday_of_month(year, month);
@@ -366,7 +366,7 @@ fn build_month_calendar_node(session: &SmartClipboardSession) -> SemanticNode {
         let action = format!("sc:cal:day:{iso}");
         let is_today = year == today_year && month == today_month && day == today_day;
         let is_selected = selected_day == Some((year, month, day));
-        let is_focused = selected_day.is_none() && focused_day == Some((year, month, day));
+        let is_focused = !is_selected && focused_day == Some((year, month, day));
         let has_entries = days_with_entries.contains(&day);
 
         let mut tags = Vec::new();

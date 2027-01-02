@@ -16,7 +16,7 @@ use std::{
 use thiserror::Error;
 
 pub(crate) use crate::executor_reaper::{
-    PIPE_TEARDOWN_TOTAL_BUDGET, PipeTeardownReaper, StdinWriteReport,
+    PIPE_TEARDOWN_TOTAL_BUDGET, PipeTeardownReaper, StdinWriteReport, enqueue_detached_wait_only,
     finish_stderr_drainer_with_deadline, finish_stdin_writer_with_deadline,
     handoff_async_command_teardown,
 };
@@ -374,10 +374,17 @@ pub fn build_command_spec_for_platform(
                 TargetPlatform::MacOs => {
                     CommandSpec::detached("qlmanage", vec!["-p".into(), clean])
                 }
-                TargetPlatform::Windows => CommandSpec::detached(
-                    resolve_windows_system_exe_for_platform(WINDOWS_EXPLORER_SUBPATH)?,
-                    vec![clean],
-                ),
+                TargetPlatform::Windows => {
+                    if !is_safe_windows_quicklook_path(&clean) {
+                        return Err(ActionError::UnsupportedCommand(format!(
+                            "Windows QuickLook refuses non-previewable or potentially executable file: {clean}"
+                        )));
+                    }
+                    CommandSpec::detached(
+                        resolve_windows_system_exe_for_platform(WINDOWS_EXPLORER_SUBPATH)?,
+                        vec![clean],
+                    )
+                }
                 TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
             };
             Ok(Some(spec))
@@ -901,15 +908,21 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
             }
         }
         LaunchMode::Detached => {
+            let _ = PipeTeardownReaper::global()?;
             command.stdin(Stdio::null()).stderr(Stdio::null());
             let mut child = command.spawn()?;
-            if let Some(status) = child.try_wait()?
-                && !status.success()
-            {
-                return Err(ActionError::ExecutionFailed(format!(
-                    "{} exited immediately with status {}",
-                    spec.program, status
-                )));
+            match child.try_wait()? {
+                Some(status) => {
+                    if !status.success() {
+                        return Err(ActionError::ExecutionFailed(format!(
+                            "{} exited immediately with status {}",
+                            spec.program, status
+                        )));
+                    }
+                }
+                None => {
+                    enqueue_detached_wait_only(child)?;
+                }
             }
             Ok(())
         }
@@ -943,6 +956,31 @@ pub fn default_outcome(request: &ActionRequest) -> ExecutionOutcome {
             ExecutionOutcome::hidden(format!("已执行工作流 {workflow_id}"))
         }
     }
+}
+
+const WINDOWS_SAFE_QUICKLOOK_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "heic", "txt", "md",
+    "markdown", "json", "toml", "yaml", "yml", "csv", "log", "pdf", "mp4", "mov", "webm", "m4v",
+    "mkv", "mp3", "wav", "m4a", "flac", "ogg",
+];
+
+fn is_safe_windows_quicklook_path(clean: &str) -> bool {
+    let file_name = clean.rsplit(['\\', '/']).next().unwrap_or_default();
+    if file_name.is_empty()
+        || file_name.ends_with('.')
+        || file_name.ends_with(' ')
+        || file_name.contains(':')
+    {
+        return false;
+    }
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    if ext.is_empty() {
+        return false;
+    }
+    let lower = ext.to_ascii_lowercase();
+    WINDOWS_SAFE_QUICKLOOK_EXTENSIONS.contains(&lower.as_str())
 }
 
 fn resolve_terminal_dir(path: &str) -> String {

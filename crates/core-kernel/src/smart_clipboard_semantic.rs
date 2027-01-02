@@ -2,7 +2,6 @@
 //! and Smart Clipboard keyboard shortcut parsing.
 
 use crate::smart_clipboard::ClipboardItemKind;
-use std::collections::HashSet;
 
 pub(crate) const SEMANTIC_MIN_OVERLAP: f64 = 0.08;
 
@@ -44,53 +43,59 @@ fn redact_pem_blocks(input: &str) -> String {
 }
 
 fn redact_structured_kv_line(line: &str) -> String {
-    const SENSITIVE_KEYS: &[&str] = &[
-        "password",
-        "passwd",
-        "pwd",
-        "secret",
-        "api_key",
-        "apikey",
-        "api-key",
-        "access_key",
-        "access_token",
-        "refresh_token",
-        "auth_token",
-        "private_key",
-        "client_secret",
-        "token",
+    const SENSITIVE_KEYS: &[&[u8]] = &[
+        b"password",
+        b"passwd",
+        b"pwd",
+        b"secret",
+        b"api_key",
+        b"apikey",
+        b"api-key",
+        b"access_key",
+        b"access_token",
+        b"refresh_token",
+        b"auth_token",
+        b"private_key",
+        b"client_secret",
+        b"token",
     ];
-    let mut result = String::with_capacity(line.len());
     let bytes = line.as_bytes();
+    let lower_bytes: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+    let mut result = String::new();
+    let mut copy_from = 0;
     let mut idx = 0;
     while idx < bytes.len() {
-        let remaining = &line[idx..];
-        let lower = remaining.to_ascii_lowercase();
-        let matched_key = SENSITIVE_KEYS.iter().find_map(|key| {
-            if lower.starts_with(key) {
-                let after = &remaining[key.len()..];
-                let sep_offset = after
-                    .bytes()
-                    .take_while(|b| matches!(b, b' ' | b'\t' | b'"' | b'\''))
-                    .count();
-                let sep = after.as_bytes().get(sep_offset).copied();
-                if matches!(sep, Some(b'=' | b':')) {
-                    let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
-                    if boundary_ok {
-                        return Some((key.len(), sep_offset + 1));
+        let boundary_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let matched_key =
+            if boundary_ok && matches!(lower_bytes[idx], b'p' | b's' | b'a' | b'r' | b'c' | b't') {
+                let lower_rem = &lower_bytes[idx..];
+                SENSITIVE_KEYS.iter().find_map(|key| {
+                    if lower_rem.starts_with(key) {
+                        let after = &bytes[idx + key.len()..];
+                        let sep_offset = after
+                            .iter()
+                            .take_while(|b| matches!(b, b' ' | b'\t' | b'"' | b'\''))
+                            .count();
+                        let sep = after.get(sep_offset).copied();
+                        if matches!(sep, Some(b'=' | b':')) {
+                            return Some((key.len(), sep_offset + 1));
+                        }
                     }
-                }
-            }
-            None
-        });
+                    None
+                })
+            } else {
+                None
+            };
         if let Some((key_len, after_sep)) = matched_key {
             let prefix_end = idx + key_len + after_sep;
-            result.push_str(&line[idx..prefix_end]);
             let mut value_idx = prefix_end;
             while value_idx < bytes.len() && matches!(bytes[value_idx], b' ' | b'\t') {
-                result.push(bytes[value_idx] as char);
                 value_idx += 1;
             }
+            if result.is_empty() {
+                result.reserve(line.len());
+            }
+            result.push_str(&line[copy_from..value_idx]);
             let quoted = value_idx < bytes.len() && matches!(bytes[value_idx], b'"' | b'\'');
             if quoted {
                 let quote = bytes[value_idx];
@@ -109,63 +114,78 @@ fn redact_structured_kv_line(line: &str) -> String {
                 }
             }
             result.push_str("[REDACTED]");
+            copy_from = value_idx;
             idx = value_idx;
             continue;
         }
-        let ch = remaining.chars().next().unwrap_or_default();
-        result.push(ch);
-        idx += ch.len_utf8();
+        if bytes[idx] < 0x80 {
+            idx += 1;
+        } else {
+            idx += line[idx..].chars().next().map_or(1, char::len_utf8);
+        }
     }
+    if copy_from == 0 {
+        return line.to_owned();
+    }
+    result.push_str(&line[copy_from..]);
     result
 }
 
 fn redact_inline_tokens(line: &str) -> String {
-    let mut output = String::with_capacity(line.len());
+    let mut output = String::new();
     let mut after_bearer = false;
-    let mut cursor = 0;
-    for (start, token) in split_with_spans(line) {
-        output.push_str(&line[cursor..start]);
+    let mut copy_from = 0;
+    let mut token_start: Option<usize> = None;
+    let mut redacted_any = false;
+
+    let mut process_token = |start: usize, end: usize| {
+        let token = &line[start..end];
         let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
-        if after_bearer {
+        let replacement = if after_bearer {
             after_bearer = false;
             if trimmed.len() >= 8 {
-                output.push_str("[REDACTED_TOKEN]");
-                cursor = start + token.len();
-                continue;
+                Some("[REDACTED_TOKEN]")
+            } else {
+                None
             }
-        }
-        if trimmed.eq_ignore_ascii_case("bearer") {
+        } else if trimmed.eq_ignore_ascii_case("bearer") {
             after_bearer = true;
-            output.push_str(token);
+            None
         } else if is_jwt_token(trimmed) {
-            output.push_str("[REDACTED_JWT]");
+            Some("[REDACTED_JWT]")
         } else if is_prefixed_secret_key(trimmed) {
-            output.push_str("[REDACTED_KEY]");
+            Some("[REDACTED_KEY]")
         } else {
-            output.push_str(token);
+            None
+        };
+        if let Some(repl) = replacement {
+            if !redacted_any {
+                output.reserve(line.len());
+                redacted_any = true;
+            }
+            output.push_str(&line[copy_from..start]);
+            output.push_str(repl);
+            copy_from = end;
         }
-        cursor = start + token.len();
-    }
-    output.push_str(&line[cursor..]);
-    output
-}
+    };
 
-fn split_with_spans(line: &str) -> Vec<(usize, &str)> {
-    let mut spans = Vec::new();
-    let mut start = None;
     for (idx, ch) in line.char_indices() {
         if ch.is_whitespace() {
-            if let Some(begin) = start.take() {
-                spans.push((begin, &line[begin..idx]));
+            if let Some(start) = token_start.take() {
+                process_token(start, idx);
             }
-        } else if start.is_none() {
-            start = Some(idx);
+        } else if token_start.is_none() {
+            token_start = Some(idx);
         }
     }
-    if let Some(begin) = start {
-        spans.push((begin, &line[begin..]));
+    if let Some(start) = token_start {
+        process_token(start, line.len());
     }
-    spans
+    if !redacted_any {
+        return line.to_owned();
+    }
+    output.push_str(&line[copy_from..]);
+    output
 }
 
 fn is_jwt_token(token: &str) -> bool {
@@ -228,6 +248,93 @@ pub struct HybridSemanticScore {
     pub matched: bool,
 }
 
+/// Precomputed, redacted, lowercased candidate document with sorted feature hashes
+/// so repeated local semantic searches run in sub-millisecond $O(n)$ time (`P1-20`).
+#[derive(Clone, Debug)]
+pub(crate) struct PrecomputedSemanticDoc {
+    redacted_lower: String,
+    feature_hashes: Vec<u64>,
+}
+
+impl PrecomputedSemanticDoc {
+    pub(crate) fn from_text(text: &str) -> Self {
+        let redacted_lower = redact_sensitive_text(text).to_ascii_lowercase();
+        let feature_hashes = extract_semantic_feature_hashes(&redacted_lower);
+        Self {
+            redacted_lower,
+            feature_hashes,
+        }
+    }
+}
+
+/// Normalized semantic query prepared once per search across all candidates (`P1-20`).
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedSemanticQuery {
+    clean_lower: String,
+    terms: Vec<String>,
+    feature_hashes: Vec<u64>,
+}
+
+impl PreparedSemanticQuery {
+    pub(crate) fn new(query: &str) -> Self {
+        let redacted = redact_sensitive_text(query);
+        let clean_lower = redacted.trim().to_ascii_lowercase();
+        let terms = clean_lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|term| !term.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let feature_hashes = extract_semantic_feature_hashes(&clean_lower);
+        Self {
+            clean_lower,
+            terms,
+            feature_hashes,
+        }
+    }
+
+    pub(crate) fn score_precomputed(
+        &self,
+        doc: &PrecomputedSemanticDoc,
+        created_at_secs: u64,
+        now_secs: u64,
+    ) -> HybridSemanticScore {
+        let recency = recency_score(created_at_secs, now_secs);
+        if self.clean_lower.is_empty() {
+            let total = 0.55 + 0.35 + 0.10 * recency;
+            return HybridSemanticScore {
+                lexical: 1.0,
+                semantic: 1.0,
+                recency,
+                total,
+                matched: true,
+            };
+        }
+
+        let lexical = if doc.redacted_lower.contains(&self.clean_lower) {
+            1.0
+        } else if self.terms.is_empty() {
+            0.0
+        } else {
+            let matched = self
+                .terms
+                .iter()
+                .filter(|term| doc.redacted_lower.contains(term.as_str()))
+                .count();
+            (matched as f64 / self.terms.len() as f64) * 0.85
+        };
+        let semantic = sorted_feature_overlap(&self.feature_hashes, &doc.feature_hashes);
+        let total = 0.55 * lexical + 0.35 * semantic + 0.10 * recency;
+        let matched = lexical > 0.0 || semantic >= SEMANTIC_MIN_OVERLAP;
+        HybridSemanticScore {
+            lexical,
+            semantic,
+            recency,
+            total,
+            matched,
+        }
+    }
+}
+
 /// Computes `0.55 * lexical + 0.35 * semantic_ngram_token_overlap + 0.10 * recency`
 /// strictly on redacted candidate text with zero network calls.
 pub fn hybrid_semantic_score(
@@ -236,32 +343,9 @@ pub fn hybrid_semantic_score(
     created_at_secs: u64,
     now_secs: u64,
 ) -> HybridSemanticScore {
-    let redacted_candidate = redact_sensitive_text(candidate_text);
-    let redacted_query = redact_sensitive_text(query);
-    let clean_query = redacted_query.trim();
-    let recency = recency_score(created_at_secs, now_secs);
-    if clean_query.is_empty() {
-        let total = 0.55 + 0.35 + 0.10 * recency;
-        return HybridSemanticScore {
-            lexical: 1.0,
-            semantic: 1.0,
-            recency,
-            total,
-            matched: true,
-        };
-    }
-
-    let lexical = lexical_similarity(clean_query, &redacted_candidate);
-    let semantic = semantic_ngram_token_overlap(clean_query, &redacted_candidate);
-    let total = 0.55 * lexical + 0.35 * semantic + 0.10 * recency;
-    let matched = lexical > 0.0 || semantic >= SEMANTIC_MIN_OVERLAP;
-    HybridSemanticScore {
-        lexical,
-        semantic,
-        recency,
-        total,
-        matched,
-    }
+    let prepared = PreparedSemanticQuery::new(query);
+    let doc = PrecomputedSemanticDoc::from_text(candidate_text);
+    prepared.score_precomputed(&doc, created_at_secs, now_secs)
 }
 
 fn recency_score(created_at_secs: u64, now_secs: u64) -> f64 {
@@ -272,33 +356,32 @@ fn recency_score(created_at_secs: u64, now_secs: u64) -> f64 {
     (1.0 / (1.0 + age_secs / 86_400.0)).clamp(0.0, 1.0)
 }
 
-fn lexical_similarity(query: &str, candidate: &str) -> f64 {
-    let q_lower = query.to_ascii_lowercase();
-    let c_lower = candidate.to_ascii_lowercase();
-    if c_lower.contains(&q_lower) {
-        return 1.0;
-    }
-    let terms = q_lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|term| !term.is_empty())
-        .collect::<Vec<_>>();
-    if terms.is_empty() {
+fn sorted_feature_overlap(q_features: &[u64], c_features: &[u64]) -> f64 {
+    if q_features.is_empty() || c_features.is_empty() {
         return 0.0;
     }
-    let matched = terms.iter().filter(|term| c_lower.contains(*term)).count();
-    (matched as f64 / terms.len() as f64) * 0.85
-}
-
-fn semantic_ngram_token_overlap(query: &str, candidate: &str) -> f64 {
-    let q_features = extract_semantic_features(query);
-    if q_features.is_empty() {
-        return 0.0;
-    }
-    let c_features = extract_semantic_features(candidate);
-    if c_features.is_empty() {
-        return 0.0;
-    }
-    let intersection = q_features.intersection(&c_features).count() as f64;
+    let intersection = if q_features.len().saturating_mul(16) < c_features.len() {
+        q_features
+            .iter()
+            .filter(|hash| c_features.binary_search(hash).is_ok())
+            .count() as f64
+    } else {
+        let mut i = 0;
+        let mut j = 0;
+        let mut count = 0_usize;
+        while i < q_features.len() && j < c_features.len() {
+            match q_features[i].cmp(&c_features[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    count += 1;
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        count as f64
+    };
     if intersection == 0.0 {
         return 0.0;
     }
@@ -312,28 +395,57 @@ fn semantic_ngram_token_overlap(query: &str, candidate: &str) -> f64 {
     (0.70 * coverage + 0.30 * jaccard).clamp(0.0, 1.0)
 }
 
-fn extract_semantic_features(text: &str) -> HashSet<String> {
-    let mut features = HashSet::new();
-    let lower = text.to_ascii_lowercase();
-    let mut ascii_word = String::new();
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn hash_feature_bytes(tag: u8, bytes: &[u8]) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS ^ u64::from(tag);
+    hash = hash.wrapping_mul(FNV_PRIME);
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(FNV_PRIME);
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn hash_feature_chars(tag: u8, chars: &[char]) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS ^ u64::from(tag);
+    hash = hash.wrapping_mul(FNV_PRIME);
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(FNV_PRIME);
+    for &ch in chars {
+        let mut buf = [0_u8; 4];
+        for &byte in ch.encode_utf8(&mut buf).as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    hash
+}
+
+fn extract_semantic_feature_hashes(lower_text: &str) -> Vec<u64> {
+    let mut features = Vec::new();
+    let mut ascii_start: Option<usize> = None;
     let mut cjk_run = Vec::new();
-    for ch in lower.chars() {
+    for (idx, ch) in lower_text.char_indices() {
         if ch.is_ascii_alphanumeric() {
             if !cjk_run.is_empty() {
                 push_cjk_ngrams(&cjk_run, &mut features);
                 cjk_run.clear();
             }
-            ascii_word.push(ch);
+            if ascii_start.is_none() {
+                ascii_start = Some(idx);
+            }
         } else if is_cjk(ch) {
-            if !ascii_word.is_empty() {
-                push_ascii_ngrams(&ascii_word, &mut features);
-                ascii_word.clear();
+            if let Some(start) = ascii_start.take() {
+                push_ascii_ngrams(&lower_text[start..idx], &mut features);
             }
             cjk_run.push(ch);
         } else {
-            if !ascii_word.is_empty() {
-                push_ascii_ngrams(&ascii_word, &mut features);
-                ascii_word.clear();
+            if let Some(start) = ascii_start.take() {
+                push_ascii_ngrams(&lower_text[start..idx], &mut features);
             }
             if !cjk_run.is_empty() {
                 push_cjk_ngrams(&cjk_run, &mut features);
@@ -341,35 +453,35 @@ fn extract_semantic_features(text: &str) -> HashSet<String> {
             }
         }
     }
-    if !ascii_word.is_empty() {
-        push_ascii_ngrams(&ascii_word, &mut features);
+    if let Some(start) = ascii_start {
+        push_ascii_ngrams(&lower_text[start..], &mut features);
     }
     if !cjk_run.is_empty() {
         push_cjk_ngrams(&cjk_run, &mut features);
     }
+    features.sort_unstable();
+    features.dedup();
     features
 }
 
-fn push_ascii_ngrams(word: &str, out: &mut HashSet<String>) {
-    if word.len() >= 2 {
-        out.insert(format!("w:{word}"));
-    }
+fn push_ascii_ngrams(word: &str, out: &mut Vec<u64>) {
     let bytes = word.as_bytes();
+    if bytes.len() >= 2 {
+        out.push(hash_feature_bytes(b'w', bytes));
+    }
     if bytes.len() >= 3 {
         for window in bytes.windows(3) {
-            if let Ok(gram) = std::str::from_utf8(window) {
-                out.insert(format!("g3:{gram}"));
-            }
+            out.push(hash_feature_bytes(b'g', window));
         }
     }
 }
 
-fn push_cjk_ngrams(chars: &[char], out: &mut HashSet<String>) {
+fn push_cjk_ngrams(chars: &[char], out: &mut Vec<u64>) {
     for &ch in chars {
-        out.insert(format!("c1:{ch}"));
+        out.push(hash_feature_chars(b'1', &[ch]));
     }
     for window in chars.windows(2) {
-        out.insert(format!("c2:{}{}", window[0], window[1]));
+        out.push(hash_feature_chars(b'2', window));
     }
 }
 
@@ -398,7 +510,11 @@ pub(crate) fn is_open_smart_clipboard_hotkey(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "cmd+shift+v"
+        "open-smart-clipboard"
+            | "smart-clipboard-toggle"
+            | "open_smart_clipboard"
+            | "smart_clipboard_toggle"
+            | "cmd+shift+v"
             | "shift+cmd+v"
             | "command+shift+v"
             | "shift+command+v"
@@ -501,7 +617,14 @@ pub(crate) fn parse_smart_clipboard_shortcut(
     }
     if matches!(
         lower.as_str(),
-        "shift+cmd+c"
+        "cmd+c"
+            | "command+c"
+            | "super+c"
+            | "meta+c"
+            | "ctrl+c"
+            | "control+c"
+            | "⌘c"
+            | "shift+cmd+c"
             | "cmd+shift+c"
             | "shift+command+c"
             | "command+shift+c"
