@@ -9,7 +9,9 @@ mod apps_and_system;
 mod calculator;
 mod clipboard;
 mod executor;
+mod executor_reaper;
 mod executor_validation;
+mod executor_win_root;
 mod external_workflow;
 mod files;
 mod kernel;
@@ -49,8 +51,8 @@ pub use executor::{
     ActionError, ActionExecutor, ActionKind, ActionRequest, CommandSpec, DEFAULT_SYNC_TIMEOUT,
     ExecutionEffect, ExecutionOutcome, LaunchMode, NoopExecutor, OsActionExecutor, RecordedAction,
     RecordingExecutor, TargetPlatform, build_command_spec, build_command_spec_for_platform,
-    execute_command_spec, trusted_windows_system_exe, validate_https_url, validate_path,
-    validate_windows_system_executable,
+    execute_command_spec, immutable_windows_system_root, trusted_windows_system_exe,
+    validate_https_url, validate_path, validate_windows_system_executable,
 };
 pub use external_workflow::{ApprovedExternalExecution, ExternalAuthorization};
 pub use files::{

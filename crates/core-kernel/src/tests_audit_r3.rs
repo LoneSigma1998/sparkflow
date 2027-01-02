@@ -1,21 +1,24 @@
-//! Regression tests for Codex Round 3 & Round 4 findings:
-//! R3-P1-5 / R4-P1-5 (stderr drainer cancellation & guaranteed worker/fd join),
-//! R4-P1-6 (deadline-bounded chunked stdin writer & guaranteed join), and
-//! R3-P1-7 (exported `validate_windows_system_executable` helper).
+//! Regression tests for Codex Round 3, Round 4 & Round 5 findings:
+//! R3-P1-5 / R4-P1-5 / R5-P1-5 (bounded pipe teardown & ownership-transferring `PipeTeardownReaper`),
+//! R4-P1-6 (deadline-bounded chunked stdin writer & guaranteed join),
+//! R3-P1-7 (exported `validate_windows_system_executable` helper), and
+//! R5-P1-8 (immutable Windows system root ignoring `SystemRoot`/`WINDIR` + handle-based validation).
 
 use crate::executor::{finish_stderr_drainer, finish_stdin_writer};
-use crate::validate_windows_system_executable;
+use crate::executor_reaper::PipeTeardownReaper;
 #[cfg(unix)]
 use crate::{CommandSpec, LaunchMode, execute_command_spec};
+use crate::{
+    immutable_windows_system_root, trusted_windows_system_exe, validate_windows_system_executable,
+};
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
 use std::thread;
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 #[cfg(unix)]
@@ -122,7 +125,7 @@ fn r3_p1_5_finish_stderr_drainer_joins_reader_thread_on_eof_and_cancel() {
         while !cancel_late_worker.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(5));
         }
-        thread::sleep(Duration::from_millis(190));
+        thread::sleep(Duration::from_millis(165));
         let _ = tx_late.try_send("bounded-late-stderr".into());
         exited_late_worker.store(true, Ordering::Release);
     });
@@ -275,5 +278,307 @@ fn r3_p1_7_validate_windows_system_executable_enforces_regular_non_symlink_file(
         let err = validate_windows_system_executable(&link)
             .expect_err("symlinked executable must fail closed");
         assert!(err.to_string().contains("symlink"), "got: {err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn r5_p1_5_escaped_descendant_never_blocks_action_path_and_reaper_joins_handle() {
+    let dir = tempdir().expect("tempdir");
+    let done_file = dir.path().join("escaped-done.txt");
+    let reaper = PipeTeardownReaper::global();
+    let enqueued_before = reaper.enqueued_count();
+    let joined_before = reaper.joined_count();
+
+    // Spawn a child that creates a session-escaped (`setsid`) descendant keeping
+    // stderr (fd 2) open for ~600ms, then completes a handshake before the parent
+    // exits 0 so the descendant has already escaped the process group before teardown.
+    let spec = if Path::new("/usr/bin/perl").exists() {
+        CommandSpec {
+            program: "/usr/bin/perl".into(),
+            args: vec![
+                "-MPOSIX=setsid".into(),
+                "-e".into(),
+                r#"
+                    my $done = $ARGV[0];
+                    pipe(my $r, my $w) or die $!;
+                    my $pid = fork();
+                    die $! unless defined $pid;
+                    if ($pid == 0) {
+                        close($r);
+                        setsid();
+                        syswrite($w, "1");
+                        close($w);
+                        select(undef, undef, undef, 0.65);
+                        open(my $fh, ">", $done) and close($fh);
+                        exit 0;
+                    }
+                    close($w);
+                    my $buf = "";
+                    sysread($r, $buf, 1);
+                    close($r);
+                    exit 0;
+                "#
+                .into(),
+                done_file.to_string_lossy().into_owned(),
+            ],
+            stdin: None,
+            env: Vec::new(),
+            current_dir: None,
+            launch_mode: LaunchMode::WaitWithTimeout(Duration::from_secs(5)),
+        }
+    } else {
+        CommandSpec {
+            program: "python3".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+import os, sys, time
+done = sys.argv[1]
+r, w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r)
+    os.setsid()
+    os.write(w, b"1")
+    os.close(w)
+    time.sleep(0.65)
+    with open(done, "w") as fh:
+        fh.write("done")
+    os._exit(0)
+os.close(w)
+os.read(r, 1)
+os.close(r)
+"#
+                .into(),
+                done_file.to_string_lossy().into_owned(),
+            ],
+            stdin: None,
+            env: Vec::new(),
+            current_dir: None,
+            launch_mode: LaunchMode::WaitWithTimeout(Duration::from_secs(5)),
+        }
+    };
+
+    let start = Instant::now();
+    execute_command_spec(&spec).expect("normal exit must not hang on setsid descendant");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "R5-P1-5: escaped setsid descendant must never block action path (<450ms), took {elapsed:?}"
+    );
+    assert!(
+        !done_file.exists(),
+        "action path must return while the 650ms escaped setsid descendant is still alive"
+    );
+    assert!(
+        reaper.enqueued_count() > enqueued_before,
+        "drainer JoinHandle must be transferred to PipeTeardownReaper"
+    );
+
+    // Wait for the escaped descendant to finish sleeping and close stderr, then confirm
+    // PipeTeardownReaper actually joins the transferred drainer handle.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if done_file.exists() && reaper.joined_count() > joined_before {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        done_file.exists(),
+        "escaped setsid descendant did not finish within timeout"
+    );
+    assert!(
+        reaper.joined_count() > joined_before,
+        "PipeTeardownReaper must join the transferred drainer JoinHandle once stderr closes"
+    );
+}
+
+#[test]
+fn r5_p1_5_finish_drainer_and_stdin_writer_hand_off_blocked_threads_to_reaper() {
+    let reaper = PipeTeardownReaper::global();
+
+    // 1. Simulated blocked stderr drainer staying open for 700ms (past 250ms bounded teardown).
+    let enqueued_stderr_before = reaper.enqueued_count();
+    let joined_stderr_before = reaper.joined_count();
+    let cancel_stderr = Arc::new(AtomicBool::new(false));
+    let exited_stderr = Arc::new(AtomicBool::new(false));
+    let (tx_stderr, rx_stderr) = mpsc::sync_channel::<String>(1);
+    let exited_stderr_worker = Arc::clone(&exited_stderr);
+    let handle_stderr = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(700));
+        let _ = tx_stderr.try_send("late-escaped-stderr".into());
+        exited_stderr_worker.store(true, Ordering::Release);
+    });
+
+    let start_stderr = Instant::now();
+    let stderr_out = finish_stderr_drainer(&cancel_stderr, rx_stderr, handle_stderr, 0);
+    let elapsed_stderr = start_stderr.elapsed();
+    assert!(
+        elapsed_stderr < Duration::from_millis(450),
+        "finish_stderr_drainer must return promptly (<450ms), took {elapsed_stderr:?}"
+    );
+    assert!(stderr_out.is_empty());
+    assert!(cancel_stderr.load(Ordering::Acquire));
+    assert!(
+        !exited_stderr.load(Ordering::Acquire),
+        "finish_stderr_drainer must return before the 700ms blocked thread finishes"
+    );
+    assert!(
+        reaper.enqueued_count() > enqueued_stderr_before,
+        "stderr handle must be handed off to PipeTeardownReaper"
+    );
+    assert!(
+        reaper.pending_count() >= 1,
+        "reaper must retain pending ownership while blocked thread is still running"
+    );
+
+    // 2. Simulated blocked stdin writer staying open for 700ms (past 250ms bounded teardown).
+    let enqueued_stdin_before = reaper.enqueued_count();
+    let joined_stdin_before = reaper.joined_count();
+    let cancel_stdin = Arc::new(AtomicBool::new(false));
+    let exited_stdin = Arc::new(AtomicBool::new(false));
+    let (tx_stdin, rx_stdin) = mpsc::sync_channel::<std::io::Result<()>>(1);
+    let exited_stdin_worker = Arc::clone(&exited_stdin);
+    let handle_stdin = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(700));
+        let _ = tx_stdin.try_send(Ok(()));
+        exited_stdin_worker.store(true, Ordering::Release);
+    });
+
+    let start_stdin = Instant::now();
+    let stdin_err = finish_stdin_writer(&cancel_stdin, rx_stdin, handle_stdin, 0);
+    let elapsed_stdin = start_stdin.elapsed();
+    assert!(
+        elapsed_stdin < Duration::from_millis(450),
+        "finish_stdin_writer must return promptly (<450ms), took {elapsed_stdin:?}"
+    );
+    assert!(stdin_err.is_none());
+    assert!(cancel_stdin.load(Ordering::Acquire));
+    assert!(
+        !exited_stdin.load(Ordering::Acquire),
+        "finish_stdin_writer must return before the 700ms blocked thread finishes"
+    );
+    assert!(
+        reaper.enqueued_count() > enqueued_stdin_before,
+        "stdin handle must be handed off to PipeTeardownReaper"
+    );
+
+    // Both transferred handles must be joined cleanly by PipeTeardownReaper once unblocked.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if exited_stderr.load(Ordering::Acquire)
+            && exited_stdin.load(Ordering::Acquire)
+            && reaper.joined_count() >= joined_stderr_before + 2
+            && reaper.joined_count() > joined_stdin_before
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        exited_stderr.load(Ordering::Acquire) && exited_stdin.load(Ordering::Acquire),
+        "both simulated blocked workers must have completed"
+    );
+    assert!(
+        reaper.joined_count() >= joined_stderr_before + 2,
+        "PipeTeardownReaper must join both transferred JoinHandles once unblocked"
+    );
+}
+
+#[test]
+fn r5_p1_8_poisoned_system_root_and_windir_env_cannot_redirect_trusted_exe() {
+    const CHILD_MARKER: &str = "SPARKFLOW_TEST_R5_P1_8_POISONED_ENV_CHILD";
+    if std::env::var_os(CHILD_MARKER).is_some() {
+        assert_eq!(
+            std::env::var("SystemRoot").ok().as_deref(),
+            Some(r"C:\EvilAttacker")
+        );
+        assert_eq!(
+            std::env::var("WINDIR").ok().as_deref(),
+            Some(r"C:\EvilAttacker")
+        );
+        let resolved = trusted_windows_system_exe(r"System32\taskkill.exe");
+        assert!(
+            !resolved.to_ascii_lowercase().contains("evilattacker"),
+            "R5-P1-8: poisoned SystemRoot/WINDIR redirected trusted_windows_system_exe to {resolved}"
+        );
+        let root = immutable_windows_system_root();
+        let expected = format!(
+            "{}\\System32\\taskkill.exe",
+            root.to_string_lossy().trim_end_matches(['\\', '/'])
+        );
+        assert_eq!(resolved, expected);
+        assert!(
+            resolved
+                .to_ascii_lowercase()
+                .ends_with(r"\windows\system32\taskkill.exe"),
+            "expected immutable Windows system root executable path, got {resolved}"
+        );
+        return;
+    }
+
+    let current_exe = std::env::current_exe().expect("current test executable");
+    let mut cmd = std::process::Command::new(current_exe);
+    cmd.args([
+        "--exact",
+        "tests_audit_r3::r5_p1_8_poisoned_system_root_and_windir_env_cannot_redirect_trusted_exe",
+        "--nocapture",
+    ])
+    .env(CHILD_MARKER, "1")
+    .env("SystemRoot", r"C:\EvilAttacker")
+    .env("WINDIR", r"C:\EvilAttacker");
+    #[cfg(not(windows))]
+    {
+        cmd.env("SYSTEMROOT", r"C:\EvilAttacker");
+    }
+    let output = cmd.output().expect("spawn poisoned-env subprocess");
+    assert!(
+        output.status.success(),
+        "poisoned-env child test failed: status={:?}\nstdout={}\nstderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn r5_p1_8_validate_windows_system_executable_rejects_relative_traversal_and_symlink_ancestors() {
+    let dir = tempdir().expect("tempdir");
+    let real_dir = dir.path().join("real_bin");
+    std::fs::create_dir_all(&real_dir).expect("create real_bin");
+    let regular = real_dir.join("taskkill.exe");
+    std::fs::write(&regular, b"MZ-stub").expect("write stub");
+
+    // 1. Valid absolute regular file in real directory passes.
+    validate_windows_system_executable(&regular).expect("regular file in real dir passes");
+
+    // 2. Relative path fails closed.
+    let rel_err = validate_windows_system_executable(Path::new("taskkill.exe"))
+        .expect_err("relative path must fail closed");
+    assert!(rel_err.to_string().contains("relative"), "got: {rel_err}");
+
+    // 3. Parent traversal (`..`) fails closed even if target exists.
+    let traversal = real_dir.join("..").join("real_bin").join("taskkill.exe");
+    let trav_err = validate_windows_system_executable(&traversal)
+        .expect_err("parent traversal must fail closed");
+    assert!(
+        trav_err.to_string().contains("traversal"),
+        "got: {trav_err}"
+    );
+
+    // 4. Symlinked ancestor directory fails closed on Unix.
+    #[cfg(unix)]
+    {
+        let symlink_dir = dir.path().join("symlink_bin");
+        std::os::unix::fs::symlink(&real_dir, &symlink_dir).expect("create symlink dir");
+        let via_symlink_dir = symlink_dir.join("taskkill.exe");
+        let anc_err = validate_windows_system_executable(&via_symlink_dir)
+            .expect_err("symlinked ancestor directory must fail closed");
+        assert!(
+            anc_err.to_string().contains("symlinked ancestor"),
+            "got: {anc_err}"
+        );
     }
 }

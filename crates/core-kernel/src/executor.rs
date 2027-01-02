@@ -15,18 +15,22 @@ use std::{
 };
 use thiserror::Error;
 
+pub(crate) use crate::executor_reaper::{finish_stderr_drainer, finish_stdin_writer};
 pub use crate::executor_validation::{validate_https_url, validate_path};
+#[cfg(any(windows, test))]
+pub(crate) use crate::executor_win_root::is_under_windows_system_root;
+use crate::executor_win_root::is_windows_absolute_path;
+pub use crate::executor_win_root::{
+    immutable_windows_system_root, trusted_windows_system_exe, validate_windows_system_executable,
+};
 
 const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
 const MAX_STDERR_BYTES: usize = 4_096;
 const STDERR_CHUNK_SIZE: usize = 512;
 const STDIN_CHUNK_SIZE: usize = 4_096;
-const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(50);
-const STDERR_POST_KILL_GRACE: Duration = Duration::from_millis(150);
 const SYNC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
-const DEFAULT_WINDOWS_SYSTEM_ROOT: &str = "C:\\Windows";
 const WINDOWS_POWERSHELL_SUBPATH: &str = "System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 const WINDOWS_EXPLORER_SUBPATH: &str = "explorer.exe";
 const WINDOWS_RUNDLL32_SUBPATH: &str = "System32\\rundll32.exe";
@@ -583,104 +587,7 @@ pub fn execute_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
     run_command_spec(spec)
 }
 
-/// Resolves an absolute, `%SystemRoot%`-anchored Windows system executable path
-/// (falling back to `C:\Windows` if `%SystemRoot%` is unset, non-absolute, or contains `..`).
-pub fn trusted_windows_system_exe(rel_subpath: &str) -> String {
-    let env_val = std::env::var("SystemRoot")
-        .ok()
-        .or_else(|| std::env::var("SYSTEMROOT").ok());
-    let root = resolve_windows_system_root_from(env_val.as_deref());
-    let clean_subpath = rel_subpath
-        .trim_start_matches(['\\', '/'])
-        .replace('/', "\\");
-    format!("{root}\\{clean_subpath}")
-}
-
-pub(crate) fn resolve_windows_system_root_from(env_value: Option<&str>) -> String {
-    match env_value {
-        Some(raw) if is_valid_windows_system_root(raw) => {
-            raw.trim().trim_end_matches('\\').to_owned()
-        }
-        _ => DEFAULT_WINDOWS_SYSTEM_ROOT.to_owned(),
-    }
-}
-
-fn is_valid_windows_system_root(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let without_trailing = trimmed.trim_end_matches('\\');
-    let bytes = without_trailing.as_bytes();
-    if bytes.len() <= 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\'
-    {
-        return false;
-    }
-    if without_trailing.bytes().any(|b| {
-        b == 0
-            || b == b'\r'
-            || b == b'\n'
-            || b == b'/'
-            || matches!(
-                b,
-                b'&' | b'|' | b';' | b'<' | b'>' | b'^' | b'%' | b'"' | b'`'
-            )
-    }) {
-        return false;
-    }
-    !without_trailing
-        .split('\\')
-        .skip(1)
-        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-}
-
-fn is_windows_absolute_path(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    let is_drive =
-        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
-    let is_unc = path.starts_with("\\\\") && path.len() > 2;
-    is_drive || is_unc
-}
-
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub(crate) fn is_under_windows_system_root(program: &str, system_root: &str) -> bool {
-    let norm_root = format!(
-        "{}\\",
-        system_root
-            .trim_end_matches(['\\', '/'])
-            .replace('/', "\\")
-            .to_ascii_lowercase()
-    );
-    let norm_prog = program.replace('/', "\\").to_ascii_lowercase();
-    norm_prog.starts_with(&norm_root)
-}
-
-/// Validates that a resolved Windows system executable path exists, is not a symlink,
-/// and refers to a regular file before execution.
-pub fn validate_windows_system_executable(path: &Path) -> Result<(), ActionError> {
-    validate_system_executable_path(path)
-}
-
-pub(crate) fn validate_system_executable_path(path: &Path) -> Result<(), ActionError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|err| {
-        ActionError::ExecutionFailed(format!(
-            "cannot inspect system executable {}: {err}",
-            path.display()
-        ))
-    })?;
-    if metadata.file_type().is_symlink() {
-        return Err(ActionError::ExecutionFailed(format!(
-            "refusing to execute symlinked system executable: {}",
-            path.display()
-        )));
-    }
-    if !metadata.file_type().is_file() {
-        return Err(ActionError::ExecutionFailed(format!(
-            "system executable is not a regular file: {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-fn kill_process_tree_by_pid(pid: u32) {
+pub(crate) fn kill_process_tree_by_pid(pid: u32) {
     if pid == 0 {
         return;
     }
@@ -763,84 +670,13 @@ fn spawn_stdin_writer(
     Ok((rx, handle))
 }
 
-pub(crate) fn finish_stdin_writer(
-    cancel: &AtomicBool,
-    rx: mpsc::Receiver<std::io::Result<()>>,
-    handle: thread::JoinHandle<()>,
-    child_pid: u32,
-) -> Option<std::io::Error> {
-    cancel.store(true, Ordering::Release);
-    let result = match rx.recv_timeout(STDERR_DRAIN_GRACE) {
-        Ok(res) => res,
-        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            kill_process_tree_by_pid(child_pid);
-            match rx.recv_timeout(STDERR_POST_KILL_GRACE) {
-                Ok(res) => res,
-                Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if !handle.is_finished() {
-                        kill_process_tree_by_pid(child_pid);
-                    }
-                    rx.recv_timeout(STDERR_POST_KILL_GRACE).unwrap_or(Ok(()))
-                }
-            }
-        }
-    };
-    let _ = handle.join();
-    match result {
-        Err(err) => Some(err),
-        Ok(()) => rx.try_recv().ok().and_then(Result::err),
-    }
-}
-
-pub(crate) fn finish_stderr_drainer(
-    cancel: &AtomicBool,
-    rx: mpsc::Receiver<String>,
-    handle: thread::JoinHandle<()>,
-    child_pid: u32,
-) -> String {
-    let text = match rx.recv_timeout(STDERR_DRAIN_GRACE) {
-        Ok(text) => {
-            cancel.store(true, Ordering::Release);
-            text
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            cancel.store(true, Ordering::Release);
-            String::new()
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            cancel.store(true, Ordering::Release);
-            kill_process_tree_by_pid(child_pid);
-            match rx.recv_timeout(STDERR_POST_KILL_GRACE) {
-                Ok(text) => text,
-                Err(mpsc::RecvTimeoutError::Disconnected) => String::new(),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if !handle.is_finished() {
-                        kill_process_tree_by_pid(child_pid);
-                    }
-                    rx.recv_timeout(STDERR_POST_KILL_GRACE).unwrap_or_default()
-                }
-            }
-        }
-    };
-    let _ = handle.join();
-    if text.is_empty() {
-        rx.try_recv().unwrap_or_default()
-    } else {
-        text
-    }
-}
-
 fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
     #[cfg(windows)]
     {
-        let env_val = std::env::var("SystemRoot")
-            .ok()
-            .or_else(|| std::env::var("SYSTEMROOT").ok());
-        let root = resolve_windows_system_root_from(env_val.as_deref());
-        if is_under_windows_system_root(&spec.program, &root) {
-            validate_system_executable_path(Path::new(&spec.program))?;
+        let root = immutable_windows_system_root();
+        let root_str = root.to_string_lossy();
+        if is_under_windows_system_root(&spec.program, &root_str) {
+            validate_windows_system_executable(Path::new(&spec.program))?;
         }
     }
 
