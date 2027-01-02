@@ -240,37 +240,37 @@ fn finish_authorized_plugin(
             }
         };
 
+    if executed && Instant::now() >= exec_deadline {
+        let error_msg = "plugin invocation timed out before side-effect commit";
+        let redacted = redacted_variable_audit(&inv.plugin, &inv.request);
+        let outcome = ExecutionOutcome::keep_open(false, format!("插件执行超时: {error_msg}"));
+        let _ = kernel.record_external_execution(
+            &inv.workflow_id,
+            &inv.trust,
+            outcome.clone(),
+            json!({
+                "plugin_id": inv.plugin.id,
+                "kind": kind_label(&inv.plugin.kind),
+                "grant_id": grant_id,
+                "resource": redacted.resource,
+                "used_wasm_host": used_wasm_host,
+                "executed": false,
+                "error": error_msg,
+                "arg": inv.request.arg,
+                "args": inv.request.args,
+                "modifier": inv.request.modifier,
+                "variable_keys": redacted.variable_keys,
+                "variable_count": redacted.variable_count,
+                "variable_values_sha256": redacted.variable_values_sha256,
+                "invocation_inputs_sha256": redacted.invocation_inputs_sha256,
+                "variables": redacted.redacted_variables,
+            }),
+        );
+        return outcome;
+    }
     let copy_text = resolve_copy_payload(inv, invoke_copy.as_deref(), &output_text);
     let mut copy_error: Option<String> = None;
     if executed && let Some(ref text) = copy_text {
-        if Instant::now() >= exec_deadline {
-            let error_msg = "plugin invocation timed out before side-effect commit";
-            let redacted = redacted_variable_audit(&inv.plugin, &inv.request);
-            let outcome = ExecutionOutcome::keep_open(false, format!("插件执行超时: {error_msg}"));
-            let _ = kernel.record_external_execution(
-                &inv.workflow_id,
-                &inv.trust,
-                outcome.clone(),
-                json!({
-                    "plugin_id": inv.plugin.id,
-                    "kind": kind_label(&inv.plugin.kind),
-                    "grant_id": grant_id,
-                    "resource": redacted.resource,
-                    "used_wasm_host": used_wasm_host,
-                    "executed": false,
-                    "error": error_msg,
-                    "arg": inv.request.arg,
-                    "args": inv.request.args,
-                    "modifier": inv.request.modifier,
-                    "variable_keys": redacted.variable_keys,
-                    "variable_count": redacted.variable_count,
-                    "variable_values_sha256": redacted.variable_values_sha256,
-                    "invocation_inputs_sha256": redacted.invocation_inputs_sha256,
-                    "variables": redacted.redacted_variables,
-                }),
-            );
-            return outcome;
-        }
         let req = ActionRequest {
             workflow_id: inv.workflow_id.clone(),
             kind: ActionKind::CopyText {
@@ -1129,20 +1129,16 @@ mod tests {
         let dir = plugins_dir.path().join("deadline-copy");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(file), body).unwrap();
-        fs::write(
-            dir.join("workflow.toml"),
-            format!(
-                "schema_version = 1\nid = \"deadline.copy\"\nname = \"DeadlineCopy\"\nkeyword = \"dc\"\ndescription = \"Deadline check\"\nscript = \"{file}\"\ninterpreter = \"{interp}\"\n"
-            ),
-        )
-        .unwrap();
+        let toml = format!(
+            "schema_version = 1\nid = \"deadline.copy\"\nname = \"DeadlineCopy\"\nkeyword = \"dc\"\nscript = \"{file}\"\ninterpreter = \"{interp}\"\n"
+        );
+        fs::write(dir.join("workflow.toml"), toml).unwrap();
 
         let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None);
         assert_eq!(reg.len(), 1, "warnings: {:?}", reg.warnings());
         let bridge = WarmPluginBridge::with_options(reg, 1, None);
         let kernel = SparkflowKernel::open(KernelConfig::new(data_dir.path())).unwrap();
         let executor = RecordingExecutor::new();
-
         let PreparedPluginAction::Invoke(inv) = prepare_plugin_invocation(
             &kernel,
             &bridge,
@@ -1155,37 +1151,37 @@ mod tests {
             panic!("expected Invoke");
         };
 
-        let outcome = finish_authorized_plugin(
-            &kernel,
-            &executor,
-            &inv,
-            "grant-expired-deadline",
-            Some(Ok(PluginInvokeResult {
+        let mut empty_inv = inv.clone();
+        empty_inv.request.arg.clear();
+        empty_inv.request.copy_text = None;
+        let past = Instant::now() - Duration::from_millis(1);
+        for (case_inv, grant, out, copy) in [
+            (&inv, "grant-expired-copy", "NO_COPY", Some("NO_COPY")),
+            (&empty_inv, "grant-expired-empty", "", None),
+        ] {
+            let res = PluginInvokeResult {
                 executed: true,
                 used_wasm_host: false,
-                output_text: "SHOULD_NOT_COPY".into(),
-                copy_text: Some("SHOULD_NOT_COPY".into()),
+                output_text: out.into(),
+                copy_text: copy.map(str::to_owned),
                 events: Vec::new(),
                 message: "ok".into(),
-            })),
-            Instant::now() - Duration::from_millis(1),
-        );
-
-        assert!(!outcome.executed && !outcome.should_hide_panel);
-        assert!(
-            executor.recorded().is_empty(),
-            "expired exec_deadline must execute ZERO CopyText actions: {:?}",
-            executor.recorded()
-        );
+            };
+            let out =
+                finish_authorized_plugin(&kernel, &executor, case_inv, grant, Some(Ok(res)), past);
+            assert!(!out.executed && !out.should_hide_panel);
+        }
+        assert!(executor.recorded().is_empty());
         let audit = kernel.audit_log().query(&Default::default()).unwrap();
-        assert!(
-            audit.iter().any(|r| {
+        let timeout_hits = audit
+            .iter()
+            .filter(|r| {
                 r.event_type == "external_workflow.executed"
                     && r.payload["executed"] == false
                     && r.payload["details"]["error"]
                         == "plugin invocation timed out before side-effect commit"
-            }),
-            "expected timeout audit record, got: {audit:?}"
-        );
+            })
+            .count();
+        assert_eq!(timeout_hits, 2, "audit: {audit:?}");
     }
 }
