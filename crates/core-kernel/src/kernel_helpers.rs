@@ -513,7 +513,9 @@ pub(crate) fn authorization_request_with_metadata(
             "missing policy_version in trust metadata".into(),
         ));
     }
-    if trimmed_id.starts_with("plugin:") && metadata.signer.trim() == BUILTIN_SIGNER {
+    if strip_ascii_prefix_ignore_case(trimmed_id, "plugin:").is_some()
+        && metadata.signer.trim() == BUILTIN_SIGNER
+    {
         return Err(KernelError::Snapshot(
             "external plugin:* workflow must not use builtin signer".into(),
         ));
@@ -586,7 +588,9 @@ pub(crate) fn authorization_request_with_metadata(
         } else {
             let effect = if trimmed_id.starts_with("app:")
                 || trimmed_id.starts_with("file:")
-                || trimmed_id.starts_with("web:")
+                || strip_ascii_prefix_ignore_case(trimmed_id, "web:").is_some()
+                || strip_ascii_prefix_ignore_case(trimmed_id, "https://").is_some()
+                || strip_ascii_prefix_ignore_case(trimmed_id, "http://").is_some()
                 || trimmed_id.starts_with("system:")
             {
                 EffectClass::Reversible
@@ -658,11 +662,14 @@ fn workflow_action_tag(workflow_id: &str) -> &'static str {
         "open_terminal"
     } else if workflow_id.starts_with("file:") {
         "open_file"
-    } else if workflow_id.starts_with("calc:") {
+    } else if strip_ascii_prefix_ignore_case(workflow_id, "calc:").is_some() {
         "copy_calc"
-    } else if workflow_id.starts_with("text:copy:") {
+    } else if strip_ascii_prefix_ignore_case(workflow_id, "text:copy:").is_some() {
         "copy_text"
-    } else if workflow_id.starts_with("web:") {
+    } else if strip_ascii_prefix_ignore_case(workflow_id, "web:").is_some()
+        || strip_ascii_prefix_ignore_case(workflow_id, "https://").is_some()
+        || strip_ascii_prefix_ignore_case(workflow_id, "http://").is_some()
+    {
         "open_url"
     } else if workflow_id.starts_with("clipboard:") {
         "paste_clipboard"
@@ -675,50 +682,184 @@ fn workflow_action_tag(workflow_id: &str) -> &'static str {
     }
 }
 
-/// Converts a workflow ID into a ResourceScope-safe exact identifier while preserving
-/// exact target identity and still failing closed on null bytes and `..` traversal.
-/// Strips sensitive query/fragment/userinfo components from `web:*` URLs and redacts
-/// inline payloads from `calc:*` and `text:copy:*` workflows.
-fn normalize_scope_resource(workflow_id: &str) -> String {
-    if workflow_id.is_empty() {
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() >= prefix.len()
+        && input.is_char_boundary(prefix.len())
+        && input[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn sanitize_url_body(url: &str) -> String {
+    let trimmed = url.trim();
+    let origin_and_path = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let without_userinfo = if let Some((scheme, rest)) = origin_and_path.split_once("://") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        let (authority, path_rest) = rest
+            .split_once('/')
+            .map_or((rest, None), |(auth, path)| (auth, Some(path)));
+        let clean_authority = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        match path_rest {
+            Some(path) => format!("{scheme_lower}://{clean_authority}/{path}"),
+            None => format!("{scheme_lower}://{clean_authority}"),
+        }
+    } else {
+        let (head, tail) = origin_and_path
+            .split_once('/')
+            .map_or((origin_and_path, None), |(h, t)| (h, Some(t)));
+        let clean_head = head.rsplit_once('@').map_or(head, |(_, host)| host);
+        match tail {
+            Some(path) => format!("{clean_head}/{path}"),
+            None => clean_head.to_owned(),
+        }
+    };
+    without_userinfo
+        .replace("://", "/")
+        .trim_end_matches('/')
+        .replace(['*', '?', '[', '\\'], "_")
+        .trim_start_matches('/')
+        .to_owned()
+}
+
+fn sanitize_plugin_uid(uid: &str) -> String {
+    let trimmed = uid.trim();
+    if let Some(url) = strip_ascii_prefix_ignore_case(trimmed, "web:") {
+        let body = sanitize_url_body(url);
+        return if body.is_empty() {
+            "web/redacted".into()
+        } else {
+            format!("web/{body}")
+        };
+    }
+    if strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some() {
+        return "calc/result".into();
+    }
+    if strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some() {
+        return "clipboard/copy".into();
+    }
+    if trimmed.contains("://") {
+        let body = sanitize_url_body(trimmed);
+        return if body.is_empty() {
+            "redacted".into()
+        } else {
+            body
+        };
+    }
+    if trimmed.contains(['?', '#', '@']) {
+        let before_query = trimmed.split(['?', '#']).next().unwrap_or("");
+        let without_userinfo = before_query
+            .rsplit_once('@')
+            .map_or(before_query, |(_, host)| host);
+        let replaced = without_userinfo.trim().replace(['*', '?', '[', '\\'], "_");
+        let cleaned = replaced.trim_matches('/');
+        return if cleaned.is_empty() {
+            "redacted".into()
+        } else {
+            cleaned.to_owned()
+        };
+    }
+    trimmed.to_owned()
+}
+
+fn sanitize_plugin_workflow_rest(rest: &str) -> String {
+    if let Some((plugin_id, uid)) = rest.split_once(':') {
+        let clean_plugin = if plugin_id.contains(['?', '#', '@']) {
+            sanitize_plugin_uid(plugin_id)
+        } else {
+            plugin_id.trim().to_owned()
+        };
+        let clean_uid = sanitize_plugin_uid(uid);
+        format!("plugin:{clean_plugin}:{clean_uid}")
+    } else {
+        format!("plugin:{}", sanitize_plugin_uid(rest))
+    }
+}
+
+/// Sanitizes any workflow ID before persisting it into `audit.sqlite` so
+/// case-varied `web:` / bare `http(s)://` / `text:copy:` / `calc:` payloads and
+/// `plugin:<plugin_id>:<uid>` IDs with embedded URLs, queries, fragments, or
+/// `userinfo@` credentials never leak plaintext secrets (`P1-3`).
+pub(crate) fn sanitize_audit_workflow_id(workflow_id: &str) -> String {
+    let trimmed = workflow_id.trim();
+    if trimmed.is_empty() {
         return "workflow:empty".into();
     }
+    if strip_ascii_prefix_ignore_case(trimmed, "web:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "https://").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "http://").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some()
+    {
+        return normalize_scope_resource(trimmed);
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "plugin:") {
+        return sanitize_plugin_workflow_rest(rest);
+    }
+    if trimmed.contains("://") || trimmed.contains(['?', '#', '@']) {
+        return sanitize_plugin_uid(trimmed);
+    }
+    trimmed.to_owned()
+}
+
+/// Converts a workflow ID into a ResourceScope-safe exact identifier while preserving
+/// exact target identity and still failing closed on null bytes and `..` traversal.
+/// Case-insensitively strips sensitive query/fragment/userinfo components from `web:*`
+/// and bare `http(s)://` URLs, redacts inline payloads from `calc:*` and `text:copy:*`,
+/// and sanitizes URL/query/fragment/userinfo components in `plugin:<id>:<uid>` (`P1-3`).
+pub(crate) fn normalize_scope_resource(workflow_id: &str) -> String {
     if workflow_id.contains('\0') {
         return workflow_id.to_owned();
     }
-    if let Some(url) = workflow_id.strip_prefix("web:") {
-        let origin_and_path = url.split(['?', '#']).next().unwrap_or(url);
-        let without_userinfo = if let Some((scheme, rest)) = origin_and_path.split_once("://") {
-            let (authority, path_rest) = rest
-                .split_once('/')
-                .map_or((rest, None), |(auth, path)| (auth, Some(path)));
-            let clean_authority = authority
-                .rsplit_once('@')
-                .map_or(authority, |(_, host)| host);
-            match path_rest {
-                Some(path) => format!("{scheme}://{clean_authority}/{path}"),
-                None => format!("{scheme}://{clean_authority}"),
-            }
-        } else {
-            origin_and_path.to_owned()
-        };
-        let sanitized = without_userinfo
-            .replace("://", "/")
-            .trim_end_matches('/')
-            .replace(['*', '?', '[', '\\'], "_");
-        let trimmed = sanitized.trim_start_matches('/');
-        if trimmed.is_empty() {
+    let trimmed = workflow_id.trim();
+    if trimmed.is_empty() {
+        return "workflow:empty".into();
+    }
+    if let Some(url) = strip_ascii_prefix_ignore_case(trimmed, "web:") {
+        let body = sanitize_url_body(url);
+        if body.is_empty() {
             return "web/redacted".into();
         }
-        return format!("web/{trimmed}");
+        return format!("web/{body}");
     }
-    if workflow_id.starts_with("calc:") {
+    if strip_ascii_prefix_ignore_case(trimmed, "https://").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "http://").is_some()
+    {
+        let body = sanitize_url_body(trimmed);
+        if body.is_empty() {
+            return "web/redacted".into();
+        }
+        return format!("web/{body}");
+    }
+    if strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some() {
         return "calc/result".into();
     }
-    if workflow_id.starts_with("text:copy:") {
+    if strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some() {
         return "clipboard/copy".into();
     }
-    let trimmed = workflow_id.trim_end_matches(['/', '\\']);
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "plugin:") {
+        let sanitized = sanitize_plugin_workflow_rest(rest);
+        let mut parts = Vec::new();
+        for segment in sanitized.trim_end_matches(['/', '\\']).split(['/', '\\']) {
+            if segment.is_empty() || segment == "." {
+                continue;
+            }
+            if segment == ".." {
+                parts.push("..".to_owned());
+                continue;
+            }
+            parts.push(segment.replace(['*', '?', '['], "_"));
+        }
+        if parts.is_empty() {
+            return "plugin:redacted".into();
+        }
+        return parts.join("/");
+    }
+    let trimmed = trimmed.trim_end_matches(['/', '\\']);
     let mut parts = Vec::new();
     for segment in trimmed.split(['/', '\\']) {
         if segment.is_empty() {
@@ -818,7 +959,7 @@ pub(super) fn build_action_request(
             effect: ExecutionEffect::Reversible,
         });
     }
-    if let Some(value) = workflow_id.strip_prefix("calc:") {
+    if let Some(value) = strip_ascii_prefix_ignore_case(workflow_id.trim(), "calc:") {
         return Ok(ActionRequest {
             workflow_id: "calc:<redacted>".into(),
             kind: ActionKind::CopyText {
@@ -828,7 +969,7 @@ pub(super) fn build_action_request(
             effect: ExecutionEffect::Pure,
         });
     }
-    if let Some(text) = workflow_id.strip_prefix("text:copy:") {
+    if let Some(text) = strip_ascii_prefix_ignore_case(workflow_id.trim(), "text:copy:") {
         return Ok(ActionRequest {
             workflow_id: "text:copy:<redacted>".into(),
             kind: ActionKind::CopyText {
@@ -838,7 +979,7 @@ pub(super) fn build_action_request(
             effect: ExecutionEffect::Pure,
         });
     }
-    if let Some(rest) = workflow_id.strip_prefix("web:") {
+    if let Some(rest) = strip_ascii_prefix_ignore_case(workflow_id.trim(), "web:") {
         let url = if rest.contains("://") || rest.contains(':') {
             rest.to_owned()
         } else {
@@ -938,12 +1079,26 @@ pub(super) fn unix_seconds() -> u64 {
         .as_secs()
 }
 
-pub(super) fn should_record_frecency(workflow_id: &str) -> bool {
-    !(workflow_id.is_empty()
-        || workflow_id.starts_with("calc:")
-        || workflow_id.starts_with("text:copy:")
-        || (workflow_id.starts_with("web:")
-            && (workflow_id.contains('?') || workflow_id.contains('#'))))
+pub(crate) fn should_record_frecency(workflow_id: &str) -> bool {
+    let trimmed = workflow_id.trim();
+    if trimmed.is_empty()
+        || strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some()
+    {
+        return false;
+    }
+    let is_web_or_url = strip_ascii_prefix_ignore_case(trimmed, "web:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "https://").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "http://").is_some();
+    if is_web_or_url && trimmed.contains(['?', '#', '@']) {
+        return false;
+    }
+    if strip_ascii_prefix_ignore_case(trimmed, "plugin:").is_some()
+        && trimmed.contains(['?', '#', '@'])
+    {
+        return false;
+    }
+    true
 }
 
 pub(super) fn format_directory_query(path: &str) -> String {

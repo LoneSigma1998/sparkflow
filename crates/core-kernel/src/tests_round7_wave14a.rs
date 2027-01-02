@@ -4,7 +4,14 @@
 
 #[cfg(unix)]
 use crate::executor_reaper::PipeTeardownReaper;
-use crate::{ActionKind, KernelConfig, RecordingExecutor, SparkflowKernel};
+use crate::kernel_helpers::{
+    normalize_scope_resource, sanitize_audit_workflow_id, should_record_frecency,
+};
+use crate::{
+    ActionError, ActionExecutor, ActionKind, ActionRequest, ExecutionEffect, ExecutionOutcome,
+    ExternalAuthorization, ExternalWorkflowTrust, KernelConfig, PermissionChoice,
+    RecordingExecutor, SparkflowKernel,
+};
 #[cfg(unix)]
 use crate::{CommandSpec, LaunchMode, execute_command_spec};
 use sparkflow_core_audit::AuditQuery;
@@ -253,4 +260,226 @@ fn r7_p2_14_detached_slot_reservation_rejects_at_capacity_releases_on_drop_and_n
         before,
         "failed detached spawn must release its pre-reserved slot"
     );
+}
+
+// ---------------------------------------------------------------------------
+// R8 P1-3: Case-Insensitive / Bare-URL / userinfo@ / Plugin-UID Sanitization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r8_p1_3_case_insensitive_bare_url_userinfo_and_plugin_uid_never_leak_into_sqlite() {
+    struct AcceptAllExecutor;
+    impl ActionExecutor for AcceptAllExecutor {
+        fn execute(&self, _request: &ActionRequest) -> Result<ExecutionOutcome, ActionError> {
+            Ok(ExecutionOutcome::hidden("accepted"))
+        }
+    }
+
+    let dir = tempdir().expect("tempdir");
+    // Use an executor that succeeds on every action so all 6 workflows run all the way
+    // through BOTH audit.sqlite logging AND record_frecency_locked (catalog.sqlite).
+    let kernel = SparkflowKernel::open_with_executor(
+        KernelConfig::new(dir.path()),
+        Arc::new(AcceptAllExecutor),
+    )
+    .expect("kernel opens");
+
+    // 1. Direct helper checks (case-insensitive, bare URL, userinfo@, plugin UID).
+    assert_eq!(
+        normalize_scope_resource("  HTTPS://example.com/search?q=Secret123#Frag  "),
+        "web/https/example.com/search"
+    );
+    assert_eq!(
+        normalize_scope_resource("https://example.com/search?q=Secret123#Frag"),
+        "web/https/example.com/search"
+    );
+    assert_eq!(
+        normalize_scope_resource("WEB:https://example.com/search?q=Secret123"),
+        "web/https/example.com/search"
+    );
+    assert_eq!(
+        normalize_scope_resource("TEXT:COPY:SecretPayload"),
+        "clipboard/copy"
+    );
+    assert_eq!(normalize_scope_resource("CALC:SecretExpr"), "calc/result");
+    assert_eq!(
+        normalize_scope_resource("web:https://alice:TopSecretPass@corp.example.com/admin"),
+        "web/https/corp.example.com/admin"
+    );
+    assert_eq!(
+        normalize_scope_resource("plugin:demo:https://example.com/search?q=Secret999"),
+        "plugin:demo:https/example.com/search"
+    );
+    assert_eq!(
+        sanitize_audit_workflow_id("plugin:demo:https://example.com/search?q=Secret999"),
+        "plugin:demo:https/example.com/search"
+    );
+    assert_eq!(
+        sanitize_audit_workflow_id("plugin:acme.deploy:prod"),
+        "plugin:acme.deploy:prod"
+    );
+
+    for sensitive_id in [
+        "HTTPS://example.com/search?q=Secret123#Frag",
+        "https://example.com/search?q=Secret123#Frag",
+        "WEB:https://example.com/search?q=Secret123",
+        "TEXT:COPY:SecretPayload",
+        "CALC:SecretExpr",
+        "web:https://alice:TopSecretPass@corp.example.com/admin",
+        "http://bob:Pass@internal.example.com/panel",
+        "plugin:demo:https://example.com/search?q=Secret999",
+    ] {
+        assert!(
+            !should_record_frecency(sensitive_id),
+            "should_record_frecency must return false for `{sensitive_id}`"
+        );
+    }
+    assert!(should_record_frecency("web:https://example.com/docs"));
+    assert!(should_record_frecency("app:/Applications/Notes.app"));
+    assert!(should_record_frecency("plugin:acme.calc:eval"));
+
+    // 2. Dispatch all built-in / case-varied / bare-URL / userinfo@ workflows.
+    let workflows = [
+        "HTTPS://example.com/search?q=Secret123#Frag",
+        "https://example.com/search?q=Secret123#Frag",
+        "WEB:https://example.com/search?q=Secret123",
+        "TEXT:COPY:SecretPayload",
+        "CALC:SecretExpr",
+        "web:https://alice:TopSecretPass@corp.example.com/admin",
+    ];
+    for (idx, wf) in workflows.iter().enumerate() {
+        kernel
+            .dispatch(UiIntent::new(
+                (idx + 1) as u64,
+                UiIntentKind::Execute {
+                    workflow_id: (*wf).to_owned(),
+                },
+            ))
+            .unwrap_or_else(|e| panic!("dispatch `{wf}` failed: {e}"));
+    }
+
+    // 3. Exercise external_workflow.rs paths (authorized, confirmation_required ->
+    //    allowed & rejected, and record_external_execution) with embedded-URL plugin UID.
+    let trust = ExternalWorkflowTrust::external(
+        "demo.plugins",
+        "v1",
+        b"plugin-spec-v1".to_vec(),
+        serde_json::json!({ "lock_sha256": "abc123" }),
+    )
+    .with_verified_signature(true);
+    let plugin_wf = "plugin:demo:https://example.com/search?q=Secret999";
+
+    let pure_auth = kernel
+        .authorize_external_workflow(
+            10,
+            plugin_wf,
+            &trust,
+            ExecutionEffect::Pure,
+            "plugin://demo/search",
+            serde_json::json!({ "mode": "query" }),
+        )
+        .expect("pure plugin authorizes");
+    assert!(matches!(
+        pure_auth,
+        ExternalAuthorization::Authorized { .. }
+    ));
+
+    let confirm_auth = kernel
+        .authorize_external_workflow(
+            11,
+            plugin_wf,
+            &trust.clone().with_sensitive(true),
+            ExecutionEffect::Reversible,
+            "plugin://demo/search",
+            serde_json::json!({ "mode": "sensitive" }),
+        )
+        .expect("sensitive plugin requires confirmation");
+    assert!(matches!(
+        confirm_auth,
+        ExternalAuthorization::ConfirmationRequired { .. }
+    ));
+    kernel
+        .confirm_pending(12, PermissionChoice::AllowOnce)
+        .expect("confirm allow once");
+    assert!(kernel.take_approved_external_workflow().is_some());
+
+    let reject_auth = kernel
+        .authorize_external_workflow(
+            13,
+            plugin_wf,
+            &trust.clone().with_sensitive(true),
+            ExecutionEffect::Reversible,
+            "plugin://demo/search",
+            serde_json::json!({ "mode": "reject" }),
+        )
+        .expect("sensitive plugin requires confirmation for reject");
+    assert!(matches!(
+        reject_auth,
+        ExternalAuthorization::ConfirmationRequired { .. }
+    ));
+    kernel
+        .confirm_pending(14, PermissionChoice::Reject)
+        .expect("confirm reject");
+
+    kernel
+        .record_external_execution(
+            plugin_wf,
+            &trust,
+            ExecutionOutcome::hidden("done"),
+            serde_json::json!({ "ok": true }),
+        )
+        .expect("record external execution");
+
+    // 4. Verify audit chain, JSON/JSONL exports, and raw SQLite + WAL files on disk
+    //    contain ZERO plaintext secrets.
+    kernel
+        .audit_log()
+        .verify_chain()
+        .expect("audit chain verifies");
+    let json_export = kernel
+        .audit_log()
+        .export_json(&AuditQuery::default())
+        .expect("export json");
+    let jsonl_export = kernel
+        .audit_log()
+        .export_json_lines(&AuditQuery::default())
+        .expect("export jsonl");
+
+    let forbidden_secrets = [
+        "Secret123",
+        "Frag",
+        "SecretPayload",
+        "SecretExpr",
+        "alice",
+        "TopSecretPass",
+        "Secret999",
+    ];
+    for secret in forbidden_secrets {
+        assert!(
+            !json_export.contains(secret),
+            "audit JSON export leaked `{secret}`: {json_export}"
+        );
+        assert!(
+            !jsonl_export.contains(secret),
+            "audit JSONL export leaked `{secret}`: {jsonl_export}"
+        );
+    }
+
+    for file_name in [
+        "audit.sqlite",
+        "audit.sqlite-wal",
+        "catalog.sqlite",
+        "catalog.sqlite-wal",
+    ] {
+        let path = dir.path().join(file_name);
+        if let Ok(bytes) = fs::read(&path) {
+            let lossy = String::from_utf8_lossy(&bytes);
+            for secret in forbidden_secrets {
+                assert!(
+                    !lossy.contains(secret),
+                    "on-disk {file_name} leaked `{secret}`"
+                );
+            }
+        }
+    }
 }

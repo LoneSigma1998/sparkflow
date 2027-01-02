@@ -13,7 +13,9 @@ pub use crate::windows_irp::{
 };
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 /// Required prefix for all Sparkflow Windows Named Pipe endpoints.
 pub const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\sparkflow-";
@@ -167,6 +169,7 @@ fn fill_os_csprng(buf: &mut [u8]) -> io::Result<()> {
 
 /// Resolves a validated Sparkflow Windows Named Pipe endpoint from an optional
 /// `parent_dir` config field.
+#[cfg(test)]
 pub fn resolve_script_host_pipe_path(
     parent_dir: Option<&Path>,
     pid: u32,
@@ -202,6 +205,7 @@ pub fn resolve_script_host_pipe_path(
     Ok(candidate)
 }
 
+#[cfg(test)]
 fn stable_path_hash(text: &str) -> (u64, u64) {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h2: u64 = 0x1000_0000_01b3_9997;

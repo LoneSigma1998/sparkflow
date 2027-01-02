@@ -443,7 +443,6 @@ impl ScriptProcessRunner {
         let mut spawn_program = spec.program.clone();
         #[cfg(target_os = "linux")]
         let mut spawned_via_proc_fd = false;
-        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut effective_args = spec.args.clone();
         let mut held_program_file: Option<fs::File> = None;
         let mut held_script_file: Option<fs::File> = None;
@@ -527,7 +526,14 @@ impl ScriptProcessRunner {
                 }
             }
             #[cfg(not(unix))]
-            let _ = verified_bytes;
+            {
+                let _ = verified_bytes;
+                if let Some(script_arg_idx) = locate_script_arg_index(&effective_args, script_path)
+                {
+                    effective_args[script_arg_idx] =
+                        canonical_non_verbatim_windows_path(script_path);
+                }
+            }
         }
 
         after_verify();
@@ -681,14 +687,8 @@ fn spawn_supervised_child(
             return Ok(SupervisedChild::new_restricted(restricted, job, held));
         }
         let _ = (original_program, controlled_path);
-        let raw_program = spawn_program.to_string_lossy();
-        let clean_program = raw_program
-            .strip_prefix(r"\\?\")
-            .filter(|rest| {
-                rest.len() >= 3 && rest.as_bytes()[1] == b':' && rest.as_bytes()[2] == b'\\'
-            })
-            .unwrap_or(raw_program.as_ref());
-        let mut command = Command::new(clean_program);
+        let clean_program = canonical_non_verbatim_windows_path(spawn_program);
+        let mut command = Command::new(&clean_program);
         command
             .args(effective_args)
             .stdin(Stdio::null())
@@ -782,14 +782,39 @@ fn build_unix_command(
     }
 }
 
-#[cfg(unix)]
 fn is_inline_flag(arg: &str) -> bool {
     matches!(arg, "-c" | "-e" | "--eval")
         || arg.eq_ignore_ascii_case("-command")
         || arg.eq_ignore_ascii_case("-encodedcommand")
 }
 
-#[cfg(unix)]
+#[cfg(any(not(unix), test))]
+fn canonical_non_verbatim_windows_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    raw.strip_prefix(r"\\?\")
+        .filter(|r| {
+            let b = r.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+        })
+        .unwrap_or(raw.as_ref())
+        .to_owned()
+}
+
+#[cfg(any(not(unix), test))]
+fn strip_windows_ads_suffix(trimmed: &str) -> Option<&str> {
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return rest[2..].find(':').map(|pos| &trimmed[..6 + pos]);
+        }
+    }
+    let b = trimmed.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return trimmed[2..].find(':').map(|pos| &trimmed[..2 + pos]);
+    }
+    trimmed.split_once(':').map(|(base, _)| base)
+}
+
 fn locate_script_arg_index(args: &[String], script_path: &Path) -> Option<usize> {
     let mut index = 0;
     let mut after_double_dash = false;
@@ -815,6 +840,17 @@ fn locate_script_arg_index(args: &[String], script_path: &Path) -> Option<usize>
             || fs::canonicalize(candidate).ok().as_deref() == Some(script_path)
         {
             return Some(index);
+        }
+        #[cfg(not(unix))]
+        {
+            let trimmed = arg.trim();
+            let base = strip_windows_ads_suffix(trimmed).unwrap_or(trimmed);
+            let base_path = Path::new(base);
+            if base_path == script_path
+                || fs::canonicalize(base_path).ok().as_deref() == Some(script_path)
+            {
+                return Some(index);
+            }
         }
         index += 1;
     }
@@ -1134,6 +1170,28 @@ fn terminate_process_group(child: &mut ChildHandle, grace: Duration) {
 
 #[cfg(windows)]
 fn terminate_descendants(_pid: u32, _grace: Duration) {}
+
+#[cfg(test)]
+#[test]
+fn canonical_windows_path_strips_local_verbatim_and_ads_helper_extracts_base() {
+    assert_eq!(
+        canonical_non_verbatim_windows_path(Path::new(r"\\?\C:\Users\dev\run.py")),
+        r"C:\Users\dev\run.py"
+    );
+    assert_eq!(
+        canonical_non_verbatim_windows_path(Path::new(r"\\?\UNC\srv\share\run.py")),
+        r"\\?\UNC\srv\share\run.py"
+    );
+    assert_eq!(
+        strip_windows_ads_suffix(r"C:\dir\run.py:evil"),
+        Some(r"C:\dir\run.py")
+    );
+    assert_eq!(
+        strip_windows_ads_suffix(r"\\?\C:\dir\run.py:evil"),
+        Some(r"\\?\C:\dir\run.py")
+    );
+    assert_eq!(strip_windows_ads_suffix(r"C:\dir\run.py"), None);
+}
 
 #[cfg(test)]
 #[path = "process_tests.rs"]

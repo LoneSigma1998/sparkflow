@@ -276,15 +276,20 @@ pub(crate) fn windows_pipe_endpoint(parent_dir: Option<&Path>) -> Result<PathBuf
     Ok(PathBuf::from(name))
 }
 
-/// Validates that `raw` is a local filesystem path (never a Windows UNC share
-/// or Win32/NT device path) and strips `\\?\` strictly for local drive paths
-/// matching `\\?\[A-Za-z]:\` (`P1-9`).
+/// Validates that `raw` is a local filesystem path (never a Windows UNC share,
+/// Win32/NT device path, root-relative `\...` path, drive-relative `C:foo`
+/// path, or NTFS Alternate Data Stream) and strips `\\?\` strictly for local
+/// drive paths matching `\\?\[A-Za-z]:\` (`P1-1`, `P1-9`).
 pub(crate) fn validate_and_strip_local_path(raw: &str) -> Result<&str, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("invalid script path");
     }
-    if trimmed.starts_with(r"\??\") || trimmed.starts_with("/??/") {
+    if trimmed.starts_with(r"\??\")
+        || trimmed.starts_with("/??/")
+        || trimmed.starts_with(r"/??\")
+        || trimmed.starts_with(r"\??/")
+    {
         return Err("Windows UNC and Win32 device paths are forbidden");
     }
     if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
@@ -294,13 +299,30 @@ pub(crate) fn validate_and_strip_local_path(raw: &str) -> Result<&str, &'static 
             && bytes[1] == b':'
             && bytes[2] == b'\\'
         {
+            if bytes[2..].contains(&b':') {
+                return Err("Windows NTFS alternate data streams are forbidden");
+            }
             return Ok(rest);
         }
         return Err("Windows UNC and Win32 device paths are forbidden");
     }
     let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
-        return Err("Windows UNC and Win32 device paths are forbidden");
+    if bytes[0] == b'\\'
+        || (bytes.len() >= 2 && bytes[0] == b'/' && matches!(bytes[1], b'/' | b'\\'))
+    {
+        return Err("Windows UNC, device, and root-relative paths are forbidden");
+    }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() < 3 || !matches!(bytes[2], b'\\' | b'/') {
+            return Err("Windows drive-relative paths are forbidden");
+        }
+        if bytes[2..].contains(&b':') {
+            return Err("Windows NTFS alternate data streams are forbidden");
+        }
+        return Ok(trimmed);
+    }
+    if bytes.contains(&b':') {
+        return Err("Windows NTFS alternate data streams are forbidden");
     }
     Ok(trimmed)
 }
@@ -442,18 +464,33 @@ mod tests {
             r"\\?\unc\srv\share\run.py",
             r"\\srv\share\run.py",
             "//srv/share/run.py",
+            "//attacker/share/evil.py",
+            r"/\attacker\share\evil.py",
+            r"\/attacker/share/evil.py",
+            "  //attacker/share/evil.py  ",
+            r"  \\attacker\share\evil.py  ",
             r"\\.\PhysicalDrive0",
             r"\\.\pipe\sparkflow-x",
             r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\run.py",
             r"\\?\GLOBALROOT\Device\HarddiskVolume1\run.py",
             r"\\?\Pipe\sparkflow-x",
             r"\??\C:\Users\dev\run.py",
+            "/??/C:/evil.py",
             r"\\?\C:",
             r"\\?\C:/Users/dev/run.py",
+            r"\\?\C:\dir\run.py:evil",
+            r"C:\dir\run.py:evil",
+            "C:/dir/run.py:evil",
+            r"C:\dir\evil.bat::$DATA",
+            "C:run.py",
+            "C:",
+            r"\run.py",
+            "run.py:evil",
+            "/tmp/run.py:evil",
         ] {
             assert!(
                 script_resource(forbidden).is_err(),
-                "expected UNC/device path `{forbidden}` to fail closed"
+                "expected UNC/device/ADS/relative path `{forbidden}` to fail closed"
             );
         }
 

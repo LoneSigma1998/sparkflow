@@ -826,6 +826,13 @@ fn cmd_exe_batch_files_and_windows_unc_or_device_paths_fail_closed() {
         "cmd",
         "cmd.exe",
         "CMD.EXE",
+        "cmd.exe:evil",
+        "cmd::$DATA",
+        r"C:\dir\evil.bat::$DATA",
+        r"C:\dir\run.py:evil",
+        r"\\?\C:\dir\run.py:evil",
+        "C:run.py",
+        r"\run.py",
         bat_file.to_str().expect("utf8"),
         cmd_file.to_str().expect("utf8"),
         cmd_exe.to_str().expect("utf8"),
@@ -833,6 +840,11 @@ fn cmd_exe_batch_files_and_windows_unc_or_device_paths_fail_closed() {
         r"\\?\UNC\srv\share\run.py",
         r"\\srv\share\run.py",
         "//srv/share/run.py",
+        "//attacker/share/evil.py",
+        r"/\attacker\share\evil.py",
+        r"\/attacker/share/evil.py",
+        "/??/C:/evil.py",
+        r"\??\C:\evil.py",
         r"\\.\PhysicalDrive0",
         r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\run.py",
         r"\\?\GLOBALROOT\Device\HarddiskVolume1\run.py",
@@ -843,10 +855,38 @@ fn cmd_exe_batch_files_and_windows_unc_or_device_paths_fail_closed() {
         );
     }
 
-    // Passing a `.bat` / `.cmd` script or Windows UNC/device path as a script arg also fails closed.
+    assert!(is_forbidden_windows_shell_or_batch_program("cmd.exe:evil"));
+    assert!(is_forbidden_windows_shell_or_batch_program("cmd::$DATA"));
+    assert!(is_forbidden_windows_shell_or_batch_program(
+        r"C:\dir\evil.bat::$DATA"
+    ));
+    assert!(is_forbidden_windows_shell_or_batch_program("C:evil.cmd"));
+    assert!(is_forbidden_batch_script(Path::new(
+        r"C:\dir\evil.bat::$DATA"
+    )));
+    assert!(is_forbidden_batch_script(Path::new("evil.cmd:stream")));
+
+    // Passing a `.bat` / `.cmd` script, NTFS ADS, drive/root-relative, or UNC/device
+    // path (including whitespace-padded variants) as a script arg also fails closed.
     for bad_arg in [
         bat_file.to_str().expect("utf8"),
         cmd_file.to_str().expect("utf8"),
+        r"C:\dir\run.py:evil",
+        r"\\?\C:\dir\run.py:evil",
+        r"C:\dir\evil.bat::$DATA",
+        "//attacker/share/evil.py",
+        r"/\attacker\share\evil.py",
+        r"\/attacker/share/evil.py",
+        "/??/C:/evil.py",
+        r"\??\C:\evil.py",
+        "C:run.py",
+        "C:",
+        r"\run.py",
+        "  //attacker/share/evil.py  ",
+        r"  \\attacker\share\evil.py",
+        r"  /\attacker\share\evil.py",
+        "run.py:evil",
+        "/tmp/run.py:evil",
         r"\\?\UNC\srv\share\run.py",
         r"\\srv\share\run.py",
         r"\\.\PhysicalDrive0",
@@ -858,6 +898,26 @@ fn cmd_exe_batch_files_and_windows_unc_or_device_paths_fail_closed() {
         assert!(
             build_authorized_execution_spec(&s, QUERY_TIMEOUT).is_err(),
             "expected forbidden script arg `{bad_arg}` to fail closed"
+        );
+    }
+
+    // Benign URLs and non-path query args MUST NOT be rejected.
+    for benign_args in [
+        vec!["https://example.com/search?q=rust".to_owned()],
+        vec!["http://localhost:8080/api".to_owned()],
+        vec!["ts".to_owned(), "1700000000".to_owned()],
+        vec!["gs".to_owned(), "C:/Users/dev/repo".to_owned()],
+        vec![
+            "dev".to_owned(),
+            "url".to_owned(),
+            "https://example.com/docs".to_owned(),
+        ],
+    ] {
+        let mut s = ScriptSpec::new("/bin/sh");
+        s.args = benign_args.clone();
+        assert!(
+            build_authorized_execution_spec(&s, QUERY_TIMEOUT).is_ok(),
+            "expected benign args `{benign_args:?}` to be accepted"
         );
     }
 }

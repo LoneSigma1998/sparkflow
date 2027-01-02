@@ -202,6 +202,10 @@ const DENIED_SYSCALLS_X86_64: &[u32] = &[
     268, // fchmodat
     316, // renameat2
     452, // fchmodat2
+    // io_uring (bypasses syscall-level network/filesystem filtering)
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
 ];
 
 /// Denied syscalls on Linux `aarch64` (asm-generic syscall numbering).
@@ -227,6 +231,10 @@ const DENIED_SYSCALLS_AARCH64: &[u32] = &[
     53,  // fchmodat
     276, // renameat2
     452, // fchmodat2
+    // io_uring (bypasses syscall-level network/filesystem filtering)
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
 ];
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -588,6 +596,14 @@ mod tests {
                 "x86_64 syscall {nr} must return EACCES"
             );
         }
+        for io_uring_nr in [425u32, 426, 427] {
+            assert!(DENIED_SYSCALLS_X86_64.contains(&io_uring_nr));
+            assert_eq!(
+                eval_bpf(x86_slice, AUDIT_ARCH_X86_64, io_uring_nr),
+                SECCOMP_RET_EACCES,
+                "x86_64 io_uring syscall {io_uring_nr} must return EACCES"
+            );
+        }
         for allowed in [0u32, 1, 2, 3, 257, 231] {
             // read, write, open, close, openat, exit_group
             assert_eq!(
@@ -610,6 +626,14 @@ mod tests {
                 eval_bpf(arm_slice, AUDIT_ARCH_AARCH64, nr),
                 SECCOMP_RET_EACCES,
                 "aarch64 syscall {nr} must return EACCES"
+            );
+        }
+        for io_uring_nr in [425u32, 426, 427] {
+            assert!(DENIED_SYSCALLS_AARCH64.contains(&io_uring_nr));
+            assert_eq!(
+                eval_bpf(arm_slice, AUDIT_ARCH_AARCH64, io_uring_nr),
+                SECCOMP_RET_EACCES,
+                "aarch64 io_uring syscall {io_uring_nr} must return EACCES"
             );
         }
         for allowed in [56u32, 57, 63, 64, 94] {
