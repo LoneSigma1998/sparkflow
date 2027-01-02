@@ -352,6 +352,7 @@ impl SparkflowKernel {
                         resource: trimmed_resource.to_owned(),
                         raw_parameters,
                     }),
+                    batch_paths: None,
                 });
                 mutable.reducer = KeyboardReducer::new(
                     KeyboardState::permission_confirm(4).with_search_query(query),

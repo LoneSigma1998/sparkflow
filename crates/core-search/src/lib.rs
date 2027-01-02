@@ -2,6 +2,7 @@
 
 mod acronym;
 mod frecency;
+mod pinyin;
 mod scoring;
 
 use acronym::AcronymTable;
@@ -25,6 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use frecency::{FRECENCY_HALF_LIFE_SECS, MAX_FRECENCY_ENTRIES};
+pub use pinyin::{pinyin_initial, pinyin_initials};
 pub use scoring::{CORE_SCORE_BUDGET, PLUGIN_SCORE_BUDGET};
 
 /// A candidate owned by Core. `content` is a searchable projection and never
@@ -820,7 +822,14 @@ fn build_snapshot(items: Vec<SearchItem>, generation: u64) -> SearchIndexSnapsho
         .into();
     let char_masks: Arc<[u128]> = normalized_texts
         .iter()
-        .map(|text| text.chars().fold(0u128, |mask, ch| mask | char_bit(ch)))
+        .enumerate()
+        .map(|(index, text)| {
+            let base = text.chars().fold(0u128, |mask, ch| mask | char_bit(ch));
+            acronyms
+                .pinyin_initials(index)
+                .chars()
+                .fold(base, |mask, ch| mask | char_bit(ch))
+        })
         .collect::<Vec<_>>()
         .into();
     let mut postings = HashMap::<String, Vec<usize>>::new();

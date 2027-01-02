@@ -167,7 +167,12 @@ pub fn contextual_actions_for_item(
             },
         ];
     }
-    if let Some(path) = item.id.strip_prefix("file:") {
+    if let Some(path) = item
+        .id
+        .strip_prefix("file:reveal:")
+        .or_else(|| item.id.strip_prefix("file:open:"))
+        .or_else(|| item.id.strip_prefix("file:"))
+    {
         return vec![
             ContextualAction {
                 id: "open".into(),
@@ -263,6 +268,24 @@ pub fn contextual_actions_for_item(
             requires_confirmation: false,
         }];
     }
+    if let Some(word) = item.id.strip_prefix("dict:copy:") {
+        return vec![
+            ContextualAction {
+                id: "copy-definition".into(),
+                title: "复制释义".into(),
+                subtitle: format!("复制 “{word}” 的完整词典释义"),
+                workflow_id: item.id.clone(),
+                requires_confirmation: false,
+            },
+            ContextualAction {
+                id: "copy-word".into(),
+                title: "复制单词".into(),
+                subtitle: word.to_owned(),
+                workflow_id: format!("text:copy:{word}"),
+                requires_confirmation: false,
+            },
+        ];
+    }
     if item.id == "studio:open" {
         return vec![ContextualAction {
             id: "open-studio".into(),
@@ -330,6 +353,46 @@ pub fn universal_search_items(
             item
         })
         .collect()
+}
+
+/// Filters Universal Actions by live typed query across title, English action id,
+/// subtitle, and CJK Pinyin initials (Alfred type-to-filter feel).
+pub fn filter_contextual_actions(
+    actions: &[ContextualAction],
+    filter_query: &str,
+) -> Vec<ContextualAction> {
+    let query = filter_query.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return actions.to_vec();
+    }
+    let mut ranked = Vec::new();
+    for (original_index, action) in actions.iter().enumerate() {
+        let title_lower = action.title.to_lowercase();
+        let id_lower = action.id.to_ascii_lowercase();
+        let subtitle_lower = action.subtitle.to_lowercase();
+        let pinyin = sparkflow_core_search::pinyin_initials(&action.title);
+        let tier = if title_lower == query || id_lower == query || pinyin == query {
+            Some((0_u8, 0_usize))
+        } else if title_lower.starts_with(&query)
+            || id_lower.starts_with(&query)
+            || pinyin.starts_with(&query)
+        {
+            Some((1_u8, 0_usize))
+        } else if let Some(pos) = title_lower
+            .find(&query)
+            .or_else(|| id_lower.find(&query))
+            .or_else(|| pinyin.find(&query))
+        {
+            Some((2_u8, pos))
+        } else {
+            subtitle_lower.find(&query).map(|pos| (3_u8, pos))
+        };
+        if let Some((rank, pos)) = tier {
+            ranked.push((rank, pos, original_index, action.clone()));
+        }
+    }
+    ranked.sort_by_key(|(rank, pos, idx, _)| (*rank, *pos, *idx));
+    ranked.into_iter().map(|(_, _, _, action)| action).collect()
 }
 
 #[cfg(test)]

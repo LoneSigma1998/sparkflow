@@ -4,11 +4,13 @@
 use crate::{
     calculator::Calculator,
     clipboard::ClipboardVault,
+    dictionary::{DictionaryLookupFn, dictionary_mode_items, parse_dictionary_query},
     files::{
         MAX_DIR_BROWSE_ITEMS, browse_directory_query, directory_search_items,
         is_path_navigation_query,
     },
     snippets::{SnippetStore, expand_snippet},
+    spotlight::{SpotlightEngine, parse_spotlight_query},
     web_search::{WebSearch, web_search_items},
 };
 use sparkflow_core_index::{DatabaseKind, DatabaseSet, WriteParameter};
@@ -130,9 +132,11 @@ pub(crate) fn studio_search_item() -> SearchItem {
         "设置 · 工作流编辑器 · 权限与插件管理 (studio)",
     );
     item.source = "studio".into();
+    item.last_used_unix_ms = 0;
     item
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_search(
     query: &str,
     search: &SearchEngine,
@@ -140,6 +144,8 @@ pub(crate) fn evaluate_search(
     snippets: &SnippetStore,
     web_search: &WebSearch,
     calculator: Calculator,
+    spotlight: &SpotlightEngine,
+    dictionary_lookup: Option<&DictionaryLookupFn>,
 ) -> Vec<SearchItem> {
     let trimmed = query.trim();
 
@@ -150,12 +156,22 @@ pub(crate) fn evaluate_search(
             .unwrap_or_default();
     }
 
-    // 2. Clipboard history mode (`cb` or `cb <keyword>`)
+    // 2. Alfred live Spotlight file search (`'<query>`, `open <query>`, `find <query>`)
+    if let Some(file_query) = parse_spotlight_query(trimmed) {
+        return spotlight.search_items(file_query.mode, file_query.term);
+    }
+
+    // 3. Native dictionary lookup (`define <word>` or `d <word>`)
+    if let Some(word) = parse_dictionary_query(trimmed) {
+        return dictionary_mode_items(word, dictionary_lookup);
+    }
+
+    // 4. Clipboard history mode (`cb` or `cb <keyword>`)
     if let Some(keyword) = strip_mode_prefix(trimmed, "cb") {
         return clipboard_mode_items(clipboard, keyword);
     }
 
-    // 3. Snippets mode (`sn` or `sn <keyword>`)
+    // 5. Snippets mode (`sn` or `sn <keyword>`)
     if let Some(keyword) = strip_mode_prefix(trimmed, "sn") {
         return snippets_mode_items(snippets, clipboard, keyword);
     }
@@ -163,13 +179,19 @@ pub(crate) fn evaluate_search(
     let mut items = Vec::new();
     let mut seen = HashSet::new();
 
-    // 4. Real-time Calculator pinned at row 0 whenever expression evaluates cleanly
+    // 6. Real-time Calculator pinned at row 0 whenever expression evaluates cleanly
     if !trimmed.is_empty()
         && let Ok(calc) = calculator.evaluate(trimmed)
     {
+        let title = match calc.unit.as_deref() {
+            Some(unit) if !matches!(unit, "hex" | "bin" | "oct" | "dec") => {
+                format!("= {} {unit}", calc.display)
+            }
+            _ => format!("= {}", calc.display),
+        };
         let mut calc_item = SearchItem::new(
             format!("calc:{}", calc.display),
-            format!("= {}", calc.display),
+            title,
             format!("按 Enter 复制结果 · 表达式 {trimmed}"),
         );
         calc_item.source = "calculator".into();

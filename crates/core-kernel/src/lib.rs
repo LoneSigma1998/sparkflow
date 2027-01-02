@@ -5,16 +5,20 @@
 use sparkflow_core_ir as _;
 use sparkflow_core_protocol as _;
 
+mod app_localization;
 mod apps_and_system;
 mod calculator;
 mod clipboard;
+mod dictionary;
 mod executor;
 mod executor_reaper;
 mod executor_validation;
 mod executor_win_root;
 mod external_workflow;
+pub mod file_buffer;
 mod files;
 mod kernel;
+mod kernel_file_buffer;
 mod kernel_helpers;
 mod search_modes;
 mod smart_clipboard;
@@ -23,10 +27,13 @@ mod smart_clipboard_semantic;
 mod smart_clipboard_time;
 mod smart_clipboard_ui;
 mod snippets;
+mod spotlight;
 mod ui;
 mod universal_actions;
 mod web_search;
 
+#[cfg(test)]
+mod tests_alfred_parity;
 #[cfg(test)]
 mod tests_audit_fixes;
 #[cfg(test)]
@@ -44,6 +51,11 @@ mod tests_smart_clipboard;
 #[cfg(test)]
 mod tests_smart_clipboard_ui;
 
+pub use app_localization::{
+    BundleLocalization, MAX_LOCALIZATION_FILE_BYTES, decode_strings_bytes, parse_dot_strings_name,
+    parse_info_plist_name, parse_strings_or_plist_name, parse_xml_plist_name,
+    read_bundle_localized_name, resolve_bundle_localization,
+};
 pub use apps_and_system::{
     AppEntry, AppScanner, CommandResult, EffectLevel, SystemCommand, app_search_items,
     default_app_roots, describe_command, scan_app_bundles,
@@ -53,6 +65,9 @@ pub use calculator::{
 };
 pub use clipboard::{
     ClipboardError, ClipboardOutcome, ClipboardRecord, ClipboardVault, clipboard_entry_from_core,
+};
+pub use dictionary::{
+    DictionaryLookupFn, MAX_DICTIONARY_WORD_BYTES, dictionary_mode_items, parse_dictionary_query,
 };
 pub use executor::{
     ActionError, ActionExecutor, ActionKind, ActionRequest, CommandSpec, DEFAULT_SYNC_TIMEOUT,
@@ -64,6 +79,9 @@ pub use executor::{
 };
 pub use external_workflow::{
     ApprovedExternalExecution, ExternalAuthorization, ExternalWorkflowTrust,
+};
+pub use file_buffer::{
+    MAX_FILE_BUFFER_ITEMS, MultiFileBuffer, extract_item_file_path, normalize_local_path,
 };
 pub use files::{
     DirectoryBrowseResult, DirectoryEntry, FileBuffer, FileEntry, FileError, FileManager,
@@ -83,9 +101,16 @@ pub use snippets::{
 pub use sparkflow_core_capability::{
     GrantApprovalSource, capability_floor_effect, is_inherently_sensitive_capability,
 };
+pub use spotlight::{
+    FileSearchMode, FileSearchQuery, MAX_SPOTLIGHT_QUERY_BYTES, MAX_SPOTLIGHT_RESULTS,
+    NoopSpotlightProvider, OsSpotlightProvider, SPOTLIGHT_CACHE_TTL, SPOTLIGHT_TIMEOUT,
+    SpotlightEngine, SpotlightProvider, StaticSpotlightProvider, escape_mdfind_literal,
+    parse_spotlight_query, rank_spotlight_paths, sanitize_spotlight_query,
+};
 pub use universal_actions::{
     ActionCatalog, ActionOrigin, ContextualAction, FocusStatus, ResourceKind, UniversalAction,
-    built_in_actions, contextual_actions_for_item, focus_notice, universal_search_items,
+    built_in_actions, contextual_actions_for_item, filter_contextual_actions, focus_notice,
+    universal_search_items,
 };
 pub use web_search::{WebSearch, WebSearchItem, WebSearchSource, web_search_items};
 

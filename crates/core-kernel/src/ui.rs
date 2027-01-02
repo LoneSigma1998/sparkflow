@@ -23,6 +23,7 @@ pub(crate) fn list_snapshot(
     theme: &ThemeTokens,
     query: &str,
     items: &[SearchItem],
+    file_buffer_chip: Option<&str>,
 ) -> UiStateSnapshot {
     let rows = items
         .iter()
@@ -63,22 +64,32 @@ pub(crate) fn list_snapshot(
             shortcut: Some("⌘K".into()),
         }),
     );
-    let mut children = vec![search, list];
-    if let Ok(result) = Calculator.evaluate(query) {
+    let mut children = vec![search];
+    if let Some(chip_text) = file_buffer_chip {
+        children.push(file_buffer_status_chip(chip_text));
+    }
+    children.push(list);
+    let selected = items.get(keyboard.selected_index).or_else(|| items.first());
+    let calc_eval = if selected.is_some_and(|item| item.id.starts_with("calc:")) {
+        Calculator.evaluate(query).ok()
+    } else {
+        None
+    };
+    if let Some(ref result) = calc_eval {
+        let (metric_value, metric_unit) = format_calculator_metric(result);
         children.push(SemanticNode::new(
             "metric",
-            "计算结果",
+            "计算器",
             Component::Metric(Metric {
-                common: PrimitiveCommon::new("metric", "计算结果"),
-                label: "结果".into(),
-                value: result.display,
-                unit: result.unit,
+                common: PrimitiveCommon::new("metric", "计算器"),
+                label: "计算器".into(),
+                value: metric_value,
+                unit: metric_unit,
                 trend: None,
             }),
         ));
     }
-    let selected = items.get(keyboard.selected_index).or_else(|| items.first());
-    children.extend(detail_nodes_for_item(query, selected));
+    children.extend(detail_nodes_for_item(query, selected, calc_eval.as_ref()));
     UiStateSnapshot {
         protocol_version: sparkflow_ui_protocol::UI_PROTOCOL_VERSION,
         sequence,
@@ -102,13 +113,15 @@ pub(crate) fn list_snapshot(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn popover_snapshot(
     sequence: u64,
     keyboard: KeyboardState,
     theme: &ThemeTokens,
-    query: &str,
+    filter_query: &str,
     target: &SearchItem,
     actions: &[ContextualAction],
+    file_buffer_chip: Option<&str>,
 ) -> UiStateSnapshot {
     let selected_index = keyboard.field_index.min(actions.len().saturating_sub(1));
     let rows = actions
@@ -147,30 +160,31 @@ pub(crate) fn popover_snapshot(
     .with_children(rows);
     let search = SemanticNode::new(
         "query",
-        "搜索输入",
+        "过滤通用动作",
         Component::SearchField(SearchField {
-            common: PrimitiveCommon::new("query", "搜索输入"),
-            placeholder: SEARCH_PLACEHOLDER.into(),
-            query: query.into(),
-            shortcut: Some("⌘K".into()),
+            common: PrimitiveCommon::new("query", "过滤通用动作"),
+            placeholder: "输入关键词过滤动作 · ↑/↓ 选择 · Enter 执行 · Esc 返回".into(),
+            query: filter_query.into(),
+            shortcut: Some("Esc".into()),
         }),
     );
     let active_action = actions.get(selected_index);
     let (risk, badge_text) = match active_action {
-        Some(action) if action.requires_confirmation => (RiskLevel::Critical, "不可逆 · 需确认"),
-        _ => (RiskLevel::None, "Universal Actions"),
+        Some(action) if action.requires_confirmation => (RiskLevel::Critical, "需确认"),
+        _ => (RiskLevel::None, "通用动作"),
     };
     let card_title = active_action
-        .map(|action| format!("{} · {}", action.title, target.title))
+        .map(|action| action.title.clone())
         .unwrap_or_else(|| target.title.clone());
     let card_summary = active_action
         .map(|action| action.subtitle.clone())
-        .unwrap_or_else(|| "按 ↑/↓ 选择动作，Enter 执行，Esc 返回列表".into());
-    let code = active_action
-        .map(|action| action.workflow_id.clone())
-        .unwrap_or_else(|| target.id.clone());
-    let children = vec![
-        search,
+        .unwrap_or_else(|| "↑/↓ 选择 · Enter 执行 · Esc 返回".into());
+    let code = clean_target_preview(target);
+    let mut children = vec![search];
+    if let Some(chip_text) = file_buffer_chip {
+        children.push(file_buffer_status_chip(chip_text));
+    }
+    children.extend([
         list,
         SemanticNode::new(
             "detail-card",
@@ -193,28 +207,28 @@ pub(crate) fn popover_snapshot(
         ),
         SemanticNode::new(
             "detail-resources",
-            "目标资源",
+            "目标对象",
             Component::ResourceList(ResourceList {
-                common: PrimitiveCommon::new("detail-resources", "目标资源"),
+                common: PrimitiveCommon::new("detail-resources", "目标对象"),
                 resources: vec![Resource {
                     name: non_empty_label(&target.title, "目标"),
                     kind: target.source.clone(),
-                    scope: truncate_utf8(&target.content, 512),
+                    scope: "目标对象".into(),
                     sensitive: risk == RiskLevel::Critical,
                 }],
             }),
         ),
         SemanticNode::new(
             "detail-code",
-            "动作标识",
+            "目标内容",
             Component::CodeBlock(CodeBlock {
-                common: PrimitiveCommon::new("detail-code", "动作标识"),
+                common: PrimitiveCommon::new("detail-code", "目标内容"),
                 language: "text".into(),
                 code: truncate_utf8(&code, MAX_CODE_PREVIEW_BYTES),
                 line_numbers: false,
             }),
         ),
-    ];
+    ]);
     UiStateSnapshot {
         protocol_version: sparkflow_ui_protocol::UI_PROTOCOL_VERSION,
         sequence,
@@ -238,7 +252,11 @@ pub(crate) fn popover_snapshot(
     }
 }
 
-fn detail_nodes_for_item(query: &str, item: Option<&SearchItem>) -> Vec<SemanticNode> {
+fn detail_nodes_for_item(
+    query: &str,
+    item: Option<&SearchItem>,
+    calc_eval: Option<&crate::calculator::CalculationResult>,
+) -> Vec<SemanticNode> {
     let Some(item) = item else {
         return vec![SemanticNode::new(
             "detail-card",
@@ -246,76 +264,190 @@ fn detail_nodes_for_item(query: &str, item: Option<&SearchItem>) -> Vec<Semantic
             Component::ActionCard(ActionCard {
                 common: PrimitiveCommon::new("detail-card", "上下文预览"),
                 title: "准备就绪".into(),
-                summary: "输入关键词搜索应用、文件、命令或工作流；输入 / 或 ~ 浏览文件，输入 cb / sn 查看剪贴板与 Snippets".into(),
+                summary: "搜索应用、文件与命令；/ 或 ~ 浏览目录，' 搜文件，define 查词典".into(),
                 risk: RiskLevel::None,
             }),
         )];
     };
 
-    let (card_title, summary, risk, badge_text, res_kind, res_scope, code_lang, code_body) =
-        if let Some(value) = item.id.strip_prefix("calc:") {
-            (
-                format!("计算结果 · {value}"),
-                format!("按 Enter 复制结果 · 表达式 {}", query.trim()),
-                RiskLevel::None,
-                "纯计算 · 可直接复制".to_owned(),
-                "calculator".to_owned(),
-                "clipboard".to_owned(),
-                "text".to_owned(),
-                value.to_owned(),
-            )
-        } else if let Some(path) = item.id.strip_prefix("app:") {
+    if let Some(value) = item.id.strip_prefix("calc:") {
+        let equation = format_calculator_equation(query, value, calc_eval);
+        return vec![
+            SemanticNode::new(
+                "detail-card",
+                "计算说明",
+                Component::ActionCard(ActionCard {
+                    common: PrimitiveCommon::new("detail-card", "计算说明"),
+                    title: "本地离线计算".into(),
+                    summary: "高精度解析 · 零网络依赖".into(),
+                    risk: RiskLevel::None,
+                }),
+            ),
+            SemanticNode::new(
+                "detail-risk",
+                "状态标识",
+                Component::RiskBadge(RiskBadge {
+                    common: PrimitiveCommon::new("detail-risk", "状态标识"),
+                    level: RiskLevel::None,
+                    text: "纯计算".into(),
+                }),
+            ),
+            SemanticNode::new(
+                "detail-resources",
+                "快捷操作",
+                Component::ResourceList(ResourceList {
+                    common: PrimitiveCommon::new("detail-resources", "快捷操作"),
+                    resources: vec![
+                        Resource {
+                            name: "按 Enter 复制结果".into(),
+                            kind: "clipboard".into(),
+                            scope: "剪贴板".into(),
+                            sensitive: false,
+                        },
+                        Resource {
+                            name: "按 ⌘L 全屏查看".into(),
+                            kind: "largetype".into(),
+                            scope: "大字显示".into(),
+                            sensitive: false,
+                        },
+                    ],
+                }),
+            ),
+            SemanticNode::new(
+                "detail-code",
+                "表达式",
+                Component::CodeBlock(CodeBlock {
+                    common: PrimitiveCommon::new("detail-code", "表达式"),
+                    language: "text".into(),
+                    code: truncate_utf8(&equation, MAX_CODE_PREVIEW_BYTES),
+                    line_numbers: false,
+                }),
+            ),
+        ];
+    }
+
+    let (card_title, summary, risk, badge_text, resources, code_lang, code_body) =
+        if let Some(path) = item.id.strip_prefix("app:") {
+            let is_pref = path.to_ascii_lowercase().ends_with(".prefpane");
             (
                 item.title.clone(),
-                "应用程序 · 按 Enter 启动，按 → 查看通用动作".to_owned(),
+                "Enter 启动 · → 通用动作".to_owned(),
                 RiskLevel::None,
-                "本地应用".to_owned(),
-                "application".to_owned(),
-                path.to_owned(),
-                "path".to_owned(),
-                path.to_owned(),
-            )
-        } else if let Some(path) = item.id.strip_prefix("file:") {
-            let is_dir = item.source == "directory" || Path::new(path).is_dir();
-            let meta_summary = file_meta_summary(path, is_dir);
-            (
-                item.title.clone(),
-                meta_summary,
-                RiskLevel::None,
-                if is_dir {
-                    "目录 · 按 Enter 进入".to_owned()
+                if is_pref {
+                    "系统设置"
                 } else {
-                    "本地文件 · 按 → 打开动作".to_owned()
-                },
-                if is_dir { "directory" } else { "file" }.to_owned(),
-                path.to_owned(),
+                    "本地应用"
+                }
+                .to_owned(),
+                vec![Resource {
+                    name: parent_directory_label(path),
+                    kind: "application".into(),
+                    scope: "位置".into(),
+                    sensitive: false,
+                }],
                 "path".to_owned(),
                 path.to_owned(),
             )
-        } else if let Some(clip_id) = item.id.strip_prefix("clipboard:") {
-            let source_app = item
-                .source
-                .strip_prefix("clipboard:")
-                .unwrap_or("Clipboard");
+        } else if let Some(path) = item
+            .id
+            .strip_prefix("file:reveal:")
+            .or_else(|| item.id.strip_prefix("file:open:"))
+            .or_else(|| item.id.strip_prefix("file:"))
+        {
+            let is_reveal = item.id.starts_with("file:reveal:");
+            let is_dir = item.source == "directory" || Path::new(path).is_dir();
+            let (badge, summary, info_label) = if is_reveal {
+                (
+                    "访达定位",
+                    "Enter 在访达显示 · → 通用动作",
+                    file_size_or_dir(path, is_dir),
+                )
+            } else if is_dir {
+                (
+                    "目录",
+                    "Enter 进入 · Tab 补全 · → 动作",
+                    "文件夹".to_owned(),
+                )
+            } else {
+                (
+                    "本地文件",
+                    "Enter 打开 · → 动作 · ⌥↑ 暂存",
+                    file_size_or_dir(path, false),
+                )
+            };
+            (
+                item.title.clone(),
+                summary.to_owned(),
+                RiskLevel::None,
+                badge.to_owned(),
+                vec![Resource {
+                    name: format!("{} · {info_label}", parent_directory_label(path)),
+                    kind: if is_dir { "directory" } else { "file" }.into(),
+                    scope: "位置".into(),
+                    sensitive: false,
+                }],
+                "path".to_owned(),
+                path.to_owned(),
+            )
+        } else if let Some(word) = item.id.strip_prefix("dict:copy:") {
+            (
+                word.to_owned(),
+                "Enter 复制完整释义 · → 更多动作".to_owned(),
+                RiskLevel::None,
+                "原生词典".to_owned(),
+                vec![Resource {
+                    name: "按 Enter 复制释义".into(),
+                    kind: "clipboard".into(),
+                    scope: "剪贴板".into(),
+                    sensitive: false,
+                }],
+                "text".to_owned(),
+                item.content.clone(),
+            )
+        } else if item.id.starts_with("dict:") {
+            (
+                item.title.clone(),
+                "离线词典状态".to_owned(),
+                RiskLevel::None,
+                "原生词典".to_owned(),
+                vec![Resource {
+                    name: "本地离线查询".into(),
+                    kind: "dictionary".into(),
+                    scope: "词典".into(),
+                    sensitive: false,
+                }],
+                "text".to_owned(),
+                item.content.clone(),
+            )
+        } else if item.id.starts_with("clipboard:") {
+            let source_app = item.source.strip_prefix("clipboard:").unwrap_or("剪贴板");
             (
                 "剪贴板历史".to_owned(),
-                format!("来源应用：{source_app} · 按 Enter 复制纯文本"),
+                "Enter 复制纯文本".to_owned(),
                 RiskLevel::None,
-                "本地加密剪贴板".to_owned(),
-                "clipboard".to_owned(),
-                clip_id.to_owned(),
+                "剪贴板".to_owned(),
+                vec![Resource {
+                    name: source_app.to_owned(),
+                    kind: "clipboard".into(),
+                    scope: "来源".into(),
+                    sensitive: false,
+                }],
                 "text".to_owned(),
                 item.content.clone(),
             )
         } else if item.id.starts_with("snippet:") {
-            let group = item.source.strip_prefix("snippet:").unwrap_or("default");
+            let group = item.source.strip_prefix("snippet:").unwrap_or("默认");
             (
-                format!("Snippet · {}", item.title),
-                format!("分组：{group} · 实时展开预览，按 Enter 复制"),
+                item.title.clone(),
+                "动态展开模板 · Enter 复制".to_owned(),
                 RiskLevel::None,
-                "动态模板展开".to_owned(),
-                "snippet".to_owned(),
-                group.to_owned(),
+                "文本模板".to_owned(),
+                vec![Resource {
+                    name: group.to_owned(),
+                    kind: "snippet".into(),
+                    scope: "分组".into(),
+                    sensitive: false,
+                }],
                 "text".to_owned(),
                 item.content.clone(),
             )
@@ -327,44 +459,58 @@ fn detail_nodes_for_item(query: &str, item: Option<&SearchItem>) -> Vec<Semantic
             };
             (
                 item.title.clone(),
-                "将在默认浏览器打开 HTTPS 链接".to_owned(),
+                "Enter 在默认浏览器打开".to_owned(),
                 RiskLevel::Low,
-                "HTTPS 外部链接".to_owned(),
-                "web_url".to_owned(),
-                resolved.to_owned(),
+                "外部链接".to_owned(),
+                vec![Resource {
+                    name: url_host_label(resolved),
+                    kind: "web_url".into(),
+                    scope: "浏览器".into(),
+                    sensitive: false,
+                }],
                 "url".to_owned(),
                 resolved.to_owned(),
             )
         } else if item.id == "studio:open" {
             (
                 "Sparkflow Studio".to_owned(),
-                "按需拉起冷路径工作流编辑器与权限治理中心，关闭即释放全部内存".to_owned(),
+                "工作流编辑器与权限管理".to_owned(),
                 RiskLevel::None,
-                "冷路径按需启动".to_owned(),
-                "studio".to_owned(),
-                "studio:open".to_owned(),
+                "按需启动".to_owned(),
+                vec![Resource {
+                    name: "独立冷路径进程，关闭即释放内存".into(),
+                    kind: "studio".into(),
+                    scope: "运行方式".into(),
+                    sensitive: false,
+                }],
                 "text".to_owned(),
-                "studio:open".to_owned(),
+                "按 Enter 启动工作流编辑器".to_owned(),
             )
         } else if let Some(command) = find_system_command(&item.id) {
-            let (risk, badge, summary) = match command.effect() {
+            let (risk, badge, summary, policy_note) = match command.effect() {
                 EffectLevel::Irreversible => (
                     RiskLevel::Critical,
-                    "不可逆 · 需四按钮确认",
-                    "高风险系统命令，执行前将触发四按钮权限确认并写入审计链",
+                    "需确认",
+                    "高风险系统操作，执行前需四按钮确认",
+                    "需四按钮授权并写入审计链",
                 ),
                 EffectLevel::Reversible => (
                     RiskLevel::Low,
-                    "可逆系统命令",
-                    "受 CapabilityBroker 放行的原生参数化系统命令",
+                    "低风险",
+                    "原生系统命令，按 Enter 执行",
+                    "参数化原生执行，无 Shell 注入",
                 ),
-                EffectLevel::Compensable => {
-                    (RiskLevel::Medium, "可补偿操作", "需要授权校验的系统命令")
-                }
+                EffectLevel::Compensable => (
+                    RiskLevel::Medium,
+                    "中风险",
+                    "需授权校验的系统命令",
+                    "受权限代理校验后执行",
+                ),
                 EffectLevel::Pure => (
                     RiskLevel::None,
-                    "只读模式切换",
-                    "在当前面板内切换只读视图，不产生外部副作用",
+                    "只读",
+                    "面板内只读切换，无外部副作用",
+                    "不产生系统级副作用",
                 ),
             };
             (
@@ -372,25 +518,35 @@ fn detail_nodes_for_item(query: &str, item: Option<&SearchItem>) -> Vec<Semantic
                 summary.to_owned(),
                 risk,
                 badge.to_owned(),
-                "system_command".to_owned(),
-                command.id().to_owned(),
+                vec![Resource {
+                    name: policy_note.to_owned(),
+                    kind: "system_command".into(),
+                    scope: "安全策略".into(),
+                    sensitive: risk == RiskLevel::Critical,
+                }],
                 "text".to_owned(),
-                command.id().to_owned(),
+                format!("系统命令 · {}", command.title()),
             )
         } else {
+            let badge = human_source_badge(&item.source);
+            let preview = if item.content.is_empty() {
+                item.title.clone()
+            } else {
+                item.content.clone()
+            };
             (
                 item.title.clone(),
-                if item.content.is_empty() {
-                    "按 Enter 执行当前条目".to_owned()
-                } else {
-                    truncate_utf8(&item.content, 200)
-                },
+                "Enter 执行 · → 通用动作".to_owned(),
                 RiskLevel::None,
-                item.source.clone(),
-                item.source.clone(),
-                item.id.clone(),
+                badge,
+                vec![Resource {
+                    name: "按 Enter 执行当前条目".into(),
+                    kind: item.source.clone(),
+                    scope: "操作".into(),
+                    sensitive: false,
+                }],
                 "text".to_owned(),
-                item.content.clone(),
+                preview,
             )
         };
 
@@ -419,12 +575,7 @@ fn detail_nodes_for_item(query: &str, item: Option<&SearchItem>) -> Vec<Semantic
             "关联资源",
             Component::ResourceList(ResourceList {
                 common: PrimitiveCommon::new("detail-resources", "关联资源"),
-                resources: vec![Resource {
-                    name: non_empty_label(&item.title, "资源"),
-                    kind: res_kind,
-                    scope: truncate_utf8(&res_scope, 512),
-                    sensitive: risk == RiskLevel::Critical,
-                }],
+                resources,
             }),
         ),
         SemanticNode::new(
@@ -440,15 +591,197 @@ fn detail_nodes_for_item(query: &str, item: Option<&SearchItem>) -> Vec<Semantic
     ]
 }
 
-fn file_meta_summary(path: &str, is_dir: bool) -> String {
+fn format_calculator_metric(
+    result: &crate::calculator::CalculationResult,
+) -> (String, Option<String>) {
+    if let Some(unit) = result.unit.as_deref() {
+        if matches!(unit, "hex" | "bin" | "oct" | "dec") {
+            let secondary = exact_u64_for_metric(result.value).map(|n| match unit {
+                "hex" => format_radix_pair("DEC", &format_grouped_u64(n), n, false, true),
+                "bin" => format_radix_pair("DEC", &format_grouped_u64(n), n, true, false),
+                "oct" => format_radix_pair("DEC", &format_grouped_u64(n), n, true, false),
+                _ => format_radix_pair("HEX", &format!("0x{n:X}"), n, false, true),
+            });
+            return (result.display.clone(), secondary);
+        }
+        return (
+            format_grouped_decimal(&result.display),
+            Some(format!("单位：{unit} · 离线换算")),
+        );
+    }
+
+    if let Some((dec_part, _)) = result.display.split_once(" (") {
+        let secondary = exact_u64_for_metric(result.value).map(format_hex_bin_subtitle);
+        return (format_grouped_decimal(dec_part), secondary);
+    }
+
+    let formatted = format_grouped_decimal(&result.display);
+    let secondary = exact_u64_for_metric(result.value).map(format_hex_bin_subtitle);
+    (formatted, secondary)
+}
+
+fn format_radix_pair(
+    first_label: &str,
+    first_val: &str,
+    n: u64,
+    include_hex: bool,
+    include_bin: bool,
+) -> String {
+    if include_hex {
+        format!("{first_label} {first_val} · HEX 0x{n:X}")
+    } else if include_bin && n <= 0xFFFF {
+        format!("{first_label} {first_val} · BIN 0b{n:b}")
+    } else {
+        format!("{first_label} {first_val}")
+    }
+}
+
+fn format_hex_bin_subtitle(n: u64) -> String {
+    if n <= 0xFFFF {
+        format!("HEX 0x{n:X} · BIN 0b{n:b}")
+    } else {
+        format!("HEX 0x{n:X}")
+    }
+}
+
+fn exact_u64_for_metric(value: f64) -> Option<u64> {
+    const MAX_SAFE: f64 = 9_007_199_254_740_992.0;
+    if value.is_finite() && (0.0..=MAX_SAFE).contains(&value) && value.fract().abs() < f64::EPSILON
+    {
+        Some(value.round() as u64)
+    } else {
+        None
+    }
+}
+
+fn format_grouped_u64(n: u64) -> String {
+    format_grouped_digits(&n.to_string())
+}
+
+fn format_grouped_decimal(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(['e', 'E', ' ']) {
+        return trimmed.to_owned();
+    }
+    let (sign, rest) = match trimmed.strip_prefix('-') {
+        Some(after) => ("-", after),
+        None => ("", trimmed),
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (rest, None),
+    };
+    if int_part.len() < 4 || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.to_owned();
+    }
+    let grouped = format_grouped_digits(int_part);
+    match frac_part {
+        Some(frac) => format!("{sign}{grouped}.{frac}"),
+        None => format!("{sign}{grouped}"),
+    }
+}
+
+fn format_grouped_digits(digits: &str) -> String {
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    let len = digits.len();
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_calculator_equation(
+    query: &str,
+    raw_value: &str,
+    calc_eval: Option<&crate::calculator::CalculationResult>,
+) -> String {
+    let expr = query.trim();
+    let answer = match calc_eval {
+        Some(res) => match res.unit.as_deref() {
+            Some(unit) if !matches!(unit, "hex" | "bin" | "oct" | "dec") => {
+                format!("{} {unit}", res.display)
+            }
+            _ => res
+                .display
+                .split_once(" (")
+                .map_or_else(|| res.display.clone(), |(dec, _)| dec.to_owned()),
+        },
+        None => raw_value.to_owned(),
+    };
+    if expr.is_empty() || expr == answer {
+        answer
+    } else {
+        format!("{expr} = {answer}")
+    }
+}
+
+fn parent_directory_label(path: &str) -> String {
+    Path::new(path)
+        .parent()
+        .and_then(|parent| parent.to_str())
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| "/".to_owned())
+}
+
+fn file_size_or_dir(path: &str, is_dir: bool) -> String {
     if is_dir {
-        return "目录 · 按 Enter 进入子目录，Tab 补全路径，→ 打开 Universal Actions".into();
+        return "文件夹".into();
     }
-    if let Ok(metadata) = std::fs::metadata(path) {
-        let size = format_byte_size(metadata.len());
-        return format!("文件 · {size} · 按 Enter 打开，→ 打开 Universal Actions");
+    std::fs::metadata(path)
+        .map(|meta| format_byte_size(meta.len()))
+        .unwrap_or_else(|_| "文件".into())
+}
+
+fn url_host_label(url: &str) -> String {
+    url.split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|host| !host.is_empty())
+        .unwrap_or("默认浏览器")
+        .to_owned()
+}
+
+fn human_source_badge(source: &str) -> String {
+    let lower = source.to_ascii_lowercase();
+    if lower.contains("plugin") {
+        "扩展插件".into()
+    } else if lower.contains("workflow") {
+        "工作流".into()
+    } else if lower.contains("file") || lower.contains("spotlight") {
+        "本地文件".into()
+    } else if lower.contains("app") {
+        "本地应用".into()
+    } else {
+        "本地条目".into()
     }
-    "文件 · 按 Enter 打开，→ 打开 Universal Actions".into()
+}
+
+fn clean_target_preview(target: &SearchItem) -> String {
+    if let Some(path) = target
+        .id
+        .strip_prefix("file:reveal:")
+        .or_else(|| target.id.strip_prefix("file:open:"))
+        .or_else(|| target.id.strip_prefix("file:"))
+        .or_else(|| target.id.strip_prefix("app:"))
+    {
+        return path.to_owned();
+    }
+    if let Some(url) = target.id.strip_prefix("web:") {
+        if url.starts_with("https://") || url.starts_with("http://") {
+            return url.to_owned();
+        }
+        return target.content.clone();
+    }
+    if !target.content.trim().is_empty() {
+        return target.content.clone();
+    }
+    target.title.clone()
 }
 
 fn format_byte_size(bytes: u64) -> String {
@@ -621,6 +954,19 @@ pub(crate) fn confirmation_snapshot(
         ]),
         execution: None,
     }
+}
+
+fn file_buffer_status_chip(label: &str) -> SemanticNode {
+    SemanticNode::new(
+        "file-buffer-chip",
+        label,
+        Component::Chip(Chip {
+            common: PrimitiveCommon::new("file-buffer-chip", label),
+            text: label.to_owned(),
+            tone: ChipTone::Accent,
+            removable: true,
+        }),
+    )
 }
 
 pub(crate) fn attach_file_buffer_chips(snapshot: &mut UiStateSnapshot, paths: &[PathBuf]) {
