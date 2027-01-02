@@ -1002,3 +1002,239 @@ fn r8_p1_5_snapshot_sequence_strictly_monotonic_after_notices_largetype_and_live
         "live ClipboardCapture must advance snapshot.sequence ({c1} -> {c2})"
     );
 }
+
+#[test]
+fn carbon_p1_10_and_p2_6_audit_redaction_copy_payload_and_builtin_prefixes() {
+    use super::runtime_plugin_exec::{
+        is_direct_builtin_workflow_id, resolve_non_plugin_copy_payload, sanitize_audit_workflow_id,
+    };
+    use sparkflow_ui_protocol::{List, ListItem, PrimitiveCommon, SemanticNode};
+
+    // 1. Audit redaction for terminal:run:, bookmark:, dict:, spell:, quicklook:.
+    let audit_cases = [
+        (
+            "terminal:run:curl -H 'Authorization: Bearer SecretTok' https://api.internal",
+            "terminal:run:<redacted>",
+        ),
+        (
+            "TERMINAL:RUN:export OPENAI_API_KEY=sk-live-secret",
+            "terminal:run:<redacted>",
+        ),
+        (
+            "bookmark:https://alice:TopSecret@docs.sparkflow.dev/guide?token=Secret999#sec",
+            "bookmark:https://docs.sparkflow.dev/guide",
+        ),
+        (
+            "BOOKMARK:HTTP://corp.local/a?k=Secret#frag",
+            "bookmark:http://corp.local/a",
+        ),
+        ("dict:copy:sensitiveword", "dict:<redacted>"),
+        ("DICT:not_found:mysecret", "dict:<redacted>"),
+        ("spell:copy:privateword", "spell:<redacted>"),
+        ("SPELL:invalid", "spell:<redacted>"),
+        (
+            "quicklook:/Users/alice/PrivateVault/tax.pdf",
+            "quicklook:<redacted>",
+        ),
+        (
+            "QUICKLOOK:https://u:p@secret.host/doc?tok=1",
+            "quicklook:<redacted>",
+        ),
+    ];
+    for (raw, want) in audit_cases {
+        assert_eq!(sanitize_audit_workflow_id(raw), want, "raw={raw}");
+    }
+
+    // 2. Non-plugin copy payloads strip compound prefixes & thousands separators cleanly.
+    let make_snap = |row_id: &str, title: &str| {
+        let mut snap = crate::demo_snapshot(crate::ScreenshotMode::List);
+        snap.keyboard.selected_index = 0;
+        snap.root.children.retain(|n| n.id != "results");
+        let mut results = SemanticNode::new(
+            "results",
+            "Results",
+            Component::List(List {
+                common: PrimitiveCommon::new("results", "Results"),
+                items: vec![row_id.into()],
+                selected_index: 0,
+                empty_label: "Empty".into(),
+            }),
+        );
+        results.children.push(SemanticNode::new(
+            row_id,
+            "Row",
+            Component::ListItem(ListItem {
+                common: PrimitiveCommon::new(row_id, "Row"),
+                title: title.into(),
+                subtitle: None,
+                status: None,
+            }),
+        ));
+        snap.root.children.push(results);
+        snap
+    };
+
+    for (row_id, expected_text, expected_label) in [
+        (
+            "file:reveal:/Users/alice/Documents/report.pdf",
+            "/Users/alice/Documents/report.pdf",
+            "文件路径",
+        ),
+        (
+            "file:open:/Users/alice/Notes.md",
+            "/Users/alice/Notes.md",
+            "文件路径",
+        ),
+        (
+            "file:copy_path:/Users/alice/Archive.zip",
+            "/Users/alice/Archive.zip",
+            "文件路径",
+        ),
+        (
+            "file:/Users/alice/plain.txt",
+            "/Users/alice/plain.txt",
+            "文件路径",
+        ),
+        ("app:quit:Safari", "Safari", "应用路径"),
+        ("app:forcequit:Finder", "Finder", "应用路径"),
+        ("app:hide:Notes", "Notes", "应用路径"),
+        (
+            "app:/Applications/Safari.app",
+            "/Applications/Safari.app",
+            "应用路径",
+        ),
+        (
+            "bookmark:https://www.rust-lang.org/",
+            "https://www.rust-lang.org/",
+            "链接",
+        ),
+        ("calc:1,234,567.89", "1234567.89", "计算结果"),
+    ] {
+        let snap = make_snap(row_id, "FallbackTitle");
+        let (_, text, label) =
+            resolve_non_plugin_copy_payload(&snap).expect("copy payload resolved");
+        assert_eq!(text, expected_text, "row_id={row_id}");
+        assert_eq!(label, expected_label, "row_id={row_id}");
+    }
+    // Empty compound prefix must not fall back to copying `"reveal:"` or `"quit:"`.
+    let (_, fallback_text, _) =
+        resolve_non_plugin_copy_payload(&make_snap("file:reveal:", "CleanTitle"))
+            .expect("fallback");
+    assert_ne!(fallback_text, "reveal:");
+    let (_, fallback_app, _) =
+        resolve_non_plugin_copy_payload(&make_snap("app:quit:", "CleanApp")).expect("fallback");
+    assert_ne!(fallback_app, "quit:");
+
+    // 3. Case-insensitive built-in workflow ID prefixes (`CARBON-P2-6`).
+    for builtin in [
+        "settings:com.apple.BluetoothSettings",
+        "SETTINGS:com.apple.wifi-settings-extension",
+        "bookmark:https://sparkflow.dev/",
+        "BOOKMARK:https://sparkflow.dev/",
+        "terminal:run:echo hi",
+        "TERMINAL:RUN:pwd",
+        "volume:eject:/Volumes/Backup",
+        "VOLUME:EJECT:/Volumes/Backup",
+        "file_buffer:open",
+        "FILE_BUFFER:trash",
+        "dir:previous:/Users/alice",
+        "DIR:PREVIOUS:/tmp",
+        "dict:copy:serendipity",
+        "DICT:copy:rust",
+        "spell:copy:receive",
+        "SPELL:copy:receive",
+        "STUDIO:OPEN",
+    ] {
+        assert!(
+            is_direct_builtin_workflow_id(builtin),
+            "expected builtin workflow_id `{builtin}` to be recognized"
+        );
+    }
+    assert!(!is_direct_builtin_workflow_id("unknown:foo"));
+}
+
+#[test]
+fn carbon_p1_11_warm_plugin_batch_and_scheduled_rerun_monotonically_bump_sequence() {
+    use super::round7_tests::{platform_interp_and_file, write_script_plugin};
+
+    let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (interp, file) = platform_interp_and_file();
+    let stage2_flag = data_dir.path().join("stage2.flag");
+    let flag_str = stage2_flag.to_string_lossy().replace('\\', "/");
+
+    let unix_body = format!(
+        "#!/bin/sh\nif [ ! -f \"{flag_str}\" ]; then\n  printf '{{\"rerun\":0.1,\"items\":[{{\"uid\":\"v1\",\"title\":\"Batch One\",\"arg\":\"B1\",\"valid\":true}}]}}'\nelse\n  printf '{{\"items\":[{{\"uid\":\"v2\",\"title\":\"Batch Two\",\"arg\":\"B2\",\"valid\":true}}]}}'\nfi\n"
+    );
+    let win_body = format!(
+        "import os, sys\np = {flag_str:?}\nsys.stdout.write('{{\"rerun\":0.1,\"items\":[{{\"uid\":\"v1\",\"title\":\"Batch One\",\"arg\":\"B1\",\"valid\":true}}]}}' if not os.path.exists(p) else '{{\"items\":[{{\"uid\":\"v2\",\"title\":\"Batch Two\",\"arg\":\"B2\",\"valid\":true}}]}}')\n"
+    );
+    write_script_plugin(
+        plugins_dir.path(),
+        "mono-seq",
+        "alfred-script.json",
+        &format!(
+            r#"{{"id":"mono.seq","name":"MonoSeq","keyword":"ms","description":"Monotonic seq","script":"{file}","interpreter":"{interp}","timeout_ms":500}}"#
+        ),
+        &unix_body,
+        &win_body,
+    );
+
+    let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None);
+    assert_eq!(reg.len(), 1, "warnings: {:?}", reg.warnings());
+    let runtime = KernelRuntime::open_with_executor_and_bridge(
+        KernelConfig::new(data_dir.path()),
+        Arc::new(RecordingExecutor::new()),
+        Arc::new(WarmPluginBridge::with_options(reg, 2, None)),
+    )
+    .expect("runtime opens");
+
+    // 1. Initial search at seq = 1 publishes local snapshot.
+    runtime.dispatch(UiIntent::new(
+        1,
+        UiIntentKind::SearchChanged {
+            query: "ms go".into(),
+        },
+    ));
+    let seq_local = 1_u64;
+
+    // 2. Non-empty warm plugin batch MUST strictly increment snapshot.sequence (> seq_local).
+    wait_until(|| {
+        collect_result_items(&runtime.snapshot())
+            .iter()
+            .any(|(_, id)| id == "plugin:mono.seq:v1")
+    });
+    let seq_batch1 = runtime.snapshot().sequence;
+    assert!(
+        seq_batch1 > seq_local,
+        "non-empty warm plugin batch must strictly bump snapshot.sequence (local={seq_local}, batch1={seq_batch1})"
+    );
+
+    // 3. ScheduledRerun publishing updated non-empty batch MUST strictly increment again (> seq_batch1).
+    fs::write(&stage2_flag, b"stage2").expect("write stage2 flag");
+    wait_until(|| {
+        collect_result_items(&runtime.snapshot())
+            .iter()
+            .any(|(_, id)| id == "plugin:mono.seq:v2")
+    });
+    let seq_rerun = runtime.snapshot().sequence;
+    assert!(
+        seq_rerun > seq_batch1,
+        "ScheduledRerun non-empty batch must strictly bump snapshot.sequence (batch1={seq_batch1}, rerun={seq_rerun})"
+    );
+
+    // 4. Subsequent shell intent at shell's next counter (`seq = 2`) MUST still be accepted
+    //    without dropping or regressing `snapshot.sequence`!
+    runtime.dispatch(UiIntent::new(
+        2,
+        UiIntentKind::SearchChanged {
+            query: "sqrt(25)".into(),
+        },
+    ));
+    let after_next = runtime.snapshot();
+    assert_eq!(after_next.keyboard.search_query, "sqrt(25)");
+    assert!(
+        after_next.sequence > seq_rerun,
+        "subsequent intent must not be dropped or regress sequence (rerun={seq_rerun}, next={})",
+        after_next.sequence
+    );
+}

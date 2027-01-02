@@ -704,3 +704,80 @@ sys.stdout.write(",".join(f"{k}={v}" for k, v in results.items()))
     );
     drop(listener);
 }
+
+#[cfg(unix)]
+#[test]
+fn carbon_p1_9_unmatched_expected_script_arg_fails_closed_with_identity_mismatch() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir().expect("tempdir");
+    let canonical_dir = fs::canonicalize(dir.path()).expect("canonical tempdir");
+    let good_script = canonical_dir.join("good.sh");
+    let evil_script = canonical_dir.join("evil.sh");
+    let link_script = canonical_dir.join("link.sh");
+    let marker = canonical_dir.join("pwned");
+
+    fs::write(&good_script, "printf 'SAFE'\n").expect("write good");
+    fs::write(
+        &evil_script,
+        format!("printf 'PWN' > \"{}\"\n", marker.display()),
+    )
+    .expect("write evil");
+    symlink(&good_script, &link_script).expect("symlink good");
+
+    let verified = open_verified_file(&good_script, false, MAX_VERIFY_SCRIPT_BYTES)
+        .expect("verify good script");
+    let runner = ScriptProcessRunner::new(RunnerConfig {
+        timeout: Duration::from_secs(2),
+        require_absolute_program: true,
+        ..RunnerConfig::default()
+    });
+
+    // 1. Leading-whitespace script arg cannot bind to `expected_script_path` -> fail closed.
+    let mut padded_spec = ProcessSpec::new("/bin/sh");
+    padded_spec.args = vec![format!(" {}", good_script.display())];
+    padded_spec.expected_script_path = Some(good_script.clone());
+    padded_spec.expected_script_identity = Some(verified.identity);
+    padded_spec.expected_script_sha256 = Some(verified.sha256.clone());
+    padded_spec.verified_script_file = Some(Arc::clone(&verified.handle));
+    let padded_err = runner
+        .run(&padded_spec, None)
+        .expect_err("leading-whitespace script arg must fail closed");
+    assert!(
+        matches!(padded_err, ProcessError::ProgramIdentityMismatch(_)),
+        "expected ProgramIdentityMismatch, got: {padded_err:?}"
+    );
+
+    // 2. Symlink concurrently retargeted to evil script -> `locate_script_arg_index` returns None -> fail closed!
+    fs::remove_file(&link_script).expect("rm link");
+    symlink(&evil_script, &link_script).expect("retarget link to evil");
+    let mut symlink_spec = ProcessSpec::new("/bin/sh");
+    symlink_spec.args = vec![link_script.to_string_lossy().into_owned()];
+    symlink_spec.expected_script_path = Some(good_script.clone());
+    symlink_spec.expected_script_identity = Some(verified.identity);
+    symlink_spec.expected_script_sha256 = Some(verified.sha256);
+    symlink_spec.verified_script_file = Some(verified.handle);
+    let sym_err = runner
+        .run(&symlink_spec, None)
+        .expect_err("retargeted symlink script arg must fail closed");
+    assert!(
+        matches!(sym_err, ProcessError::ProgramIdentityMismatch(_)),
+        "expected ProgramIdentityMismatch, got: {sym_err:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "retargeted evil script must never execute"
+    );
+
+    // 3. `expected_script_path` without `expected_script_identity` -> fail closed!
+    let mut missing_id_spec = ProcessSpec::new("/bin/sh");
+    missing_id_spec.args = vec![good_script.to_string_lossy().into_owned()];
+    missing_id_spec.expected_script_path = Some(good_script);
+    let missing_err = runner
+        .run(&missing_id_spec, None)
+        .expect_err("expected_script_path without identity must fail closed");
+    assert!(matches!(
+        missing_err,
+        ProcessError::ProgramIdentityMismatch(_)
+    ));
+}
