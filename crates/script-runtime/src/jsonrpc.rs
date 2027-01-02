@@ -1,16 +1,21 @@
 //! Length-bounded JSON-RPC framing and reusable script workers.
 use crate::{
-    env::{default_controlled_path, sanitized_environment},
-    process::{CancellationToken, validate_absolute_program},
+    env::{
+        ScriptRuntimeError, default_controlled_path, sanitized_environment,
+        try_default_controlled_path,
+    },
+    file_identity::{FileIdentity, verify_path_matches_identity},
+    process::{CancellationToken, configure_process_group, validate_absolute_program},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     io::{self, BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
@@ -207,6 +212,9 @@ pub struct PersistentWorkerConfig {
     pub max_frame_bytes: usize,
     pub controlled_path: String,
     pub require_absolute_program: bool,
+    pub expected_program_identity: Option<FileIdentity>,
+    pub expected_program_sha256: Option<String>,
+    pub verified_program_file: Option<Arc<fs::File>>,
 }
 
 impl PersistentWorkerConfig {
@@ -218,7 +226,24 @@ impl PersistentWorkerConfig {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             controlled_path: default_controlled_path(),
             require_absolute_program: false,
+            expected_program_identity: None,
+            expected_program_sha256: None,
+            verified_program_file: None,
         }
+    }
+
+    pub fn try_new(program: impl Into<String>) -> Result<Self, ScriptRuntimeError> {
+        Ok(Self {
+            program: program.into(),
+            args: Vec::new(),
+            mode: FrameMode::Ndjson,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            controlled_path: try_default_controlled_path()?,
+            require_absolute_program: false,
+            expected_program_identity: None,
+            expected_program_sha256: None,
+            verified_program_file: None,
+        })
     }
 }
 
@@ -288,6 +313,12 @@ impl PersistentJsonRpcWorker {
                 "empty worker",
             )));
         }
+        let controlled_path = if config.controlled_path.trim().is_empty() {
+            try_default_controlled_path()
+                .map_err(|error| JsonRpcError::Io(io::Error::other(error.to_string())))?
+        } else {
+            config.controlled_path.clone()
+        };
         if config.require_absolute_program {
             validate_absolute_program(Path::new(&config.program)).map_err(|error| {
                 JsonRpcError::Io(io::Error::new(
@@ -296,6 +327,18 @@ impl PersistentJsonRpcWorker {
                 ))
             })?;
         }
+        let mut _held_program_file = None;
+        if let Some(expected_id) = config.expected_program_identity {
+            let fresh = verify_path_matches_identity(
+                Path::new(&config.program),
+                expected_id,
+                config.expected_program_sha256.as_deref(),
+                true,
+                128 * 1024 * 1024,
+                config.verified_program_file.as_deref(),
+            )?;
+            _held_program_file = Some(fresh);
+        }
         let mut command = Command::new(&config.program);
         command
             .args(&config.args)
@@ -303,25 +346,12 @@ impl PersistentJsonRpcWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         command.env_clear();
-        for (key, value) in sanitized_environment(&config.controlled_path, env, &BTreeSet::new()) {
+        for (key, value) in sanitized_environment(&controlled_path, env, &BTreeSet::new()) {
             command.env(key, value);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: setpgid executes in the child before exec and only changes
-            // that child's process-group membership.
-            unsafe {
-                command.pre_exec(|| {
-                    if libc::setpgid(0, 0) == 0 {
-                        Ok(())
-                    } else {
-                        Err(io::Error::last_os_error())
-                    }
-                });
-            }
-        }
+        configure_process_group(&mut command);
         let mut child = command.spawn()?;
+        drop(_held_program_file);
         #[cfg(windows)]
         let job = match crate::windows_job::WindowsJobObject::attach(&child) {
             Ok(job) => job,
@@ -430,21 +460,22 @@ impl PersistentJsonRpcWorker {
         self.job.terminate(1);
         if let Ok(mut child) = self.child.lock() {
             #[cfg(unix)]
-            {
-                let pid = child.id() as i32;
-                if pid > 0 {
-                    // SAFETY: pid is the process-group leader created above.
-                    unsafe {
-                        let _ = libc::kill(-pid, libc::SIGTERM);
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                    unsafe {
-                        let _ = libc::kill(-pid, libc::SIGKILL);
-                    }
+            let pid = child.id() as i32;
+            #[cfg(unix)]
+            if pid > 0 {
+                // SAFETY: pid is the process-group leader created above.
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGTERM);
+                }
+                thread::sleep(Duration::from_millis(20));
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGKILL);
                 }
             }
             let _ = child.kill();
             let _ = child.wait();
+            #[cfg(unix)]
+            crate::process::kill_group_and_wait_gone(pid);
         }
     }
 }

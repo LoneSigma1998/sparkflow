@@ -2,9 +2,9 @@ use super::HostError;
 #[cfg(unix)]
 use super::helpers::{read_frame, write_frame};
 #[cfg(unix)]
-use super::{AlfredResponse, ScriptOutput, ScriptSpec};
+use super::{AUTHORIZATION_DENIED_CODE, HANDSHAKE_TIMEOUT, MAX_FRAME_BYTES, Request, Response};
 #[cfg(unix)]
-use super::{HANDSHAKE_TIMEOUT, MAX_FRAME_BYTES, Request, Response};
+use super::{AlfredResponse, ScriptOutput, ScriptSpec};
 #[cfg(unix)]
 use sparkflow_script_runtime::{AlfredLimits, parse_alfred_filter};
 #[cfg(unix)]
@@ -63,14 +63,36 @@ impl ScriptHostClient {
         write_frame(&mut self.stream, self.max_frame_bytes, &request)?;
         read_frame(&mut self.stream, self.max_frame_bytes)
     }
+
+    #[cfg(unix)]
+    fn map_error_response(message: String, code: Option<String>, denied: bool) -> HostError {
+        if denied || code.as_deref() == Some(AUTHORIZATION_DENIED_CODE) {
+            HostError::CapabilityDenied(message)
+        } else {
+            HostError::Execution(message)
+        }
+    }
+
     #[cfg(unix)]
     pub fn ping(&mut self) -> Result<(), HostError> {
         match self.request(Request::Ping)? {
             Response::Pong => Ok(()),
-            Response::Error { message, .. } => Err(HostError::Protocol(message)),
+            Response::Error {
+                message,
+                code,
+                denied,
+                ..
+            } => {
+                if denied || code.as_deref() == Some(AUTHORIZATION_DENIED_CODE) {
+                    Err(HostError::CapabilityDenied(message))
+                } else {
+                    Err(HostError::Protocol(message))
+                }
+            }
             _ => Err(HostError::InvalidFrame),
         }
     }
+
     #[cfg(unix)]
     pub fn run_oneshot(
         &mut self,
@@ -82,6 +104,7 @@ impl ScriptHostClient {
             spec,
         })
     }
+
     #[cfg(unix)]
     pub fn query_alfred_filter(
         &mut self,
@@ -105,10 +128,16 @@ impl ScriptHostClient {
             Response::Result { .. } => Err(HostError::Protocol(
                 "Alfred output is not valid JSON".into(),
             )),
-            Response::Error { message, .. } => Err(HostError::Execution(message)),
+            Response::Error {
+                message,
+                code,
+                denied,
+                ..
+            } => Err(Self::map_error_response(message, code, denied)),
             _ => Err(HostError::InvalidFrame),
         }
     }
+
     #[cfg(unix)]
     pub fn query_persistent_worker(
         &mut self,
@@ -132,10 +161,16 @@ impl ScriptHostClient {
                 Ok((output, Some(response)))
             }
             Response::Result { output, .. } => Ok((output, None)),
-            Response::Error { message, .. } => Err(HostError::Execution(message)),
+            Response::Error {
+                message,
+                code,
+                denied,
+                ..
+            } => Err(Self::map_error_response(message, code, denied)),
             _ => Err(HostError::InvalidFrame),
         }
     }
+
     #[cfg(unix)]
     pub fn cancel(&mut self, request_id: impl Into<String>) -> Result<(), HostError> {
         write_frame(
@@ -146,11 +181,17 @@ impl ScriptHostClient {
             },
         )
     }
+
     #[cfg(unix)]
     fn result(&mut self, request: Request) -> Result<ScriptOutput, HostError> {
         match self.request(request)? {
             Response::Result { output, .. } => Ok(output),
-            Response::Error { message, .. } => Err(HostError::Execution(message)),
+            Response::Error {
+                message,
+                code,
+                denied,
+                ..
+            } => Err(Self::map_error_response(message, code, denied)),
             _ => Err(HostError::InvalidFrame),
         }
     }

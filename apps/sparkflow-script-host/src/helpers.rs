@@ -1,4 +1,9 @@
 use super::*;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+
+#[cfg(unix)]
+const IDLE_POLL_SLICE: Duration = Duration::from_millis(50);
 
 #[cfg(unix)]
 pub(super) fn write_frame<T: Serialize>(
@@ -33,15 +38,21 @@ pub(super) fn read_frame<T: for<'de> Deserialize<'de>>(
 }
 
 /// Reads an authenticated request without treating an idle connection as
-/// closed. Once a prefix byte has arrived, all remaining frame bytes are
+/// closed, while waking promptly when `shutdown` is requested or the peer
+/// disconnects. Once a prefix byte has arrived, all remaining frame bytes are
 /// deadline-bound so a slowloris cannot hold the connection forever.
 #[cfg(unix)]
 pub(super) fn read_request_frame(
     stream: &mut UnixStream,
     max: usize,
+    shutdown: &AtomicBool,
 ) -> Result<Option<Request>, HostError> {
+    stream.set_read_timeout(Some(IDLE_POLL_SLICE))?;
     let mut first = [0_u8; 1];
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         match stream.read(&mut first) {
             Ok(0) => return Ok(None),
             Ok(1) => break,
@@ -52,8 +63,17 @@ pub(super) fn read_request_frame(
                     std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                 ) =>
             {
-                std::thread::sleep(Duration::from_millis(5));
                 continue;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return Ok(None);
             }
             Err(error) => return Err(error.into()),
         }
@@ -186,6 +206,17 @@ pub(crate) fn build_process_spec(
         process.args.push(query.clone());
     }
     process.env = spec.env.clone();
+    process.expected_program_identity = Some(authorized.program_identity);
+    process.expected_program_sha256 = Some(authorized.program_digest.clone());
+    process.verified_program_file = Some(Arc::clone(&authorized.verified_program_file));
+    if let (Some(script_path), Some(script_identity)) =
+        (&authorized.script_path, authorized.script_identity)
+    {
+        process.expected_script_path = Some(script_path.clone());
+        process.expected_script_identity = Some(script_identity);
+        process.expected_script_sha256 = Some(authorized.script_digest.clone());
+        process.verified_script_file = authorized.verified_script_file.as_ref().map(Arc::clone);
+    }
     process
 }
 
@@ -193,19 +224,18 @@ pub(crate) fn build_process_spec(
 pub(super) fn execute(
     spec: &ScriptSpec,
     authorized: &AuthorizedExecutionSpec,
-    default_timeout: Duration,
+    deadline: Instant,
     max_output: usize,
     controlled_path: &str,
     cancellation: Option<&CancellationToken>,
 ) -> Result<ScriptOutput, HostError> {
-    let timeout = spec
-        .timeout_ms
-        .map(Duration::from_millis)
-        .unwrap_or(default_timeout)
-        .min(default_timeout);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(HostError::Execution("script timed out before spawn".into()));
+    }
     let process = build_process_spec(spec, authorized);
     let runner = ScriptProcessRunner::new(RunnerConfig {
-        timeout,
+        timeout: remaining,
         max_stdout_bytes: max_output,
         max_stderr_bytes: max_output,
         controlled_path: controlled_path.to_owned(),

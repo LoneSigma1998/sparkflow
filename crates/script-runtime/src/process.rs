@@ -1,5 +1,8 @@
 //! Bounded process-group execution for untrusted scripts.
-use crate::env::{default_controlled_path, sanitized_environment};
+use crate::env::{
+    ScriptRuntimeError, default_controlled_path, sanitized_environment, try_default_controlled_path,
+};
+use crate::file_identity::{FileIdentity, verify_path_matches_identity};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -18,6 +21,10 @@ use thiserror::Error;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(120);
 pub const DEFAULT_GRACE_PERIOD: Duration = Duration::from_millis(40);
 pub const DEFAULT_OUTPUT_LIMIT: usize = 256 * 1024;
+const MAX_VERIFY_PROGRAM_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_VERIFY_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(unix)]
+const PGID_REAP_WAIT_LIMIT: Duration = Duration::from_millis(200);
 
 /// Windows Job Object policy reserved for the native host implementation.
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is deliberately kept here so the
@@ -46,6 +53,10 @@ pub enum ProcessError {
     EmptyCommand,
     #[error("script program path must be an absolute executable path: {0}")]
     InvalidProgram(String),
+    #[error(transparent)]
+    ControlledPath(#[from] ScriptRuntimeError),
+    #[error("script file identity verification failed: {0}")]
+    ProgramIdentityMismatch(String),
     #[error("failed to spawn script: {0}")]
     Spawn(#[source] io::Error),
     #[error("script output exceeded the configured limit")]
@@ -71,6 +82,22 @@ pub struct RunnerConfig {
     pub require_absolute_program: bool,
 }
 
+impl RunnerConfig {
+    /// Builds a default runner configuration using a verified controlled PATH,
+    /// failing closed if the platform system root cannot be validated.
+    pub fn try_default() -> Result<Self, ScriptRuntimeError> {
+        Ok(Self {
+            timeout: DEFAULT_TIMEOUT,
+            grace_period: DEFAULT_GRACE_PERIOD,
+            max_stdout_bytes: DEFAULT_OUTPUT_LIMIT,
+            max_stderr_bytes: DEFAULT_OUTPUT_LIMIT,
+            controlled_path: try_default_controlled_path()?,
+            allowed_sensitive_env: BTreeSet::new(),
+            require_absolute_program: false,
+        })
+    }
+}
+
 impl Default for RunnerConfig {
     fn default() -> Self {
         Self {
@@ -91,6 +118,13 @@ pub struct ProcessSpec {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub current_dir: Option<PathBuf>,
+    pub expected_program_identity: Option<FileIdentity>,
+    pub expected_program_sha256: Option<String>,
+    pub verified_program_file: Option<Arc<fs::File>>,
+    pub expected_script_path: Option<PathBuf>,
+    pub expected_script_identity: Option<FileIdentity>,
+    pub expected_script_sha256: Option<String>,
+    pub verified_script_file: Option<Arc<fs::File>>,
 }
 
 impl ProcessSpec {
@@ -100,6 +134,13 @@ impl ProcessSpec {
             args: Vec::new(),
             env: BTreeMap::new(),
             current_dir: None,
+            expected_program_identity: None,
+            expected_program_sha256: None,
+            verified_program_file: None,
+            expected_script_path: None,
+            expected_script_identity: None,
+            expected_script_sha256: None,
+            verified_script_file: None,
         }
     }
 }
@@ -130,6 +171,79 @@ impl CancellationToken {
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone)]
+struct PreExecIdentityCheck {
+    path_cstr: std::ffi::CString,
+    dev: u64,
+    ino: u64,
+}
+
+struct SupervisedChild {
+    child: Child,
+    #[cfg(windows)]
+    job: crate::windows_job::WindowsJobObject,
+    reaped: bool,
+}
+
+impl SupervisedChild {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    fn new(mut child: Child) -> Result<Self, ProcessError> {
+        #[cfg(windows)]
+        let job = crate::windows_job::WindowsJobObject::attach(&child).map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            ProcessError::Spawn(error)
+        })?;
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job,
+            reaped: false,
+        })
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+        }
+        Ok(status)
+    }
+
+    fn terminate_and_reap(&mut self, grace: Duration) -> io::Result<ExitStatus> {
+        #[cfg(windows)]
+        self.job.terminate(1);
+        terminate_process_group(&mut self.child, grace);
+        let status = self.child.wait()?;
+        self.reaped = true;
+        #[cfg(unix)]
+        kill_group_and_wait_gone(self.child.id() as i32);
+        Ok(status)
+    }
+
+    fn finish_normal_exit(&mut self, grace: Duration) {
+        self.reaped = true;
+        terminate_descendants(self.child.id(), grace);
+        #[cfg(windows)]
+        self.job.terminate(0);
+    }
+}
+
+impl Drop for SupervisedChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            #[cfg(windows)]
+            self.job.terminate(1);
+            terminate_process_group(&mut self.child, Duration::ZERO);
+            let _ = self.child.wait();
+            self.reaped = true;
+            #[cfg(unix)]
+            kill_group_and_wait_gone(self.child.id() as i32);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ScriptProcessRunner {
     config: RunnerConfig,
@@ -149,6 +263,32 @@ impl ScriptProcessRunner {
         spec: &ProcessSpec,
         cancellation: Option<&CancellationToken>,
     ) -> Result<ProcessOutput, ProcessError> {
+        self.run_with_path_resolver(spec, cancellation, try_default_controlled_path)
+    }
+
+    fn run_with_path_resolver<F>(
+        &self,
+        spec: &ProcessSpec,
+        cancellation: Option<&CancellationToken>,
+        resolve_default_path: F,
+    ) -> Result<ProcessOutput, ProcessError>
+    where
+        F: FnOnce() -> Result<String, ScriptRuntimeError>,
+    {
+        // Start the deadline clock at the very top so path resolution,
+        // verification, and spawn time are all bounded by `self.config.timeout`.
+        let deadline = Instant::now() + self.config.timeout;
+        if self.config.timeout.is_zero() {
+            return Err(ProcessError::TimedOut(Duration::ZERO));
+        }
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ProcessError::Cancelled);
+        }
+        let controlled_path = if self.config.controlled_path.trim().is_empty() {
+            resolve_default_path()?
+        } else {
+            self.config.controlled_path.clone()
+        };
         if spec.program.as_os_str().is_empty()
             || spec.program.to_str().is_some_and(|s| s.trim().is_empty())
         {
@@ -157,7 +297,78 @@ impl ScriptProcessRunner {
         if self.config.require_absolute_program {
             validate_absolute_program(&spec.program)?;
         }
-        let mut command = Command::new(&spec.program);
+
+        // Hold verified open handles alive through `command.spawn()` so Windows
+        // `FILE_SHARE_READ` locks out writers/renamers and Unix validates exact
+        // `(dev, ino)` and digest right before spawn.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut spawn_program = spec.program.clone();
+        let mut _held_program_file: Option<fs::File> = None;
+        let mut _held_script_file: Option<fs::File> = None;
+        #[cfg(unix)]
+        let mut pre_exec_checks = Vec::new();
+
+        if let Some(expected_id) = spec.expected_program_identity {
+            let fresh = verify_path_matches_identity(
+                &spec.program,
+                expected_id,
+                spec.expected_program_sha256.as_deref(),
+                true,
+                MAX_VERIFY_PROGRAM_BYTES,
+                spec.verified_program_file.as_deref(),
+            )
+            .map_err(|error| ProcessError::ProgramIdentityMismatch(error.to_string()))?;
+
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::io::AsRawFd;
+                let mut fresh_for_magic = fresh;
+                if !crate::file_identity::is_shebang_file(&mut fresh_for_magic) {
+                    spawn_program =
+                        PathBuf::from(format!("/proc/self/fd/{}", fresh_for_magic.as_raw_fd()));
+                }
+                _held_program_file = Some(fresh_for_magic);
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                _held_program_file = Some(fresh);
+            }
+
+            #[cfg(unix)]
+            if let FileIdentity::Unix { dev, ino } = expected_id {
+                pre_exec_checks.push(build_pre_exec_check(&spec.program, dev, ino)?);
+            }
+        }
+
+        if let (Some(script_path), Some(expected_script_id)) = (
+            spec.expected_script_path.as_deref(),
+            spec.expected_script_identity,
+        ) {
+            let fresh_script = verify_path_matches_identity(
+                script_path,
+                expected_script_id,
+                spec.expected_script_sha256.as_deref(),
+                false,
+                MAX_VERIFY_SCRIPT_BYTES,
+                spec.verified_script_file.as_deref(),
+            )
+            .map_err(|error| ProcessError::ProgramIdentityMismatch(error.to_string()))?;
+            _held_script_file = Some(fresh_script);
+
+            #[cfg(unix)]
+            if let FileIdentity::Unix { dev, ino } = expected_script_id {
+                pre_exec_checks.push(build_pre_exec_check(script_path, dev, ino)?);
+            }
+        }
+
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(ProcessError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(ProcessError::TimedOut(self.config.timeout));
+        }
+
+        let mut command = Command::new(&spawn_program);
         command
             .args(&spec.args)
             .stdin(Stdio::null())
@@ -168,25 +379,29 @@ impl ScriptProcessRunner {
         }
         command.env_clear();
         for (key, value) in sanitized_environment(
-            &self.config.controlled_path,
+            &controlled_path,
             &spec.env,
             &self.config.allowed_sensitive_env,
         ) {
             command.env(key, value);
         }
+        #[cfg(unix)]
+        configure_process_group_with_checks(&mut command, pre_exec_checks);
+        #[cfg(not(unix))]
         configure_process_group(&mut command);
-        let mut child = command.spawn().map_err(ProcessError::Spawn)?;
-        #[cfg(windows)]
-        let job = crate::windows_job::WindowsJobObject::attach(&child).map_err(|error| {
-            let _ = child.kill();
-            let _ = child.wait();
-            ProcessError::Spawn(error)
-        })?;
+
+        let spawned = command.spawn().map_err(ProcessError::Spawn)?;
+        let mut child = SupervisedChild::new(spawned)?;
+        drop(_held_program_file);
+        drop(_held_script_file);
+
         let stdout = child
+            .child
             .stdout
             .take()
             .ok_or_else(|| ProcessError::Read(io::Error::other("stdout pipe unavailable")))?;
         let stderr = child
+            .child
             .stderr
             .take()
             .ok_or_else(|| ProcessError::Read(io::Error::other("stderr pipe unavailable")))?;
@@ -195,7 +410,7 @@ impl ScriptProcessRunner {
             spawn_reader(stdout, self.config.max_stdout_bytes, Arc::clone(&overflow));
         let stderr_thread =
             spawn_reader(stderr, self.config.max_stderr_bytes, Arc::clone(&overflow));
-        let started = Instant::now();
+
         let mut timed_out = false;
         let mut cancelled = false;
         let status = loop {
@@ -203,39 +418,33 @@ impl ScriptProcessRunner {
                 Some(status) => break status,
                 None => {
                     if overflow.load(Ordering::Acquire) {
-                        #[cfg(windows)]
-                        job.terminate(1);
-                        terminate_process_group(&mut child, self.config.grace_period);
-                        let _ = child.wait();
+                        let _ = child.terminate_and_reap(Duration::ZERO);
                         join_output(stdout_thread)?;
                         join_output(stderr_thread)?;
                         return Err(ProcessError::OutputLimitExceeded);
                     }
                     if cancellation.is_some_and(CancellationToken::is_cancelled) {
                         cancelled = true;
-                        #[cfg(windows)]
-                        job.terminate(1);
-                        terminate_process_group(&mut child, self.config.grace_period);
-                        break child.wait().map_err(ProcessError::Wait)?;
+                        break child
+                            .terminate_and_reap(Duration::ZERO)
+                            .map_err(ProcessError::Wait)?;
                     }
-                    if started.elapsed() >= self.config.timeout {
+                    if Instant::now() >= deadline {
                         timed_out = true;
-                        #[cfg(windows)]
-                        job.terminate(1);
-                        terminate_process_group(&mut child, self.config.grace_period);
-                        break child.wait().map_err(ProcessError::Wait)?;
+                        break child
+                            .terminate_and_reap(self.config.grace_period)
+                            .map_err(ProcessError::Wait)?;
                     }
-                    thread::sleep(Duration::from_millis(2));
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(remaining.min(Duration::from_millis(2)));
                 }
             }
         };
         if !timed_out && !cancelled {
             // A shell can exit while a background descendant retains the pipes.
             // A final group sweep closes that inheritance before joining readers.
-            terminate_descendants(child.id(), self.config.grace_period);
+            child.finish_normal_exit(self.config.grace_period);
         }
-        #[cfg(windows)]
-        job.terminate(0);
         let stdout = join_output(stdout_thread)?;
         let stderr = join_output(stderr_thread)?;
         if overflow.load(Ordering::Acquire) {
@@ -255,6 +464,24 @@ impl ScriptProcessRunner {
             cancelled,
         })
     }
+}
+
+#[cfg(unix)]
+fn build_pre_exec_check(
+    path: &Path,
+    dev: u64,
+    ino: u64,
+) -> Result<PreExecIdentityCheck, ProcessError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let path_cstr = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        ProcessError::ProgramIdentityMismatch("path contains interior NUL byte".into())
+    })?;
+    Ok(PreExecIdentityCheck {
+        path_cstr,
+        dev,
+        ino,
+    })
 }
 
 pub(crate) fn validate_absolute_program(program: &Path) -> Result<(), ProcessError> {
@@ -345,24 +572,75 @@ fn read_bounded<R: Read>(
 }
 
 #[cfg(unix)]
-fn configure_process_group(command: &mut Command) {
+pub(crate) fn configure_process_group(command: &mut Command) {
+    configure_process_group_with_checks(command, Vec::new());
+}
+
+#[cfg(unix)]
+fn configure_process_group_with_checks(command: &mut Command, checks: Vec<PreExecIdentityCheck>) {
     use std::os::unix::process::CommandExt;
-    // SAFETY: setpgid runs in the child before exec and does not touch Rust state.
+    #[cfg(target_os = "linux")]
+    // SAFETY: getpid is always safe and returns the parent process id before fork.
+    let parent_pid = unsafe { libc::getpid() };
+    // SAFETY: pre_exec runs in the child before exec using async-signal-safe syscalls only.
     unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
+        command.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(io::Error::last_os_error());
             }
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(128 + libc::SIGKILL);
+                }
+            }
+            for check in &checks {
+                let mut st: libc::stat = std::mem::zeroed();
+                if libc::lstat(check.path_cstr.as_ptr(), &mut st) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                    || (st.st_dev as u64) != check.dev
+                    || (st.st_ino as u64) != check.ino
+                {
+                    return Err(io::Error::from_raw_os_error(libc::EACCES));
+                }
+            }
+            Ok(())
         });
     }
 }
 
 #[cfg(not(unix))]
-fn configure_process_group(_command: &mut Command) {
-    // Windows reserves a Job Object implementation for the Windows host. The
-    // process API still remains valid for non-tree-kill fallback callers.
+pub(crate) fn configure_process_group(_command: &mut Command) {
+    // Windows attaches spawned children to a Job Object with
+    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE immediately after spawn.
+}
+
+#[cfg(unix)]
+pub(crate) fn kill_group_and_wait_gone(pid: i32) {
+    if pid <= 0 {
+        return;
+    }
+    // SAFETY: pid is the leader of the private process group created by this runner.
+    unsafe {
+        let _ = libc::kill(-pid, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + PGID_REAP_WAIT_LIMIT;
+    while Instant::now() < deadline {
+        // SAFETY: signal 0 only probes whether any member of `-pid` still exists.
+        let alive = unsafe { libc::kill(-pid, 0) };
+        if alive == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return;
+        }
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGKILL);
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[cfg(unix)]
@@ -371,20 +649,22 @@ fn terminate_process_group(child: &mut Child, grace: Duration) {
     if pid <= 0 {
         return;
     }
-    // SAFETY: the child was made the leader of its private process group.
-    unsafe {
-        let _ = libc::kill(-pid, libc::SIGTERM);
-    }
-    let deadline = Instant::now() + grace;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
-            _ => break,
+    if !grace.is_zero() {
+        // SAFETY: the child was made the leader of its private process group.
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + grace;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
+                _ => break,
+            }
         }
     }
     let group_alive = unsafe { libc::kill(-pid, 0) == 0 };
-    if child.try_wait().ok().flatten().is_none() || group_alive {
+    if grace.is_zero() || child.try_wait().ok().flatten().is_none() || group_alive {
         // SAFETY: same private process group as above.
         unsafe {
             let _ = libc::kill(-pid, libc::SIGKILL);
@@ -414,10 +694,7 @@ fn terminate_descendants(pid: u32, grace: Duration) {
         }
         thread::sleep(Duration::from_millis(1));
     }
-    // SAFETY: same private group, ESRCH is harmless if it exited in the race.
-    unsafe {
-        let _ = libc::kill(-pid, libc::SIGKILL);
-    }
+    kill_group_and_wait_gone(pid);
 }
 
 #[cfg(not(unix))]
@@ -436,14 +713,55 @@ fn terminate_descendants(_pid: u32, _grace: Duration) {}
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::file_identity::open_verified_file;
     use std::fs;
     use tempfile::tempdir;
 
-    #[cfg(unix)]
     fn process_exists(pid: i32) -> bool {
         // SAFETY: kill(pid, 0) only probes existence and sends no signal.
         let result = unsafe { libc::kill(pid, 0) };
         result == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
+    #[test]
+    fn simulated_windows_root_failure_fails_closed_in_runner() {
+        let runner = ScriptProcessRunner::new(RunnerConfig {
+            controlled_path: String::new(),
+            ..RunnerConfig::default()
+        });
+        let mut spec = ProcessSpec::new("/bin/sh");
+        spec.args = vec!["-c".into(), "printf should-not-run".into()];
+        let err = runner
+            .run_with_path_resolver(&spec, None, || {
+                Err(ScriptRuntimeError::ControlledPathUnavailable(
+                    "simulated GetSystemWindowsDirectoryW failure".into(),
+                ))
+            })
+            .expect_err("runner must fail closed when controlled PATH cannot be resolved");
+        assert!(matches!(err, ProcessError::ControlledPath(_)));
+    }
+
+    #[test]
+    fn zero_timeout_rejects_before_spawning_child() {
+        let dir = tempdir().expect("tempdir");
+        let marker = dir.path().join("spawned");
+        let runner = ScriptProcessRunner::new(RunnerConfig {
+            timeout: Duration::ZERO,
+            ..RunnerConfig::default()
+        });
+        let mut spec = ProcessSpec::new("/bin/sh");
+        spec.args = vec![
+            "-c".into(),
+            format!("printf ran > \"{}\"", marker.display()),
+        ];
+        assert!(matches!(
+            runner.run(&spec, None),
+            Err(ProcessError::TimedOut(_))
+        ));
+        assert!(
+            !marker.exists(),
+            "zero-timeout request must fail before spawning child"
+        );
     }
 
     #[test]
@@ -477,6 +795,7 @@ mod tests {
     fn cancellation_kills_the_process_group_and_sensitive_env_is_absent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let started_file = dir.path().join("started");
+        let pid_file = dir.path().join("grandchild.pid");
         let token = CancellationToken::new();
         let runner = ScriptProcessRunner::new(RunnerConfig {
             timeout: Duration::from_secs(5),
@@ -486,7 +805,8 @@ mod tests {
         spec.args = vec![
             "-c".into(),
             format!(
-                "printf '%s' \"${{OPENAI_API_KEY-unset}}\" > \"{}\"; sleep 30",
+                "sleep 30 & echo $! > \"{}\"; printf '%s' \"${{OPENAI_API_KEY-unset}}\" > \"{}\"; wait",
+                pid_file.display(),
                 started_file.display()
             ),
         ];
@@ -508,6 +828,52 @@ mod tests {
             fs::read_to_string(&started_file).expect("started file"),
             "unset"
         );
+        let grandchild_pid = fs::read_to_string(&pid_file)
+            .expect("pid file")
+            .trim()
+            .parse::<i32>()
+            .expect("grandchild pid");
+        assert!(
+            !process_exists(grandchild_pid),
+            "grandchild {grandchild_pid} must be dead after cancel"
+        );
+    }
+
+    #[test]
+    fn swapped_program_between_verify_and_spawn_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().expect("tempdir");
+        let tool = dir.path().join("tool.sh");
+        let evil = dir.path().join("evil.sh");
+        let marker = dir.path().join("pwned");
+        fs::write(&tool, "#!/bin/sh\nprintf safe\n").expect("write tool");
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("chmod tool");
+        let verified = open_verified_file(&tool, true, MAX_VERIFY_PROGRAM_BYTES).expect("verify");
+
+        // Replace file via atomic rename before spawn.
+        fs::write(
+            &evil,
+            format!("#!/bin/sh\nprintf pwn > \"{}\"\n", marker.display()),
+        )
+        .expect("write evil");
+        fs::set_permissions(&evil, fs::Permissions::from_mode(0o755)).expect("chmod evil");
+        fs::rename(&evil, &tool).expect("swap tool");
+
+        let runner = ScriptProcessRunner::new(RunnerConfig {
+            require_absolute_program: true,
+            ..RunnerConfig::default()
+        });
+        let mut spec = ProcessSpec::new(&tool);
+        spec.expected_program_identity = Some(verified.identity);
+        spec.expected_program_sha256 = Some(verified.sha256);
+        spec.verified_program_file = Some(verified.handle);
+
+        let err = runner
+            .run(&spec, None)
+            .expect_err("swapped program must be rejected");
+        assert!(matches!(err, ProcessError::ProgramIdentityMismatch(_)));
+        assert!(!marker.exists(), "swapped binary must never execute");
     }
 
     #[test]

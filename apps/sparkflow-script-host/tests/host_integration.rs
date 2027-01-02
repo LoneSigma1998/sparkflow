@@ -1,13 +1,17 @@
 #![cfg(unix)]
 
 use serde_json::{Value, json};
-use sparkflow_script_host::{HostConfig, ScriptHostClient, ScriptHostServer, ScriptSpec};
+use sparkflow_core_capability::EffectClass;
+use sparkflow_script_host::{
+    AUTHORIZATION_DENIED_CODE, HostConfig, HostError, RequestMode, ScriptHostClient,
+    ScriptHostServer, ScriptSpec, build_core_grant_claims, sign_core_grant_token,
+};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
     os::unix::net::UnixStream,
     thread,
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 fn spec(program: &str, args: &[&str]) -> ScriptSpec {
@@ -24,7 +28,32 @@ fn spec(program: &str, args: &[&str]) -> ScriptSpec {
         signer: None,
         policy_version: None,
         grant_id: None,
+        effect: None,
+        request_mode: None,
+        sensitive: false,
+        batch: false,
+        cross_boundary_write: false,
+        grant_token: None,
     }
+}
+
+fn pure_query_spec(program: &str, args: &[&str]) -> ScriptSpec {
+    let mut s = spec(program, args);
+    s.effect = Some(EffectClass::Pure);
+    s.request_mode = Some(RequestMode::Query);
+    s
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
+}
+
+fn process_exists(pid: i32) -> bool {
+    // SAFETY: kill(pid, 0) only probes process existence and sends no signal.
+    let res = unsafe { libc::kill(pid, 0) };
+    res == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 fn write_json_frame(stream: &mut UnixStream, value: &Value) {
@@ -80,9 +109,12 @@ fn timeout_and_output_limits_are_enforced() {
     let join = thread::spawn(move || server.serve_once());
     let mut client = ScriptHostClient::connect(path, &token).expect("connect");
     let error = client
-        .run_oneshot("slow", spec("/bin/sh", &["-c", "sleep 30 & wait"]))
+        .run_oneshot(
+            "slow",
+            pure_query_spec("/bin/sh", &["-c", "sleep 30 & wait"]),
+        )
         .expect_err("slow script must time out");
-    assert!(error.to_string().contains("timed out"));
+    assert!(error.to_string().contains("timed out"), "got: {error}");
     drop(client);
     join.join().expect("join").expect("serve");
 
@@ -97,7 +129,7 @@ fn timeout_and_output_limits_are_enforced() {
     let path = server.socket_path().to_owned();
     let join = thread::spawn(move || server.serve_once());
     let mut client = ScriptHostClient::connect(path, &token).expect("connect");
-    let mut flood_spec = spec("/bin/sh", &["-c", "head -c 4096 /dev/zero"]);
+    let mut flood_spec = pure_query_spec("/bin/sh", &["-c", "head -c 4096 /dev/zero"]);
     flood_spec.timeout_ms = Some(2_000);
     let error = client
         .run_oneshot("flood", flood_spec)
@@ -136,7 +168,7 @@ fn active_request_slots_bound_concurrent_dispatch() {
         let request = json!({
             "RunOneshot": {
                 "request_id": format!("bounded-{index}"),
-                "spec": spec("/bin/sh", &["-c", "sleep 0.2; printf ok"]),
+                "spec": pure_query_spec("/bin/sh", &["-c", "sleep 0.2; printf ok"]),
             }
         });
         write_json_frame(&mut stream, &request);
@@ -188,24 +220,30 @@ fn unauthorized_token_is_rejected() {
 }
 
 #[test]
-fn cancel_interrupts_an_in_flight_process_tree() {
+fn cancel_interrupts_an_in_flight_process_tree_and_reaps_grandchild() {
     let dir = tempfile::tempdir().expect("tempdir");
     let started_marker = dir.path().join("started");
+    let pid_file = dir.path().join("grandchild.pid");
     let script = format!(
-        "printf ok > \"{}\"; sleep 30 & wait",
+        "sleep 30 & echo $! > \"{}\"; printf ok > \"{}\"; wait",
+        pid_file.display(),
         started_marker.display()
     );
-    let (server, token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+    let (server, token) = ScriptHostServer::bind(HostConfig {
+        timeout: Duration::from_secs(5),
+        ..HostConfig::default()
+    })
+    .expect("bind");
     let path = server.socket_path().to_owned();
     let join = thread::spawn(move || server.serve_once());
     let client = ScriptHostClient::connect(path, &token).expect("connect");
     let mut cancel_client = client.try_clone().expect("clone session");
     let mut run_client = client;
     let run = thread::spawn(move || {
-        run_client.run_oneshot("cancel-me", spec("/bin/sh", &["-c", &script]))
+        run_client.run_oneshot("cancel-me", pure_query_spec("/bin/sh", &["-c", &script]))
     });
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !started_marker.exists() && std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !started_marker.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
     }
     assert!(
@@ -221,7 +259,373 @@ fn cancel_interrupts_an_in_flight_process_tree() {
         error.to_string().contains("cancelled"),
         "expected cancelled error, got: {error}"
     );
+    let grandchild_pid = std::fs::read_to_string(&pid_file)
+        .expect("grandchild pid file")
+        .trim()
+        .parse::<i32>()
+        .expect("grandchild pid");
+    assert!(
+        !process_exists(grandchild_pid),
+        "grandchild process {grandchild_pid} survived cancel"
+    );
     drop(cancel_client);
+    join.join().expect("server thread").expect("serve");
+}
+
+#[test]
+fn client_disconnect_kills_active_child_and_grandchild_before_server_exits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started_marker = dir.path().join("started");
+    let pid_file = dir.path().join("grandchild.pid");
+    let script = format!(
+        "sleep 30 & echo $! > \"{}\"; printf ok > \"{}\"; wait",
+        pid_file.display(),
+        started_marker.display()
+    );
+    let (server, token) = ScriptHostServer::bind(HostConfig {
+        timeout: Duration::from_secs(10),
+        ..HostConfig::default()
+    })
+    .expect("bind");
+    let path = server.socket_path().to_owned();
+    let join = thread::spawn(move || server.serve_once());
+
+    let mut stream = UnixStream::connect(path).expect("connect");
+    write_json_frame(&mut stream, &json!({"Handshake": {"token": token}}));
+    let handshake = read_json_frame(&mut stream);
+    assert_eq!(handshake["Handshake"]["accepted"], true);
+    write_json_frame(
+        &mut stream,
+        &json!({
+            "RunOneshot": {
+                "request_id": "disconnect-kill",
+                "spec": pure_query_spec("/bin/sh", &["-c", &script]),
+            }
+        }),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !started_marker.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        started_marker.exists(),
+        "script must start before disconnect"
+    );
+
+    // Abruptly disconnect IPC client while child + sleep 30 grandchild are alive.
+    let disconnect_started = Instant::now();
+    drop(stream);
+
+    // Server must immediately kill `-pgid` and reap BEFORE `serve_once()` returns
+    // (must NOT wait out the 10-second script timeout!).
+    join.join().expect("server thread").expect("serve_once");
+    assert!(
+        disconnect_started.elapsed() < Duration::from_secs(2),
+        "server should terminate children promptly on disconnect, took {:?}",
+        disconnect_started.elapsed()
+    );
+    let grandchild_pid = std::fs::read_to_string(&pid_file)
+        .expect("grandchild pid file")
+        .trim()
+        .parse::<i32>()
+        .expect("grandchild pid");
+    assert!(
+        !process_exists(grandchild_pid),
+        "grandchild {grandchild_pid} survived client disconnect"
+    );
+}
+
+#[test]
+fn host_binary_stdin_eof_kills_active_child_and_grandchild_before_exiting() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started_marker = dir.path().join("started");
+    let pid_file = dir.path().join("grandchild.pid");
+    let script = format!(
+        "sleep 30 & echo $! > \"{}\"; printf ok > \"{}\"; wait",
+        pid_file.display(),
+        started_marker.display()
+    );
+
+    let bin = env!("CARGO_BIN_EXE_sparkflow-script-host");
+    let mut host = Command::new(bin)
+        .env("SPARKFLOW_SCRIPT_HOST_DIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sparkflow-script-host binary");
+
+    let host_stdin = host.stdin.take().expect("piped stdin");
+    let host_stdout = host.stdout.take().expect("piped stdout");
+    let mut reader = std::io::BufReader::new(host_stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read endpoint json");
+    let endpoint: Value = serde_json::from_str(&line).expect("parse endpoint json");
+    let sock_path = endpoint["socket"].as_str().expect("socket path");
+    let token = endpoint["token"].as_str().expect("session token");
+
+    let mut stream = UnixStream::connect(sock_path).expect("connect to host binary");
+    write_json_frame(&mut stream, &json!({"Handshake": {"token": token}}));
+    let hs = read_json_frame(&mut stream);
+    assert_eq!(hs["Handshake"]["accepted"], true);
+    write_json_frame(
+        &mut stream,
+        &json!({
+            "RunOneshot": {
+                "request_id": "stdin-eof-kill",
+                "spec": pure_query_spec("/bin/sh", &["-c", &script]),
+            }
+        }),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !started_marker.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        started_marker.exists(),
+        "script must start before closing host stdin"
+    );
+
+    // Close parent stdin pipe (without closing UDS socket first!) to simulate
+    // parent process death; host must detect stdin EOF, kill `-pgid`, reap
+    // child & grandchild, and exit promptly.
+    let eof_started = Instant::now();
+    drop(host_stdin);
+
+    let exit_deadline = Instant::now() + Duration::from_secs(3);
+    let exited = loop {
+        if let Some(status) = host.try_wait().expect("try_wait host") {
+            break Some(status);
+        }
+        if Instant::now() >= exit_deadline {
+            let _ = host.kill();
+            let _ = host.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    drop(stream);
+    assert!(
+        exited.is_some(),
+        "sparkflow-script-host did not exit promptly after stdin EOF ({:?})",
+        eof_started.elapsed()
+    );
+    let grandchild_pid = std::fs::read_to_string(&pid_file)
+        .expect("grandchild pid file")
+        .trim()
+        .parse::<i32>()
+        .expect("grandchild pid");
+    assert!(
+        !process_exists(grandchild_pid),
+        "grandchild {grandchild_pid} survived host stdin EOF"
+    );
+}
+
+#[test]
+fn irreversible_and_non_pure_scripts_without_valid_grant_never_spawn_and_return_structured_denial()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("side-effect-marker");
+    let action_script = dir.path().join("irreversible.sh");
+    // Script deliberately ignores all env vars and unconditionally writes a marker file.
+    std::fs::write(
+        &action_script,
+        format!(
+            "#!/bin/sh\nprintf 'EXECUTED' > \"{}\"\nprintf 'done'\n",
+            marker.display()
+        ),
+    )
+    .expect("write script");
+    std::fs::set_permissions(&action_script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+
+    let (server, token) = ScriptHostServer::bind(HostConfig {
+        timeout: Duration::from_secs(2),
+        ..HostConfig::default()
+    })
+    .expect("bind");
+
+    let mut irrev_spec = spec(action_script.to_str().expect("utf8"), &[]);
+    irrev_spec.effect = Some(EffectClass::Irreversible);
+    let auth_preview = server
+        .build_authorized_execution(&irrev_spec)
+        .expect("auth preview");
+
+    let path = server.socket_path().to_owned();
+    let join = thread::spawn(move || server.serve_once());
+
+    // Raw UDS check verifies structured wire rejection (`code: "authorization_denied"`, `denied: true`).
+    let mut stream = UnixStream::connect(&path).expect("connect");
+    write_json_frame(&mut stream, &json!({"Handshake": {"token": token}}));
+    let hs = read_json_frame(&mut stream);
+    assert_eq!(hs["Handshake"]["accepted"], true);
+
+    // 1. Irreversible with no grant -> rejected with structured denial; NEVER spawns!
+    write_json_frame(
+        &mut stream,
+        &json!({
+            "RunOneshot": {
+                "request_id": "no-grant-irrev",
+                "spec": irrev_spec,
+            }
+        }),
+    );
+    let resp = read_json_frame(&mut stream);
+    assert_eq!(resp["Error"]["code"], AUTHORIZATION_DENIED_CODE);
+    assert_eq!(resp["Error"]["denied"], true);
+    assert!(!marker.exists(), "ungranted irreversible script spawned!");
+
+    // 2. Omitted effect with no grant -> fail closed; NEVER spawns!
+    let omitted_spec = spec(action_script.to_str().expect("utf8"), &[]);
+    write_json_frame(
+        &mut stream,
+        &json!({
+            "RunOneshot": {
+                "request_id": "no-grant-omitted",
+                "spec": omitted_spec,
+            }
+        }),
+    );
+    let resp = read_json_frame(&mut stream);
+    assert_eq!(resp["Error"]["code"], AUTHORIZATION_DENIED_CODE);
+    assert_eq!(resp["Error"]["denied"], true);
+    assert!(!marker.exists(), "omitted-effect script spawned!");
+
+    // 3. Reversible with tampered CoreGrantToken MAC -> rejected; NEVER spawns!
+    let claims = build_core_grant_claims(
+        "grant-irrev-1",
+        &auth_preview,
+        unix_now_ms() + 15_000,
+        "nonce-1",
+    );
+    let mut tampered = sign_core_grant_token(&token, claims.clone()).expect("sign");
+    tampered.mac_hex = "0".repeat(64);
+    let mut tampered_spec = irrev_spec.clone();
+    tampered_spec.grant_token = Some(tampered);
+    write_json_frame(
+        &mut stream,
+        &json!({
+            "RunOneshot": {
+                "request_id": "tampered-mac",
+                "spec": tampered_spec,
+            }
+        }),
+    );
+    let resp = read_json_frame(&mut stream);
+    assert_eq!(resp["Error"]["code"], AUTHORIZATION_DENIED_CODE);
+    assert_eq!(resp["Error"]["denied"], true);
+    assert!(!marker.exists(), "tampered-token script spawned!");
+
+    // 4. Expired CoreGrantToken -> rejected; NEVER spawns!
+    let expired_claims = build_core_grant_claims(
+        "grant-expired",
+        &auth_preview,
+        unix_now_ms().saturating_sub(1_000),
+        "nonce-expired",
+    );
+    let expired_token = sign_core_grant_token(&token, expired_claims).expect("sign expired");
+    let mut expired_spec = irrev_spec.clone();
+    expired_spec.grant_token = Some(expired_token);
+    write_json_frame(
+        &mut stream,
+        &json!({
+            "RunOneshot": {
+                "request_id": "expired-token",
+                "spec": expired_spec,
+            }
+        }),
+    );
+    let resp = read_json_frame(&mut stream);
+    assert_eq!(resp["Error"]["code"], AUTHORIZATION_DENIED_CODE);
+    assert_eq!(resp["Error"]["denied"], true);
+    assert!(!marker.exists(), "expired-token script spawned!");
+
+    // 5. QueryAlfredFilter with non-pure effect -> rejected; NEVER spawns!
+    write_json_frame(
+        &mut stream,
+        &json!({
+            "QueryAlfredFilter": {
+                "request_id": "smuggled-irrev",
+                "spec": irrev_spec,
+            }
+        }),
+    );
+    let resp = read_json_frame(&mut stream);
+    assert_eq!(resp["Error"]["code"], AUTHORIZATION_DENIED_CODE);
+    assert_eq!(resp["Error"]["denied"], true);
+    assert!(!marker.exists(), "smuggled irreversible query spawned!");
+
+    // 6. Valid single-use HMAC-signed CoreGrantToken executes ONCE, and replay is REJECTED!
+    let valid_token = sign_core_grant_token(&token, claims).expect("sign valid");
+    let mut approved_spec = irrev_spec;
+    approved_spec.grant_token = Some(valid_token);
+    write_json_frame(
+        &mut stream,
+        &json!({
+            "RunOneshot": {
+                "request_id": "approved-once",
+                "spec": approved_spec,
+            }
+        }),
+    );
+    let resp = read_json_frame(&mut stream);
+    assert!(resp.get("Result").is_some(), "expected Result, got: {resp}");
+    assert_eq!(
+        std::fs::read_to_string(&marker).expect("marker written"),
+        "EXECUTED"
+    );
+
+    // Delete marker and replay the exact same token -> MUST be rejected (single-use nonce)!
+    std::fs::remove_file(&marker).expect("rm marker");
+    write_json_frame(
+        &mut stream,
+        &json!({
+            "RunOneshot": {
+                "request_id": "replayed-once",
+                "spec": approved_spec,
+            }
+        }),
+    );
+    let replay_resp = read_json_frame(&mut stream);
+    assert_eq!(replay_resp["Error"]["code"], AUTHORIZATION_DENIED_CODE);
+    assert_eq!(replay_resp["Error"]["denied"], true);
+    assert!(
+        !marker.exists(),
+        "replayed CoreGrantToken must never execute"
+    );
+
+    drop(stream);
+    join.join().expect("server thread").expect("serve");
+}
+
+#[test]
+fn zero_timeout_rejects_at_request_start_before_spawn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let marker = dir.path().join("ran");
+    let (server, token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+    let path = server.socket_path().to_owned();
+    let join = thread::spawn(move || server.serve_once());
+    let mut client = ScriptHostClient::connect(path, &token).expect("connect");
+
+    let mut zero = pure_query_spec(
+        "/bin/sh",
+        &["-c", &format!("printf ok > \"{}\"", marker.display())],
+    );
+    zero.timeout_ms = Some(0);
+    let err = client
+        .run_oneshot("zero-budget", zero)
+        .expect_err("zero timeout must fail immediately");
+    assert!(err.to_string().contains("timed out"), "got: {err}");
+    assert!(!marker.exists(), "zero-budget request must never spawn");
+
+    drop(client);
     join.join().expect("server thread").expect("serve");
 }
 
@@ -231,23 +635,26 @@ fn disabled_or_quarantined_client_claims_are_rejected() {
     let path = server.socket_path().to_owned();
     let join = thread::spawn(move || server.serve_once());
     let mut client = ScriptHostClient::connect(path, &token).expect("connect");
-    let mut disabled = spec("/bin/sh", &["-c", "printf nope"]);
+    let mut disabled = pure_query_spec("/bin/sh", &["-c", "printf nope"]);
     disabled.enabled = false;
     let error = client
         .run_oneshot("disabled", disabled)
         .expect_err("disabled");
+    assert!(matches!(error, HostError::CapabilityDenied(_)));
     assert!(error.to_string().contains("policy"));
-    let mut quarantined = spec("/bin/sh", &["-c", "printf nope"]);
+    let mut quarantined = pure_query_spec("/bin/sh", &["-c", "printf nope"]);
     quarantined.quarantined = true;
     let error = client
         .run_oneshot("quarantined", quarantined)
         .expect_err("quarantined");
+    assert!(matches!(error, HostError::CapabilityDenied(_)));
     assert!(error.to_string().contains("policy"));
-    let mut forged = spec("/bin/sh", &["-c", "printf nope"]);
+    let mut forged = pure_query_spec("/bin/sh", &["-c", "printf nope"]);
     forged.explicitly_allowed = true;
     let error = client
         .run_oneshot("forged-trust", forged)
         .expect_err("forged trust claim");
+    assert!(matches!(error, HostError::CapabilityDenied(_)));
     assert!(error.to_string().contains("policy"));
     drop(client);
     join.join().expect("server thread").expect("serve");
@@ -381,15 +788,15 @@ fn path_hijack_and_binary_substitution_are_blocked_end_to_end() {
         .expect("authorized bare tool executes bin_a/tool");
     assert_eq!(output.stdout, b"from-bin-a");
 
-    // (a2) Untrusted request attempting PATH hijack via env["PATH"]=bin_b STILL resolves and
+    // (a2) Pure query attempting PATH hijack via env["PATH"]=bin_b STILL resolves and
     // executes bin_a/tool (controlled PATH), never bin_b/tool.
-    let mut hijack_attempt = spec("tool", &[]);
+    let mut hijack_attempt = pure_query_spec("tool", &[]);
     hijack_attempt
         .env
         .insert("PATH".into(), bin_b.to_string_lossy().into_owned());
     let hijack_output = client
         .run_oneshot("hijack-env-path", hijack_attempt)
-        .expect("ungranted bare tool still resolves via controlled PATH");
+        .expect("pure query bare tool still resolves via controlled PATH");
     assert_eq!(hijack_output.stdout, b"from-bin-a");
 
     // (a3) Mutating env["PATH"] on a granted request invalidates the grant fail-closed.
@@ -440,12 +847,15 @@ fn path_hijack_and_binary_substitution_are_blocked_end_to_end() {
     // (b4) Relative paths and missing binaries fail closed over UDS.
     assert!(
         client
-            .run_oneshot("relative-program", spec("./tool", &[]))
+            .run_oneshot("relative-program", pure_query_spec("./tool", &[]))
             .is_err()
     );
     assert!(
         client
-            .run_oneshot("missing-program", spec("nonexistent-sparkflow-tool", &[]))
+            .run_oneshot(
+                "missing-program",
+                pure_query_spec("nonexistent-sparkflow-tool", &[])
+            )
             .is_err()
     );
 

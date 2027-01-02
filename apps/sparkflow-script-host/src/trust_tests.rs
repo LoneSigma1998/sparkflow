@@ -1,0 +1,710 @@
+use super::*;
+use crate::{
+    HostConfig, QUERY_TIMEOUT, RequestMode, ScriptHostServer, build_core_grant_claims,
+    sign_core_grant_token,
+};
+use sha2::{Digest, Sha256};
+use sparkflow_script_runtime::default_controlled_path;
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn script_spec_for_file(path: &Path) -> ScriptSpec {
+    let mut spec = ScriptSpec::new("/bin/sh");
+    spec.args = vec![path.to_string_lossy().into_owned()];
+    spec.env.insert("LANG".into(), "C.UTF-8".into());
+    spec.env.insert("SPARKFLOW_QUERY".into(), "initial".into());
+    spec
+}
+
+fn write_executable(path: &Path, body: &str) {
+    fs::write(path, body).expect("write executable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64)
+}
+
+#[test]
+fn hashes_are_canonical_sha256_with_zero_sentinels() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("filter.sh");
+    fs::write(&script, "#!/bin/sh\necho ok\n").expect("write script");
+
+    let spec = script_spec_for_file(&script);
+    let authorized =
+        build_authorized_execution_spec(&spec, QUERY_TIMEOUT).expect("auth execution spec");
+    let req = &authorized.request;
+
+    assert!(
+        is_sha256_hex(&req.workflow_hash),
+        "got {}",
+        req.workflow_hash
+    );
+    assert!(
+        is_sha256_hex(&req.dependency_lock_hash),
+        "got {}",
+        req.dependency_lock_hash
+    );
+    assert_ne!(req.workflow_hash, "script-host");
+    assert_ne!(req.dependency_lock_hash, "local");
+    assert_eq!(req.signer, DEFAULT_LOCAL_SIGNER);
+    assert_eq!(req.policy_version, DEFAULT_POLICY_VERSION);
+    assert_eq!(req.capability.name, SCRIPT_EXECUTE_CAPABILITY);
+    assert!(req.resource.starts_with("script://"));
+    assert!(req.resource.ends_with("filter.sh"));
+    assert_eq!(req.capability.parameters["timeout_ms"], 120);
+    assert!(req.capability.parameters["script_path"].is_string());
+    assert!(req.capability.parameters["program"].is_string());
+    assert!(req.capability.parameters["program_identity"].is_object());
+    assert!(req.capability.parameters["script_identity"].is_object());
+    assert!(req.capability.parameters["args"].is_array());
+
+    // Verify OS file identity matches actual stat of the program and script.
+    let prog_meta = fs::metadata(&authorized.resolved_program).expect("stat program");
+    assert_eq!(
+        authorized.program_identity,
+        FileIdentity::Unix {
+            dev: prog_meta.dev(),
+            ino: prog_meta.ino(),
+        }
+    );
+    let script_meta = fs::metadata(&script).expect("stat script");
+    assert_eq!(
+        authorized.script_identity,
+        Some(FileIdentity::Unix {
+            dev: script_meta.dev(),
+            ino: script_meta.ino(),
+        })
+    );
+}
+
+#[test]
+fn per_keystroke_query_changes_preserve_grant_while_static_env_change_breaks_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("filter.sh");
+    fs::write(&script, "#!/bin/sh\necho ok\n").expect("write script");
+
+    let (server, _token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+    let base = script_spec_for_file(&script);
+    server
+        .grant_scoped_trust("g-query", &base)
+        .expect("grant scoped trust");
+
+    let mut next_keystroke = base.clone();
+    next_keystroke.grant_id = Some("g-query".into());
+    next_keystroke.query = Some("hello world".into());
+    next_keystroke
+        .env
+        .insert("SPARKFLOW_QUERY".into(), "hello world".into());
+    server
+        .authorize_spec(&next_keystroke)
+        .expect("per-keystroke query change must still match grant");
+
+    let mut env_tampered = next_keystroke.clone();
+    env_tampered
+        .env
+        .insert("LD_PRELOAD".into(), "/tmp/evil.so".into());
+    assert!(server.authorize_spec(&env_tampered).is_err());
+
+    let mut env_value_changed = next_keystroke;
+    env_value_changed.env.insert("LANG".into(), "POSIX".into());
+    assert!(server.authorize_spec(&env_value_changed).is_err());
+}
+
+#[test]
+fn modifying_script_bytes_or_inode_changes_workflow_hash_and_breaks_grant_reuse() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("tool.sh");
+    let replacement = dir.path().join("replacement.sh");
+    fs::write(&script, "#!/bin/sh\nprintf v1\n").expect("write v1");
+
+    let (server, _token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+    let mut spec = script_spec_for_file(&script);
+    let req_v1 = server
+        .build_authorization_request(&spec)
+        .expect("request v1");
+    server
+        .grant_scoped_trust("g-script-bytes", &spec)
+        .expect("grant");
+    spec.grant_id = Some("g-script-bytes".into());
+    server.authorize_spec(&spec).expect("v1 authorized");
+
+    // In-place byte modification invalidates grant.
+    fs::write(&script, "#!/bin/sh\nprintf v2\n").expect("write v2");
+    let req_v2 = server
+        .build_authorization_request(&spec)
+        .expect("request v2");
+    assert_ne!(req_v1.workflow_hash, req_v2.workflow_hash);
+    assert!(
+        server.authorize_spec(&spec).is_err(),
+        "modified script bytes must reject existing grant"
+    );
+
+    // Atomic rename with IDENTICAL original bytes changes (dev, ino) -> still invalidates grant!
+    fs::write(&replacement, "#!/bin/sh\nprintf v1\n").expect("write identical bytes");
+    fs::rename(&replacement, &script).expect("atomic rename");
+    let req_v3 = server
+        .build_authorization_request(&spec)
+        .expect("request v3");
+    assert_ne!(
+        req_v1.workflow_hash, req_v3.workflow_hash,
+        "swapped inode with identical bytes must change workflow_hash"
+    );
+    assert!(
+        server.authorize_spec(&spec).is_err(),
+        "swapped inode must reject prior grant"
+    );
+}
+
+#[test]
+fn modifying_dependency_lock_file_or_hash_breaks_grant_reuse() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("locked.sh");
+    let lock = dir.path().join("dependency.lock");
+    fs::write(&script, "#!/bin/sh\nprintf ok\n").expect("write script");
+    fs::write(&lock, "pkg-a==1.0.0\n").expect("write lock v1");
+
+    let (server, _token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+    let mut spec = script_spec_for_file(&script);
+    let req_v1 = server
+        .build_authorization_request(&spec)
+        .expect("req lock v1");
+    assert_eq!(req_v1.dependency_lock_hash, sha256_hex(b"pkg-a==1.0.0\n"));
+
+    server
+        .grant_scoped_trust("g-lock-file", &spec)
+        .expect("grant");
+    spec.grant_id = Some("g-lock-file".into());
+    server.authorize_spec(&spec).expect("lock v1 allowed");
+
+    fs::write(&lock, "pkg-a==1.0.1\n").expect("write lock v2");
+    let req_v2 = server
+        .build_authorization_request(&spec)
+        .expect("req lock v2");
+    assert_ne!(req_v1.dependency_lock_hash, req_v2.dependency_lock_hash);
+    assert!(
+        server.authorize_spec(&spec).is_err(),
+        "modified dependency.lock must break grant reuse"
+    );
+
+    let mut explicit = script_spec_for_file(&script);
+    explicit.dependency_lock_hash = Some("1".repeat(64));
+    server
+        .grant_scoped_trust("g-lock-explicit", &explicit)
+        .expect("grant explicit");
+    explicit.grant_id = Some("g-lock-explicit".into());
+    server.authorize_spec(&explicit).expect("explicit lock ok");
+
+    explicit.dependency_lock_hash = Some("2".repeat(64));
+    assert!(
+        server.authorize_spec(&explicit).is_err(),
+        "changed dependency_lock_hash must break grant reuse"
+    );
+}
+
+#[test]
+fn symlink_dependency_lock_fails_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("run.sh");
+    let external = dir.path().join("real.lock");
+    let lock_link = dir.path().join("dependency.lock");
+    fs::write(&script, "#!/bin/sh\necho hi\n").expect("write script");
+    fs::write(&external, "dep==1\n").expect("write external");
+    symlink(&external, &lock_link).expect("symlink");
+
+    let spec = script_spec_for_file(&script);
+    let err = build_script_authorization_request(&spec, QUERY_TIMEOUT)
+        .expect_err("symlinked dependency.lock must fail closed");
+    assert!(err.to_string().contains("non-symlink"));
+}
+
+#[test]
+fn modifying_args_signer_params_scope_effect_or_policy_breaks_grant_reuse() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script_a = dir.path().join("a.sh");
+    let script_b = dir.path().join("b.sh");
+    fs::write(&script_a, "#!/bin/sh\necho a\n").expect("write a");
+    fs::write(&script_b, "#!/bin/sh\necho a\n").expect("write b");
+
+    let (server, _token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+    let mut base = script_spec_for_file(&script_a);
+    base.timeout_ms = Some(80);
+    base.signer = Some("org.sparkflow.trusted".into());
+    base.policy_version = Some(DEFAULT_POLICY_VERSION.into());
+    server
+        .grant_scoped_trust("g-tuple", &base)
+        .expect("grant tuple");
+    base.grant_id = Some("g-tuple".into());
+    server.authorize_spec(&base).expect("exact tuple allowed");
+
+    let mut diff_args = base.clone();
+    diff_args.args.push("--extra".into());
+    assert!(server.authorize_spec(&diff_args).is_err());
+
+    let mut diff_signer = base.clone();
+    diff_signer.signer = Some("org.sparkflow.other".into());
+    assert!(server.authorize_spec(&diff_signer).is_err());
+
+    let mut diff_params = base.clone();
+    diff_params.timeout_ms = Some(100);
+    assert!(server.authorize_spec(&diff_params).is_err());
+
+    let mut diff_scope = base.clone();
+    diff_scope.args = vec![script_b.to_string_lossy().into_owned()];
+    assert!(server.authorize_spec(&diff_scope).is_err());
+
+    let mut diff_policy = base.clone();
+    diff_policy.policy_version = Some("sparkflow.script-host.policy.v2".into());
+    assert!(server.authorize_spec(&diff_policy).is_err());
+
+    let mut escalated_effect = base;
+    escalated_effect.effect = Some(EffectClass::Irreversible);
+    assert!(
+        server.authorize_spec(&escalated_effect).is_err(),
+        "escalating reversible grant to irreversible must fail closed"
+    );
+}
+
+#[test]
+fn sentinel_and_malformed_trust_inputs_fail_closed() {
+    let mut bad_lock = ScriptSpec::new("/bin/sh");
+    bad_lock.dependency_lock_hash = Some("local".into());
+    assert!(build_script_authorization_request(&bad_lock, QUERY_TIMEOUT).is_err());
+
+    bad_lock.dependency_lock_hash = Some("not-a-hex-digest".into());
+    assert!(build_script_authorization_request(&bad_lock, QUERY_TIMEOUT).is_err());
+
+    let mut bad_signer = ScriptSpec::new("/bin/sh");
+    bad_signer.signer = Some("   ".into());
+    assert!(build_script_authorization_request(&bad_signer, QUERY_TIMEOUT).is_err());
+
+    bad_signer.signer = Some("script-host".into());
+    assert!(build_script_authorization_request(&bad_signer, QUERY_TIMEOUT).is_err());
+
+    let mut bad_policy = ScriptSpec::new("/bin/sh");
+    bad_policy.policy_version = Some("local".into());
+    assert!(build_script_authorization_request(&bad_policy, QUERY_TIMEOUT).is_err());
+
+    let (server, _token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+    let mut mismatched_policy = ScriptSpec::new("/bin/sh");
+    mismatched_policy.effect = Some(EffectClass::Pure);
+    mismatched_policy.request_mode = Some(RequestMode::Query);
+    mismatched_policy.policy_version = Some("sparkflow.script-host.policy.v2".into());
+    assert!(
+        server.authorize_spec(&mismatched_policy).is_err(),
+        "ungranted request with non-host policy version must fail closed"
+    );
+}
+
+#[test]
+fn non_pure_and_omitted_effect_requests_never_self_grant() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("action.sh");
+    fs::write(&script, "#!/bin/sh\nprintf ok\n").expect("write script");
+
+    let (server, token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+
+    // 1. Omitted effect with no grant fails closed.
+    let omitted = script_spec_for_file(&script);
+    assert!(
+        server.authorize_spec(&omitted).is_err(),
+        "omitted effect without grant must fail closed"
+    );
+
+    // 2. Reversible, compensable, irreversible without grant all fail closed.
+    for effect in [
+        EffectClass::Reversible,
+        EffectClass::Compensable,
+        EffectClass::Irreversible,
+    ] {
+        let mut s = script_spec_for_file(&script);
+        s.effect = Some(effect);
+        assert!(
+            server.authorize_spec(&s).is_err(),
+            "non-pure {effect:?} without grant must fail closed"
+        );
+    }
+
+    // 3. Pure with Execute mode or confirmation flags fails closed without grant.
+    let mut pure_exec = script_spec_for_file(&script);
+    pure_exec.effect = Some(EffectClass::Pure);
+    pure_exec.request_mode = Some(RequestMode::Execute);
+    assert!(server.authorize_spec(&pure_exec).is_err());
+
+    let mut pure_sensitive = script_spec_for_file(&script);
+    pure_sensitive.effect = Some(EffectClass::Pure);
+    pure_sensitive.request_mode = Some(RequestMode::Query);
+    pure_sensitive.sensitive = true;
+    assert!(server.authorize_spec(&pure_sensitive).is_err());
+
+    // 4. Strictly pure read-only Query succeeds with zero self-grant.
+    let mut pure_query = script_spec_for_file(&script);
+    pure_query.effect = Some(EffectClass::Pure);
+    pure_query.request_mode = Some(RequestMode::Query);
+    server
+        .authorize_spec(&pure_query)
+        .expect("strictly pure query must be allowed");
+
+    // 5. Irreversible succeeds ONLY with a valid Core-signed grant token, and
+    // replay with the same nonce fails closed.
+    let mut irrev = script_spec_for_file(&script);
+    irrev.effect = Some(EffectClass::Irreversible);
+    let auth_preview = server
+        .build_authorized_execution(&irrev)
+        .expect("build auth preview");
+    let claims = build_core_grant_claims(
+        "core-grant-1",
+        &auth_preview,
+        unix_now_ms() + 10_000,
+        "nonce-unique-1",
+    );
+    let signed = sign_core_grant_token(&token, claims).expect("sign grant");
+    irrev.grant_token = Some(signed);
+    server
+        .authorize_spec(&irrev)
+        .expect("valid Core-signed grant authorizes irreversible execution");
+    assert!(
+        server.authorize_spec(&irrev).is_err(),
+        "replayed single-use Core grant nonce must fail closed"
+    );
+}
+
+#[test]
+fn allow_once_session_ttl_revoke_and_legacy_json_compat() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("compat.sh");
+    fs::write(&script, "#!/bin/sh\nprintf ok\n").expect("write script");
+
+    let legacy_json = serde_json::json!({
+        "program": "/bin/sh",
+        "args": [script.to_string_lossy()],
+        "env": {"LANG": "C.UTF-8"},
+        "query": "abc",
+        "timeout_ms": 100,
+        "quarantined": false,
+        "enabled": true,
+        "explicitly_allowed": false
+    });
+    let legacy: ScriptSpec =
+        serde_json::from_value(legacy_json).expect("legacy ScriptSpec must deserialize");
+    assert!(legacy.dependency_lock_hash.is_none());
+    assert!(legacy.signer.is_none());
+    assert!(legacy.policy_version.is_none());
+    assert!(legacy.grant_id.is_none());
+    assert!(legacy.effect.is_none());
+    assert!(legacy.request_mode.is_none());
+    assert!(legacy.grant_token.is_none());
+
+    let (server, _token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+
+    server
+        .grant_allow_once("once-1", &legacy)
+        .expect("grant allow once");
+    let mut with_once = legacy.clone();
+    with_once.grant_id = Some("once-1".into());
+    server
+        .authorize_spec(&with_once)
+        .expect("first allow-once use");
+    assert!(
+        server.authorize_spec(&with_once).is_err(),
+        "allow-once grant must not authorize a second request"
+    );
+
+    server
+        .grant_session_ttl("sess-1", &legacy, Duration::from_secs(60))
+        .expect("grant session ttl");
+    let mut with_sess = legacy.clone();
+    with_sess.grant_id = Some("sess-1".into());
+    server
+        .authorize_spec(&with_sess)
+        .expect("active session ttl");
+    server.revoke_grant("sess-1").expect("revoke grant");
+    assert!(
+        server.authorize_spec(&with_sess).is_err(),
+        "revoked grant must fail closed"
+    );
+
+    let mut unknown = legacy;
+    unknown.grant_id = Some("does-not-exist".into());
+    assert!(server.authorize_spec(&unknown).is_err());
+}
+
+#[test]
+fn process_spec_uses_exact_canonical_resolved_program_and_rejects_swap_before_spawn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin_a = dir.path().join("bin_a");
+    let bin_b = dir.path().join("bin_b");
+    fs::create_dir_all(&bin_a).expect("mkdir bin_a");
+    fs::create_dir_all(&bin_b).expect("mkdir bin_b");
+    let tool_a = bin_a.join("tool");
+    let tool_b = bin_b.join("tool");
+    let marker = dir.path().join("swapped-ran");
+    write_executable(&tool_a, "#!/bin/sh\nprintf from-a\n");
+    write_executable(
+        &tool_b,
+        &format!("#!/bin/sh\nprintf evil > \"{}\"\n", marker.display()),
+    );
+
+    let canonical_a = fs::canonicalize(&tool_a).expect("canonical bin_a/tool");
+    let config = HostConfig {
+        controlled_path: bin_a.to_string_lossy().into_owned(),
+        ..HostConfig::default()
+    };
+    let (server, _token) = ScriptHostServer::bind(config).expect("bind");
+
+    let mut spec = ScriptSpec::new("tool");
+    spec.effect = Some(EffectClass::Pure);
+    spec.request_mode = Some(RequestMode::Query);
+    spec.env
+        .insert("PATH".into(), bin_b.to_string_lossy().into_owned());
+
+    let authorized = server.authorize_spec(&spec).expect("authorize bare tool");
+    assert!(authorized.resolved_program.is_absolute());
+    assert_eq!(authorized.resolved_program, canonical_a);
+    assert_eq!(
+        authorized.request.capability.parameters["program"],
+        canonical_a.to_string_lossy().as_ref()
+    );
+
+    let process = crate::helpers::build_process_spec(&spec, &authorized);
+    assert!(process.program.is_absolute());
+    assert_eq!(process.program, authorized.resolved_program);
+    assert_eq!(
+        process.expected_program_identity,
+        Some(authorized.program_identity)
+    );
+    assert_eq!(
+        process.expected_program_sha256.as_deref(),
+        Some(authorized.program_digest.as_str())
+    );
+
+    // Swap tool_a between verification and execution -> MUST fail closed!
+    fs::rename(&tool_b, &tool_a).expect("swap tool_a with tool_b");
+    let err = crate::helpers::execute(
+        &spec,
+        &authorized,
+        Instant::now() + Duration::from_secs(1),
+        64 * 1024,
+        &bin_a.to_string_lossy(),
+        None,
+    )
+    .expect_err("swapped executable between verify and spawn must be rejected");
+    assert!(
+        err.to_string().contains("identity"),
+        "expected identity mismatch error, got: {err}"
+    );
+    assert!(!marker.exists(), "swapped binary must never execute");
+
+    // Also verify swapping a script argument file between verify and spawn is rejected.
+    let script_v1 = dir.path().join("target.sh");
+    let script_evil = dir.path().join("evil_target.sh");
+    let script_marker = dir.path().join("script-swapped-ran");
+    fs::write(&script_v1, "#!/bin/sh\nprintf safe\n").expect("write script_v1");
+    fs::write(
+        &script_evil,
+        format!("#!/bin/sh\nprintf evil > \"{}\"\n", script_marker.display()),
+    )
+    .expect("write script_evil");
+    let mut script_spec = script_spec_for_file(&script_v1);
+    script_spec.effect = Some(EffectClass::Pure);
+    script_spec.request_mode = Some(RequestMode::Query);
+    let authorized_script = server
+        .authorize_spec(&script_spec)
+        .expect("authorize script");
+    fs::rename(&script_evil, &script_v1).expect("swap script file");
+    let script_err = crate::helpers::execute(
+        &script_spec,
+        &authorized_script,
+        Instant::now() + Duration::from_secs(1),
+        64 * 1024,
+        &default_controlled_path(),
+        None,
+    )
+    .expect_err("swapped script file between verify and spawn must be rejected");
+    assert!(
+        script_err.to_string().contains("identity"),
+        "expected identity mismatch error, got: {script_err}"
+    );
+    assert!(
+        !script_marker.exists(),
+        "swapped script file must never execute"
+    );
+}
+
+#[test]
+fn relative_nonexistent_directory_and_non_executable_programs_fail_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let non_exec = dir.path().join("plain.sh");
+    fs::write(&non_exec, "#!/bin/sh\necho hi\n").expect("write non_exec");
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+    let controlled = default_controlled_path();
+    for bad in [
+        "",
+        "   ",
+        "./tool",
+        "../bin/sh",
+        "bin/sh",
+        ".",
+        "..",
+        "/definitely/missing/sparkflow-binary",
+        "definitely-missing-sparkflow-binary",
+        dir.path().to_str().expect("dir utf8"),
+        non_exec.to_str().expect("non_exec utf8"),
+    ] {
+        let spec = ScriptSpec::new(bad);
+        assert!(
+            build_authorized_execution_spec_with_path(&spec, QUERY_TIMEOUT, &controlled).is_err(),
+            "expected fail-closed rejection for `{bad}`"
+        );
+    }
+}
+
+#[test]
+fn path_hijack_symlink_retarget_and_binary_replacement_fail_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin_a = dir.path().join("bin_a");
+    let bin_b = dir.path().join("bin_b");
+    let link_dir = dir.path().join("links");
+    fs::create_dir_all(&bin_a).expect("mkdir bin_a");
+    fs::create_dir_all(&bin_b).expect("mkdir bin_b");
+    fs::create_dir_all(&link_dir).expect("mkdir links");
+
+    let tool_a = bin_a.join("tool");
+    let tool_b = bin_b.join("tool");
+    let link_tool = link_dir.join("tool");
+    write_executable(&tool_a, "#!/bin/sh\nprintf bin-a\n");
+    write_executable(&tool_b, "#!/bin/sh\nprintf bin-b\n");
+    symlink(&tool_a, &link_tool).expect("symlink to tool_a");
+
+    let (server, _token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+    let mut granted_spec = ScriptSpec::new(link_tool.to_string_lossy().into_owned());
+    server
+        .grant_scoped_trust("g-program", &granted_spec)
+        .expect("grant scoped trust");
+    granted_spec.grant_id = Some("g-program".into());
+
+    let authorized = server
+        .authorize_spec(&granted_spec)
+        .expect("authorized for bin_a/tool");
+    assert_eq!(
+        authorized.resolved_program,
+        fs::canonicalize(&tool_a).expect("canonical a")
+    );
+
+    fs::remove_file(&link_tool).expect("rm link");
+    symlink(&tool_b, &link_tool).expect("symlink to tool_b");
+    assert!(
+        server.authorize_spec(&granted_spec).is_err(),
+        "retargeted symlink must invalidate prior grant"
+    );
+
+    fs::remove_file(&link_tool).expect("rm link");
+    symlink(&tool_a, &link_tool).expect("restore symlink");
+    server
+        .authorize_spec(&granted_spec)
+        .expect("restored bin_a/tool matches grant again");
+
+    write_executable(&tool_a, "#!/bin/sh\nprintf hijacked\n");
+    assert!(
+        server.authorize_spec(&granted_spec).is_err(),
+        "in-place binary substitution must invalidate prior grant"
+    );
+}
+
+#[test]
+fn compute_program_digest_rejects_symlink_via_nofollow() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real = dir.path().join("real_tool");
+    let link = dir.path().join("link_tool");
+    write_executable(&real, "#!/bin/sh\necho ok\n");
+    symlink(&real, &link).expect("symlink");
+
+    let real_digest = compute_program_digest(&real).expect("real file hashes");
+    assert_eq!(real_digest, sha256_hex(b"#!/bin/sh\necho ok\n"));
+    let err = compute_program_digest(&link).expect_err("symlink must be rejected by O_NOFOLLOW");
+    assert!(err.to_string().contains("symlink"));
+}
+
+#[test]
+fn compute_program_digest_fails_closed_on_unreadable_execute_only_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let exec_only = dir.path().join("exec_only");
+    fs::write(&exec_only, "#!/bin/sh\necho secret\n").expect("write exec_only");
+    fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o111)).expect("chmod 111");
+
+    let digest_res = compute_program_digest(&exec_only);
+    let auth_res = build_authorized_execution_spec_with_path(
+        &ScriptSpec::new(exec_only.to_string_lossy().into_owned()),
+        QUERY_TIMEOUT,
+        &default_controlled_path(),
+    );
+    let _ = fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o755));
+
+    assert!(digest_res.is_err(), "0o111 executable must fail closed");
+    assert!(
+        auth_res.is_err(),
+        "authorization of unreadable 0o111 executable must fail closed"
+    );
+}
+
+#[test]
+fn compute_program_digest_streams_full_five_mib_file_detecting_middle_mutation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("large_tool");
+    let mut payload = vec![b'A'; 5 * 1024 * 1024];
+    fs::write(&bin, &payload).expect("write 5 MiB binary");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+    let digest_v1 = compute_program_digest(&bin).expect("hash 5 MiB v1");
+    assert!(is_sha256_hex(&digest_v1));
+    assert_eq!(digest_v1, hex::encode(Sha256::digest(&payload)));
+
+    payload[2_621_440] ^= 0x01;
+    fs::write(&bin, &payload).expect("write mutated 5 MiB binary");
+    let digest_v2 = compute_program_digest(&bin).expect("hash 5 MiB v2");
+    assert_eq!(digest_v2, hex::encode(Sha256::digest(&payload)));
+    assert_ne!(
+        digest_v1, digest_v2,
+        "1-byte mid-file change must alter digest"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bare_and_bin_shells_resolve_strictly_under_sip_bin() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fake_bin = dir.path().join("fake_bin");
+    fs::create_dir_all(&fake_bin).expect("mkdir fake_bin");
+    write_executable(&fake_bin.join("sh"), "#!/bin/sh\necho hijacked\n");
+    write_executable(&fake_bin.join("bash"), "#!/bin/sh\necho hijacked\n");
+
+    let poisoned_path = format!(
+        "{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        fake_bin.display()
+    );
+    for (prog, expected) in [
+        ("sh", Path::new("/bin/sh")),
+        ("/bin/sh", Path::new("/bin/sh")),
+        ("bash", Path::new("/bin/bash")),
+        ("/bin/bash", Path::new("/bin/bash")),
+    ] {
+        let resolved = resolve_controlled_program(prog, &poisoned_path).expect("resolve SIP shell");
+        assert!(
+            resolved.starts_with("/bin"),
+            "`{prog}` must resolve strictly under /bin/, got {}",
+            resolved.display()
+        );
+        assert_eq!(resolved, expected);
+    }
+}
