@@ -669,18 +669,11 @@ fn spawn_supervised_child(
     #[cfg(windows)]
     {
         if read_only {
-            let ro_dir = current_dir.map(Path::to_path_buf).or_else(|| {
-                controlled_path
-                    .split(';')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-            });
             let (restricted, job) = crate::windows_sandbox::spawn_low_integrity_child(
                 spawn_program,
                 effective_args,
                 env_map,
-                ro_dir.as_deref(),
+                current_dir,
             )
             .map_err(ProcessError::Spawn)?;
             return Ok(SupervisedChild::new_restricted(restricted, job, held));

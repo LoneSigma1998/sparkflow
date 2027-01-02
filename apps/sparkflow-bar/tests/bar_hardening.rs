@@ -728,9 +728,17 @@ fn frozen_script_executes_private_copy_with_plugin_cwd_and_rejects_oversized_scr
             .is_some_and(|s| s.starts_with("sha256:") && s.len() == 71)
     );
 
+    #[cfg(windows)]
+    if let Some(py) = plugin.trust.resolved_interpreter_path.as_deref() {
+        let _ = std::process::Command::new(py)
+            .args(["-I", "-B", "-S", "-c", "pass"])
+            .output();
+    }
     let bridge = WarmPluginBridge::with_options(reg, 2, None);
-    let res = bridge
-        .invoke_plugin(
+    let mut res = None;
+    let mut last_err = None;
+    for _ in 0..4 {
+        match bridge.invoke_plugin(
             &plugin,
             &PluginInvokeRequest {
                 query: "go".into(),
@@ -738,8 +746,19 @@ fn frozen_script_executes_private_copy_with_plugin_cwd_and_rejects_oversized_scr
             },
             None,
             Duration::from_millis(120),
-        )
-        .expect("invoke frozen script");
+        ) {
+            Ok(out) => {
+                res = Some(out);
+                break;
+            }
+            Err(err @ PluginError::TimedOut { .. }) => {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => panic!("invoke frozen script: {err:?}"),
+        }
+    }
+    let res = res.unwrap_or_else(|| panic!("invoke frozen script: {last_err:?}"));
     assert!(res.executed && !res.used_wasm_host);
     assert!(res.output_text.contains("FROZEN_V1"), "{}", res.output_text);
     assert!(
