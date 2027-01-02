@@ -1068,3 +1068,109 @@ fn non_pure_wasm_plugin_returns_static_search_rejects_ungranted_and_propagates_r
     let inv = inv.expect("granted non-pure WASM invoke must propagate risk flags and succeed");
     assert!(inv.executed && inv.used_wasm_host);
 }
+
+#[test]
+fn real_wasm_host_zero_capability_irreversible_workflow_executes_with_grant() {
+    let host_bin = locate_wasm_host_binary();
+    let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir = plugins_dir.path().join("zero-cap-irreversible");
+    fs::create_dir_all(&dir).expect("mkdir plugin");
+    fs::write(dir.join("plugin.wasm"), starter_wasm_bytes()).expect("write plugin.wasm");
+    let manifest = json!({
+        "id": "e2e.zero-cap-irreversible",
+        "name": "ZeroCap Irreversible",
+        "keyword": "zcap",
+        "wasm": "plugin.wasm",
+        "version": "1.0.0",
+        "signer": "e2e.trusted.signer",
+        "capabilities": [],
+        "quota": {
+            "max-memory-bytes": 1_048_576,
+            "max-fuel": 2_000_000,
+            "max-output-bytes": 65_536,
+            "max-duration-ms": 120,
+            "max-concurrent-requests": 4
+        }
+    });
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .expect("write manifest.json");
+    fs::write(
+        dir.join("workflow.toml"),
+        "schema_version = 1\nid = \"e2e.zero-cap-irreversible\"\nname = \"ZeroCap Irreversible\"\n\
+         keyword = \"zcap\"\ncapabilities = [\"secret.batch\", \"network.write\"]\n\n\
+         [[nodes]]\nid = \"run\"\ntype = \"wasm\"\neffect = \"irreversible\"\n",
+    )
+    .expect("write workflow.toml");
+
+    // 1. Search returns a static row without executing WASM; ungranted direct invoke fails closed.
+    let direct_reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), Some(&host_bin));
+    let plugin = direct_reg.plugins()[0].clone();
+    assert!(plugin.trust.sensitive && plugin.trust.batch && plugin.trust.cross_boundary_write);
+    let direct_bridge = WarmPluginBridge::with_options(direct_reg, 2, None);
+    let batch =
+        direct_bridge.query_batch_sync_bounded("zcap 100 km", 1, Duration::from_millis(120));
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(
+        batch.items[0].search_item.id,
+        "plugin:e2e.zero-cap-irreversible"
+    );
+    assert_eq!(batch.items[0].search_item.title, "ZeroCap Irreversible");
+    let ungranted_err = direct_bridge
+        .invoke_plugin(
+            &plugin,
+            &PluginInvokeRequest {
+                query: "100 km".into(),
+                arg: "62.137 mi".into(),
+                ..Default::default()
+            },
+            None,
+            Duration::from_secs(2),
+        )
+        .expect_err("ungranted zero-cap irreversible WASM invoke must fail closed");
+    assert!(
+        ungranted_err
+            .to_string()
+            .contains("explicit Core grant required"),
+        "unexpected error: {ungranted_err}"
+    );
+    drop(direct_bridge);
+
+    // 2. Full KernelRuntime flow against REAL sparkflow-wasm-host:
+    //    Enter -> PermissionConfirm -> Enter mints HMAC ApprovedGrantToken for `pure.compute`,
+    //    executes cleanly inside sandbox, and records valid hash-chained audit entry.
+    let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), Some(&host_bin));
+    let (rt, rec) = open_rt(data_dir.path(), reg);
+    let mut seq = 0_u64;
+    search_select(&rt, &mut seq, "zcap 100 km", |id, title| {
+        id == "plugin:e2e.zero-cap-irreversible" && title == "ZeroCap Irreversible"
+    });
+    send_key(&rt, &mut seq, "Enter");
+    assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
+    assert!(rec.recorded().is_empty());
+    send_key(&rt, &mut seq, "Enter");
+    assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::List);
+    assert_eq!(rec.recorded().len(), 1);
+
+    let executed = audit_events(&rt, "external_workflow.executed");
+    assert!(
+        executed.iter().any(|ev| {
+            ev.pointer("/payload/executed").and_then(Value::as_bool) == Some(true)
+                && ev
+                    .pointer("/payload/details/used_wasm_host")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                && ev
+                    .pointer("/payload/details/output_text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|o| o.contains("Pure WASM unit converter executed inside sandbox"))
+        }),
+        "expected audited real WASM host execution for zero-cap irreversible workflow, got: {executed:?}"
+    );
+    rt.kernel()
+        .audit_log()
+        .verify_chain()
+        .expect("audit hash chain must remain valid");
+}

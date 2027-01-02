@@ -575,15 +575,16 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                 capability,
                 sensitive: claim_sensitive,
                 declared_params,
-            } = if matches!(effect, CoreEffectClass::Pure) {
-                if !manifest.capabilities.is_empty()
-                    || request.capability != "pure.compute"
-                    || sensitive
-                    || batch
-                    || cross_boundary_write
-                {
+            } = if matches!(effect, CoreEffectClass::Pure) && !manifest.capabilities.is_empty() {
+                return HostReply::Error {
+                    message:
+                        "pure effect is only accepted for zero-capability pure.compute invocations"
+                            .to_owned(),
+                };
+            } else if manifest.capabilities.is_empty() {
+                if request.capability != "pure.compute" {
                     return HostReply::Error {
-                        message: "pure effect is only accepted for zero-capability pure.compute invocations".to_owned(),
+                        message: format!("capability is not declared: {}", request.capability),
                     };
                 }
                 ResolvedCapability {
