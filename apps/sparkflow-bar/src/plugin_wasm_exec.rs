@@ -1154,13 +1154,16 @@ mod tests {
         remove_owned_socket_dir(&owned);
         assert!(!owned.path.exists());
         let (owned2, sock2) = create_atomic_private_wasm_socket_in(tmp.path()).unwrap();
-        fs::remove_dir(&owned2.path).unwrap();
+        // Rename (instead of remove+recreate) so Linux ext4/tmpfs cannot reuse the freed inode.
+        let parked2 = tmp.path().join("parked-owned2");
+        fs::rename(&owned2.path, &parked2).unwrap();
         fs::create_dir(&owned2.path).unwrap();
         let victim = owned2.path.join("keep.txt");
         fs::write(&victim, b"precious").unwrap();
         fs::write(&sock2, b"decoy").unwrap();
         remove_owned_socket_dir(&owned2);
         assert!(victim.exists() && sock2.exists());
+        let _ = fs::remove_dir(&parked2);
     }
 
     #[cfg(unix)]

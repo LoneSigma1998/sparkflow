@@ -402,10 +402,13 @@ fn frozen_script_file_uses_csprng_dir_and_refuses_to_delete_swapped_inode() {
 
     #[cfg(unix)]
     {
-        // Replace `d1` with a new directory (new inode) containing a decoy file with the
-        // same script name plus an unrelated precious file: Drop must leave both intact!
-        fs::remove_file(f1.path()).unwrap();
-        fs::remove_dir(&d1).unwrap();
+        // Rename `d1` aside (instead of remove+recreate) so Linux ext4/tmpfs cannot
+        // immediately reuse the freed inode for the replacement directory.
+        let parked_d1 = d1.with_file_name(format!(
+            "{}-parked",
+            d1.file_name().unwrap().to_str().unwrap()
+        ));
+        fs::rename(&d1, &parked_d1).unwrap();
         fs::create_dir(&d1).unwrap();
         let decoy_script = d1.join(file);
         let precious = d1.join("keep.txt");
@@ -419,6 +422,7 @@ fn frozen_script_file_uses_csprng_dir_and_refuses_to_delete_swapped_inode() {
         let _ = fs::remove_file(&decoy_script);
         let _ = fs::remove_file(&precious);
         let _ = fs::remove_dir(&d1);
+        let _ = fs::remove_dir_all(&parked_d1);
     }
     #[cfg(not(unix))]
     {
