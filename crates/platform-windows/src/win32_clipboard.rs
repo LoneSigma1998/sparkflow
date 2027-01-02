@@ -183,6 +183,14 @@ impl WindowsClipboardWorker {
     where
         F: FnMut(u32, &AtomicBool) -> Option<NativeClipboardEvent> + Send + 'static,
     {
+        let reaper = ClipboardWorkerReaper::global();
+        if reaper.is_at_capacity() {
+            return Err(format!(
+                "refusing to spawn Windows clipboard worker: reaper at capacity ({} pending handles)",
+                reaper.pending_count()
+            ));
+        }
+
         let (tx, rx) = mpsc::sync_channel::<u32>(CLIPBOARD_TICK_CHANNEL_CAPACITY);
         let sender_slot = Arc::new(Mutex::new(Some(tx)));
         let latest_sequence = Arc::new(AtomicU32::new(0));
@@ -818,6 +826,9 @@ mod tests {
 
     #[test]
     fn burst_ticks_coalesce_without_blocking_when_worker_is_slow() {
+        let _reaper_guard = crate::clipboard_reaper::REAPER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entered_first = Arc::new((Mutex::new(false), Condvar::new()));
         let release_first = Arc::new((Mutex::new(false), Condvar::new()));
         let captured_sequences = Arc::new(Mutex::new(Vec::<u32>::new()));
@@ -916,6 +927,9 @@ mod tests {
 
     #[test]
     fn capture_and_sink_callback_execute_strictly_off_caller_thread() {
+        let _reaper_guard = crate::clipboard_reaper::REAPER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let caller_id = thread::current().id();
         let (capture_info_tx, capture_info_rx) = mpsc::channel::<(ThreadId, Option<String>)>();
         let (callback_id_tx, callback_id_rx) = mpsc::channel::<ThreadId>();
@@ -956,6 +970,9 @@ mod tests {
 
     #[test]
     fn privacy_concealed_transient_and_password_manager_entries_are_dropped() {
+        let _reaper_guard = crate::clipboard_reaper::REAPER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (processed_tx, processed_rx) = mpsc::channel::<u32>();
         let (delivered_tx, delivered_rx) = mpsc::channel::<()>();
         let emitted = Arc::new(Mutex::new(Vec::<NativeClipboardEvent>::new()));
@@ -1055,6 +1072,9 @@ mod tests {
 
     #[test]
     fn worker_shuts_down_cleanly_on_drop_even_with_live_sender_clone() {
+        let _reaper_guard = crate::clipboard_reaper::REAPER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         struct ExitGuard(Arc<AtomicBool>);
         impl Drop for ExitGuard {
             fn drop(&mut self) {

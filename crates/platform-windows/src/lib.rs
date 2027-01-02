@@ -269,7 +269,7 @@ pub use button_targets::{
     SEARCH_ROW_ICON_ACTIVE_OPACITY, SEARCH_ROW_ICON_GLYPH_SIZE_DIP,
     SEARCH_ROW_ICON_INACTIVE_OPACITY, SEARCH_ROW_ICON_SIZE_DIP, blend_with_opacity,
     classify_button_click_target, is_smart_clipboard_search_control_id,
-    is_smart_clipboard_snapshot, search_control_icon_name,
+    is_smart_clipboard_snapshot, search_control_icon_name, snapshot_has_dismissible_overlay,
 };
 pub use clipboard_reaper::ClipboardWorkerReaper;
 pub use keyboard::{

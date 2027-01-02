@@ -31,9 +31,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_POPUP, WS_VISIBLE,
 };
 
-use crate::button_targets::PermissionDecision;
+use crate::button_targets::{
+    PermissionDecision, is_smart_clipboard_snapshot, snapshot_has_dismissible_overlay,
+};
 use crate::contrast::ThemeMode;
-use crate::keyboard::{SearchInputCursor, WindowsKeyCommand};
+use crate::keyboard::{SearchInputCursor, WindowsKeyCommand, WindowsKeyContext};
 use crate::layout::{LayoutGeometry, LayoutInput, PlainSurfaceLayout};
 use crate::render_plan::{RenderPlan, RenderPlanOptions, compile_render_plan_with_options};
 use crate::types::{
@@ -198,7 +200,7 @@ impl PanelRuntimeState {
                 null_mut(),
                 tr.x,
                 tr.y.saturating_add(top_pad.max(0)),
-                tr.width.max(24),
+                tr.width.max(1),
                 (font_px + 6).min(tr.height.max(16)),
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
@@ -350,6 +352,16 @@ impl PanelRuntimeState {
                 },
                 false,
             );
+        }
+    }
+
+    pub(crate) fn current_key_context(&self, cursor: SearchInputCursor) -> WindowsKeyContext {
+        WindowsKeyContext {
+            mode: self.snapshot.keyboard.mode,
+            ime_composing: self.shell.ime.composing,
+            cursor,
+            smart_clipboard: is_smart_clipboard_snapshot(&self.snapshot.root),
+            has_dismissible_overlay: snapshot_has_dismissible_overlay(&self.snapshot),
         }
     }
 
@@ -610,7 +622,7 @@ impl PanelWindowGuard {
                 WS_CHILD | WS_VISIBLE | (ES_LEFT as u32) | (ES_AUTOHSCROLL as u32),
                 tr.x,
                 tr.y,
-                tr.width.max(24),
+                tr.width.max(1),
                 tr.height.max(20),
                 hwnd,
                 IDC_SEARCH_EDIT as *mut core::ffi::c_void,

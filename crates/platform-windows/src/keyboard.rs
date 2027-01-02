@@ -167,6 +167,11 @@ pub struct WindowsKeyContext {
     /// QuickLook while normal List mode retains `Ctrl+P` upward navigation.
     #[serde(default)]
     pub smart_clipboard: bool,
+    /// True when a dismissible Smart Clipboard overlay (`sc-calendar` or
+    /// `sc-filter-*` category filter bar) is currently mounted so `Esc`
+    /// dismisses the overlay first instead of wiping search text or hiding.
+    #[serde(default)]
+    pub has_dismissible_overlay: bool,
 }
 
 impl WindowsKeyContext {
@@ -177,6 +182,7 @@ impl WindowsKeyContext {
             ime_composing,
             cursor,
             smart_clipboard: false,
+            has_dismissible_overlay: false,
         }
     }
 
@@ -187,6 +193,7 @@ impl WindowsKeyContext {
             ime_composing,
             cursor,
             smart_clipboard: true,
+            has_dismissible_overlay: false,
         }
     }
 
@@ -197,12 +204,19 @@ impl WindowsKeyContext {
     }
 
     #[must_use]
+    pub const fn with_dismissible_overlay(mut self, has_dismissible_overlay: bool) -> Self {
+        self.has_dismissible_overlay = has_dismissible_overlay;
+        self
+    }
+
+    #[must_use]
     pub const fn popover_form(ime_composing: bool) -> Self {
         Self {
             mode: KeyboardMode::PopoverForm,
             ime_composing,
             cursor: SearchInputCursor::empty(),
             smart_clipboard: false,
+            has_dismissible_overlay: false,
         }
     }
 
@@ -213,6 +227,7 @@ impl WindowsKeyContext {
             ime_composing,
             cursor: SearchInputCursor::empty(),
             smart_clipboard: false,
+            has_dismissible_overlay: false,
         }
     }
 }
@@ -433,10 +448,13 @@ pub fn map_windows_key(
         return WindowsKeyCommand::PassThroughToEdit;
     }
 
-    // Two-stage Escape handling across all modes.
+    // Progressive Escape handling across all modes.
     if virtual_key == vk::ESCAPE && modifiers.is_empty() {
         return match context.mode {
             KeyboardMode::PermissionConfirm | KeyboardMode::PopoverForm => {
+                WindowsKeyCommand::ReturnToList
+            }
+            KeyboardMode::List if context.has_dismissible_overlay => {
                 WindowsKeyCommand::ReturnToList
             }
             KeyboardMode::List if context.cursor.is_non_empty() => {
@@ -931,5 +949,47 @@ mod tests {
         for key in [vk::LEFT, vk::RIGHT, vk::UP, vk::DOWN, vk::RETURN] {
             assert_eq!(map_windows_key(key, altgr, cb), WindowsKeyCommand::Ignored);
         }
+    }
+
+    #[test]
+    fn progressive_escape_dismisses_smart_clipboard_overlays_before_clearing_or_hiding() {
+        // 1. List + dismissible overlay + empty query -> ReturnToList (NEVER HideAndRestoreFocus).
+        let overlay_empty = WindowsKeyContext::smart_clipboard(false, SearchInputCursor::empty())
+            .with_dismissible_overlay(true);
+        let cmd_empty = map_windows_key(vk::ESCAPE, KeyModifiers::none(), overlay_empty);
+        assert_eq!(cmd_empty, WindowsKeyCommand::ReturnToList);
+        assert!(!cmd_empty.should_hide_and_restore_focus());
+        assert!(matches!(
+            cmd_empty.to_ui_intent(1),
+            Some(UiIntent {
+                sequence: 1,
+                kind: UiIntentKind::KeyPress { ref key },
+            }) if key == "escape"
+        ));
+
+        // 2. List + dismissible overlay + non-empty query -> ReturnToList (NEVER ClearSearchQuery).
+        let overlay_non_empty =
+            WindowsKeyContext::smart_clipboard(false, SearchInputCursor::at_end(6))
+                .with_dismissible_overlay(true);
+        let cmd_non_empty = map_windows_key(vk::ESCAPE, KeyModifiers::none(), overlay_non_empty);
+        assert_eq!(cmd_non_empty, WindowsKeyCommand::ReturnToList);
+        assert!(!cmd_non_empty.should_hide_and_restore_focus());
+
+        // 3. List + no dismissible overlay -> preserves ClearSearchQuery / HideAndRestoreFocus.
+        let no_overlay_non_empty =
+            WindowsKeyContext::smart_clipboard(false, SearchInputCursor::at_end(6))
+                .with_dismissible_overlay(false);
+        assert_eq!(
+            map_windows_key(vk::ESCAPE, KeyModifiers::none(), no_overlay_non_empty),
+            WindowsKeyCommand::ClearSearchQuery
+        );
+
+        let no_overlay_empty =
+            WindowsKeyContext::smart_clipboard(false, SearchInputCursor::empty())
+                .with_dismissible_overlay(false);
+        assert_eq!(
+            map_windows_key(vk::ESCAPE, KeyModifiers::none(), no_overlay_empty),
+            WindowsKeyCommand::HideAndRestoreFocus
+        );
     }
 }

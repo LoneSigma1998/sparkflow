@@ -1,8 +1,9 @@
 use super::*;
 use crate::layout::{LayoutInput, PlainSurfaceLayout};
 use sparkflow_ui_protocol::{
-    Button, Chip, ChipTone, ColorToken, Component, KeyboardMode, KeyboardState, List, MediaPreview,
-    PrimitiveCommon, SearchField, SemanticNode, UiCapabilities, UiStateSnapshot,
+    ActionCard, Button, Chip, ChipTone, CodeBlock, ColorToken, Component, KeyboardMode,
+    KeyboardState, List, ListItem, MediaPreview, PrimitiveCommon, RiskLevel, SearchField,
+    SemanticNode, UiCapabilities, UiStateSnapshot,
 };
 
 #[test]
@@ -319,4 +320,409 @@ fn chip_bar_shifts_list_without_overlap_and_plans_media_preview_in_obsidian_dark
         Some(MediaPreviewRejection::UnsupportedScheme)
     );
     assert!(plan.media_previews[1].fallback_label.is_some());
+}
+
+#[test]
+fn real_kernel_smart_clipboard_snapshot_avoids_duplicate_rows_and_keeps_detail_preview_visible() {
+    let make_btn = |id: &str, label: &str, action: &str, kind: ButtonKind| {
+        SemanticNode::new(
+            id,
+            label,
+            Component::Button(Button {
+                common: PrimitiveCommon::new(id, label),
+                label: label.into(),
+                action: action.into(),
+                kind,
+                disabled: false,
+            }),
+        )
+    };
+
+    let item_count = 25usize;
+    let items: Vec<String> = (1..=item_count).map(|i| format!("Clip Item {i}")).collect();
+    let list_item_children: Vec<SemanticNode> = (1..=item_count)
+        .map(|i| {
+            let id = format!("clip-{i}");
+            let title = format!("Clip Item {i}");
+            SemanticNode::new(
+                id.clone(),
+                title.clone(),
+                Component::ListItem(ListItem {
+                    common: PrimitiveCommon::new(id, title.clone()),
+                    title,
+                    subtitle: Some(format!("Subtitle payload {i}")),
+                    status: Some("文本 · Code.exe".into()),
+                }),
+            )
+        })
+        .collect();
+
+    let mut cal_children = vec![
+        make_btn(
+            "sc-date-preset-today",
+            "今天",
+            "sc:date:preset:today",
+            ButtonKind::Primary,
+        ),
+        make_btn(
+            "sc-date-preset-last3d",
+            "最近3天",
+            "sc:date:preset:last3d",
+            ButtonKind::Secondary,
+        ),
+        make_btn(
+            "sc-date-preset-last7d",
+            "最近7天",
+            "sc:date:preset:last7d",
+            ButtonKind::Secondary,
+        ),
+        make_btn(
+            "sc-date-preset-month",
+            "本月",
+            "sc:date:preset:month",
+            ButtonKind::Secondary,
+        ),
+        make_btn(
+            "sc-date-preset-all",
+            "全部日期",
+            "sc:date:preset:all",
+            ButtonKind::Secondary,
+        ),
+        make_btn(
+            "sc-cal-prev",
+            "◀",
+            "sc:cal:prev-month",
+            ButtonKind::Secondary,
+        ),
+        SemanticNode::new(
+            "sc-cal-month",
+            "当前月份 2027年01月",
+            Component::Chip(Chip {
+                common: PrimitiveCommon::new("sc-cal-month", "当前月份 2027年01月"),
+                text: "2027年01月".into(),
+                tone: ChipTone::Neutral,
+                removable: false,
+            }),
+        ),
+        make_btn(
+            "sc-cal-next",
+            "▶",
+            "sc:cal:next-month",
+            ButtonKind::Secondary,
+        ),
+    ];
+    for day in 1..=31u8 {
+        let iso = format!("2027-01-{day:02}");
+        cal_children.push(make_btn(
+            &format!("sc-cal-day-{iso}"),
+            &day.to_string(),
+            &format!("sc:cal:day:{iso}"),
+            if day == 2 {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            },
+        ));
+    }
+
+    let snapshot = UiStateSnapshot {
+        protocol_version: sparkflow_ui_protocol::UI_PROTOCOL_VERSION,
+        sequence: 30,
+        keyboard: KeyboardState::new(KeyboardMode::List, item_count, 0),
+        capabilities: UiCapabilities::default(),
+        root: SemanticNode::new(
+            "root",
+            "Smart Clipboard",
+            Component::List(List {
+                common: PrimitiveCommon::new("root", "Smart Clipboard"),
+                items: vec!["Smart Clipboard".into()],
+                selected_index: 0,
+                empty_label: String::new(),
+            }),
+        )
+        .with_children(vec![
+            SemanticNode::new(
+                "query",
+                "Smart Clipboard 搜索",
+                Component::SearchField(SearchField {
+                    common: PrimitiveCommon::new("query", "Smart Clipboard 搜索"),
+                    placeholder: "搜索剪贴板历史…".into(),
+                    query: String::new(),
+                    shortcut: Some("⌘⇧V".into()),
+                }),
+            ),
+            make_btn(
+                "sc-btn-filter",
+                "筛选",
+                "sc:toggle:filter",
+                ButtonKind::Secondary,
+            ),
+            make_btn("sc-btn-date", "日期", "sc:toggle:date", ButtonKind::Primary),
+            make_btn(
+                "sc-btn-semantic",
+                "语义",
+                "sc:toggle:semantic",
+                ButtonKind::Secondary,
+            ),
+            SemanticNode::new(
+                "sc-calendar",
+                "月历筛选 2027年01月",
+                Component::ActionCard(ActionCard {
+                    common: PrimitiveCommon::new("sc-calendar", "月历筛选 2027年01月"),
+                    title: "2027年01月".into(),
+                    summary: "快捷日期预设与月历筛选".into(),
+                    risk: RiskLevel::None,
+                }),
+            )
+            .with_children(cal_children),
+            SemanticNode::new(
+                "results",
+                "Smart Clipboard 列表",
+                Component::List(List {
+                    common: PrimitiveCommon::new("results", "Smart Clipboard 列表"),
+                    items,
+                    selected_index: 0,
+                    empty_label: "没有匹配的剪贴板条目".into(),
+                }),
+            )
+            .with_children(list_item_children),
+            SemanticNode::new(
+                "detail-card",
+                "文本剪贴板预览",
+                Component::ActionCard(ActionCard {
+                    common: PrimitiveCommon::new("detail-card", "文本剪贴板预览"),
+                    title: "代码剪贴板 · rust".into(),
+                    summary: "来源：Code.exe · 刚刚".into(),
+                    risk: RiskLevel::None,
+                }),
+            ),
+            SemanticNode::new(
+                "detail-code",
+                "剪贴板内容预览",
+                Component::CodeBlock(CodeBlock {
+                    common: PrimitiveCommon::new("detail-code", "剪贴板内容预览"),
+                    language: "rust".into(),
+                    code: "fn main() { println!(\"hello\"); }".into(),
+                    line_numbers: true,
+                }),
+            ),
+        ]),
+        execution: None,
+    };
+
+    let layout = PlainSurfaceLayout::compute(LayoutInput {
+        width: PlainSurfaceLayout::DEFAULT_PANEL_WIDTH,
+        height: PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT,
+        dpi_percent: 100,
+        row_count: DEFAULT_MAX_VISIBLE_ROWS,
+        focused: true,
+    })
+    .expect("layout");
+    let plan =
+        compile_render_plan_with_theme(&snapshot, &layout, 0, ThemeMode::Dark, true).expect("plan");
+
+    // 1. Left rail shows real clipboard items and NEVER phantom container title "Smart Clipboard".
+    let viewport = plan.viewport.expect("results viewport");
+    assert_eq!(viewport.total_items, item_count);
+    assert!(
+        !plan.commands.iter().any(
+            |cmd| matches!(cmd, D2dDrawCommand::DrawText { text, .. } if text == "Smart Clipboard")
+        ),
+        "container list root must never paint phantom 'Smart Clipboard' row"
+    );
+    let clip1_rects: Vec<PixelRect> = plan
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            D2dDrawCommand::DrawText { rect, text, .. } if text == "Clip Item 1" => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        clip1_rects.len(),
+        1,
+        "Clip Item 1 must be drawn exactly once"
+    );
+    assert!(layout.left_column.contains(clip1_rects[0]));
+
+    // 2. Right pane MUST NOT duplicate any of the 25 ListItem rows or subtitles.
+    for cmd in &plan.commands {
+        if let D2dDrawCommand::DrawText { rect, text, .. } = cmd
+            && layout.right_column.contains(*rect)
+        {
+            assert!(
+                !text.starts_with("Clip Item ") && !text.starts_with("Subtitle payload "),
+                "ListItem '{text}' leaked into right pane at {rect:?}"
+            );
+        }
+    }
+
+    // 3. Calendar, detail-card, and detail-code all remain visible inside the 460px panel.
+    let cal_rect = plan.calendar_rect.expect("calendar visible");
+    assert!(cal_rect.height > 0 && cal_rect.bottom() <= PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT);
+
+    let detail_card_rect = plan
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            D2dDrawCommand::DrawText { rect, text, .. } if text == "代码剪贴板 · rust" => {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("detail-card drawn");
+    assert!(
+        detail_card_rect.height > 0
+            && detail_card_rect.bottom() <= PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT,
+        "detail-card clipped off-screen: {detail_card_rect:?}"
+    );
+    assert!(detail_card_rect.y >= cal_rect.bottom());
+
+    let detail_code_ctrl = plan
+        .native_controls
+        .iter()
+        .find(|ctrl| ctrl.id == "detail-code")
+        .expect("detail-code control");
+    assert!(
+        detail_code_ctrl.rect.height > 0
+            && detail_code_ctrl.rect.bottom() <= PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT,
+        "detail-code clipped off-screen: {:?}",
+        detail_code_ctrl.rect
+    );
+    let detail_code_text_rect = plan
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            D2dDrawCommand::DrawText { rect, text, .. }
+                if text == "fn main() { println!(\"hello\"); }" =>
+            {
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .expect("detail-code text drawn");
+    assert!(
+        detail_code_text_rect.height > 0
+            && detail_code_text_rect.bottom() <= PlainSurfaceLayout::DEFAULT_PANEL_HEIGHT,
+        "detail-code text clipped off-screen: {detail_code_text_rect:?}"
+    );
+
+    // 4. Empty Smart Clipboard snapshot renders empty_label, never phantom "Smart Clipboard".
+    let empty_snapshot = UiStateSnapshot {
+        protocol_version: sparkflow_ui_protocol::UI_PROTOCOL_VERSION,
+        sequence: 31,
+        keyboard: KeyboardState::new(KeyboardMode::List, 0, 0),
+        capabilities: UiCapabilities::default(),
+        root: SemanticNode::new(
+            "root",
+            "Smart Clipboard",
+            Component::List(List {
+                common: PrimitiveCommon::new("root", "Smart Clipboard"),
+                items: vec!["Smart Clipboard".into()],
+                selected_index: 0,
+                empty_label: String::new(),
+            }),
+        )
+        .with_children(vec![SemanticNode::new(
+            "results",
+            "Smart Clipboard 列表",
+            Component::List(List {
+                common: PrimitiveCommon::new("results", "Smart Clipboard 列表"),
+                items: Vec::new(),
+                selected_index: 0,
+                empty_label: "没有匹配的剪贴板条目".into(),
+            }),
+        )]),
+        execution: None,
+    };
+    let empty_plan =
+        compile_render_plan_with_theme(&empty_snapshot, &layout, 0, ThemeMode::Dark, true)
+            .expect("empty plan");
+    assert!(
+        !empty_plan.commands.iter().any(
+            |cmd| matches!(cmd, D2dDrawCommand::DrawText { text, .. } if text == "Smart Clipboard")
+        ),
+        "empty Smart Clipboard must never display phantom 'Smart Clipboard' row"
+    );
+    assert!(empty_plan.commands.iter().any(|cmd| matches!(
+        cmd,
+        D2dDrawCommand::DrawText { rect, text, .. }
+            if text == "没有匹配的剪贴板条目" && layout.left_column.contains(*rect)
+    )));
+
+    // 5. PermissionConfirm container list (`id = "buttons"`) never paints "AllowOnce" into left rail.
+    let confirm_snapshot = UiStateSnapshot {
+        protocol_version: sparkflow_ui_protocol::UI_PROTOCOL_VERSION,
+        sequence: 32,
+        keyboard: KeyboardState::permission_confirm(0),
+        capabilities: UiCapabilities::default(),
+        root: SemanticNode::new(
+            "root",
+            "权限确认",
+            Component::ActionCard(ActionCard {
+                common: PrimitiveCommon::new("root", "权限确认"),
+                title: "权限确认".into(),
+                summary: "请选择一个授权范围".into(),
+                risk: RiskLevel::Critical,
+            }),
+        )
+        .with_children(vec![
+            SemanticNode::new(
+                "buttons",
+                "授权按钮",
+                Component::List(List {
+                    common: PrimitiveCommon::new("buttons", "授权按钮"),
+                    items: vec![
+                        "AllowOnce".into(),
+                        "SessionTTL".into(),
+                        "ScopedTrust".into(),
+                        "Reject".into(),
+                    ],
+                    selected_index: 0,
+                    empty_label: String::new(),
+                }),
+            )
+            .with_children(vec![
+                make_btn(
+                    "b0",
+                    "仅此一次",
+                    "permission:AllowOnce",
+                    ButtonKind::Primary,
+                ),
+                make_btn(
+                    "b1",
+                    "本次会话",
+                    "permission:SessionTTL",
+                    ButtonKind::Secondary,
+                ),
+                make_btn(
+                    "b2",
+                    "始终允许",
+                    "permission:ScopedTrust",
+                    ButtonKind::Secondary,
+                ),
+                make_btn("b3", "拒绝", "permission:Reject", ButtonKind::Destructive),
+            ]),
+        ]),
+        execution: None,
+    };
+    let confirm_plan =
+        compile_render_plan_with_theme(&confirm_snapshot, &layout, 0, ThemeMode::Light, false)
+            .expect("confirm plan");
+    assert!(confirm_plan.viewport.is_none());
+    for forbidden in ["AllowOnce", "SessionTTL", "ScopedTrust", "Reject"] {
+        assert!(
+            !confirm_plan.commands.iter().any(
+                |cmd| matches!(cmd, D2dDrawCommand::DrawText { text, .. } if text == forbidden)
+            ),
+            "PermissionConfirm container list leaked '{forbidden}' into left rail"
+        );
+    }
+    assert_eq!(confirm_plan.buttons.len(), 4);
+    assert!(
+        confirm_plan
+            .buttons
+            .iter()
+            .all(|btn| matches!(btn.target, ButtonClickTarget::PermissionDecision(_)))
+    );
 }

@@ -503,6 +503,17 @@ fn walk(
             });
         }
         Component::List(v) => {
+            // Container lists (`root`, `buttons`) wrap semantic subtrees and
+            // must never paint their synthetic labels into the left rail.
+            if matches!(node.id.as_str(), "root" | "buttons")
+                || matches!(v.common.id.as_str(), "root" | "buttons")
+            {
+                for child in &node.children {
+                    walk(child, snapshot, flow, commands, controls);
+                }
+                return;
+            }
+
             let row_cap = if flow.rows.is_empty() {
                 DEFAULT_MAX_VISIBLE_ROWS
             } else {
@@ -516,60 +527,86 @@ fn walk(
             );
             let badges = viewport.shortcut_badges();
             let badge_width = flow.scale(48);
-            for (slot_zero, item_index) in viewport.visible_range().enumerate() {
-                if let (Some(item), Some(rect)) =
-                    (v.items.get(item_index), flow.rows.get(slot_zero).copied())
+            if v.items.is_empty() {
+                if !v.empty_label.is_empty()
+                    && let Some(rect) = flow.rows.first().copied()
                 {
-                    let selected = item_index == viewport.selected_index;
-                    commands.push(D2dDrawCommand::FillRect {
-                        rect,
-                        color: if selected {
-                            flow.tokens.selected_row_background
-                        } else {
-                            Color::rgba(0, 0, 0, 0)
-                        },
-                        radius: flow.theme.radii.control,
-                    });
-                    let text_width = rect.width.saturating_sub(badge_width).max(0);
-                    let text_rect = PixelRect::new(rect.x, rect.y, text_width, rect.height);
                     commands.push(D2dDrawCommand::DrawText {
-                        rect: text_rect,
-                        text: item.clone(),
+                        rect,
+                        text: v.empty_label.clone(),
                         style: flow.style(
-                            if selected {
-                                flow.tokens.selected_row_text
-                            } else {
-                                flow.tokens.text
-                            },
+                            flow.tokens.text_muted,
                             flow.theme.typography.body_size,
                             flow.theme.typography.body_weight,
                         ),
                     });
-                    if let Some(badge) = badges.get(slot_zero) {
-                        let badge_rect = PixelRect::new(
-                            rect.right().saturating_sub(badge_width).max(rect.x),
-                            rect.y,
-                            badge_width.min(rect.width),
-                            rect.height,
-                        );
+                }
+            } else {
+                for (slot_zero, item_index) in viewport.visible_range().enumerate() {
+                    if let (Some(item), Some(rect)) =
+                        (v.items.get(item_index), flow.rows.get(slot_zero).copied())
+                    {
+                        let selected = item_index == viewport.selected_index;
+                        commands.push(D2dDrawCommand::FillRect {
+                            rect,
+                            color: if selected {
+                                flow.tokens.selected_row_background
+                            } else {
+                                Color::rgba(0, 0, 0, 0)
+                            },
+                            radius: flow.theme.radii.control,
+                        });
+                        let text_width = rect.width.saturating_sub(badge_width).max(0);
+                        let text_rect = PixelRect::new(rect.x, rect.y, text_width, rect.height);
                         commands.push(D2dDrawCommand::DrawText {
-                            rect: badge_rect,
-                            text: badge.label.clone(),
+                            rect: text_rect,
+                            text: item.clone(),
                             style: flow.style(
                                 if selected {
                                     flow.tokens.selected_row_text
                                 } else {
-                                    flow.tokens.text_muted
+                                    flow.tokens.text
                                 },
-                                flow.theme.typography.caption_size,
-                                FontWeight::Regular,
+                                flow.theme.typography.body_size,
+                                flow.theme.typography.body_weight,
                             ),
                         });
+                        if let Some(badge) = badges.get(slot_zero) {
+                            let badge_rect = PixelRect::new(
+                                rect.right().saturating_sub(badge_width).max(rect.x),
+                                rect.y,
+                                badge_width.min(rect.width),
+                                rect.height,
+                            );
+                            commands.push(D2dDrawCommand::DrawText {
+                                rect: badge_rect,
+                                text: badge.label.clone(),
+                                style: flow.style(
+                                    if selected {
+                                        flow.tokens.selected_row_text
+                                    } else {
+                                        flow.tokens.text_muted
+                                    },
+                                    flow.theme.typography.caption_size,
+                                    FontWeight::Regular,
+                                ),
+                            });
+                        }
                     }
                 }
             }
             flow.viewport = Some(viewport);
             flow.shortcut_badges = badges;
+
+            // Left-rail result lists already painted their rows above; skip
+            // `Component::ListItem` children so they never duplicate into
+            // `right_content` or push detail cards off-screen.
+            for child in &node.children {
+                if !matches!(child.component, Component::ListItem(_)) {
+                    walk(child, snapshot, flow, commands, controls);
+                }
+            }
+            return;
         }
         Component::ListItem(v) => {
             let rect = flow.next(36);
