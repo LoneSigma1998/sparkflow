@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -18,7 +19,7 @@ use sparkflow_ui_protocol::{
 use crate::plugins::WarmPluginBridge;
 use crate::runtime_worker::{
     QueuedIntent, SYNC_DISPATCH_TIMEOUT, SharedRuntimeState, WORKER_QUEUE_CAPACITY, WorkerCommand,
-    enqueue_non_blocking, spawn_kernel_worker,
+    enqueue_non_blocking, resolve_non_plugin_copy_payload, spawn_kernel_worker,
 };
 
 /// Immutable state and intent boundary shared by native shells.
@@ -54,7 +55,19 @@ pub trait BarRuntime: Send + Sync {
     fn consume_paste_to_frontmost_text(&self) -> Option<String> {
         None
     }
-    fn report_paste_delivery_notice(&self, _title: String, _body: String) {}
+    fn report_paste_delivery_notice(&self, title: String, body: String) {
+        self.report_paste_delivery_notice_with_refresh(title, body, None);
+    }
+    fn report_paste_delivery_notice_with_refresh(
+        &self,
+        _title: String,
+        _body: String,
+        completion: Option<RuntimeCompletion>,
+    ) {
+        if let Some(done) = completion {
+            done();
+        }
+    }
 }
 
 pub type RuntimeCompletion = Arc<dyn Fn() + Send + Sync + 'static>;
@@ -70,6 +83,7 @@ pub struct KernelRuntime {
     bridge: Arc<WarmPluginBridge>,
     shared: Arc<SharedRuntimeState>,
     work_tx: Option<Arc<SyncSender<WorkerCommand>>>,
+    paste_notice_completions: Arc<Mutex<VecDeque<RuntimeCompletion>>>,
     worker_handle: Option<JoinHandle<()>>,
     next_sequence: AtomicU64,
 }
@@ -148,11 +162,13 @@ impl KernelRuntime {
         let shared = Arc::new(SharedRuntimeState::new(initial));
         let (tx, rx) = sync_channel::<WorkerCommand>(WORKER_QUEUE_CAPACITY);
         let work_tx = Arc::new(tx);
+        let paste_notice_completions = Arc::new(Mutex::new(VecDeque::new()));
         let worker_handle = spawn_kernel_worker(
             Arc::clone(&kernel),
             Arc::clone(&executor),
             Arc::clone(&bridge),
             Arc::clone(&shared),
+            Arc::clone(&paste_notice_completions),
             Arc::downgrade(&work_tx),
             rx,
         )?;
@@ -161,6 +177,7 @@ impl KernelRuntime {
             bridge,
             shared,
             work_tx: Some(work_tx),
+            paste_notice_completions,
             worker_handle: Some(worker_handle),
             next_sequence: AtomicU64::new(initial_seq),
         })
@@ -315,6 +332,25 @@ impl BarRuntime for KernelRuntime {
     }
 
     fn report_paste_delivery_notice(&self, title: String, body: String) {
+        self.report_paste_delivery_notice_with_refresh(title, body, None);
+    }
+
+    fn report_paste_delivery_notice_with_refresh(
+        &self,
+        title: String,
+        body: String,
+        completion: Option<RuntimeCompletion>,
+    ) {
+        if let Some(done) = completion {
+            if self.work_tx.is_none() {
+                done();
+            } else if let Ok(mut queue) = self.paste_notice_completions.lock() {
+                if queue.len() >= 16 {
+                    queue.pop_front();
+                }
+                queue.push_back(done);
+            }
+        }
         enqueue_non_blocking(
             self.work_tx.as_ref(),
             &self.shared,
@@ -367,7 +403,17 @@ impl LocalSnapshotRuntime {
                 snapshot.keyboard.selected_index = bounded;
             }
             UiIntentKind::KeyPress { key } => {
-                if let Some(key) = parse_key(key) {
+                let kl = key.trim().to_ascii_lowercase();
+                if parse_plugin_copy_key(&kl).is_some_and(|m| m.is_none()) {
+                    if let Some((_, text, _)) = resolve_non_plugin_copy_payload(&snapshot) {
+                        let preview = truncate_preview(&text, 200);
+                        update_tree(&mut snapshot.root, &mut |c| {
+                            if let Component::Notice(n) = c {
+                                n.body = format!("已复制: {preview}");
+                            }
+                        });
+                    }
+                } else if let Some(key) = parse_key(key) {
                     snapshot.keyboard = snapshot.keyboard.reduce(key).state;
                     let query = snapshot.keyboard.search_query.clone();
                     set_search_query(&mut snapshot.root, &query);
@@ -414,6 +460,17 @@ impl BarRuntime for LocalSnapshotRuntime {
     fn theme(&self) -> ThemeTokens {
         self.snapshot().capabilities.theme.clone()
     }
+}
+
+fn truncate_preview(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
 }
 
 fn update_tree<F: FnMut(&mut Component)>(node: &mut SemanticNode, update: &mut F) {
@@ -582,7 +639,7 @@ pub(crate) fn parse_quick_select_index(value: &str) -> Option<usize> {
     let lower = trimmed.to_ascii_lowercase();
     let digit = trimmed.strip_prefix('⌘').or_else(|| {
         [
-            "cmd+", "command+", "super+", "meta+", "alt+", "option+", "opt+", "ctrl+",
+            "cmd+", "command+", "super+", "meta+", "alt+", "option+", "opt+",
         ]
         .iter()
         .find_map(|p| lower.strip_prefix(p))
@@ -1007,6 +1064,19 @@ mod tests {
             translate_smart_clipboard_chip_key("ctrl+c"),
             Some("shift+cmd+c")
         );
+        assert_eq!(parse_quick_select_index("cmd+1"), Some(0));
+        assert_eq!(parse_quick_select_index("alt+2"), Some(1));
+        assert_eq!(parse_quick_select_index("⌘3"), Some(2));
+        assert_eq!(parse_quick_select_index("ctrl+1"), None);
+        assert_eq!(parse_quick_select_index("ctrl+5"), None);
+
+        let demo_rt = LocalSnapshotRuntime::new(demo_snapshot(ScreenshotMode::Calc));
+        demo_rt.dispatch(key(1, "cmd+c"));
+        assert!(!demo_rt.should_hide_after_action());
+        assert_eq!(demo_rt.snapshot().sequence, 1);
+        demo_rt.dispatch(key(2, "shift+cmd+c"));
+        assert!(!demo_rt.should_hide_after_action());
+        assert_eq!(demo_rt.snapshot().sequence, 2);
     }
 
     #[test]

@@ -527,3 +527,147 @@ fn p1_13_full_script_filter_v2_chords_and_smart_clipboard_shortcuts() {
         "cmd+d opened calendar and ctrl+d toggled it closed"
     );
 }
+
+#[test]
+fn r7_p1_17_and_18_non_plugin_keep_open_copy_and_ctrl_quick_select_guard() {
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let executor = Arc::new(RecordingExecutor::new());
+    let bridge = Arc::new(WarmPluginBridge::with_options(
+        PluginRegistry::default(),
+        1,
+        None,
+    ));
+    let runtime = KernelRuntime::open_with_executor_and_bridge(
+        KernelConfig::new(data_dir.path()),
+        Arc::clone(&executor) as Arc<dyn sparkflow_core_kernel::ActionExecutor>,
+        bridge,
+    )
+    .expect("runtime opens");
+
+    runtime.dispatch(UiIntent::new(
+        1,
+        UiIntentKind::SearchChanged {
+            query: "sqrt(9)".into(),
+        },
+    ));
+
+    // CARBON-R7-P1-18: ctrl+1..5 in regular List mode MUST NOT execute row 0..4!
+    runtime.dispatch(UiIntent::new(
+        2,
+        UiIntentKind::KeyPress {
+            key: "ctrl+1".into(),
+        },
+    ));
+    assert!(
+        executor.recorded().is_empty(),
+        "ctrl+1 in List mode must never execute row 0: {:?}",
+        executor.recorded()
+    );
+
+    // CARBON-R7-P1-17: cmd+c, shift+cmd+c, ctrl+c, ctrl+shift+c copy "3" while keeping bar open!
+    for (seq, key) in (3_u64..).zip(["cmd+c", "shift+cmd+c", "ctrl+c", "ctrl+shift+c"]) {
+        runtime.dispatch(UiIntent::new(
+            seq,
+            UiIntentKind::KeyPress { key: key.into() },
+        ));
+        assert!(
+            !runtime.should_hide_after_action(),
+            "{key} must keep panel open (should_hide_after_action() == false)"
+        );
+    }
+
+    let copy_hits: Vec<String> = executor
+        .recorded()
+        .into_iter()
+        .filter_map(|r| match r.request.kind {
+            ActionKind::CopyText { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        copy_hits.len(),
+        4,
+        "expected 4 CopyText actions, got: {copy_hits:?}"
+    );
+    assert!(
+        copy_hits.iter().all(|text| text.contains('3')),
+        "expected calculator result '3' in CopyText actions, got: {copy_hits:?}"
+    );
+
+    let audit = runtime
+        .kernel()
+        .audit_log()
+        .query(&Default::default())
+        .expect("read audit log");
+    assert!(
+        audit.iter().any(|r| r.event_type == "list.copy_keep_open"),
+        "expected list.copy_keep_open audit event"
+    );
+}
+
+#[test]
+fn r7_p1_19_paste_delivery_notice_increments_sequence_and_invokes_refresh() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let runtime = KernelRuntime::open(KernelConfig::new(data_dir.path())).expect("runtime opens");
+
+    runtime.dispatch(UiIntent::new(
+        1,
+        UiIntentKind::SearchChanged {
+            query: "sqrt(9)".into(),
+        },
+    ));
+    let seq_before = runtime.snapshot().sequence;
+    let refreshed = Arc::new(AtomicBool::new(false));
+    let refreshed_flag = Arc::clone(&refreshed);
+
+    runtime.report_paste_delivery_notice_with_refresh(
+        "已复制到剪贴板（未自动粘贴）".into(),
+        "前序窗口未恢复前台焦点，未发送 Ctrl+V".into(),
+        Some(Arc::new(move || {
+            refreshed_flag.store(true, Ordering::Release);
+        })),
+    );
+
+    wait_until(|| refreshed.load(Ordering::Acquire));
+    assert!(
+        refreshed.load(Ordering::Acquire),
+        "refresh completion must fire after paste delivery notice publish"
+    );
+    let snap = runtime.snapshot();
+    assert!(
+        snap.sequence > seq_before,
+        "paste delivery notice must strictly increment snapshot.sequence (before={seq_before}, after={})",
+        snap.sequence
+    );
+    assert!(
+        !runtime.should_hide_after_action(),
+        "paste delivery notice must keep panel open"
+    );
+    validate_snapshot(&snap, &UiLimits::default()).expect("notice snapshot must remain valid");
+    assert!(
+        snap.root
+            .children
+            .iter()
+            .any(|n| n.id == "paste-delivery-notice"),
+        "paste-delivery-notice node must be preserved"
+    );
+
+    // Subsequent intent at shell's next counter (`seq_before + 1`) must still be accepted
+    // without dropping or regressing snapshot.sequence!
+    let seq_after_notice = snap.sequence;
+    runtime.dispatch(UiIntent::new(
+        seq_before + 1,
+        UiIntentKind::SearchChanged {
+            query: "sqrt(16)".into(),
+        },
+    ));
+    let after_next = runtime.snapshot();
+    assert!(
+        after_next.sequence > seq_after_notice,
+        "subsequent intent must not be dropped or regress sequence (after_notice={seq_after_notice}, after_next={})",
+        after_next.sequence
+    );
+    assert_eq!(after_next.keyboard.search_query, "sqrt(16)");
+}
