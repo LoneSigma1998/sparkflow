@@ -1109,9 +1109,46 @@ fn remove_frozen_script_dir(dir: &Path, filename: &str, expected_dev_ino: (u64, 
 }
 
 #[cfg(not(unix))]
+fn is_non_reparse_dir_non_unix(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        is_non_reparse_windows_dir(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::symlink_metadata(dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    }
+}
+
+#[cfg(not(unix))]
+fn is_non_reparse_file_non_unix(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        fs::symlink_metadata(path).is_ok_and(|m| {
+            !m.file_type().is_symlink()
+                && m.is_file()
+                && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    }
+}
+
+#[cfg(not(unix))]
 fn remove_frozen_script_dir(dir: &Path, filename: &str) {
-    let _ = fs::remove_file(dir.join(filename));
-    let _ = fs::remove_dir(dir);
+    if !is_non_reparse_dir_non_unix(dir) {
+        return;
+    }
+    let script_path = dir.join(filename);
+    if is_non_reparse_file_non_unix(&script_path) {
+        let _ = fs::remove_file(&script_path);
+    }
+    if is_non_reparse_dir_non_unix(dir) {
+        let _ = fs::remove_dir(dir);
+    }
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {

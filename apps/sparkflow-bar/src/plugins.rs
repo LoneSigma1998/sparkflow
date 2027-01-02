@@ -519,6 +519,9 @@ fn load_wasm_dir(
         .iter()
         .map(|c| (c.name.clone(), c.sensitive))
         .collect();
+    let has_top_level_exec = wf
+        .as_ref()
+        .is_some_and(|w| w.script.is_some() || w.command.is_some());
     let trust = build_wasm_trust(
         dir,
         &p.id,
@@ -527,6 +530,7 @@ fn load_wasm_dir(
         bytes,
         &wasm_path,
         wf_ir.as_ref(),
+        has_top_level_exec,
     )?;
     make_plugin(
         p.id,

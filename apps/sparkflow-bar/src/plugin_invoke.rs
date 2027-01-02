@@ -664,13 +664,7 @@ pub(crate) fn build_workflow_trust(
         script_filename,
     };
     let capabilities = collect_workflow_capabilities(ir);
-    let base_effect = workflow_max_effect(ir, has_exec)?;
-    let has_exec_node = ir.nodes.iter().any(is_executable_workflow_node);
-    let effect = if has_exec || has_exec_node || !capabilities.is_empty() {
-        max_effect(base_effect, ExecutionEffect::Reversible)
-    } else {
-        base_effect
-    };
+    let effect = workflow_max_effect(ir, has_exec)?;
     Ok(finish_trust(
         signer,
         policy_version,
@@ -697,6 +691,7 @@ pub(crate) fn build_wasm_trust(
     manifest_bytes: &[u8],
     wasm_path: &Path,
     wf_ir: Option<&WorkflowIrMeta>,
+    has_top_level_exec: bool,
 ) -> Result<PackageTrustInfo, PluginError> {
     let signer_raw = non_empty(manifest_signer).or_else(|| wf_ir.and_then(|w| w.signer.as_deref()));
     let signer = validate_external_signer(signer_raw, DEFAULT_WASM_SIGNER)?;
@@ -766,10 +761,11 @@ pub(crate) fn build_wasm_trust(
         }
     }
     let wf_effect = match wf_ir {
-        Some(ir) => workflow_max_effect(ir, false)?,
+        Some(ir) => workflow_max_effect(ir, has_top_level_exec)?,
+        None if has_top_level_exec => ExecutionEffect::Reversible,
         None => ExecutionEffect::Pure,
     };
-    let effect = if capabilities.is_empty() {
+    let effect = if capabilities.is_empty() && !has_top_level_exec {
         wf_effect
     } else {
         max_effect(wf_effect, ExecutionEffect::Reversible)
@@ -1000,38 +996,49 @@ fn max_effect(a: ExecutionEffect, b: ExecutionEffect) -> ExecutionEffect {
     }
 }
 
-fn is_executable_workflow_node(node: &WorkflowNodeIr) -> bool {
-    let ty = node.node_type.trim();
-    ty.eq_ignore_ascii_case("script")
-        || ty.eq_ignore_ascii_case("command")
-        || ty.eq_ignore_ascii_case("shell")
-        || node.has_exec_config
+fn workflow_node_effective_effect(node: &WorkflowNodeIr) -> Result<ExecutionEffect, PluginError> {
+    let declared = match non_empty(node.effect.as_deref()) {
+        Some(raw) => Some(parse_effect_str(raw)?),
+        None => None,
+    };
+    let has_exec_or_caps = node.has_exec_config || !node.capabilities.is_empty();
+    let kind_floor = match node.node_type.trim().to_ascii_lowercase().as_str() {
+        "delete" | "file_delete" | "http" | "publish" | "payment" | "external_network"
+        | "network" | "exfiltrate" => ExecutionEffect::Irreversible,
+        "compensation" => ExecutionEffect::Compensable,
+        "action" | "command" | "script" | "shell" | "approval" | "write_file" => {
+            ExecutionEffect::Reversible
+        }
+        "wasm" => {
+            if declared == Some(ExecutionEffect::Pure) && !has_exec_or_caps {
+                ExecutionEffect::Pure
+            } else {
+                ExecutionEffect::Reversible
+            }
+        }
+        "input" | "start" | "end" | "transform" | "output" | "condition" | "merge" => {
+            if has_exec_or_caps {
+                ExecutionEffect::Reversible
+            } else {
+                ExecutionEffect::Pure
+            }
+        }
+        _ => ExecutionEffect::Reversible,
+    };
+    Ok(declared.map_or(kind_floor, |eff| max_effect(eff, kind_floor)))
 }
 
 fn workflow_max_effect(
     ir: &WorkflowIrMeta,
-    default_reversible: bool,
+    has_top_level_exec: bool,
 ) -> Result<ExecutionEffect, PluginError> {
-    let mut found = None;
-    for node in &ir.nodes {
-        let node_eff = match non_empty(node.effect.as_deref()) {
-            Some(raw) => Some(parse_effect_str(raw)?),
-            None if is_executable_workflow_node(node) || !node.capabilities.is_empty() => {
-                Some(ExecutionEffect::Reversible)
-            }
-            None => None,
-        };
-        if let Some(eff) = node_eff {
-            found = Some(found.map_or(eff, |prev| max_effect(prev, eff)));
-        }
-    }
-    let mut effect = found.unwrap_or(if default_reversible {
+    let mut effect = if has_top_level_exec || !collect_workflow_capabilities(ir).is_empty() {
         ExecutionEffect::Reversible
     } else {
         ExecutionEffect::Pure
-    });
-    if default_reversible || !collect_workflow_capabilities(ir).is_empty() {
-        effect = max_effect(effect, ExecutionEffect::Reversible);
+    };
+    for node in &ir.nodes {
+        effect = max_effect(effect, workflow_node_effective_effect(node)?);
     }
     Ok(effect)
 }

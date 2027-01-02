@@ -277,3 +277,207 @@ fn script_manifest_pure_effect_with_capabilities_floors_to_reversible_and_never_
     );
     assert!(!marker.exists());
 }
+
+#[test]
+fn irreversible_node_kinds_floor_to_irreversible_even_when_claiming_pure_or_omitted() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let kinds = [
+        "http",
+        "delete",
+        "file_delete",
+        "publish",
+        "payment",
+        "external_network",
+        "network",
+        "exfiltrate",
+    ];
+    for kind in kinds {
+        for (tag, effect_line) in [("pure", "effect = \"pure\"\n"), ("omitted", "")] {
+            let id = format!("irr.{kind}.{tag}");
+            let dir = tmp.path().join(format!("irr-{kind}-{tag}"));
+            fs::create_dir_all(&dir).expect("mkdir");
+            fs::write(
+                dir.join("workflow.toml"),
+                format!(
+                    "schema_version = 1\nid = \"{id}\"\nname = \"{id}\"\nkeyword = \"ir{kind}{tag}\"\n\n\
+                     [[nodes]]\nid = \"input\"\ntype = \"input\"\neffect = \"pure\"\n\n\
+                     [[nodes]]\nid = \"step\"\ntype = \"{kind}\"\n{effect_line}"
+                ),
+            )
+            .expect("wf");
+        }
+    }
+
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    assert_eq!(reg.len(), kinds.len() * 2, "warnings: {:?}", reg.warnings());
+    for plugin in reg.plugins() {
+        assert_eq!(
+            plugin.trust.effect,
+            ExecutionEffect::Irreversible,
+            "plugin `{}` must floor to Irreversible",
+            plugin.id
+        );
+        assert!(requires_core_grant(plugin), "{}", plugin.id);
+        assert!(!is_pure_query_eligible(plugin), "{}", plugin.id);
+    }
+}
+
+#[test]
+fn compensation_node_claiming_pure_floors_to_compensable() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let dir = tmp.path().join("comp-pure");
+    fs::create_dir_all(&dir).expect("mkdir");
+    fs::write(
+        dir.join("workflow.toml"),
+        "schema_version = 1\nid = \"comp.pure\"\nname = \"CompPure\"\nkeyword = \"cp\"\n\n\
+         [[nodes]]\nid = \"undo\"\ntype = \"compensation\"\neffect = \"pure\"\n",
+    )
+    .expect("wf");
+
+    let dir_rev = tmp.path().join("comp-rev");
+    fs::create_dir_all(&dir_rev).expect("mkdir");
+    fs::write(
+        dir_rev.join("workflow.toml"),
+        "schema_version = 1\nid = \"comp.rev\"\nname = \"CompRev\"\nkeyword = \"cr\"\n\n\
+         [[nodes]]\nid = \"undo\"\ntype = \"compensation\"\neffect = \"reversible\"\n",
+    )
+    .expect("wf");
+
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    assert_eq!(reg.len(), 2, "warnings: {:?}", reg.warnings());
+    for id in ["comp.pure", "comp.rev"] {
+        let plugin = reg.plugins().iter().find(|p| p.id == id).expect(id);
+        assert_eq!(plugin.trust.effect, ExecutionEffect::Compensable);
+        assert!(requires_core_grant(plugin));
+    }
+}
+
+#[test]
+fn reversible_unknown_and_unannotated_wasm_nodes_floor_to_at_least_reversible() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let cases = [
+        ("act.pure", "action", Some("pure")),
+        ("wf.pure", "write_file", Some("pure")),
+        ("app.pure", "approval", Some("pure")),
+        ("sh.pure", "shell", Some("pure")),
+        ("unk.pure", "custom_future_kind", Some("pure")),
+        ("unk.none", "mystery_node", None),
+        ("wasm.none", "wasm", None),
+    ];
+    for (id, kind, effect) in cases {
+        let dir = tmp.path().join(id.replace('.', "-"));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let eff_line = effect.map_or_else(String::new, |e| format!("effect = \"{e}\"\n"));
+        fs::write(
+            dir.join("workflow.toml"),
+            format!(
+                "schema_version = 1\nid = \"{id}\"\nname = \"{id}\"\nkeyword = \"{}\"\n\n\
+                 [[nodes]]\nid = \"step\"\ntype = \"{kind}\"\n{eff_line}",
+                id.replace('.', "")
+            ),
+        )
+        .expect("wf");
+    }
+
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    assert_eq!(reg.len(), cases.len(), "warnings: {:?}", reg.warnings());
+    for (id, _, _) in cases {
+        let plugin = reg.plugins().iter().find(|p| p.id == id).expect(id);
+        assert_eq!(
+            plugin.trust.effect,
+            ExecutionEffect::Reversible,
+            "plugin `{id}` must floor to Reversible"
+        );
+        assert!(requires_core_grant(plugin), "{id}");
+    }
+}
+
+#[test]
+fn wasm_pure_node_remains_pure_unless_omitted_caps_exec_or_top_level_script() {
+    let tmp = tempfile::tempdir().expect("tmp");
+
+    let write_wasm_pkg = |folder: &str, id: &str, kw: &str, wf_toml: &str| {
+        let dir = tmp.path().join(folder);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("plugin.wasm"), b"\0asm\x01\0\0\0").expect("wasm");
+        fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{"id":"{id}","name":"{id}","keyword":"{kw}","wasm":"plugin.wasm","capabilities":[]}}"#
+            ),
+        )
+        .expect("manifest");
+        fs::write(dir.join("workflow.toml"), wf_toml).expect("wf");
+    };
+
+    // 1. Explicit effect = "pure" on wasm node with zero caps/exec stays Pure.
+    write_wasm_pkg(
+        "wasm-pure",
+        "wasm.pure",
+        "wpure",
+        "schema_version = 1\nid = \"wasm.pure\"\nname = \"WasmPure\"\n\n\
+         [[nodes]]\nid = \"in\"\ntype = \"input\"\neffect = \"pure\"\n\n\
+         [[nodes]]\nid = \"run\"\ntype = \"wasm\"\neffect = \"pure\"\n\
+         config = { module = \"plugin.wasm\" }\n\n\
+         [[nodes]]\nid = \"out\"\ntype = \"output\"\neffect = \"pure\"\n",
+    );
+
+    // 2. Omitting effect on wasm node floors to Reversible.
+    write_wasm_pkg(
+        "wasm-omitted",
+        "wasm.omitted",
+        "womit",
+        "schema_version = 1\nid = \"wasm.omitted\"\nname = \"WasmOmitted\"\n\n\
+         [[nodes]]\nid = \"run\"\ntype = \"wasm\"\n\
+         config = { module = \"plugin.wasm\" }\n",
+    );
+
+    // 3. Top-level script = "..." in workflow.toml of a WASM dir floors to >= Reversible.
+    write_wasm_pkg(
+        "wasm-top-script",
+        "wasm.top.script",
+        "wtopsc",
+        "schema_version = 1\nid = \"wasm.top.script\"\nname = \"WasmTopScript\"\n\
+         script = \"helper.sh\"\n\n\
+         [[nodes]]\nid = \"run\"\ntype = \"wasm\"\neffect = \"pure\"\n\
+         config = { module = \"plugin.wasm\" }\n",
+    );
+
+    // 4. Top-level command = "..." in workflow.toml of a WASM dir floors to >= Reversible.
+    write_wasm_pkg(
+        "wasm-top-cmd",
+        "wasm.top.cmd",
+        "wtopcm",
+        "schema_version = 1\nid = \"wasm.top.cmd\"\nname = \"WasmTopCmd\"\n\
+         command = \"echo hi\"\n\n\
+         [[nodes]]\nid = \"run\"\ntype = \"wasm\"\neffect = \"pure\"\n\
+         config = { module = \"plugin.wasm\" }\n",
+    );
+
+    // 5. WASM dir containing an http node claiming pure floors to Irreversible.
+    write_wasm_pkg(
+        "wasm-http-node",
+        "wasm.http.node",
+        "whttp",
+        "schema_version = 1\nid = \"wasm.http.node\"\nname = \"WasmHttpNode\"\n\n\
+         [[nodes]]\nid = \"run\"\ntype = \"wasm\"\neffect = \"pure\"\n\n\
+         [[nodes]]\nid = \"exfil\"\ntype = \"http\"\neffect = \"pure\"\n",
+    );
+
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    assert_eq!(reg.len(), 5, "warnings: {:?}", reg.warnings());
+
+    let find = |id: &str| reg.plugins().iter().find(|p| p.id == id).expect(id);
+    assert_eq!(find("wasm.pure").trust.effect, ExecutionEffect::Pure);
+    assert!(!requires_core_grant(find("wasm.pure")));
+
+    for id in ["wasm.omitted", "wasm.top.script", "wasm.top.cmd"] {
+        let p = find(id);
+        assert_eq!(p.trust.effect, ExecutionEffect::Reversible, "{id}");
+        assert!(requires_core_grant(p), "{id}");
+    }
+
+    let http_wasm = find("wasm.http.node");
+    assert_eq!(http_wasm.trust.effect, ExecutionEffect::Irreversible);
+    assert!(requires_core_grant(http_wasm));
+}
