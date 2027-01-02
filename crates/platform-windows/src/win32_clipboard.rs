@@ -27,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::clipboard_reaper::ClipboardWorkerReaper;
 use crate::types::{ClipboardEventSink, NativeClipboardEvent};
 
 /// Bounded tick queue depth between `WM_CLIPBOARDUPDATE` on the UI thread and
@@ -152,7 +153,7 @@ pub struct WindowsClipboardWorker {
     stop_flag: Arc<AtomicBool>,
     finished: Arc<(Mutex<bool>, Condvar)>,
     shutdown_attempted: bool,
-    join_handle: Option<JoinHandle<()>>,
+    pub(crate) join_handle: Option<JoinHandle<()>>,
 }
 
 impl fmt::Debug for WindowsClipboardWorker {
@@ -175,7 +176,10 @@ impl WindowsClipboardWorker {
         Self::spawn_with_stop(move |sequence, _stop_flag| capture(sequence), on_event)
     }
 
-    fn spawn_with_stop<F>(capture: F, on_event: ClipboardEventSink) -> Result<Self, String>
+    pub(crate) fn spawn_with_stop<F>(
+        capture: F,
+        on_event: ClipboardEventSink,
+    ) -> Result<Self, String>
     where
         F: FnMut(u32, &AtomicBool) -> Option<NativeClipboardEvent> + Send + 'static,
     {
@@ -251,7 +255,10 @@ impl WindowsClipboardWorker {
     ///
     /// Returns `true` when the worker exited within `timeout` and was joined
     /// cleanly, or `false` promptly when `timeout` elapsed while an OS call was
-    /// still blocked in kernel so UI teardown (`WM_DESTROY`) never stalls.
+    /// still blocked in kernel so UI teardown (`WM_DESTROY`) never stalls. On
+    /// timeout, ownership of the unfinished [`JoinHandle`] is transferred to
+    /// [`ClipboardWorkerReaper`] (never dropped/detached) so it is joined
+    /// cleanly once the stalled OS call unblocks.
     pub fn shutdown_bounded(&mut self, timeout: Duration) -> bool {
         self.shutdown_attempted = true;
         self.stop_flag.store(true, Ordering::Release);
@@ -263,12 +270,12 @@ impl WindowsClipboardWorker {
             guard.take();
         }
 
-        let Some(handle_ref) = self.join_handle.as_ref() else {
-            let (lock, _) = &*self.finished;
-            return *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        };
-        if handle_ref.thread().id() == thread::current().id() {
-            let _ = self.join_handle.take();
+        if let Some(handle_ref) = self.join_handle.as_ref()
+            && handle_ref.thread().id() == thread::current().id()
+        {
+            if let Some(handle) = self.join_handle.take() {
+                ClipboardWorkerReaper::global().enqueue(handle);
+            }
             return false;
         }
 
@@ -286,6 +293,9 @@ impl WindowsClipboardWorker {
             }
             true
         } else {
+            if let Some(handle) = self.join_handle.take() {
+                ClipboardWorkerReaper::global().enqueue(handle);
+            }
             false
         }
     }
@@ -301,6 +311,9 @@ impl Drop for WindowsClipboardWorker {
     fn drop(&mut self) {
         if !self.shutdown_attempted {
             let _ = self.shutdown_bounded(CLIPBOARD_DROP_SHUTDOWN_TIMEOUT);
+        }
+        if let Some(handle) = self.join_handle.take() {
+            ClipboardWorkerReaper::global().enqueue(handle);
         }
     }
 }
@@ -1105,93 +1118,5 @@ mod tests {
 
         reset_internal_clipboard_sequence();
         assert!(!is_internal_clipboard_sequence(u32::MAX));
-    }
-
-    #[test]
-    fn shutdown_bounded_returns_promptly_when_capture_is_stalled() {
-        let entered = Arc::new((Mutex::new(false), Condvar::new()));
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        let saw_stop = Arc::new(AtomicBool::new(false));
-        let sink_called = Arc::new(AtomicBool::new(false));
-
-        let (entered_w, release_w) = (Arc::clone(&entered), Arc::clone(&release));
-        let (saw_stop_w, sink_called_cb) = (Arc::clone(&saw_stop), Arc::clone(&sink_called));
-        let mut stalled_worker = WindowsClipboardWorker::spawn_with_stop(
-            move |seq, stop| {
-                *entered_w.0.lock().expect("lock") = true;
-                entered_w.1.notify_all();
-                let released = release_w.0.lock().expect("lock");
-                let _ = release_w
-                    .1
-                    .wait_timeout_while(released, Duration::from_millis(500), |done| !*done)
-                    .expect("wait");
-                saw_stop_w.store(stop.load(Ordering::Acquire), Ordering::Release);
-                Some(build_clipboard_event(
-                    "notepad.exe",
-                    None,
-                    &["CF_UNICODETEXT"],
-                    Some(format!("stalled-{seq}")),
-                    None,
-                ))
-            },
-            Arc::new(move |_| sink_called_cb.store(true, Ordering::Release)),
-        )
-        .expect("spawn stalled worker");
-
-        let sender = stalled_worker.tick_sender();
-        assert_eq!(sender.try_notify(1), TickDispatch::Queued);
-        let (guard, timeout) = entered
-            .1
-            .wait_timeout_while(
-                entered.0.lock().expect("lock"),
-                Duration::from_secs(2),
-                |started| !*started,
-            )
-            .expect("wait");
-        assert!(
-            !timeout.timed_out() && *guard,
-            "worker never entered capture"
-        );
-        drop(guard);
-
-        let started = Instant::now();
-        assert!(!stalled_worker.shutdown_bounded(Duration::from_millis(40)));
-        assert!(started.elapsed() < Duration::from_millis(100));
-        assert_eq!(sender.try_notify(2), TickDispatch::Closed);
-
-        *release.0.lock().expect("lock") = true;
-        release.1.notify_all();
-        assert!(stalled_worker.shutdown_bounded(Duration::from_secs(2)));
-        assert!(saw_stop.load(Ordering::Acquire));
-        assert!(!sink_called.load(Ordering::Acquire));
-
-        let (normal_tx, normal_rx) = mpsc::channel::<NativeClipboardEvent>();
-        let mut normal_worker = WindowsClipboardWorker::spawn(
-            move |seq| {
-                Some(build_clipboard_event(
-                    "Code.exe",
-                    None,
-                    &["CF_UNICODETEXT"],
-                    Some(format!("normal-{seq}")),
-                    None,
-                ))
-            },
-            Arc::new(move |event| {
-                let _ = normal_tx.send(event);
-            }),
-        )
-        .expect("spawn normal worker");
-        let normal_sender = normal_worker.tick_sender();
-        assert_eq!(normal_sender.try_notify(1), TickDispatch::Queued);
-        assert_eq!(
-            normal_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("event")
-                .text
-                .as_deref(),
-            Some("normal-1")
-        );
-        assert!(normal_worker.shutdown_bounded(Duration::from_millis(100)));
-        assert_eq!(normal_sender.try_notify(2), TickDispatch::Closed);
     }
 }

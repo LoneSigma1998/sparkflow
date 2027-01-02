@@ -30,6 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WNDPROC,
 };
 
+use crate::button_targets::{ButtonClickTarget, is_smart_clipboard_snapshot};
 use crate::contrast::ThemeMode;
 use crate::keyboard::{WindowsKeyCommand, WindowsKeyContext};
 use crate::layout::PixelRect;
@@ -43,7 +44,7 @@ use crate::win32_shell::{
 use crate::win32_window::{
     HOTKEY_ID_CLIPBOARD, HOTKEY_ID_TOGGLE, IDC_SEARCH_EDIT, IDM_TRAY_QUIT, IDM_TRAY_SHOW,
     IDM_TRAY_STUDIO, PanelRuntimeState, TRAY_ICON_ID, WM_APP_TRAY, get_window_long_ptr,
-    read_edit_cursor, read_window_text, set_window_long_ptr, snapshot_has_chips,
+    read_edit_cursor, read_window_text, set_window_long_ptr,
 };
 
 static REGISTER_CLASS_ONCE: Once = Once::new();
@@ -239,13 +240,25 @@ pub(crate) unsafe extern "system" fn panel_wnd_proc(
         WM_LBUTTONDOWN => {
             let x = i32::from((lparam & 0xFFFF) as i16);
             let y = i32::from(((lparam >> 16) & 0xFFFF) as i16);
-            if let Some((_, chip_id)) = state.hit_targets.hit_chip(x, y) {
+            if let Some(button) = state.hit_targets.hit_button(x, y).cloned() {
+                match button.target {
+                    ButtonClickTarget::ExecuteAction(action) => {
+                        state.dispatch_intent(
+                            UiIntentKind::Execute {
+                                workflow_id: action,
+                            },
+                            false,
+                        );
+                    }
+                    ButtonClickTarget::PermissionDecision(decision) => {
+                        state.dispatch_decision(decision);
+                    }
+                }
+            } else if let Some((_, chip_id)) = state.hit_targets.hit_chip(x, y) {
                 let key = format!("chip:{chip_id}");
                 state.dispatch_intent(UiIntentKind::KeyPress { key }, false);
             } else if let Some(row_idx) = state.hit_targets.hit_row(x, y) {
                 state.dispatch_intent(UiIntentKind::Select { index: row_idx }, false);
-            } else if let Some(btn_idx) = state.hit_targets.hit_button(x, y) {
-                state.dispatch_decision(btn_idx);
             }
             0
         }
@@ -358,7 +371,7 @@ pub(crate) unsafe extern "system" fn edit_subclass_proc(
                 mode: state.snapshot.keyboard.mode,
                 ime_composing: state.shell.ime.composing,
                 cursor,
-                smart_clipboard: snapshot_has_chips(&state.snapshot.root),
+                smart_clipboard: is_smart_clipboard_snapshot(&state.snapshot.root),
             };
             let command = state.shell.dispatch_key(vk, modifiers, ctx);
             if matches!(

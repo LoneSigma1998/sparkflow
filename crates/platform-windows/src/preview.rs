@@ -198,6 +198,9 @@ pub(crate) fn layout_chip_bar(
 }
 
 fn collect_chips<'a>(node: &'a SemanticNode, out: &mut Vec<(&'a str, &'a Chip)>) {
+    if node.id == "sc-calendar" {
+        return;
+    }
     if let Component::Chip(chip) = &node.component {
         out.push((node.id.as_str(), chip));
     }

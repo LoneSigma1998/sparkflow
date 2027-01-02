@@ -3,7 +3,7 @@
 
 use std::ptr::null_mut;
 
-use sparkflow_ui_protocol::{Component, FontWeight, SemanticNode, UiStateSnapshot};
+use sparkflow_ui_protocol::FontWeight;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
@@ -16,6 +16,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     RoundRect, SRCCOPY, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 
+use crate::button_targets::ButtonHitTarget;
 use crate::contrast::Color;
 use crate::layout::{LayoutGeometry, PixelRect};
 use crate::render_plan::{D2dDrawCommand, DrawTextStyle, RenderPlan};
@@ -26,7 +27,7 @@ use crate::types::encode_rgba_png;
 pub(crate) struct PaintHitTargets {
     pub chips: Vec<(usize, String, PixelRect)>,
     pub rows: Vec<(usize, PixelRect)>,
-    pub buttons: Vec<(usize, PixelRect)>,
+    pub buttons: Vec<ButtonHitTarget>,
 }
 
 impl PaintHitTargets {
@@ -44,11 +45,10 @@ impl PaintHitTargets {
             .map(|(item_index, _)| *item_index)
     }
 
-    pub(crate) fn hit_button(&self, x: i32, y: i32) -> Option<usize> {
+    pub(crate) fn hit_button(&self, x: i32, y: i32) -> Option<&ButtonHitTarget> {
         self.buttons
             .iter()
-            .find(|(_, rect)| contains_point(*rect, x, y))
-            .map(|(button_index, _)| *button_index)
+            .find(|button| button.contains_point(x, y))
     }
 }
 
@@ -122,14 +122,10 @@ pub(crate) fn create_gdi_font(family: &str, height_px: i32, weight: FontWeight) 
     }
 }
 
-/// Computes clickable chip, list row, and permission/action button hit regions
-/// from the compiled [`RenderPlan`] and [`LayoutGeometry`].
+/// Computes clickable chip, list row, and typed button hit regions from the
+/// compiled [`RenderPlan`] and [`LayoutGeometry`].
 #[must_use]
-pub(crate) fn compute_hit_targets(
-    plan: &RenderPlan,
-    layout: &LayoutGeometry,
-    snapshot: &UiStateSnapshot,
-) -> PaintHitTargets {
+pub(crate) fn compute_hit_targets(plan: &RenderPlan, layout: &LayoutGeometry) -> PaintHitTargets {
     let mut targets = PaintHitTargets::default();
 
     for (index, chip) in plan.chips.iter().enumerate() {
@@ -140,8 +136,12 @@ pub(crate) fn compute_hit_targets(
 
     if let Some(viewport) = plan.viewport {
         let shift_y = plan.chip_bar_rect.map_or(0, |bar| {
-            let gap = layout.dpi.logical_to_physical(8);
-            bar.height.saturating_add(gap)
+            let gap = layout.dpi.logical_to_physical(6);
+            let list_start_y = bar.bottom().saturating_add(gap);
+            layout
+                .rows
+                .first()
+                .map_or(0, |first| list_start_y.saturating_sub(first.y).max(0))
         });
         for (slot, item_index) in viewport.visible_range().enumerate() {
             if let Some(base_row) = layout.rows.get(slot).copied() {
@@ -159,49 +159,14 @@ pub(crate) fn compute_hit_targets(
         }
     }
 
-    let button_labels = collect_button_labels(&snapshot.root);
-    if !button_labels.is_empty() {
-        let button_h = layout.dpi.logical_to_physical(36);
-        let mut button_idx = 0usize;
-        for window in plan.commands.windows(2) {
-            if button_idx >= button_labels.len() {
-                break;
-            }
-            if let (
-                D2dDrawCommand::FillRect { rect, .. },
-                D2dDrawCommand::DrawText {
-                    rect: text_rect,
-                    text,
-                    ..
-                },
-            ) = (&window[0], &window[1])
-                && rect == text_rect
-                && rect.x >= layout.right_column.x
-                && (rect.height - button_h).abs() <= 2
-                && text == &button_labels[button_idx]
-            {
-                targets.buttons.push((button_idx, *rect));
-                button_idx += 1;
-            }
-        }
-    }
+    targets.buttons = plan
+        .buttons
+        .iter()
+        .filter(|button| !button.rect.is_empty())
+        .cloned()
+        .collect();
 
     targets
-}
-
-fn collect_button_labels(node: &SemanticNode) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_button_labels_rec(node, &mut out);
-    out
-}
-
-fn collect_button_labels_rec(node: &SemanticNode, out: &mut Vec<String>) {
-    if let Component::Button(button) = &node.component {
-        out.push(button.label.clone());
-    }
-    for child in &node.children {
-        collect_button_labels_rec(child, out);
-    }
 }
 
 struct OwnedBrush(HBRUSH);
@@ -422,11 +387,11 @@ fn paint_plan_to_dc(hdc: HDC, plan: &RenderPlan, layout: &LayoutGeometry, live_e
                     continue;
                 }
                 // Skip drawing duplicate search box text beneath the live native EDIT control.
-                if live_edit_visible && *rect == layout.search.text_rect {
+                if live_edit_visible && *rect == plan.search_edit_rect {
                     continue;
                 }
                 let centered = is_chip_or_button_rect(*rect, plan, layout);
-                let right_aligned = is_badge_rect(*rect, plan);
+                let right_aligned = !centered && is_badge_rect(*rect, plan, layout);
                 draw_text_gdi(hdc, *rect, text, style, centered, right_aligned);
             }
             D2dDrawCommand::DrawLine {
@@ -549,16 +514,26 @@ fn paint_keyboard_hint_bar(
 }
 
 fn is_chip_or_button_rect(rect: PixelRect, plan: &RenderPlan, layout: &LayoutGeometry) -> bool {
-    if plan.chips.iter().any(|chip| chip.rect == rect) {
+    if plan.chips.iter().any(|chip| chip.rect == rect)
+        || plan.buttons.iter().any(|button| button.rect == rect)
+    {
+        return true;
+    }
+    if let Some(cal_rect) = plan.calendar_rect
+        && cal_rect.contains(rect)
+    {
         return true;
     }
     let button_h = layout.dpi.logical_to_physical(36);
     rect.x >= layout.right_column.x && (rect.height - button_h).abs() <= 2
 }
 
-fn is_badge_rect(rect: PixelRect, plan: &RenderPlan) -> bool {
-    let badge_w = 56;
-    !plan.shortcut_badges.is_empty() && rect.width <= badge_w && rect.x > 0
+fn is_badge_rect(rect: PixelRect, plan: &RenderPlan, layout: &LayoutGeometry) -> bool {
+    let badge_w = layout.dpi.logical_to_physical(56);
+    !plan.shortcut_badges.is_empty()
+        && rect.width <= badge_w
+        && rect.x > 0
+        && rect.right() <= layout.left_column.right()
 }
 
 fn fill_rect_gdi(hdc: HDC, rect: PixelRect, color: Color, radius: i32) {
@@ -628,20 +603,78 @@ fn draw_icon_gdi(hdc: HDC, rect: PixelRect, name: &str, color: Color, stroke_wid
     unsafe {
         let prev_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
         let prev_pen = SelectObject(hdc, pen.0 as HGDIOBJ);
-        if name == "search" {
-            let circle_d = (rect.width.min(rect.height) * 7) / 10;
-            let cx_left = rect.x + 1;
-            let cy_top = rect.y + 1;
-            let cx_right = cx_left + circle_d;
-            let cy_bottom = cy_top + circle_d;
-            let _ = Ellipse(hdc, cx_left, cy_top, cx_right, cy_bottom);
-            let _ = MoveToEx(hdc, cx_right - 2, cy_bottom - 2, null_mut());
-            let _ = LineTo(hdc, rect.right() - 1, rect.bottom() - 1);
-        } else {
-            let _ = RoundRect(hdc, rect.x, rect.y, rect.right(), rect.bottom(), 6, 6);
-            let _ = MoveToEx(hdc, rect.x + 4, rect.bottom() - 4, null_mut());
-            let _ = LineTo(hdc, rect.x + rect.width / 2, rect.y + rect.height / 2);
-            let _ = LineTo(hdc, rect.right() - 4, rect.bottom() - 4);
+        match name {
+            "search" => {
+                let circle_d = (rect.width.min(rect.height) * 7) / 10;
+                let cx_left = rect.x + 1;
+                let cy_top = rect.y + 1;
+                let cx_right = cx_left + circle_d;
+                let cy_bottom = cy_top + circle_d;
+                let _ = Ellipse(hdc, cx_left, cy_top, cx_right, cy_bottom);
+                let _ = MoveToEx(hdc, cx_right - 2, cy_bottom - 2, null_mut());
+                let _ = LineTo(hdc, rect.right() - 1, rect.bottom() - 1);
+            }
+            "sc-filter" => {
+                // Three descending horizontal filter lines.
+                let w = rect.width.max(6);
+                let h = rect.height.max(6);
+                let y1 = rect.y + h / 4;
+                let y2 = rect.y + h / 2;
+                let y3 = rect.y + (h * 3) / 4;
+                let _ = MoveToEx(hdc, rect.x + 1, y1, null_mut());
+                let _ = LineTo(hdc, rect.right() - 1, y1);
+                let _ = MoveToEx(hdc, rect.x + w / 5, y2, null_mut());
+                let _ = LineTo(hdc, rect.right() - w / 5, y2);
+                let _ = MoveToEx(hdc, rect.x + (w * 2) / 5, y3, null_mut());
+                let _ = LineTo(hdc, rect.right() - (w * 2) / 5, y3);
+            }
+            "sc-date" => {
+                // Compact calendar outline with header bar and binding pins.
+                let w = rect.width.max(8);
+                let h = rect.height.max(8);
+                let top = rect.y + 2;
+                let _ = RoundRect(
+                    hdc,
+                    rect.x + 1,
+                    top,
+                    rect.right() - 1,
+                    rect.bottom() - 1,
+                    3,
+                    3,
+                );
+                let header_y = top + (h - 3) / 3;
+                let _ = MoveToEx(hdc, rect.x + 1, header_y, null_mut());
+                let _ = LineTo(hdc, rect.right() - 1, header_y);
+                let pin_l = rect.x + w / 3;
+                let pin_r = rect.right() - w / 3;
+                let _ = MoveToEx(hdc, pin_l, rect.y, null_mut());
+                let _ = LineTo(hdc, pin_l, top + 2);
+                let _ = MoveToEx(hdc, pin_r, rect.y, null_mut());
+                let _ = LineTo(hdc, pin_r, top + 2);
+            }
+            "sc-semantic" => {
+                // Crisp 4-point semantic sparkle glyph.
+                let cx = rect.x + rect.width / 2;
+                let cy = rect.y + rect.height / 2;
+                let rx = (rect.width / 2 - 1).max(2);
+                let ry = (rect.height / 2 - 1).max(2);
+                let diag_x = (rx / 2).max(1);
+                let diag_y = (ry / 2).max(1);
+                let _ = MoveToEx(hdc, cx, cy - ry, null_mut());
+                let _ = LineTo(hdc, cx, cy + ry);
+                let _ = MoveToEx(hdc, cx - rx, cy, null_mut());
+                let _ = LineTo(hdc, cx + rx, cy);
+                let _ = MoveToEx(hdc, cx - diag_x, cy - diag_y, null_mut());
+                let _ = LineTo(hdc, cx + diag_x, cy + diag_y);
+                let _ = MoveToEx(hdc, cx + diag_x, cy - diag_y, null_mut());
+                let _ = LineTo(hdc, cx - diag_x, cy + diag_y);
+            }
+            _ => {
+                let _ = RoundRect(hdc, rect.x, rect.y, rect.right(), rect.bottom(), 6, 6);
+                let _ = MoveToEx(hdc, rect.x + 4, rect.bottom() - 4, null_mut());
+                let _ = LineTo(hdc, rect.x + rect.width / 2, rect.y + rect.height / 2);
+                let _ = LineTo(hdc, rect.right() - 4, rect.bottom() - 4);
+            }
         }
         let _ = SelectObject(hdc, prev_pen);
         let _ = SelectObject(hdc, prev_brush);
