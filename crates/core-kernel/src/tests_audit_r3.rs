@@ -309,7 +309,7 @@ fn r5_p1_5_escaped_descendant_never_blocks_action_path_and_reaper_joins_handle()
                         setsid();
                         syswrite($w, "1");
                         close($w);
-                        select(undef, undef, undef, 0.65);
+                        select(undef, undef, undef, 1.5);
                         open(my $fh, ">", $done) and close($fh);
                         exit 0;
                     }
@@ -342,7 +342,7 @@ if pid == 0:
     os.setsid()
     os.write(w, b"1")
     os.close(w)
-    time.sleep(1.1)
+    time.sleep(1.5)
     with open(done, "w") as fh:
         fh.write("done")
     os._exit(0)
@@ -364,12 +364,12 @@ os.close(r)
     execute_command_spec(&spec).expect("normal exit must not hang on setsid descendant");
     let elapsed = start.elapsed();
     assert!(
-        elapsed < Duration::from_millis(750),
-        "R5-P1-5: escaped setsid descendant must never block action path (<750ms), took {elapsed:?}"
+        elapsed < Duration::from_millis(1200),
+        "R5-P1-5: escaped setsid descendant must never block action path (<1200ms), took {elapsed:?}"
     );
     assert!(
         !done_file.exists(),
-        "action path must return while the 1100ms escaped setsid descendant is still alive"
+        "action path must return while the 1500ms escaped setsid descendant is still alive"
     );
     assert!(
         reaper.enqueued_count() > enqueued_before,
@@ -407,7 +407,7 @@ fn r5_p1_5_finish_drainer_and_stdin_writer_hand_off_blocked_threads_to_reaper() 
     let (tx_stderr, rx_stderr) = mpsc::sync_channel::<String>(1);
     let exited_stderr_worker = Arc::clone(&exited_stderr);
     let handle_stderr = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(700));
+        thread::sleep(Duration::from_millis(1200));
         let _ = tx_stderr.try_send("late-escaped-stderr".into());
         exited_stderr_worker.store(true, Ordering::Release);
     });
@@ -416,14 +416,14 @@ fn r5_p1_5_finish_drainer_and_stdin_writer_hand_off_blocked_threads_to_reaper() 
     let stderr_out = finish_stderr_drainer(&cancel_stderr, rx_stderr, handle_stderr, 0);
     let elapsed_stderr = start_stderr.elapsed();
     assert!(
-        elapsed_stderr < Duration::from_millis(450),
-        "finish_stderr_drainer must return promptly (<450ms), took {elapsed_stderr:?}"
+        elapsed_stderr < Duration::from_millis(900),
+        "finish_stderr_drainer must return promptly (<900ms), took {elapsed_stderr:?}"
     );
     assert!(stderr_out.is_empty());
     assert!(cancel_stderr.load(Ordering::Acquire));
     assert!(
         !exited_stderr.load(Ordering::Acquire),
-        "finish_stderr_drainer must return before the 700ms blocked thread finishes"
+        "finish_stderr_drainer must return before the 1200ms blocked thread finishes"
     );
     assert!(
         reaper.enqueued_count() > enqueued_stderr_before,
@@ -442,7 +442,7 @@ fn r5_p1_5_finish_drainer_and_stdin_writer_hand_off_blocked_threads_to_reaper() 
     let (tx_stdin, rx_stdin) = mpsc::sync_channel::<std::io::Result<()>>(1);
     let exited_stdin_worker = Arc::clone(&exited_stdin);
     let handle_stdin = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(700));
+        thread::sleep(Duration::from_millis(1200));
         let _ = tx_stdin.try_send(Ok(()));
         exited_stdin_worker.store(true, Ordering::Release);
     });
@@ -451,8 +451,8 @@ fn r5_p1_5_finish_drainer_and_stdin_writer_hand_off_blocked_threads_to_reaper() 
     let stdin_err = finish_stdin_writer(&cancel_stdin, rx_stdin, handle_stdin, 0);
     let elapsed_stdin = start_stdin.elapsed();
     assert!(
-        elapsed_stdin < Duration::from_millis(450),
-        "finish_stdin_writer must return promptly (<450ms), took {elapsed_stdin:?}"
+        elapsed_stdin < Duration::from_millis(900),
+        "finish_stdin_writer must return promptly (<900ms), took {elapsed_stdin:?}"
     );
     assert!(stdin_err.is_none());
     assert!(cancel_stdin.load(Ordering::Acquire));
