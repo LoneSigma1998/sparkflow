@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::fs;
 #[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::sync::Arc;
 
 #[cfg(unix)]

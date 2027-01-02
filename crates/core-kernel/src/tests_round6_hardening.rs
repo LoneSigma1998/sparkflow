@@ -23,8 +23,11 @@ use crate::smart_clipboard_time::{
 };
 use crate::{
     ClipboardCapture, ClipboardDateFilter, ClipboardOutcome, CommandSpec, KernelConfig, LaunchMode,
-    RecordingExecutor, SparkflowKernel, execute_command_spec, set_verified_windows_system_root,
-    try_trusted_windows_system_exe, verified_windows_system_root,
+    RecordingExecutor, SparkflowKernel, execute_command_spec,
+};
+#[cfg(not(windows))]
+use crate::{
+    set_verified_windows_system_root, try_trusted_windows_system_exe, verified_windows_system_root,
 };
 use sparkflow_ui_protocol::{
     Button, Component, SemanticNode, UiIntent, UiIntentKind, UiLimits, validate_snapshot,
