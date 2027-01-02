@@ -2164,6 +2164,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2",
  "sparkflow-core-audit",
  "sparkflow-core-capability",
  "sparkflow-core-protocol",
