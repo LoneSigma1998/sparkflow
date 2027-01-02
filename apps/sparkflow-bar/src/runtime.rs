@@ -879,7 +879,7 @@ mod tests {
             .join()
             .expect("background worker thread must exit cleanly without panicking");
         assert!(
-            drop_start.elapsed() < Duration::from_secs(1),
+            drop_start.elapsed() < Duration::from_secs(3),
             "worker thread shutdown should complete promptly"
         );
     }

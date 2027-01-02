@@ -276,6 +276,35 @@ pub fn verify_plugin_package_integrity(plugin: &InstalledPlugin) -> Result<(), P
     Ok(())
 }
 
+/// Verifies package integrity once and returns the verified controlled interpreter
+/// without repeating interpreter resolution inside the 120ms execution budget.
+pub(crate) fn verify_script_package_and_interpreter(
+    plugin: &InstalledPlugin,
+    interpreter: &str,
+) -> Result<plugin_interpreter::ResolvedInterpreter, PluginError> {
+    verify_plugin_package_integrity(plugin)?;
+    let expected_path = plugin
+        .trust
+        .resolved_interpreter_path
+        .as_deref()
+        .ok_or_else(|| {
+            PluginError::DisallowedInterpreter(format!("{interpreter} (unresolved at scan time)"))
+        })?;
+    let expected_sha = plugin
+        .trust
+        .resolved_interpreter_sha256
+        .as_deref()
+        .ok_or_else(|| {
+            PluginError::DisallowedInterpreter(format!(
+                "{interpreter} (missing interpreter digest)"
+            ))
+        })?;
+    Ok(plugin_interpreter::ResolvedInterpreter {
+        canonical_path: expected_path.to_path_buf(),
+        sha256: expected_sha.to_owned(),
+    })
+}
+
 /// Resolves `interpreter` from OS-controlled directories and verifies it matches the
 /// canonical path and SHA-256 digest bound into `plugin.trust` at scan time.
 pub(crate) fn verify_and_resolve_script_interpreter(

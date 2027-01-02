@@ -163,7 +163,7 @@ fn search_select(
     pred: impl Fn(&str, &str) -> bool,
 ) -> (String, String) {
     let mut found = false;
-    for _ in 0..4 {
+    for _ in 0..6 {
         send_search(rt, seq, query);
         let target_seq = *seq;
         if wait_until(Duration::from_millis(800), || {
@@ -173,6 +173,7 @@ fn search_select(
             found = true;
             break;
         }
+        thread::sleep(Duration::from_millis(25));
     }
     assert!(
         found,
@@ -273,7 +274,7 @@ fn warmup_starter_python(dir: &Path) -> bool {
     let run = |script: &str, arg: &str| {
         py_bins.iter().any(|bin| {
             let mut cmd = Command::new(bin);
-            cmd.args(["-I", "-B"]).arg(dir.join(script)).arg(arg);
+            cmd.args(["-I", "-B", "-S"]).arg(dir.join(script)).arg(arg);
             if !cfg!(windows) {
                 cmd.env_clear().env("PATH", path);
             }

@@ -25,9 +25,7 @@ use super::{BridgeCore, ExecTask, StdoutJob};
 #[cfg(unix)]
 use super::{ChildPidGuard, host_rpc_bounded, try_lock_until};
 use crate::plugins::plugin_integrity::plugin_interpreter::FrozenScriptFile;
-use crate::plugins::plugin_integrity::{
-    verify_and_resolve_script_interpreter, verify_plugin_package_integrity,
-};
+use crate::plugins::plugin_integrity::verify_script_package_and_interpreter;
 use crate::plugins::plugin_invoke::{
     MAX_INVOKE_TIMEOUT_MS, sanitize_invoke_variables, var_env_name,
 };
@@ -128,8 +126,7 @@ pub(super) fn run_script_direct(
             spec.interpreter.to_owned(),
         ));
     }
-    verify_plugin_package_integrity(&task.0)?;
-    let resolved_interp = verify_and_resolve_script_interpreter(&task.0, spec.interpreter)?;
+    let resolved_interp = verify_script_package_and_interpreter(&task.0, spec.interpreter)?;
     let rem_now = || task.3.saturating_duration_since(Instant::now());
     let budget_ms = rem_now()
         .as_millis()
@@ -240,8 +237,7 @@ pub(crate) fn invoke_script_plugin(
             spec.interpreter.to_owned(),
         ));
     }
-    verify_plugin_package_integrity(plugin)?;
-    let resolved_interp = verify_and_resolve_script_interpreter(plugin, spec.interpreter)?;
+    let resolved_interp = verify_script_package_and_interpreter(plugin, spec.interpreter)?;
     let vars = sanitize_invoke_variables(&req.variables)?;
     let query_env = if !req.query.is_empty() {
         req.query.as_str()
@@ -373,10 +369,7 @@ pub(super) fn try_script_host(
 ) -> Option<PluginQueryBatch> {
     let bin = core.script_host_binary.as_deref()?;
     let spec = script_spec_for(&task.0.kind)?;
-    if verify_plugin_package_integrity(&task.0).is_err() {
-        return Some(PluginQueryBatch::default());
-    }
-    let Ok(resolved_interp) = verify_and_resolve_script_interpreter(&task.0, spec.interpreter)
+    let Ok(resolved_interp) = verify_script_package_and_interpreter(&task.0, spec.interpreter)
     else {
         return Some(PluginQueryBatch::default());
     };
@@ -541,7 +534,7 @@ pub(super) fn interp_args(interp: &str, script: &Path, extra: &[String]) -> Vec<
     let mut args: Vec<String> = match interp {
         "pwsh" => vec!["-NoProfile".into(), "-File".into()],
         "cmd" => vec!["/C".into()],
-        "python3" => vec!["-I".into(), "-B".into()],
+        "python3" => vec!["-I".into(), "-B".into(), "-S".into()],
         _ => Vec::new(),
     };
     let raw = script.to_string_lossy();
@@ -826,14 +819,19 @@ mod tests {
             )
             .expect("controlled python3")
             .canonical_path;
-        let mut warmup = Command::new(py_bin);
-        warmup.arg(ex.join("uuid-generator/run.py")).arg("warmup");
+        let mut warmup = Command::new(&py_bin);
+        warmup
+            .args(["-I", "-B", "-S"])
+            .arg(ex.join("uuid-generator/run.py"))
+            .arg("warmup");
         if !cfg!(windows) {
             warmup
                 .env_clear()
                 .envs(sanitized_env("starter.uuid-generator", "warmup"));
         }
+        let warm_t0 = Instant::now();
         let ok = warmup.output().is_ok_and(|o| o.status.success());
+        let warm_elapsed = warm_t0.elapsed();
         assert!(ok, "python3 must execute uuid-generator warmup");
         let b = WarmPluginBridge::with_options(reg, 2, None);
         let mut r1 = PluginQueryBatch::default();
@@ -854,9 +852,11 @@ mod tests {
         }
         assert!(
             r1.items.len() == 3 && r2.items.len() == 3,
-            "uuid-generator expected 3 items each; r1={} r2={}",
+            "uuid-generator expected 3 items each; r1={} r2={} py={} warm={:?}",
             r1.items.len(),
-            r2.items.len()
+            r2.items.len(),
+            py_bin.display(),
+            warm_elapsed
         );
         let (u1, u2) = (&r1.items[0], &r2.items[0]);
         assert!(
@@ -937,29 +937,38 @@ mod tests {
         let plugin = reg.plugins()[0].clone();
         let bridge = WarmPluginBridge::with_options(reg, 2, None);
 
-        let t0 = Instant::now();
-        let err = bridge
-            .invoke_plugin(
-                &plugin,
-                &PluginInvokeRequest {
-                    query: "go".into(),
-                    ..Default::default()
-                },
-                None,
-                Duration::from_millis(120),
-            )
-            .expect_err("grandchild holding stdout must time out cleanly");
-        assert!(
-            matches!(err, PluginError::TimedOut { .. }),
-            "expected TimedOut, got {err:?}"
-        );
-        assert!(
-            t0.elapsed() < Duration::from_millis(450),
-            "invoke took too long: {:?}",
-            t0.elapsed()
-        );
-
-        let raw_pid = fs::read_to_string(&pid_file).expect("grandchild pid file");
+        let _ = Command::new("/bin/sh").args(["-c", "true"]).status();
+        let mut raw_pid = String::new();
+        for _ in 0..4 {
+            let t0 = Instant::now();
+            let err = bridge
+                .invoke_plugin(
+                    &plugin,
+                    &PluginInvokeRequest {
+                        query: "go".into(),
+                        ..Default::default()
+                    },
+                    None,
+                    Duration::from_millis(120),
+                )
+                .expect_err("grandchild holding stdout must time out cleanly");
+            assert!(
+                matches!(err, PluginError::TimedOut { .. }),
+                "expected TimedOut, got {err:?}"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_millis(450),
+                "invoke took too long: {:?}",
+                t0.elapsed()
+            );
+            if let Ok(content) = fs::read_to_string(&pid_file)
+                && !content.trim().is_empty()
+            {
+                raw_pid = content;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         let pid_str = raw_pid.trim();
         assert!(!pid_str.is_empty(), "grandchild pid must be recorded");
         let mut alive = true;

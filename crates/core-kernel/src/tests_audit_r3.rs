@@ -216,7 +216,28 @@ fn r4_p1_6_stdin_write_respects_deadline_when_child_never_reads_stdin() {
         "R4-P1-6: stdin write must respect 120ms deadline (<500ms total), took {elapsed:?}"
     );
 
-    // 2. Direct join proof: finish_stdin_writer always sets cancel and joins the writer thread.
+    // 2. Positive control: a child that consumes all 256 KiB from stdin succeeds cleanly.
+    let dir = tempdir().expect("tempdir");
+    let out_file = dir.path().join("stdin-count.txt");
+    let consume_spec = CommandSpec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), format!("wc -c > '{}'", out_file.display())],
+        stdin: Some(payload),
+        env: Vec::new(),
+        current_dir: None,
+        launch_mode: LaunchMode::WaitWithTimeout(Duration::from_secs(3)),
+    };
+    execute_command_spec(&consume_spec).expect("child consuming 256 KiB stdin should succeed");
+    let byte_count: usize = std::fs::read_to_string(&out_file)
+        .expect("output written")
+        .trim()
+        .parse()
+        .expect("valid byte count");
+    assert_eq!(byte_count, 256 * 1024);
+}
+
+#[test]
+fn r4_p1_6_finish_stdin_writer_cancels_and_joins_cleanly() {
     let cancel = Arc::new(AtomicBool::new(false));
     let exited = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel::<std::io::Result<()>>(1);
@@ -235,25 +256,6 @@ fn r4_p1_6_stdin_write_respects_deadline_when_child_never_reads_stdin() {
         exited.load(Ordering::Acquire),
         "R4-P1-6: stdin writer thread must be joined cleanly"
     );
-
-    // 3. Positive control: a child that consumes all 256 KiB from stdin succeeds cleanly.
-    let dir = tempdir().expect("tempdir");
-    let out_file = dir.path().join("stdin-count.txt");
-    let consume_spec = CommandSpec {
-        program: "/bin/sh".into(),
-        args: vec!["-c".into(), format!("wc -c > '{}'", out_file.display())],
-        stdin: Some(payload),
-        env: Vec::new(),
-        current_dir: None,
-        launch_mode: LaunchMode::WaitWithTimeout(Duration::from_secs(3)),
-    };
-    execute_command_spec(&consume_spec).expect("child consuming 256 KiB stdin should succeed");
-    let byte_count: usize = std::fs::read_to_string(&out_file)
-        .expect("output written")
-        .trim()
-        .parse()
-        .expect("valid byte count");
-    assert_eq!(byte_count, 256 * 1024);
 }
 
 #[test]
