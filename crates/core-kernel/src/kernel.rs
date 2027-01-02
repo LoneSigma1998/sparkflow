@@ -9,8 +9,8 @@ use crate::files::is_path_navigation_query;
 use crate::kernel_helpers::{
     BUILTIN_POLICY_VERSION, BUILTIN_SIGNER, authorization_request, build_action_request,
     build_trust_binding, find_system_command, is_allowed_builtin_capability, parse_key,
-    parse_quick_select_index, permission_choice, snapshot_for, unix_seconds,
-    validate_authorization_request,
+    parse_quick_select_index, permission_choice, should_record_frecency, snapshot_for,
+    unix_seconds, validate_authorization_request,
 };
 use crate::search_modes::{FrecencyTable, evaluate_search, studio_search_item};
 use crate::universal_actions::{ContextualAction, contextual_actions_for_item};
@@ -889,12 +889,13 @@ impl SparkflowKernel {
                 )?;
                 self.audit.append_value(
                     "kernel.execute",
-                    serde_json::json!({ "workflow_id": workflow_id }),
+                    serde_json::json!({ "workflow_id": request.resource }),
                 )?;
-                Ok(format!("execute:{workflow_id}"))
+                Ok(format!("execute:{}", request.resource))
             }
             AuthorizationDecision::RequiresConfirmation { .. } => {
                 let query = mutable.reducer.state().search_query.clone();
+                let confirm_target = request.resource.clone();
                 mutable.pending = Some(PendingExecution {
                     workflow_id: workflow_id.to_owned(),
                     request,
@@ -907,9 +908,9 @@ impl SparkflowKernel {
                 );
                 mutable.last_outcome = Some(ExecutionOutcome::keep_open(
                     false,
-                    format!("需要确认高风险动作 {workflow_id}"),
+                    format!("需要确认高风险动作 {confirm_target}"),
                 ));
-                Ok(format!("confirm:{workflow_id}"))
+                Ok(format!("confirm:{confirm_target}"))
             }
             AuthorizationDecision::Denied(reason) => Err(KernelError::Snapshot(format!(
                 "capability denied: {reason:?}"
@@ -975,7 +976,7 @@ impl SparkflowKernel {
     }
 
     fn record_frecency_locked(&self, mutable: &mut MutableState, workflow_id: &str) {
-        if workflow_id.is_empty() || workflow_id.starts_with("calc:") {
+        if !should_record_frecency(workflow_id) {
             return;
         }
         mutable.frecency.record(&self.database, workflow_id);
@@ -1034,7 +1035,7 @@ impl SparkflowKernel {
                 }
                 mutable.last_outcome = Some(ExecutionOutcome::keep_open(
                     false,
-                    format!("已拒绝动作 {workflow_id}"),
+                    format!("已拒绝动作 {action}"),
                 ));
             } else {
                 let trust = build_trust_binding(&request)?;

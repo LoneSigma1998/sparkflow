@@ -38,6 +38,8 @@ mod tests_round6_hardening;
 #[cfg(test)]
 mod tests_round7_hardening;
 #[cfg(test)]
+mod tests_round7_wave14a;
+#[cfg(test)]
 mod tests_smart_clipboard;
 #[cfg(test)]
 mod tests_smart_clipboard_ui;

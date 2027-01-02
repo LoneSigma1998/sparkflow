@@ -63,6 +63,15 @@ pub enum GrantApprovalSource {
     UserApproved,
 }
 
+fn normalize_capability_tokens(name: &str) -> Vec<String> {
+    name.trim()
+        .to_ascii_lowercase()
+        .split(['.', '_', '-', ':', '/'])
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn capability_matches_scope(normalized: &str, root: &str) -> bool {
     normalized == root
         || normalized
@@ -70,46 +79,116 @@ fn capability_matches_scope(normalized: &str, root: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('.'))
 }
 
+fn is_irreversible_capability_tokens(tokens: &[String], normalized: &str) -> bool {
+    const IRREVERSIBLE_ROOTS: &[&str] = &[
+        "fs.delete",
+        "file.delete",
+        "filesystem.delete",
+        "net",
+        "network",
+        "http",
+        "https",
+        "payment",
+        "publish",
+        "exfiltrate",
+    ];
+    if IRREVERSIBLE_ROOTS
+        .iter()
+        .any(|root| capability_matches_scope(normalized, root))
+    {
+        return true;
+    }
+    if tokens
+        .first()
+        .is_some_and(|first| matches!(first.as_str(), "fs" | "file" | "filesystem"))
+        && tokens
+            .iter()
+            .skip(1)
+            .any(|segment| segment.starts_with("delet"))
+    {
+        return true;
+    }
+    const IRREVERSIBLE_STEMS: &[&str] = &["exfiltrat", "payment", "publish"];
+    tokens.iter().any(|segment| {
+        IRREVERSIBLE_STEMS
+            .iter()
+            .any(|stem| segment.starts_with(stem))
+    })
+}
+
 /// Classifies capability names that are inherently privileged/sensitive
 /// regardless of a workflow or plugin manifest's self-reported `sensitive` flag.
+///
+/// Normalizes across `.`, `_`, `-`, `:`, `/` separator boundaries so aliases like
+/// `filesystem_write`, `file-delete`, `net:tcp`, `shell/run`, `secret:read`, and
+/// `payment-charge` cannot bypass confirmation floors.
 pub fn is_inherently_sensitive_capability(name: &str) -> bool {
-    let normalized = name.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return false;
+    }
+    let tokens = normalize_capability_tokens(trimmed);
+    if tokens.is_empty() {
+        return false;
+    }
+    let normalized = tokens.join(".");
+    if is_irreversible_capability_tokens(&tokens, &normalized) {
+        return true;
     }
     const SENSITIVE_ROOTS: &[&str] = &[
         "fs.write",
-        "fs.delete",
-        "net.http",
-        "net.socket",
-        "process.exec",
-        "shell.exec",
+        "file.write",
+        "filesystem.write",
+        "process",
+        "shell",
+        "script",
         "clipboard.write",
         "keychain",
+        "secret",
+        "credential",
+        "password",
         "system",
     ];
-    SENSITIVE_ROOTS
+    if SENSITIVE_ROOTS
         .iter()
         .any(|root| capability_matches_scope(&normalized, root))
+    {
+        return true;
+    }
+    const SENSITIVE_STEMS: &[&str] = &[
+        "keychain",
+        "secret",
+        "credential",
+        "password",
+        "system",
+        "payment",
+        "publish",
+        "exfiltrat",
+    ];
+    tokens
+        .iter()
+        .any(|segment| SENSITIVE_STEMS.iter().any(|stem| segment.starts_with(stem)))
 }
 
 /// Returns the non-overridable minimum [`EffectClass`] floor for a capability name.
 ///
-/// - `fs.delete`, `net.http`, `net.socket` (exact or `.` sub-scope) -> `Irreversible`
-/// - `fs.write`, `process.exec`, `shell.exec`, `clipboard.write`, `keychain`, `system`
-///   (exact or `.` sub-scope) -> `Reversible`
+/// - Irreversible roots/stems (`fs.delete`, `file.delete`, `filesystem.delete`,
+///   `delete*` under `fs`/`file`/`filesystem`, `net`, `network`, `http`, `https`,
+///   `payment*`, `publish*`, `exfiltrat*`, normalized across `.`, `_`, `-`, `:`, `/`)
+///   -> `Irreversible`
 /// - empty or `pure.compute` -> `Pure`
 /// - any other non-empty capability -> `Reversible` (fail-closed floor)
 pub fn capability_floor_effect(name: &str) -> EffectClass {
-    let normalized = name.trim().to_ascii_lowercase();
-    if normalized.is_empty() || normalized == "pure.compute" {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("pure.compute") {
         return EffectClass::Pure;
     }
-    const IRREVERSIBLE_ROOTS: &[&str] = &["fs.delete", "net.http", "net.socket"];
-    if IRREVERSIBLE_ROOTS
-        .iter()
-        .any(|root| capability_matches_scope(&normalized, root))
-    {
+    let tokens = normalize_capability_tokens(trimmed);
+    if tokens.is_empty() {
+        return EffectClass::Reversible;
+    }
+    let normalized = tokens.join(".");
+    if is_irreversible_capability_tokens(&tokens, &normalized) {
         return EffectClass::Irreversible;
     }
     EffectClass::Reversible
@@ -415,22 +494,76 @@ mod tests {
             "fs.write",
             "FS.WRITE",
             "fs.write.append",
+            "file.write",
+            "file_write",
+            "file-write",
+            "file:write",
+            "file/write",
+            "filesystem.write",
+            "filesystem_write",
+            "filesystem-write",
+            "filesystem:write",
+            "filesystem/write",
             "fs.delete",
             "fs.delete.recursive",
+            "file.delete",
+            "file_delete",
+            "file-delete",
+            "filesystem.delete",
+            "filesystem_delete",
+            "filesystem:delete",
+            "filesystem/deletion",
+            "net",
             "net.http",
             "NET.HTTP.POST",
             "net.socket",
             "net.socket.tcp",
+            "net.ws",
+            "net_ws",
+            "net:tcp",
+            "network.write",
+            "network-write",
+            "http.post",
+            "http/get",
+            "https:post",
+            "process",
             "process.exec",
             "process.exec.spawn",
+            "process.spawn",
+            "process_spawn",
+            "shell",
             "shell.exec",
             "shell.exec.bash",
+            "shell.run",
+            "shell/run",
+            "script",
+            "script.eval",
+            "script-run",
             "clipboard.write",
             "clipboard.write.html",
+            "clipboard_write",
             "keychain",
             "keychain.read",
+            "keychain_backup",
+            "secret.read",
+            "secret:read",
+            "secrets.get",
+            "credential.read",
+            "credentials_store",
+            "password.get",
+            "passwords/list",
             "system",
             "system.shutdown",
+            "systemic",
+            "payment.charge",
+            "payment-charge",
+            "payments:refund",
+            "publish.package",
+            "publish_crate",
+            "publisher/push",
+            "exfiltrate",
+            "exfiltration.data",
+            "data_exfiltrate",
         ] {
             assert!(
                 is_inherently_sensitive_capability(sensitive),
@@ -441,41 +574,92 @@ mod tests {
         for non_sensitive in [
             "",
             "   ",
+            "...",
             "pure.compute",
             "fs.read",
+            "file.read",
+            "file_read",
+            "filesystem.read",
+            "filesystem-read",
             "clipboard.read",
+            "demo.run",
             "fs.writer",
-            "systemic",
-            "keychain_backup",
         ] {
             assert!(
                 !is_inherently_sensitive_capability(non_sensitive),
-                "must NOT match non-sensitive or non-dot prefix: {non_sensitive}"
+                "must NOT match non-sensitive capability: {non_sensitive}"
             );
         }
 
         for irrev in [
             "fs.delete",
             "FS.DELETE.TREE",
+            "file.delete",
+            "file-delete",
+            "filesystem.delete",
+            "filesystem_delete",
+            "filesystem/deletion",
+            "fs:delete_all",
+            "net",
             "net.http",
             "net.http.post",
             "net.socket",
             "net.socket.udp",
+            "net.ws",
+            "net_ws",
+            "net.tcp",
+            "net:tcp",
+            "network.write",
+            "network-write",
+            "http.post",
+            "http/post",
+            "https.request",
+            "payment.charge",
+            "payment-charge",
+            "payments.capture",
+            "publish.package",
+            "publish_npm",
+            "exfiltrate",
+            "exfiltration:blob",
         ] {
-            assert_eq!(capability_floor_effect(irrev), EffectClass::Irreversible);
+            assert_eq!(
+                capability_floor_effect(irrev),
+                EffectClass::Irreversible,
+                "expected Irreversible floor for: {irrev}"
+            );
+            assert!(
+                is_inherently_sensitive_capability(irrev),
+                "every Irreversible capability must also be inherently sensitive: {irrev}"
+            );
         }
 
         for rev in [
             "fs.write",
+            "file.write",
+            "filesystem.write",
+            "filesystem_write",
             "process.exec",
+            "process_spawn",
             "shell.exec",
+            "shell/run",
+            "script.run",
             "clipboard.write",
             "keychain.get",
+            "secret:read",
+            "credential.fetch",
+            "password.read",
             "system.lock",
             "unknown.custom",
             "fs.read",
+            "file.read",
+            "filesystem.read",
+            "...",
         ] {
-            assert_eq!(capability_floor_effect(rev), EffectClass::Reversible);
+            assert_eq!(
+                capability_floor_effect(rev),
+                EffectClass::Reversible,
+                "expected Reversible floor for: {rev}"
+            );
         }
 
         assert_eq!(capability_floor_effect(""), EffectClass::Pure);
@@ -490,5 +674,37 @@ mod tests {
         let encoded = serde_json::to_string(&GrantApprovalSource::UserApproved).expect("serialize");
         let decoded: GrantApprovalSource = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(decoded, GrantApprovalSource::UserApproved);
+    }
+
+    #[test]
+    fn separator_normalization_covers_all_required_delimiters() {
+        let pairs = [
+            ("filesystem", "write", EffectClass::Reversible),
+            ("filesystem", "delete", EffectClass::Irreversible),
+            ("file", "delete", EffectClass::Irreversible),
+            ("net", "ws", EffectClass::Irreversible),
+            ("net", "tcp", EffectClass::Irreversible),
+            ("network", "write", EffectClass::Irreversible),
+            ("http", "post", EffectClass::Irreversible),
+            ("process", "spawn", EffectClass::Reversible),
+            ("shell", "run", EffectClass::Reversible),
+            ("secret", "read", EffectClass::Reversible),
+            ("payment", "charge", EffectClass::Irreversible),
+            ("publish", "package", EffectClass::Irreversible),
+        ];
+        for (lhs, rhs, expected_floor) in pairs {
+            for sep in ['.', '_', '-', ':', '/'] {
+                let cap = format!("{lhs}{sep}{rhs}");
+                assert!(
+                    is_inherently_sensitive_capability(&cap),
+                    "expected sensitive for `{cap}`"
+                );
+                assert_eq!(
+                    capability_floor_effect(&cap),
+                    expected_floor,
+                    "unexpected floor for `{cap}`"
+                );
+            }
+        }
     }
 }
