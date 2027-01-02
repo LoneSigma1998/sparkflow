@@ -173,20 +173,40 @@ def try_read_head_commit_fast(target_dir):
 
 
 def run_git_queries(git_bin, target_dir, need_log):
+    git_env = dict(os.environ)
+    git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+    git_env["GIT_ATTR_NOSYSTEM"] = "1"
+    base_cmd = [
+        git_bin,
+        "-C",
+        target_dir,
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.preloadindex=false",
+    ]
+
+    if not need_log:
+        try:
+            proc = subprocess.run(
+                [*base_cmd, "-c", "status.renames=false", "status", "--porcelain=v1", "-b"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=git_env,
+            )
+            status_out = proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else ""
+            return status_out, ""
+        except OSError:
+            return "", ""
+
     def start(args):
         try:
             return subprocess.Popen(
-                [
-                    git_bin,
-                    "-C",
-                    target_dir,
-                    "--no-optional-locks",
-                    "-c",
-                    "core.fsmonitor=false",
-                    *args,
-                ],
+                [*base_cmd, *args],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                env=git_env,
             )
         except OSError:
             return None
@@ -200,8 +220,8 @@ def run_git_queries(git_bin, target_dir, need_log):
         except OSError:
             return ""
 
-    p_status = start(["status", "--porcelain=v1", "-b"])
-    p_log = start(["log", "-1", "--format=%h\t%H\t%s"]) if need_log else None
+    p_status = start(["-c", "status.renames=false", "status", "--porcelain=v1", "-b"])
+    p_log = start(["log", "-1", "--format=%h\t%H\t%s"])
     return finish(p_status), finish(p_log)
 
 

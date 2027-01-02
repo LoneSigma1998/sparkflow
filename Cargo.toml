@@ -83,3 +83,11 @@ opt-level = 2
 
 [profile.dev.package.cpufeatures]
 opt-level = 2
+
+# Keep JSON IPC framing fast in dev builds so debug-profile host roundtrips
+# stay comfortably inside the 120ms warm-plugin latency cap on Windows CI.
+[profile.dev.package.serde]
+opt-level = 2
+
+[profile.dev.package.serde_json]
+opt-level = 2
