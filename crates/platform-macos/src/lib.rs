@@ -6,24 +6,32 @@
 //! on non-macOS hosts. The AppKit + Carbon HIToolbox shell is enabled only
 //! when this crate is built for macOS.
 
+pub mod asset_loader;
+pub mod calendar_grid;
 pub mod clipboard_monitor;
 #[cfg(any(target_os = "macos", test))]
 mod clipboard_reaper;
 pub mod icons;
+pub mod key_routing;
 pub mod layout;
 pub mod metrics;
+pub mod paste_delivery;
 pub mod preview;
 pub mod shortcuts;
 pub mod smart_controls;
 pub mod theme;
 pub mod types;
 
+pub use asset_loader::{
+    AssetKey, AssetLookup, LoadedAsset, MAX_ASSET_IMAGE_BYTES, MAX_CACHED_ICONS,
+    MAX_CACHED_PREVIEWS, MAX_PENDING_ASSETS, MacAssetLoader, RedrawCallback,
+};
 #[cfg(target_os = "macos")]
 pub use clipboard_monitor::ClipboardMonitor;
 pub use clipboard_monitor::{
     DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS, MAX_CLIPBOARD_TEXT_BYTES, NativeClipboardEvent,
-    build_clipboard_event, is_password_manager_bundle, is_sensitive_pasteboard_types,
-    paste_to_previous_app,
+    PasteDeliveryOutcome, build_clipboard_event, is_password_manager_bundle,
+    is_sensitive_pasteboard_types, paste_to_previous_app, paste_to_previous_app_detailed,
 };
 pub use icons::{
     BoundedIconCache, ICON_CACHE_CAPACITY, IconDescriptor, extract_candidate_path,
@@ -34,21 +42,28 @@ pub use layout::{
     panel_origin_for_screen, select_screen_for_cursor,
 };
 pub use metrics::{MemorySample, RenderMetrics, measure_render, sample_memory};
+#[cfg(target_os = "macos")]
+pub use paste_delivery::paste_to_previous_app_async;
 pub use preview::{
-    ChipBarLayout, ChipPlacement, MAX_MEDIA_PREVIEW_BYTES, MediaPreviewTarget, layout_chip_bar,
-    validate_local_image_source,
+    ChipBarLayout, ChipPlacement, MAX_MEDIA_PREVIEW_BYTES, MediaPreviewSyntax, MediaPreviewTarget,
+    classify_media_preview_syntax, layout_chip_bar, validate_local_image_source,
+    validate_local_image_source_with_limit,
 };
 pub use shortcuts::{
-    CursorState, HotkeySpec, KeyAction, KeyModifiers, classify_escape, classify_key_event,
-    extract_copy_text, format_hotkey_display, parse_hotkey,
+    CursorState, HotkeySpec, KeyAction, KeyModifiers, QuickSelectResolution, classify_escape,
+    classify_key_event, collect_snapshot_item_ids, enter_chord_key, extract_copy_text,
+    format_hotkey_display, parse_hotkey, quick_select_digit_from_key,
+    resolve_viewport_quick_select, snapshot_has_smart_clipboard_filter_bar,
 };
 pub use smart_controls::{
-    ButtonDispatchOutcome, ButtonTarget, ButtonTargetRegistry, CalendarButtonPlacement,
-    CalendarCardLayout, ControlRect, PermissionDecisionTarget, SEARCH_ROW_ACTIVE_ALPHA,
-    SEARCH_ROW_CONTROL_IDS, SEARCH_ROW_CONTROL_SIZE, SEARCH_ROW_INACTIVE_ALPHA, SearchControlKind,
-    SearchRowControlSpec, SearchRowLayout, collect_auxiliary_buttons, collect_confirm_buttons,
+    ButtonDispatchOutcome, ButtonTarget, ButtonTargetRegistry, CALENDAR_WEEKDAY_HEADERS,
+    CalendarButtonPlacement, CalendarCardLayout, ControlRect, PermissionDecisionTarget,
+    SEARCH_ROW_ACTIVE_ALPHA, SEARCH_ROW_CONTROL_IDS, SEARCH_ROW_CONTROL_SIZE,
+    SEARCH_ROW_INACTIVE_ALPHA, SearchControlKind, SearchRowControlSpec, SearchRowLayout,
+    WeekdayHeaderPlacement, collect_auxiliary_buttons, collect_confirm_buttons,
     collect_left_rail_chips, dispatch_button_target, extract_search_row_controls,
-    find_calendar_node, layout_calendar_card, layout_search_row, snapshot_has_dismissible_overlay,
+    find_calendar_node, gregorian_weekday, layout_calendar_card, layout_search_row,
+    snapshot_has_dismissible_overlay,
 };
 pub use theme::{
     PlainSurfaceTheme, RgbColor, ThemeMode, detect_system_dark_mode, resolve_theme,

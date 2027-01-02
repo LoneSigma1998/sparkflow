@@ -8,6 +8,11 @@
 use sparkflow_ui_protocol::{Component, KeyboardMode, ListItem, SemanticNode, UiStateSnapshot};
 
 use crate::icons::extract_candidate_path;
+pub use crate::key_routing::{
+    HotkeySpec, QuickSelectResolution, collect_snapshot_item_ids, enter_chord_key,
+    format_hotkey_display, parse_hotkey, quick_select_digit_from_key,
+    resolve_viewport_quick_select, snapshot_has_smart_clipboard_filter_bar,
+};
 
 // macOS Carbon virtual key codes (HIToolbox/Events.h).
 pub const KEY_CODE_A: u16 = 0;
@@ -71,6 +76,7 @@ pub struct KeyModifiers {
     pub control: bool,
     pub option: bool,
     pub shift: bool,
+    pub fn_key: bool,
 }
 
 impl KeyModifiers {
@@ -81,6 +87,7 @@ impl KeyModifiers {
             control: false,
             option: false,
             shift: false,
+            fn_key: false,
         }
     }
 
@@ -112,6 +119,14 @@ impl KeyModifiers {
     pub const fn shift() -> Self {
         Self {
             shift: true,
+            ..Self::none()
+        }
+    }
+
+    #[must_use]
+    pub const fn function() -> Self {
+        Self {
+            fn_key: true,
             ..Self::none()
         }
     }
@@ -187,16 +202,35 @@ pub fn classify_key_event(
         return KeyAction::PassThrough;
     }
 
-    // ⌘1–⌘9 instant execution, ⌘C copy, Smart Clipboard filters/preview/reset,
-    // and ⌘Enter Alfred Script Filter v2 mod execution.
-    if modifiers.command && !modifiers.control && !modifiers.option && !modifiers.shift {
+    // Enter / Keypad Enter: route bare Enter, Shift+Enter (Open Studio), and ALL
+    // canonical multi-modifier Script Filter v2 chords (cmd+enter, alt+cmd+enter,
+    // fn+enter, cmd+shift+enter, etc.).
+    if matches!(key_code, KEY_CODE_RETURN | KEY_CODE_KEYPAD_ENTER) {
+        if let Some(chord) = enter_chord_key(modifiers) {
+            return KeyAction::KeyPress(chord);
+        }
+        if modifiers.shift {
+            return KeyAction::OpenStudio;
+        }
+        return KeyAction::KeyPress("enter");
+    }
+
+    // ⌘1–⌘9 viewport quick-select, ⌘C copy (routed to Core so plugin text.copy
+    // takes precedence when search field has no selection), ⌘L Large Type,
+    // ⌘Y / ⌘P Quick Look, and Smart Clipboard filters/date/semantic/reset.
+    if modifiers.command
+        && !modifiers.control
+        && !modifiers.option
+        && !modifiers.shift
+        && !modifiers.fn_key
+    {
         if let Some(cmd_key) = cmd_digit_key(key_code) {
             return KeyAction::KeyPress(cmd_key);
         }
         return match key_code {
             KEY_CODE_C => {
                 if !cursor.focused || cursor.selection_len == 0 {
-                    KeyAction::CopySelection
+                    KeyAction::KeyPress("cmd+c")
                 } else {
                     KeyAction::PassThrough
                 }
@@ -204,53 +238,69 @@ pub fn classify_key_event(
             KEY_CODE_F => KeyAction::KeyPress("cmd+f"),
             KEY_CODE_D => KeyAction::KeyPress("cmd+d"),
             KEY_CODE_K => KeyAction::KeyPress("cmd+k"),
-            KEY_CODE_P | KEY_CODE_Y => KeyAction::KeyPress("cmd+p"),
+            KEY_CODE_L => KeyAction::KeyPress("cmd+l"),
+            KEY_CODE_P => KeyAction::KeyPress("cmd+p"),
+            KEY_CODE_Y => KeyAction::KeyPress("cmd+y"),
             KEY_CODE_DELETE => KeyAction::KeyPress("cmd+backspace"),
-            KEY_CODE_RETURN | KEY_CODE_KEYPAD_ENTER => KeyAction::KeyPress("cmd+enter"),
             _ => KeyAction::PassThrough,
         };
     }
 
     // ⇧⌘C copies the selected item without dismissing the panel.
-    if modifiers.command && modifiers.shift && !modifiers.control && !modifiers.option {
+    if modifiers.command
+        && modifiers.shift
+        && !modifiers.control
+        && !modifiers.option
+        && !modifiers.fn_key
+    {
         return match key_code {
             KEY_CODE_C => KeyAction::KeyPress("shift+cmd+c"),
             _ => KeyAction::PassThrough,
         };
     }
 
-    // ⌥Arrow date stepping and ⌥Enter Alfred Script Filter v2 mod execution.
+    // Fn+L (Large Type mod) and Fn+C (plugin copy mod).
+    if modifiers.fn_key
+        && !modifiers.command
+        && !modifiers.control
+        && !modifiers.option
+        && !modifiers.shift
+    {
+        match key_code {
+            KEY_CODE_L => return KeyAction::KeyPress("fn+l"),
+            KEY_CODE_C => {
+                if !cursor.focused || cursor.selection_len == 0 {
+                    return KeyAction::KeyPress("fn+c");
+                }
+                return KeyAction::PassThrough;
+            }
+            _ => {}
+        }
+    }
+
+    // ⌥Arrow date/calendar stepping. Note: AppKit automatically sets the
+    // `Function` modifier flag on arrow keys, so do not gate on `!fn_key`.
     if modifiers.option && !modifiers.command && !modifiers.control && !modifiers.shift {
         return match key_code {
             KEY_CODE_LEFT => KeyAction::KeyPress("alt+left"),
             KEY_CODE_RIGHT => KeyAction::KeyPress("alt+right"),
             KEY_CODE_UP => KeyAction::KeyPress("alt+up"),
             KEY_CODE_DOWN => KeyAction::KeyPress("alt+down"),
-            KEY_CODE_RETURN | KEY_CODE_KEYPAD_ENTER => KeyAction::KeyPress("alt+enter"),
             _ => KeyAction::PassThrough,
         };
     }
 
-    // Ctrl+P / Ctrl+N row navigation and ⌃Enter Alfred Script Filter v2 mod execution.
+    // Ctrl+P / Ctrl+N row navigation.
     if modifiers.control && !modifiers.command && !modifiers.option && !modifiers.shift {
         return match key_code {
             KEY_CODE_P => KeyAction::KeyPress("up"),
             KEY_CODE_N => KeyAction::KeyPress("down"),
-            KEY_CODE_RETURN | KEY_CODE_KEYPAD_ENTER => KeyAction::KeyPress("ctrl+enter"),
             _ => KeyAction::PassThrough,
         };
     }
 
-    if modifiers.any_primary_modifier() {
+    if modifiers.any_primary_modifier() || modifiers.shift {
         return KeyAction::PassThrough;
-    }
-
-    // ⇧Enter opens Sparkflow Studio.
-    if modifiers.shift {
-        return match key_code {
-            KEY_CODE_RETURN | KEY_CODE_KEYPAD_ENTER => KeyAction::OpenStudio,
-            _ => KeyAction::PassThrough,
-        };
     }
 
     match key_code {
@@ -264,7 +314,6 @@ pub fn classify_key_event(
             }
         }
         KEY_CODE_TAB => KeyAction::KeyPress("tab"),
-        KEY_CODE_RETURN | KEY_CODE_KEYPAD_ENTER => KeyAction::KeyPress("enter"),
         KEY_CODE_FORWARD_DELETE => KeyAction::KeyPress("delete"),
         KEY_CODE_ESCAPE => classify_escape(mode, search_is_empty, has_dismissible_overlay),
         _ => KeyAction::PassThrough,
@@ -314,22 +363,9 @@ pub const fn cmd_digit_key(key_code: u16) -> Option<&'static str> {
 #[must_use]
 pub fn is_executable_key_action(action: KeyAction) -> bool {
     match action {
-        KeyAction::KeyPress(key) => matches!(
-            key,
-            "enter"
-                | "cmd+enter"
-                | "alt+enter"
-                | "ctrl+enter"
-                | "cmd+1"
-                | "cmd+2"
-                | "cmd+3"
-                | "cmd+4"
-                | "cmd+5"
-                | "cmd+6"
-                | "cmd+7"
-                | "cmd+8"
-                | "cmd+9"
-        ),
+        KeyAction::KeyPress(key) => {
+            key == "enter" || key.ends_with("+enter") || quick_select_digit_from_key(key).is_some()
+        }
         KeyAction::OpenStudio => true,
         KeyAction::PassThrough
         | KeyAction::CopySelection
@@ -403,186 +439,6 @@ fn collect_components<'a>(node: &'a SemanticNode, out: &mut Vec<&'a Component>) 
     out.push(&node.component);
     for child in &node.children {
         collect_components(child, out);
-    }
-}
-
-/// Parsed macOS Carbon global hotkey specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HotkeySpec {
-    pub key_code: u32,
-    pub carbon_modifiers: u32,
-    pub modifiers: KeyModifiers,
-}
-
-/// Parses a human-readable hotkey string such as `"alt+space"`, `"option+space"`,
-/// `"cmd+space"`, `"ctrl+space"`, or `"cmd+shift+k"` into a Carbon `HotkeySpec`.
-pub fn parse_hotkey(spec: &str) -> Result<HotkeySpec, String> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Err("hotkey specification must not be empty".to_owned());
-    }
-    let mut modifiers = KeyModifiers::none();
-    let mut carbon_modifiers = 0u32;
-    let mut key_code: Option<u32> = None;
-
-    for raw_part in trimmed.split('+') {
-        let token = raw_part.trim().to_ascii_lowercase();
-        if token.is_empty() {
-            return Err(format!("invalid empty token in hotkey '{spec}'"));
-        }
-        match token.as_str() {
-            "alt" | "opt" | "option" | "⌥" => {
-                modifiers.option = true;
-                carbon_modifiers |= CARBON_OPTION_KEY;
-            }
-            "cmd" | "command" | "super" | "meta" | "⌘" => {
-                modifiers.command = true;
-                carbon_modifiers |= CARBON_CMD_KEY;
-            }
-            "ctrl" | "control" | "⌃" => {
-                modifiers.control = true;
-                carbon_modifiers |= CARBON_CONTROL_KEY;
-            }
-            "shift" | "⇧" => {
-                modifiers.shift = true;
-                carbon_modifiers |= CARBON_SHIFT_KEY;
-            }
-            key_token => {
-                if key_code.is_some() {
-                    return Err(format!("hotkey '{spec}' specifies multiple keys"));
-                }
-                let parsed = parse_key_token(key_token)
-                    .ok_or_else(|| format!("unsupported hotkey key '{key_token}' in '{spec}'"))?;
-                key_code = Some(u32::from(parsed));
-            }
-        }
-    }
-
-    let key_code = key_code.ok_or_else(|| format!("hotkey '{spec}' is missing a key"))?;
-    if carbon_modifiers == 0 {
-        return Err(format!(
-            "global hotkey '{spec}' must include at least one modifier"
-        ));
-    }
-    Ok(HotkeySpec {
-        key_code,
-        carbon_modifiers,
-        modifiers,
-    })
-}
-
-/// Formats a hotkey spec into native macOS glyph notation (e.g. `"alt+space"` -> `"⌥Space"`).
-#[must_use]
-pub fn format_hotkey_display(spec: &str) -> String {
-    let Ok(parsed) = parse_hotkey(spec) else {
-        return "⌥Space".to_owned();
-    };
-    let mut out = String::new();
-    if parsed.modifiers.control {
-        out.push('⌃');
-    }
-    if parsed.modifiers.option {
-        out.push('⌥');
-    }
-    if parsed.modifiers.shift {
-        out.push('⇧');
-    }
-    if parsed.modifiers.command {
-        out.push('⌘');
-    }
-    out.push_str(key_code_label(parsed.key_code as u16));
-    out
-}
-
-fn parse_key_token(token: &str) -> Option<u16> {
-    Some(match token {
-        "space" => KEY_CODE_SPACE,
-        "return" | "enter" => KEY_CODE_RETURN,
-        "tab" => KEY_CODE_TAB,
-        "esc" | "escape" => KEY_CODE_ESCAPE,
-        "a" => KEY_CODE_A,
-        "b" => KEY_CODE_B,
-        "c" => KEY_CODE_C,
-        "d" => KEY_CODE_D,
-        "e" => KEY_CODE_E,
-        "f" => KEY_CODE_F,
-        "g" => KEY_CODE_G,
-        "h" => KEY_CODE_H,
-        "i" => KEY_CODE_I,
-        "j" => KEY_CODE_J,
-        "k" => KEY_CODE_K,
-        "l" => KEY_CODE_L,
-        "m" => KEY_CODE_M,
-        "n" => KEY_CODE_N,
-        "o" => KEY_CODE_O,
-        "p" => KEY_CODE_P,
-        "q" => KEY_CODE_Q,
-        "r" => KEY_CODE_R,
-        "s" => KEY_CODE_S,
-        "t" => KEY_CODE_T,
-        "u" => KEY_CODE_U,
-        "v" => KEY_CODE_V,
-        "w" => KEY_CODE_W,
-        "x" => KEY_CODE_X,
-        "y" => KEY_CODE_Y,
-        "z" => KEY_CODE_Z,
-        "0" => KEY_CODE_0,
-        "1" => KEY_CODE_1,
-        "2" => KEY_CODE_2,
-        "3" => KEY_CODE_3,
-        "4" => KEY_CODE_4,
-        "5" => KEY_CODE_5,
-        "6" => KEY_CODE_6,
-        "7" => KEY_CODE_7,
-        "8" => KEY_CODE_8,
-        "9" => KEY_CODE_9,
-        _ => return None,
-    })
-}
-
-fn key_code_label(key_code: u16) -> &'static str {
-    match key_code {
-        KEY_CODE_SPACE => "Space",
-        KEY_CODE_RETURN => "↩",
-        KEY_CODE_TAB => "⇥",
-        KEY_CODE_ESCAPE => "⎋",
-        KEY_CODE_A => "A",
-        KEY_CODE_B => "B",
-        KEY_CODE_C => "C",
-        KEY_CODE_D => "D",
-        KEY_CODE_E => "E",
-        KEY_CODE_F => "F",
-        KEY_CODE_G => "G",
-        KEY_CODE_H => "H",
-        KEY_CODE_I => "I",
-        KEY_CODE_J => "J",
-        KEY_CODE_K => "K",
-        KEY_CODE_L => "L",
-        KEY_CODE_M => "M",
-        KEY_CODE_N => "N",
-        KEY_CODE_O => "O",
-        KEY_CODE_P => "P",
-        KEY_CODE_Q => "Q",
-        KEY_CODE_R => "R",
-        KEY_CODE_S => "S",
-        KEY_CODE_T => "T",
-        KEY_CODE_U => "U",
-        KEY_CODE_V => "V",
-        KEY_CODE_W => "W",
-        KEY_CODE_X => "X",
-        KEY_CODE_Y => "Y",
-        KEY_CODE_Z => "Z",
-        KEY_CODE_0 => "0",
-        KEY_CODE_1 => "1",
-        KEY_CODE_2 => "2",
-        KEY_CODE_3 => "3",
-        KEY_CODE_4 => "4",
-        KEY_CODE_5 => "5",
-        KEY_CODE_6 => "6",
-        KEY_CODE_7 => "7",
-        KEY_CODE_8 => "8",
-        KEY_CODE_9 => "9",
-        _ => "?",
     }
 }
 
@@ -787,7 +643,7 @@ mod tests {
             KeyAction::KeyPress("right")
         );
 
-        // ⌘C copies result when no search text is highlighted.
+        // ⌘C routes to Core ("cmd+c") when no search text is highlighted so plugin text.copy fires.
         assert_eq!(
             classify_key_event(
                 KEY_CODE_C,
@@ -797,7 +653,7 @@ mod tests {
                 false,
                 false,
             ),
-            KeyAction::CopySelection
+            KeyAction::KeyPress("cmd+c")
         );
         // ⌘C passes through when user selected text in the search field.
         let selected_cursor = CursorState {
@@ -1052,8 +908,9 @@ mod tests {
             (KEY_CODE_F, KeyModifiers::command(), "cmd+f", false),
             (KEY_CODE_D, KeyModifiers::command(), "cmd+d", false),
             (KEY_CODE_K, KeyModifiers::command(), "cmd+k", false),
+            (KEY_CODE_L, KeyModifiers::command(), "cmd+l", false),
             (KEY_CODE_P, KeyModifiers::command(), "cmd+p", false),
-            (KEY_CODE_Y, KeyModifiers::command(), "cmd+p", false),
+            (KEY_CODE_Y, KeyModifiers::command(), "cmd+y", false),
             (
                 KEY_CODE_C,
                 KeyModifiers::command_shift(),

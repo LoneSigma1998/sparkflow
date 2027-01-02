@@ -136,25 +136,30 @@ fn estimate_chip_width(text: &str, max_width: f64) -> f64 {
     (text_width + 18.0).clamp(36.0, max_width.max(36.0))
 }
 
-/// Validates a `Component::MediaPreview` `source` path and `mime_type` before
-/// native `NSImage` decoding.
-///
-/// Security invariants:
-/// - Rejects remote URLs (`http://`, `https://`, `data:`, etc.), null bytes,
-///   relative paths, and `..` parent traversal segments.
-/// - Rejects symlink files and intermediate symlink directories (while allowing
-///   macOS system root symlinks `/var`, `/tmp`, `/etc`).
-/// - Rejects empty files, directories, and files larger than 20 MiB.
+/// Pure syntactic classification of a `Component::MediaPreview` source without
+/// touching the filesystem (safe for the Hot Path UI thread).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaPreviewSyntax {
+    /// Syntactically valid absolute local image path; validate & decode off-thread.
+    CandidateLocalImage(String),
+    /// Video media asset rendered with a clean semantic video placeholder.
+    VideoPlaceholder,
+    /// Missing, remote, relative, traversal, or non-image source.
+    FallbackPlaceholder,
+}
+
+/// Performs pure string-only validation of a `Component::MediaPreview` source
+/// with ZERO filesystem syscalls so the AppKit UI thread never blocks on disk.
 #[must_use]
-pub fn validate_local_image_source(source: &str, mime_type: &str) -> MediaPreviewTarget {
+pub fn classify_media_preview_syntax(source: &str, mime_type: &str) -> MediaPreviewSyntax {
     let mime_lower = mime_type.trim().to_ascii_lowercase();
     if mime_lower.starts_with("video/") {
-        return MediaPreviewTarget::VideoPlaceholder;
+        return MediaPreviewSyntax::VideoPlaceholder;
     }
 
     let trimmed = source.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
-        return MediaPreviewTarget::FallbackPlaceholder;
+        return MediaPreviewSyntax::FallbackPlaceholder;
     }
 
     let lower = trimmed.to_ascii_lowercase();
@@ -163,16 +168,16 @@ pub fn validate_local_image_source(source: &str, mime_type: &str) -> MediaPrevie
         || lower.starts_with("data:")
         || lower.starts_with("javascript:")
     {
-        return MediaPreviewTarget::FallbackPlaceholder;
+        return MediaPreviewSyntax::FallbackPlaceholder;
     }
 
     let normalized = trimmed.strip_prefix("file://").unwrap_or(trimmed);
     let expanded = if let Some(rest) = normalized.strip_prefix("~/") {
         let Ok(home) = std::env::var("HOME") else {
-            return MediaPreviewTarget::FallbackPlaceholder;
+            return MediaPreviewSyntax::FallbackPlaceholder;
         };
         if home.is_empty() || home.contains('\0') {
-            return MediaPreviewTarget::FallbackPlaceholder;
+            return MediaPreviewSyntax::FallbackPlaceholder;
         }
         format!("{}/{rest}", home.trim_end_matches('/'))
     } else {
@@ -181,20 +186,56 @@ pub fn validate_local_image_source(source: &str, mime_type: &str) -> MediaPrevie
 
     let path = Path::new(&expanded);
     if !path.is_absolute() {
-        return MediaPreviewTarget::FallbackPlaceholder;
+        return MediaPreviewSyntax::FallbackPlaceholder;
     }
     if path
         .components()
         .any(|component| matches!(component, PathComponent::ParentDir))
     {
-        return MediaPreviewTarget::FallbackPlaceholder;
+        return MediaPreviewSyntax::FallbackPlaceholder;
     }
 
     let is_image_mime = mime_lower.starts_with("image/");
     let is_image_ext = has_image_extension(path);
     if !is_image_mime && !is_image_ext {
-        return MediaPreviewTarget::FallbackPlaceholder;
+        return MediaPreviewSyntax::FallbackPlaceholder;
     }
+
+    MediaPreviewSyntax::CandidateLocalImage(expanded)
+}
+
+/// Validates a `Component::MediaPreview` `source` path and `mime_type` on a
+/// **background thread** before native `NSImage` decoding.
+///
+/// MUST NOT be called from the AppKit UI thread (performs `symlink_metadata`
+/// and `canonicalize`).
+///
+/// Security invariants:
+/// - Rejects remote URLs (`http://`, `https://`, `data:`, etc.), null bytes,
+///   relative paths, and `..` parent traversal segments.
+/// - Rejects symlink files and intermediate symlink directories (while allowing
+///   macOS system root symlinks `/var`, `/tmp`, `/etc`).
+/// - Rejects empty files, directories, and files larger than `MAX_MEDIA_PREVIEW_BYTES`.
+#[must_use]
+pub fn validate_local_image_source(source: &str, mime_type: &str) -> MediaPreviewTarget {
+    validate_local_image_source_with_limit(source, mime_type, MAX_MEDIA_PREVIEW_BYTES)
+}
+
+/// Background-thread local image validator with an explicit file-size ceiling.
+#[must_use]
+pub fn validate_local_image_source_with_limit(
+    source: &str,
+    mime_type: &str,
+    max_bytes: u64,
+) -> MediaPreviewTarget {
+    let expanded = match classify_media_preview_syntax(source, mime_type) {
+        MediaPreviewSyntax::VideoPlaceholder => return MediaPreviewTarget::VideoPlaceholder,
+        MediaPreviewSyntax::FallbackPlaceholder => {
+            return MediaPreviewTarget::FallbackPlaceholder;
+        }
+        MediaPreviewSyntax::CandidateLocalImage(path) => path,
+    };
+    let path = Path::new(&expanded);
 
     if has_disallowed_symlink(path) {
         return MediaPreviewTarget::FallbackPlaceholder;
@@ -206,7 +247,7 @@ pub fn validate_local_image_source(source: &str, mime_type: &str) -> MediaPrevie
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return MediaPreviewTarget::FallbackPlaceholder;
     }
-    if meta.len() == 0 || meta.len() > MAX_MEDIA_PREVIEW_BYTES {
+    if meta.len() == 0 || meta.len() > max_bytes {
         return MediaPreviewTarget::FallbackPlaceholder;
     }
 
@@ -227,7 +268,7 @@ fn has_image_extension(path: &Path) -> bool {
         })
 }
 
-fn has_disallowed_symlink(path: &Path) -> bool {
+pub(crate) fn has_disallowed_symlink(path: &Path) -> bool {
     let mut prefix = PathBuf::new();
     for component in path.components() {
         prefix.push(component.as_os_str());

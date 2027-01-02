@@ -11,6 +11,10 @@ use sparkflow_ui_protocol::{
     UiStateSnapshot,
 };
 
+pub use crate::calendar_grid::{
+    CALENDAR_WEEKDAY_HEADERS, CalendarButtonPlacement, CalendarCardLayout, WeekdayHeaderPlacement,
+    gregorian_weekday, layout_calendar_card,
+};
 use crate::layout::PanelLayout;
 use crate::types::{DecisionSink, IntentSink, RefreshCallback};
 
@@ -109,29 +113,6 @@ pub struct ControlRect {
     pub y: f64,
     pub width: f64,
     pub height: f64,
-}
-
-/// Placed clickable button inside the on-demand `sc-calendar` card.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CalendarButtonPlacement {
-    pub id: String,
-    pub label: String,
-    pub tooltip: String,
-    pub accessibility_label: String,
-    pub action: String,
-    pub active: bool,
-    pub is_day: bool,
-    pub rect: ControlRect,
-}
-
-/// Computed geometry for the on-demand `sc-calendar` panel in the right pane.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CalendarCardLayout {
-    pub card_rect: ControlRect,
-    pub month_title: String,
-    pub month_label_rect: ControlRect,
-    pub buttons: Vec<CalendarButtonPlacement>,
-    pub bottom_y: f64,
 }
 
 /// Explicit permission-confirm button target (ONLY for the `PermissionConfirm`
@@ -526,186 +507,6 @@ fn collect_auxiliary_buttons_rec<'a>(
     }
     for child in &node.children {
         collect_auxiliary_buttons_rec(child, skip_confirm_count, skipped_confirm, out);
-    }
-}
-
-/// Computes a compact, non-overlapping native layout for the on-demand
-/// `sc-calendar` container (month header + quick presets + 7-column day grid).
-#[must_use]
-pub fn layout_calendar_card(
-    calendar: &SemanticNode,
-    x: f64,
-    top_y: f64,
-    width: f64,
-) -> CalendarCardLayout {
-    let pad = 10.0;
-    let inner_x = x + pad;
-    let inner_w = (width - pad * 2.0).max(160.0);
-    let header_h = 24.0;
-    let preset_h = 24.0;
-    let day_h = 22.0;
-    let row_gap = 4.0;
-    let section_gap = 8.0;
-
-    let mut presets: Vec<&Button> = Vec::new();
-    let mut prev_btn: Option<&Button> = None;
-    let mut next_btn: Option<&Button> = None;
-    let mut days: Vec<&Button> = Vec::new();
-    let mut month_title = match &calendar.component {
-        Component::ActionCard(card) if !card.title.trim().is_empty() => card.title.clone(),
-        _ => calendar.accessibility_label.clone(),
-    };
-
-    for child in &calendar.children {
-        match &child.component {
-            Component::Chip(chip) if chip.common.id == "sc-cal-month" => {
-                if !chip.text.trim().is_empty() {
-                    month_title = chip.text.clone();
-                }
-            }
-            Component::Button(button) => {
-                if button.common.id == "sc-cal-prev" || button.action == "sc:cal:prev-month" {
-                    prev_btn = Some(button);
-                } else if button.common.id == "sc-cal-next" || button.action == "sc:cal:next-month"
-                {
-                    next_btn = Some(button);
-                } else if button.common.id.starts_with("sc-cal-day-")
-                    || button.action.starts_with("sc:cal:day:")
-                {
-                    days.push(button);
-                } else {
-                    presets.push(button);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let day_rows = if days.is_empty() {
-        0
-    } else {
-        days.len().div_ceil(7)
-    };
-    let preset_block_h = if presets.is_empty() {
-        0.0
-    } else {
-        section_gap + preset_h
-    };
-    let days_block_h = if day_rows == 0 {
-        0.0
-    } else {
-        section_gap + (day_rows as f64) * day_h + (day_rows.saturating_sub(1) as f64) * row_gap
-    };
-    let card_height = pad * 2.0 + header_h + preset_block_h + days_block_h;
-    let card_y = top_y - card_height;
-
-    let mut buttons = Vec::with_capacity(presets.len() + days.len() + 2);
-    let header_y = top_y - pad - header_h;
-    let nav_w = 28.0;
-    if let Some(prev) = prev_btn {
-        buttons.push(calendar_button(
-            prev,
-            false,
-            ControlRect {
-                x: inner_x,
-                y: header_y,
-                width: nav_w,
-                height: header_h,
-            },
-        ));
-    }
-    let month_label_rect = ControlRect {
-        x: inner_x + nav_w + 6.0,
-        y: header_y + 3.0,
-        width: (inner_w - (nav_w + 6.0) * 2.0).max(40.0),
-        height: 18.0,
-    };
-    if let Some(next) = next_btn {
-        buttons.push(calendar_button(
-            next,
-            false,
-            ControlRect {
-                x: inner_x + inner_w - nav_w,
-                y: header_y,
-                width: nav_w,
-                height: header_h,
-            },
-        ));
-    }
-
-    let mut cursor_top = header_y;
-    if !presets.is_empty() {
-        let preset_y = cursor_top - section_gap - preset_h;
-        let col_gap = 4.0;
-        let count = presets.len();
-        let btn_w =
-            ((inner_w - col_gap * (count.saturating_sub(1) as f64)) / count as f64).max(36.0);
-        for (index, preset) in presets.iter().enumerate() {
-            let bx = inner_x + (index as f64) * (btn_w + col_gap);
-            buttons.push(calendar_button(
-                preset,
-                false,
-                ControlRect {
-                    x: bx,
-                    y: preset_y,
-                    width: btn_w,
-                    height: preset_h,
-                },
-            ));
-        }
-        cursor_top = preset_y;
-    }
-
-    if !days.is_empty() {
-        let grid_top = cursor_top - section_gap;
-        let col_gap = 4.0;
-        let day_w = ((inner_w - col_gap * 6.0) / 7.0).max(24.0);
-        for (index, day) in days.iter().enumerate() {
-            let col = index % 7;
-            let row = index / 7;
-            let bx = inner_x + (col as f64) * (day_w + col_gap);
-            let by = grid_top - day_h - (row as f64) * (day_h + row_gap);
-            buttons.push(calendar_button(
-                day,
-                true,
-                ControlRect {
-                    x: bx,
-                    y: by,
-                    width: day_w,
-                    height: day_h,
-                },
-            ));
-        }
-    }
-
-    CalendarCardLayout {
-        card_rect: ControlRect {
-            x,
-            y: card_y,
-            width,
-            height: card_height,
-        },
-        month_title,
-        month_label_rect,
-        buttons,
-        bottom_y: card_y - 10.0,
-    }
-}
-
-fn calendar_button(button: &Button, is_day: bool, rect: ControlRect) -> CalendarButtonPlacement {
-    CalendarButtonPlacement {
-        id: button.common.id.clone(),
-        label: button.label.clone(),
-        tooltip: button_tooltip(button),
-        accessibility_label: if button.common.accessibility_label.trim().is_empty() {
-            button.label.clone()
-        } else {
-            button.common.accessibility_label.clone()
-        },
-        action: button.action.clone(),
-        active: button.kind == ButtonKind::Primary,
-        is_day,
-        rect,
     }
 }
 
@@ -1187,5 +988,42 @@ mod tests {
         ));
         // Non-Notice component carrying common.id == "largetype-overlay".
         assert!(has_overlay(card("card-wrapper", LARGETYPE_OVERLAY_NODE_ID)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn smart_clipboard_and_confirm_e2e_snapshots_separate_execute_from_confirm() {
+        let snapshot = crate::smart_controls_macos::smart_clipboard_with_calendar_and_aux();
+        let row = layout_search_row(&snapshot.root, PanelLayout::plain_surface());
+        let calendar = find_calendar_node(&snapshot.root).expect("calendar");
+        let card = layout_calendar_card(
+            calendar,
+            24.0,
+            372.0,
+            PanelLayout::plain_surface().right_width() - 48.0,
+        );
+        let aux = collect_auxiliary_buttons(&snapshot);
+        assert!(collect_confirm_buttons(&snapshot).is_empty());
+
+        let mut registry = ButtonTargetRegistry::new();
+        for ctrl in &row.controls {
+            registry.register(ButtonTarget::ExecuteAction(ctrl.action.clone()));
+        }
+        for cal_btn in &card.buttons {
+            registry.register(ButtonTarget::ExecuteAction(cal_btn.action.clone()));
+        }
+        for aux_btn in &aux {
+            registry.register(ButtonTarget::ExecuteAction(aux_btn.action.clone()));
+        }
+        assert_eq!(registry.len(), 3 + 6 + 1);
+
+        let confirm = crate::smart_controls_macos::permission_confirm_snapshot();
+        assert!(
+            layout_search_row(&confirm.root, PanelLayout::plain_surface())
+                .controls
+                .is_empty()
+        );
+        assert!(collect_auxiliary_buttons(&confirm).is_empty());
+        assert_eq!(collect_confirm_buttons(&confirm).len(), 4);
     }
 }

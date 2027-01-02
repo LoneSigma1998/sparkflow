@@ -14,7 +14,9 @@ use sparkflow_ui_protocol::{
     Button, ButtonKind, Component, KeyboardMode, SemanticNode, UiStateSnapshot,
 };
 
+use crate::asset_loader::{MacAssetLoader, RedrawCallback};
 use crate::controls::BUTTON_TARGET_TAG_BASE;
+use crate::icons::BoundedIconCache;
 use crate::layout::PanelLayout;
 use crate::render_helpers::{
     all_components, color, label, native_button, render_auxiliary_components, render_badge,
@@ -187,6 +189,22 @@ pub(crate) fn render_calendar_card(
     month_label.setAlignment(NSTextAlignment::Center);
     container.addSubview(&month_label);
 
+    for header in &layout.weekday_headers {
+        let header_label = label(
+            header.label,
+            NSRect::new(
+                NSPoint::new(header.rect.x, header.rect.y),
+                NSSize::new(header.rect.width, header.rect.height),
+            ),
+            10.0,
+            theme.text_muted,
+            "星期列标题",
+            mtm,
+        );
+        header_label.setAlignment(NSTextAlignment::Center);
+        container.addSubview(&header_label);
+    }
+
     for placement in &layout.buttons {
         let slot = registry.register(ButtonTarget::ExecuteAction(placement.action.clone()));
         let button = build_calendar_button(placement, slot, theme, target, mtm);
@@ -316,12 +334,16 @@ pub(crate) fn render_auxiliary_action_button(
 /// Renders the right detail pane, including the on-demand `sc-calendar` card,
 /// media/code/resource previews, `PermissionConfirm` decision buttons, and
 /// non-confirm auxiliary action buttons.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_right(
     container: &NSView,
     snapshot: &UiStateSnapshot,
     theme: PlainSurfaceTheme,
     registry: &mut ButtonTargetRegistry,
     target_obj: Option<&AnyObject>,
+    asset_loader: &MacAssetLoader,
+    preview_cache: &mut BoundedIconCache<Retained<NSImage>>,
+    on_ready_redraw: &RedrawCallback,
     mtm: MainThreadMarker,
 ) {
     let components = all_components(&snapshot.root);
@@ -430,8 +452,19 @@ pub(crate) fn render_right(
             || calendar_node.is_some();
         let box_height = if compact { 104.0 } else { 192.0 };
         if next_y - box_height - 20.0 >= min_y {
-            next_y =
-                render_media_preview(container, preview, x, next_y, width, box_height, theme, mtm);
+            next_y = render_media_preview(
+                container,
+                preview,
+                x,
+                next_y,
+                width,
+                box_height,
+                theme,
+                asset_loader,
+                preview_cache,
+                on_ready_redraw,
+                mtm,
+            );
         }
     }
     if let Some(code) = code_block {
@@ -561,7 +594,7 @@ fn make_e2e_btn(id: &str, label: &str, desc: &str, action: &str, kind: ButtonKin
     )
 }
 
-fn smart_clipboard_with_calendar_and_aux() -> UiStateSnapshot {
+pub(crate) fn smart_clipboard_with_calendar_and_aux() -> UiStateSnapshot {
     use sparkflow_ui_protocol::{
         ActionCard, KeyboardState, List, PrimitiveCommon, RiskLevel, ThemeTokens, UiCapabilities,
     };
@@ -686,7 +719,7 @@ fn smart_clipboard_with_calendar_and_aux() -> UiStateSnapshot {
     }
 }
 
-fn permission_confirm_snapshot() -> UiStateSnapshot {
+pub(crate) fn permission_confirm_snapshot() -> UiStateSnapshot {
     use sparkflow_ui_protocol::{
         KeyboardState, List, PrimitiveCommon, ThemeTokens, UiCapabilities,
     };
@@ -1015,134 +1048,4 @@ fn run_native_appkit_e2e_on_main_thread(mtm: MainThreadMarker) {
         confirm_buttons[3].performClick(None);
     }
     assert_eq!(*recorded_decisions.lock().expect("lock"), vec![0, 3]);
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use sparkflow_ui_protocol::{UiIntent, UiIntentKind};
-
-    use super::*;
-    use crate::smart_controls::{dispatch_button_target, layout_search_row};
-    use crate::types::{DecisionSink, IntentSink};
-
-    #[test]
-    fn smart_clipboard_full_snapshot_registers_and_dispatches_every_button_target() {
-        let snapshot = smart_clipboard_with_calendar_and_aux();
-        let row = layout_search_row(&snapshot.root, PanelLayout::plain_surface());
-        let calendar = find_calendar_node(&snapshot.root).expect("calendar");
-        let card = layout_calendar_card(
-            calendar,
-            24.0,
-            372.0,
-            PanelLayout::plain_surface().right_width() - 48.0,
-        );
-        let aux = collect_auxiliary_buttons(&snapshot);
-        assert!(collect_confirm_buttons(&snapshot).is_empty());
-
-        let mut registry = ButtonTargetRegistry::new();
-        for ctrl in &row.controls {
-            registry.register(ButtonTarget::ExecuteAction(ctrl.action.clone()));
-        }
-        for cal_btn in &card.buttons {
-            registry.register(ButtonTarget::ExecuteAction(cal_btn.action.clone()));
-        }
-        for aux_btn in &aux {
-            registry.register(ButtonTarget::ExecuteAction(aux_btn.action.clone()));
-        }
-        assert_eq!(registry.len(), 3 + 6 + 1);
-
-        let intents = Arc::new(Mutex::new(Vec::<UiIntent>::new()));
-        let decisions = Arc::new(Mutex::new(Vec::<usize>::new()));
-        let intents_cb = Arc::clone(&intents);
-        let sink: IntentSink = Arc::new(move |intent, done| {
-            intents_cb.lock().expect("lock").push(intent);
-            done();
-        });
-        let decisions_cb = Arc::clone(&decisions);
-        let decision_sink: DecisionSink = Arc::new(move |idx, done| {
-            decisions_cb.lock().expect("lock").push(idx);
-            done();
-        });
-
-        for (slot, target) in registry.iter() {
-            let outcome = dispatch_button_target(
-                target,
-                slot as u64 + 1,
-                Some(&sink),
-                Some(&decision_sink),
-                Arc::new(|| {}),
-            );
-            assert!(outcome.dispatched);
-        }
-        assert!(decisions.lock().expect("lock").is_empty());
-        let actions: Vec<String> = intents
-            .lock()
-            .expect("lock")
-            .iter()
-            .map(|i| match &i.kind {
-                UiIntentKind::Execute { workflow_id } => workflow_id.clone(),
-                other => panic!("expected Execute, got {other:?}"),
-            })
-            .collect();
-        assert!(actions.contains(&"sc:toggle:filter".to_owned()));
-        assert!(actions.contains(&"sc:toggle:date".to_owned()));
-        assert!(actions.contains(&"sc:toggle:semantic".to_owned()));
-        assert!(actions.contains(&"sc:date:preset:today".to_owned()));
-        assert!(actions.contains(&"sc:cal:day:2026-04-15".to_owned()));
-        assert!(actions.contains(&"aux:copy-json".to_owned()));
-    }
-
-    #[test]
-    fn permission_confirm_snapshot_separates_confirm_buttons_from_execute() {
-        let confirm = permission_confirm_snapshot();
-        assert!(
-            layout_search_row(&confirm.root, PanelLayout::plain_surface())
-                .controls
-                .is_empty()
-        );
-        assert!(collect_auxiliary_buttons(&confirm).is_empty());
-        let confirm_btns = collect_confirm_buttons(&confirm);
-        assert_eq!(confirm_btns.len(), 4);
-
-        let mut registry = ButtonTargetRegistry::new();
-        for (idx, _) in confirm_btns.iter().enumerate() {
-            registry.register(ButtonTarget::PermissionDecision(PermissionDecisionTarget {
-                decision_index: idx,
-                allowed: idx + 1 != confirm_btns.len(),
-            }));
-        }
-
-        let intents = Arc::new(Mutex::new(Vec::<UiIntent>::new()));
-        let intents_cb = Arc::clone(&intents);
-        let sink: IntentSink = Arc::new(move |intent, done| {
-            intents_cb.lock().expect("lock").push(intent);
-            done();
-        });
-
-        dispatch_button_target(
-            registry.get(0).unwrap(),
-            1,
-            Some(&sink),
-            None,
-            Arc::new(|| {}),
-        );
-        dispatch_button_target(
-            registry.get(3).unwrap(),
-            2,
-            Some(&sink),
-            None,
-            Arc::new(|| {}),
-        );
-        let recorded = intents.lock().expect("lock");
-        assert!(matches!(
-            recorded[0].kind,
-            UiIntentKind::PermissionDecision { allowed: true }
-        ));
-        assert!(matches!(
-            recorded[1].kind,
-            UiIntentKind::PermissionDecision { allowed: false }
-        ));
-    }
 }
