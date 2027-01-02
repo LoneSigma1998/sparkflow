@@ -86,6 +86,49 @@ pub fn is_privileged_directory(path: &Path) -> bool {
     }
 }
 
+/// Returns `true` iff the open `file` handle's Windows security owner is a
+/// privileged system principal (`BUILTIN\Administrators`, `NT AUTHORITY\SYSTEM`,
+/// or `NT SERVICE\TrustedInstaller`).
+#[must_use]
+pub fn is_privileged_file_handle(file: &File) -> bool {
+    #[cfg(windows)]
+    {
+        win32_impl::is_privileged_file_handle(file)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+/// 4-byte aligned binary SID for `NT SERVICE\TrustedInstaller`
+/// (`S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`).
+#[cfg(any(windows, test))]
+#[repr(C, align(4))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrustedInstallerSid {
+    revision: u8,
+    sub_authority_count: u8,
+    identifier_authority: [u8; 6],
+    sub_authorities: [u32; 6],
+}
+
+#[cfg(any(windows, test))]
+const TRUSTED_INSTALLER_SID: TrustedInstallerSid = TrustedInstallerSid {
+    revision: 1,
+    sub_authority_count: 6,
+    identifier_authority: [0, 0, 0, 0, 0, 5],
+    sub_authorities: [
+        80,
+        956_008_885,
+        3_418_522_649,
+        1_831_038_044,
+        1_853_292_631,
+        2_271_478_464,
+    ],
+};
+
 #[cfg(windows)]
 mod win32_impl {
     use std::ffi::OsString;
@@ -99,7 +142,9 @@ mod win32_impl {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::Authorization::{
+        GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
+    };
     use windows_sys::Win32::Security::{
         CreateWellKnownSid, EqualSid, OWNER_SECURITY_INFORMATION, PSID,
         WinBuiltinAdministratorsSid, WinLocalSystemSid,
@@ -198,6 +243,22 @@ mod win32_impl {
         unsafe { EqualSid(owner_sid, sid_buf.as_mut_ptr().cast()) != 0 }
     }
 
+    fn is_privileged_owner_sid(owner_sid: PSID) -> bool {
+        if owner_sid.is_null() {
+            return false;
+        }
+        let trusted_installer = super::TRUSTED_INSTALLER_SID;
+        let ti_ptr: PSID = (&trusted_installer as *const super::TrustedInstallerSid)
+            .cast_mut()
+            .cast();
+        // SAFETY: `owner_sid` is a valid non-null Win32 SID and `trusted_installer` is a
+        // 4-byte aligned, valid binary SID (S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464).
+        let is_ti = unsafe { EqualSid(owner_sid, ti_ptr) != 0 };
+        is_ti
+            || sid_matches_well_known(owner_sid, WinBuiltinAdministratorsSid)
+            || sid_matches_well_known(owner_sid, WinLocalSystemSid)
+    }
+
     pub(super) fn is_privileged_directory(path: &Path) -> bool {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return false;
@@ -228,12 +289,33 @@ mod win32_impl {
                 &mut sec_desc,
             )
         };
-        let privileged = status == ERROR_SUCCESS
-            && !owner_sid.is_null()
-            && (sid_matches_well_known(owner_sid, WinBuiltinAdministratorsSid)
-                || sid_matches_well_known(owner_sid, WinLocalSystemSid));
+        let privileged = status == ERROR_SUCCESS && is_privileged_owner_sid(owner_sid);
         if !sec_desc.is_null() {
             // SAFETY: `sec_desc` was allocated by `GetNamedSecurityInfoW`.
+            unsafe { LocalFree(sec_desc) };
+        }
+        privileged
+    }
+
+    pub(super) fn is_privileged_file_handle(file: &File) -> bool {
+        let mut owner_sid: PSID = ptr::null_mut();
+        let mut sec_desc = ptr::null_mut();
+        // SAFETY: `file.as_raw_handle()` is an open OS handle; `sec_desc` is freed via `LocalFree` below.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut sec_desc,
+            )
+        };
+        let privileged = status == ERROR_SUCCESS && is_privileged_owner_sid(owner_sid);
+        if !sec_desc.is_null() {
+            // SAFETY: `sec_desc` was allocated by `GetSecurityInfo`.
             unsafe { LocalFree(sec_desc) };
         }
         privileged
@@ -324,5 +406,33 @@ mod win32_impl {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TRUSTED_INSTALLER_SID;
+
+    #[test]
+    fn trusted_installer_sid_layout_matches_nt_service_contract() {
+        assert_eq!(std::mem::size_of_val(&TRUSTED_INSTALLER_SID), 32);
+        assert_eq!(std::mem::align_of_val(&TRUSTED_INSTALLER_SID), 4);
+        assert_eq!(TRUSTED_INSTALLER_SID.revision, 1);
+        assert_eq!(TRUSTED_INSTALLER_SID.sub_authority_count, 6);
+        assert_eq!(
+            TRUSTED_INSTALLER_SID.identifier_authority,
+            [0, 0, 0, 0, 0, 5]
+        );
+        assert_eq!(
+            TRUSTED_INSTALLER_SID.sub_authorities,
+            [
+                80,
+                956_008_885,
+                3_418_522_649,
+                1_831_038_044,
+                1_853_292_631,
+                2_271_478_464,
+            ]
+        );
     }
 }
