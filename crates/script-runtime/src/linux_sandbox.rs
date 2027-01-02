@@ -129,8 +129,11 @@ const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
 const LINUX_EACCES: u32 = 13;
 const SECCOMP_RET_EACCES: u32 = SECCOMP_RET_ERRNO | LINUX_EACCES;
 
+#[allow(dead_code)]
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+#[allow(dead_code)]
 const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+#[allow(dead_code)]
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
 const MAX_BPF_INSNS: usize = 64;
@@ -168,6 +171,7 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
 /// syscalls + filesystem-mutating syscalls (including `chmod`/`fchmod*` which
 /// Landlock does not govern, and `truncate`/`unlink*`/`mkdir*`/`rename*` for
 /// Landlock ABI < 3 or kernels without Landlock).
+#[allow(dead_code)]
 const DENIED_SYSCALLS_X86_64: &[u32] = &[
     // Network (TCP, UDP, UDS)
     42,  // connect
@@ -201,6 +205,7 @@ const DENIED_SYSCALLS_X86_64: &[u32] = &[
 ];
 
 /// Denied syscalls on Linux `aarch64` (asm-generic syscall numbering).
+#[allow(dead_code)]
 const DENIED_SYSCALLS_AARCH64: &[u32] = &[
     // Network (TCP, UDP, UDS)
     200, // bind

@@ -428,7 +428,9 @@ fn kernel_runtime_merges_warm_alfred_plugin_drops_stale_and_executes_with_hide()
 
     rt.dispatch(UiIntent::new(2, UiIntentKind::Select { index: pidx }));
     let mut seq = 2u64;
-    enter_until_hidden(&rt, &mut seq);
+    search_select_and_enter_until_hidden(&rt, &mut seq, "af hello", |id, t| {
+        id == "plugin:alpha.filter:u1" && t == "Alpha hello"
+    });
     assert!(
         rt.should_hide_after_action()
             && rec.recorded().len() == 1
@@ -858,9 +860,16 @@ fn check_starter_audit(rt: &KernelRuntime, plugin_id: &str, expect_wasm: bool) {
     }
 }
 
-fn enter_until_hidden(rt: &KernelRuntime, seq: &mut u64) {
+fn search_select_and_enter_until_hidden(
+    rt: &KernelRuntime,
+    seq: &mut u64,
+    q: &str,
+    pred: fn(&str, &str) -> bool,
+) {
     for _ in 0..4 {
-        *seq = (*seq).max(rt.snapshot().sequence).saturating_add(1);
+        *seq = (*seq).max(rt.snapshot().sequence);
+        search_select(rt, seq, q, pred);
+        *seq = (*seq).max(rt.snapshot().sequence);
         send_key(rt, seq, "Enter");
         if rt.should_hide_after_action() {
             return;
@@ -894,8 +903,7 @@ fn all_five_starter_plugins_select_and_enter_execute_with_real_side_effects_and_
     let mut seq = 0u64;
     let run_enter =
         |seq: &mut u64, q: &str, pred: fn(&str, &str) -> bool, pid: &str, wasm: bool| {
-            search_select(&rt, seq, q, pred);
-            enter_until_hidden(&rt, seq);
+            search_select_and_enter_until_hidden(&rt, seq, q, pred);
             assert!(rt.should_hide_after_action());
             check_starter_audit(&rt, pid, wasm);
             last_copy(&rec)

@@ -194,9 +194,33 @@ fn connect_with_expected_pid_rejects_mismatch_before_sending_handshake_token() {
 
     // Because the token was NEVER sent on the rejected connection, the single-use
     // token is still intact and connecting with the true server PID succeeds!
-    let mut client =
-        ScriptHostClient::connect_with_expected_pid(&endpoint, &token, std::process::id())
-            .expect("single-use token must remain unconsumed after PID mismatch rejection");
+    // On Windows Named Pipes, give the server accept loop a brief window to
+    // re-arm the next `CreateNamedPipeW` instance after the rejected client closes.
+    let mut client = None;
+    let mut last_err = None;
+    for _ in 0..20 {
+        match ScriptHostClient::connect_with_expected_pid(&endpoint, &token, std::process::id()) {
+            Ok(c) => {
+                client = Some(c);
+                break;
+            }
+            Err(HostError::Io(ref e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                last_err = Some(e.to_string());
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(other) => {
+                panic!("unexpected error reconnecting with valid PID: {other:?}");
+            }
+        }
+    }
+    let mut client = client.unwrap_or_else(|| {
+        panic!("single-use token must remain unconsumed after PID mismatch rejection: {last_err:?}")
+    });
     client.ping().expect("ping after verified PID connect");
 
     drop(client);
