@@ -10,6 +10,7 @@ use super::helpers::script_resource;
 use super::sha256::sha256_hex;
 use super::{HostError, ScriptSpec};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use sparkflow_core_capability::{
     AuthorizationRequest, Capability, CapabilityBroker, EffectClass, Policy, ResourceScope,
     Signature, TrustBinding,
@@ -18,7 +19,7 @@ use sparkflow_script_runtime::default_controlled_path;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -32,10 +33,12 @@ const DEPENDENCY_LOCK_FILENAME: &str = "dependency.lock";
 const QUERY_ENV_KEY: &str = "SPARKFLOW_QUERY";
 const SHA256_PREFIX: &str = "sha256:";
 const MAX_SCRIPT_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_PROGRAM_HASH_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PROGRAM_DIGEST_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_DEPENDENCY_LOCK_BYTES: u64 = 1024 * 1024;
 const MAX_SIGNER_LEN: usize = 256;
 const MAX_POLICY_VERSION_LEN: usize = 128;
+#[cfg(target_os = "macos")]
+const MACOS_SIP_SHELL_DIRS: &[&str] = &["/bin", "/usr/bin"];
 
 /// Authorized script trust tuple paired with the single canonical absolute
 /// executable path bound into `workflow_hash` and `capability.parameters`.
@@ -57,18 +60,6 @@ struct CanonicalWorkflowDoc<'a> {
     script_digest_source: &'static str,
     script_path: Option<&'a str>,
     script_sha256: &'a str,
-}
-
-#[derive(Serialize)]
-struct ProgramMetadataFingerprint {
-    ctime: i64,
-    ctime_nsec: i64,
-    dev: u64,
-    ino: u64,
-    mode: u32,
-    mtime: i64,
-    mtime_nsec: i64,
-    size: u64,
 }
 
 #[derive(Serialize)]
@@ -102,7 +93,7 @@ pub fn build_authorized_execution_spec_with_path(
             HostError::CapabilityDenied("resolved script program path must be valid UTF-8".into())
         })?
         .to_owned();
-    let (program_digest, program_digest_source) = compute_program_digest(&resolved_program)?;
+    let program_digest = compute_program_digest(&resolved_program)?;
     let script_path = discover_script_file(&spec.args);
     let (script_path_str, script_digest, digest_source) =
         compute_script_digest(script_path.as_deref(), &spec.args)?;
@@ -122,7 +113,7 @@ pub fn build_authorized_execution_spec_with_path(
         env_keys,
         program: &resolved_program_str,
         program_digest: &program_digest,
-        program_digest_source,
+        program_digest_source: "file",
         schema: WORKFLOW_SCHEMA,
         script_digest_source: digest_source,
         script_path: script_path_str.as_deref(),
@@ -239,6 +230,10 @@ pub(crate) fn broker_for_binding(
     broker
 }
 
+fn denied(msg: impl Into<String>) -> HostError {
+    HostError::CapabilityDenied(msg.into())
+}
+
 fn is_forbidden_sentinel(value: &str) -> bool {
     value.eq_ignore_ascii_case("local")
         || value.eq_ignore_ascii_case("script-host")
@@ -258,30 +253,33 @@ pub fn resolve_controlled_program(
         || program.contains('\0')
         || program.chars().any(char::is_control)
     {
-        return Err(HostError::CapabilityDenied("invalid script program".into()));
+        return Err(denied("invalid script program"));
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(program, "sh" | "/bin/sh" | "bash" | "/bin/bash") {
+        return resolve_macos_sip_shell(program);
     }
     if program.contains('/') || program.contains('\\') {
         let path = Path::new(program);
         if !path.is_absolute() {
-            return Err(HostError::CapabilityDenied(format!(
+            return Err(denied(format!(
                 "relative script program path `{program}` is forbidden"
             )));
         }
-        let canonical = fs::canonicalize(path).map_err(|error| {
-            HostError::CapabilityDenied(format!(
-                "script program `{program}` cannot be resolved: {error}"
+        let canonical = fs::canonicalize(path).map_err(|e| {
+            denied(format!(
+                "script program `{program}` cannot be resolved: {e}"
             ))
         })?;
         validate_canonical_executable(&canonical)?;
         return Ok(canonical);
     }
     let mut components = Path::new(program).components();
-    let is_bare_name = matches!(
+    if !matches!(
         (components.next(), components.next()),
         (Some(Component::Normal(_)), None)
-    );
-    if !is_bare_name {
-        return Err(HostError::CapabilityDenied(format!(
+    ) {
+        return Err(denied(format!(
             "invalid bare script program name `{program}`"
         )));
     }
@@ -289,118 +287,156 @@ pub fn resolve_controlled_program(
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             continue;
         }
-        let candidate = dir.join(program);
-        if let Ok(meta) = fs::metadata(&candidate)
-            && meta.is_file()
-            && (meta.permissions().mode() & 0o111) != 0
-        {
-            let canonical = fs::canonicalize(&candidate).map_err(|error| {
-                HostError::CapabilityDenied(format!(
-                    "resolved script program `{}` cannot be canonicalized: {error}",
-                    candidate.display()
-                ))
-            })?;
-            validate_canonical_executable(&canonical)?;
+        if let Some(canonical) = try_resolve_candidate(&dir.join(program))? {
             return Ok(canonical);
         }
     }
-    Err(HostError::CapabilityDenied(format!(
+    Err(denied(format!(
         "script program `{program}` not found in controlled PATH"
+    )))
+}
+
+fn try_resolve_candidate(candidate: &Path) -> Result<Option<PathBuf>, HostError> {
+    let Ok(meta) = fs::metadata(candidate) else {
+        return Ok(None);
+    };
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        return Ok(None);
+    }
+    let canonical = fs::canonicalize(candidate).map_err(|e| {
+        denied(format!(
+            "resolved script program `{}` cannot be canonicalized: {e}",
+            candidate.display()
+        ))
+    })?;
+    validate_canonical_executable(&canonical)?;
+    Ok(Some(canonical))
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_macos_sip_shell(program: &str) -> Result<PathBuf, HostError> {
+    let bare = match program {
+        "sh" | "/bin/sh" => "sh",
+        "bash" | "/bin/bash" => "bash",
+        _ => return Err(denied(format!("unsupported macOS SIP shell `{program}`"))),
+    };
+    for dir in MACOS_SIP_SHELL_DIRS {
+        if let Some(canonical) = try_resolve_candidate(&Path::new(dir).join(bare))? {
+            if !MACOS_SIP_SHELL_DIRS
+                .iter()
+                .any(|root| canonical.starts_with(root))
+            {
+                return Err(denied(format!(
+                    "macOS shell `{program}` resolved outside SIP-protected directories: {}",
+                    canonical.display()
+                )));
+            }
+            return Ok(canonical);
+        }
+    }
+    Err(denied(format!(
+        "macOS shell `{program}` not found in SIP-protected directories"
     )))
 }
 
 fn validate_canonical_executable(path: &Path) -> Result<(), HostError> {
     if !path.is_absolute() {
-        return Err(HostError::CapabilityDenied(format!(
+        return Err(denied(format!(
             "resolved script program `{}` is not absolute",
             path.display()
         )));
     }
     if path.to_str().is_none() {
-        return Err(HostError::CapabilityDenied(
-            "resolved script program path must be valid UTF-8".into(),
-        ));
+        return Err(denied("resolved script program path must be valid UTF-8"));
     }
-    let meta = fs::metadata(path).map_err(|error| {
-        HostError::CapabilityDenied(format!(
-            "resolved script program `{}` is not accessible: {error}",
+    let meta = fs::metadata(path).map_err(|e| {
+        denied(format!(
+            "resolved script program `{}` is not accessible: {e}",
             path.display()
         ))
     })?;
-    if !meta.is_file() {
-        return Err(HostError::CapabilityDenied(format!(
-            "resolved script program `{}` is not a regular file",
-            path.display()
-        )));
-    }
-    if (meta.permissions().mode() & 0o111) == 0 {
-        return Err(HostError::CapabilityDenied(format!(
-            "resolved script program `{}` is not executable",
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        return Err(denied(format!(
+            "resolved script program `{}` is not a regular executable file",
             path.display()
         )));
     }
     Ok(())
 }
 
-fn compute_program_digest(path: &Path) -> Result<(String, &'static str), HostError> {
-    match fs::File::open(path) {
-        Ok(file) => {
-            let meta = file.metadata().map_err(|error| {
-                HostError::CapabilityDenied(format!(
-                    "unable to inspect script program `{}`: {error}",
-                    path.display()
-                ))
-            })?;
-            if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
-                return Err(HostError::CapabilityDenied(format!(
-                    "script program `{}` is not a regular executable file",
-                    path.display()
-                )));
-            }
-            if meta.len() <= MAX_PROGRAM_HASH_BYTES {
-                let mut bytes = Vec::with_capacity(meta.len() as usize);
-                file.take(MAX_PROGRAM_HASH_BYTES + 1)
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() as u64 <= MAX_PROGRAM_HASH_BYTES {
-                    return Ok((sha256_hex(&bytes), "file"));
-                }
-            }
-            Ok((program_metadata_digest(&meta)?, "metadata"))
-        }
-        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-            let meta = fs::metadata(path).map_err(|meta_err| {
-                HostError::CapabilityDenied(format!(
-                    "unable to inspect script program `{}`: {meta_err}",
-                    path.display()
-                ))
-            })?;
-            if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
-                return Err(HostError::CapabilityDenied(format!(
-                    "script program `{}` is not a regular executable file",
-                    path.display()
-                )));
-            }
-            Ok((program_metadata_digest(&meta)?, "metadata"))
-        }
-        Err(error) => Err(HostError::CapabilityDenied(format!(
-            "unable to open script program `{}`: {error}",
-            path.display()
-        ))),
+fn compute_program_digest(path: &Path) -> Result<String, HostError> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .share_mode(1); // FILE_SHARE_READ
     }
-}
-
-fn program_metadata_digest(meta: &fs::Metadata) -> Result<String, HostError> {
-    let fingerprint = ProgramMetadataFingerprint {
-        ctime: meta.ctime(),
-        ctime_nsec: meta.ctime_nsec(),
-        dev: meta.dev(),
-        ino: meta.ino(),
-        mode: meta.mode(),
-        mtime: meta.mtime(),
-        mtime_nsec: meta.mtime_nsec(),
-        size: meta.size(),
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(denied(format!("program `{}` is a symlink", path.display())));
+        }
+        Err(e) => return Err(denied(format!("open `{}` failed: {e}", path.display()))),
     };
-    Ok(sha256_hex(&serde_json::to_vec(&fingerprint)?))
+    let fmeta = file
+        .metadata()
+        .map_err(|e| denied(format!("stat `{}` failed: {e}", path.display())))?;
+    if fmeta.file_type().is_symlink() || !fmeta.is_file() {
+        return Err(denied(format!("program `{}` not regular", path.display())));
+    }
+    #[cfg(unix)]
+    if (fmeta.permissions().mode() & 0o111) == 0 {
+        return Err(denied(format!(
+            "program `{}` not executable",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (fmeta.file_attributes() & 0x0400) != 0 {
+            return Err(denied(format!("program `{}` is reparse", path.display())));
+        }
+    }
+    let expected_len = fmeta.len();
+    if expected_len > MAX_PROGRAM_DIGEST_BYTES {
+        return Err(denied(format!(
+            "program `{}` exceeds {MAX_PROGRAM_DIGEST_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_read: u64 = 0;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(denied(format!("read `{}` failed: {e}", path.display()))),
+        };
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > MAX_PROGRAM_DIGEST_BYTES {
+            return Err(denied(format!(
+                "program `{}` grew past {MAX_PROGRAM_DIGEST_BYTES} bytes",
+                path.display()
+            )));
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total_read != expected_len {
+        return Err(denied(format!(
+            "program `{}` size changed ({total_read} != {expected_len})",
+            path.display()
+        )));
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn is_inline_code_flag(arg: &str) -> bool {
@@ -474,16 +510,14 @@ fn compute_dependency_lock_hash(
         match fs::symlink_metadata(&lock_path) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_file() {
-                    return Err(HostError::CapabilityDenied(
-                        "dependency.lock must be a regular non-symlink file".into(),
-                    ));
+                    return Err(denied("dependency.lock must be a regular non-symlink file"));
                 }
                 let bytes = read_bounded_regular_file(&lock_path, MAX_DEPENDENCY_LOCK_BYTES, true)?;
                 return Ok(sha256_hex(&bytes));
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(HostError::CapabilityDenied(format!(
+                return Err(denied(format!(
                     "unable to inspect dependency.lock: {error}"
                 )));
             }
@@ -505,9 +539,7 @@ fn read_bounded_regular_file(
     if forbid_symlink {
         let sym_meta = fs::symlink_metadata(path)?;
         if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
-            return Err(HostError::CapabilityDenied(
-                "file must be a regular non-symlink file".into(),
-            ));
+            return Err(denied("file must be a regular non-symlink file"));
         }
     }
     let mut options = fs::OpenOptions::new();
@@ -518,27 +550,23 @@ fn read_bounded_regular_file(
     let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if forbid_symlink && error.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(HostError::CapabilityDenied(
-                "file must be a regular non-symlink file".into(),
-            ));
+            return Err(denied("file must be a regular non-symlink file"));
         }
         Err(error) => return Err(HostError::Io(error)),
     };
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(HostError::CapabilityDenied(
-            "target path must be a regular file".into(),
-        ));
+        return Err(denied("target path must be a regular file"));
     }
     if meta.len() > max_bytes {
-        return Err(HostError::CapabilityDenied(format!(
+        return Err(denied(format!(
             "file exceeds maximum hashable size ({max_bytes} bytes)"
         )));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(max_bytes + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(HostError::CapabilityDenied(format!(
+        return Err(denied(format!(
             "file exceeds maximum hashable size ({max_bytes} bytes)"
         )));
     }
@@ -547,14 +575,14 @@ fn read_bounded_regular_file(
 
 fn validate_dependency_lock_hash(raw: &str) -> Result<String, HostError> {
     if raw.is_empty() || raw != raw.trim() || is_forbidden_sentinel(raw) {
-        return Err(HostError::CapabilityDenied(
-            "dependency_lock_hash must be a valid 64-hex SHA-256 digest".into(),
+        return Err(denied(
+            "dependency_lock_hash must be a valid 64-hex SHA-256 digest",
         ));
     }
     let hex_part = raw.strip_prefix(SHA256_PREFIX).unwrap_or(raw);
     if hex_part.len() != 64 || !hex_part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(HostError::CapabilityDenied(
-            "dependency_lock_hash must contain 64 hex characters".into(),
+        return Err(denied(
+            "dependency_lock_hash must contain 64 hex characters",
         ));
     }
     Ok(hex_part.to_ascii_lowercase())
@@ -570,8 +598,8 @@ fn validate_signer(signer: Option<&str>) -> Result<String, HostError> {
         || raw.chars().any(char::is_control)
         || is_forbidden_sentinel(raw)
     {
-        return Err(HostError::CapabilityDenied(
-            "signer must be a non-empty trimmed non-sentinel identifier".into(),
+        return Err(denied(
+            "signer must be a non-empty trimmed non-sentinel identifier",
         ));
     }
     Ok(raw.to_owned())
@@ -589,8 +617,8 @@ fn validate_policy_version(policy_version: Option<&str>) -> Result<String, HostE
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':'))
     {
-        return Err(HostError::CapabilityDenied(
-            "policy_version must be an explicit non-sentinel identifier".into(),
+        return Err(denied(
+            "policy_version must be an explicit non-sentinel identifier",
         ));
     }
     Ok(raw.to_owned())
@@ -675,17 +703,11 @@ mod tests {
         env_tampered
             .env
             .insert("LD_PRELOAD".into(), "/tmp/evil.so".into());
-        assert!(
-            server.authorize_spec(&env_tampered).is_err(),
-            "adding static env var must invalidate grant reuse"
-        );
+        assert!(server.authorize_spec(&env_tampered).is_err());
 
         let mut env_value_changed = next_keystroke;
         env_value_changed.env.insert("LANG".into(), "POSIX".into());
-        assert!(
-            server.authorize_spec(&env_value_changed).is_err(),
-            "mutating static env value must invalidate grant reuse"
-        );
+        assert!(server.authorize_spec(&env_value_changed).is_err());
     }
 
     #[test]
@@ -797,45 +819,26 @@ mod tests {
         base.grant_id = Some("g-tuple".into());
         server.authorize_spec(&base).expect("exact tuple allowed");
 
-        // 1. args modified
+        // 1. args, 2. signer, 3. capability params, 4. resource_scope, 5. policy_version
         let mut diff_args = base.clone();
         diff_args.args.push("--extra".into());
-        assert!(
-            server.authorize_spec(&diff_args).is_err(),
-            "modified args must break grant reuse"
-        );
+        assert!(server.authorize_spec(&diff_args).is_err());
 
-        // 2. signer modified
         let mut diff_signer = base.clone();
         diff_signer.signer = Some("org.sparkflow.other".into());
-        assert!(
-            server.authorize_spec(&diff_signer).is_err(),
-            "modified signer must break grant reuse"
-        );
+        assert!(server.authorize_spec(&diff_signer).is_err());
 
-        // 3. capability params modified (timeout_ms)
         let mut diff_params = base.clone();
         diff_params.timeout_ms = Some(100);
-        assert!(
-            server.authorize_spec(&diff_params).is_err(),
-            "modified timeout_ms params must break grant reuse"
-        );
+        assert!(server.authorize_spec(&diff_params).is_err());
 
-        // 4. resource_scope modified (same bytes, different script file path)
         let mut diff_scope = base.clone();
         diff_scope.args = vec![script_b.to_string_lossy().into_owned()];
-        assert!(
-            server.authorize_spec(&diff_scope).is_err(),
-            "modified resource_scope must break grant reuse"
-        );
+        assert!(server.authorize_spec(&diff_scope).is_err());
 
-        // 5. policy_version modified
         let mut diff_policy = base.clone();
         diff_policy.policy_version = Some("sparkflow.script-host.policy.v2".into());
-        assert!(
-            server.authorize_spec(&diff_policy).is_err(),
-            "modified policy_version must break grant reuse"
-        );
+        assert!(server.authorize_spec(&diff_policy).is_err());
     }
 
     #[test]
@@ -1072,5 +1075,94 @@ mod tests {
             server.authorize_spec(&granted_spec).is_err(),
             "in-place binary substitution must invalidate prior grant"
         );
+    }
+
+    #[test]
+    fn compute_program_digest_rejects_symlink_via_nofollow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real_tool");
+        let link = dir.path().join("link_tool");
+        write_executable(&real, "#!/bin/sh\necho ok\n");
+        symlink(&real, &link).expect("symlink");
+
+        let real_digest = compute_program_digest(&real).expect("real file hashes");
+        assert_eq!(real_digest, sha256_hex(b"#!/bin/sh\necho ok\n"));
+        let err =
+            compute_program_digest(&link).expect_err("symlink must be rejected by O_NOFOLLOW");
+        assert!(err.to_string().contains("symlink"));
+    }
+
+    #[test]
+    fn compute_program_digest_fails_closed_on_unreadable_execute_only_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exec_only = dir.path().join("exec_only");
+        fs::write(&exec_only, "#!/bin/sh\necho secret\n").expect("write exec_only");
+        fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o111)).expect("chmod 111");
+
+        let digest_res = compute_program_digest(&exec_only);
+        let auth_res = build_authorized_execution_spec_with_path(
+            &ScriptSpec::new(exec_only.to_string_lossy().into_owned()),
+            QUERY_TIMEOUT,
+            &default_controlled_path(),
+        );
+        let _ = fs::set_permissions(&exec_only, fs::Permissions::from_mode(0o755));
+
+        assert!(digest_res.is_err(), "0o111 executable must fail closed");
+        assert!(
+            auth_res.is_err(),
+            "authorization of unreadable 0o111 executable must fail closed"
+        );
+    }
+
+    #[test]
+    fn compute_program_digest_streams_full_five_mib_file_detecting_middle_mutation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("large_tool");
+        let mut payload = vec![b'A'; 5 * 1024 * 1024];
+        fs::write(&bin, &payload).expect("write 5 MiB binary");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+        let digest_v1 = compute_program_digest(&bin).expect("hash 5 MiB v1");
+        assert!(is_sha256_hex(&digest_v1));
+        assert_eq!(digest_v1, hex::encode(Sha256::digest(&payload)));
+
+        payload[2_621_440] ^= 0x01;
+        fs::write(&bin, &payload).expect("write mutated 5 MiB binary");
+        let digest_v2 = compute_program_digest(&bin).expect("hash 5 MiB v2");
+        assert_eq!(digest_v2, hex::encode(Sha256::digest(&payload)));
+        assert_ne!(
+            digest_v1, digest_v2,
+            "1-byte mid-file change must alter digest"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bare_and_bin_shells_resolve_strictly_under_sip_bin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_bin = dir.path().join("fake_bin");
+        fs::create_dir_all(&fake_bin).expect("mkdir fake_bin");
+        write_executable(&fake_bin.join("sh"), "#!/bin/sh\necho hijacked\n");
+        write_executable(&fake_bin.join("bash"), "#!/bin/sh\necho hijacked\n");
+
+        let poisoned_path = format!(
+            "{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            fake_bin.display()
+        );
+        for (prog, expected) in [
+            ("sh", Path::new("/bin/sh")),
+            ("/bin/sh", Path::new("/bin/sh")),
+            ("bash", Path::new("/bin/bash")),
+            ("/bin/bash", Path::new("/bin/bash")),
+        ] {
+            let resolved =
+                resolve_controlled_program(prog, &poisoned_path).expect("resolve SIP shell");
+            assert!(
+                resolved.starts_with("/bin"),
+                "`{prog}` must resolve strictly under /bin/, got {}",
+                resolved.display()
+            );
+            assert_eq!(resolved, expected);
+        }
     }
 }
