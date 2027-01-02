@@ -111,14 +111,6 @@ fn reap_direct_child_async(
     });
 }
 
-fn reap_pid_async(child_pid: u32, pid_guard: ChildPidGuard, frozen_script: FrozenScriptFile) {
-    submit_cleanup(move || {
-        kill_pid_tree(child_pid);
-        drop(pid_guard);
-        drop(frozen_script);
-    });
-}
-
 fn drain_stdout_bounded(
     out_rx: &mpsc::Receiver<Result<Vec<u8>, PluginError>>,
     drain_wait: Duration,
@@ -205,9 +197,9 @@ fn run_script_direct_inner(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn()?;
-    let child_pid = child.id();
-    let pid_guard = core.bind_child_slot(reservation, &mut child)?;
+    let child = cmd.spawn()?;
+    let (mut child, pid_guard, frozen_script) =
+        core.bind_child_slot_with(reservation, child, frozen_script, drop)?;
     let Some(stdout) = child.stdout.take() else {
         reap_direct_child_async(child, pid_guard, frozen_script);
         return Err(PluginError::Execution("no stdout".into()));
@@ -240,17 +232,17 @@ fn run_script_direct_inner(
     let bytes = match out_rx.try_recv() {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(err)) => {
-            reap_pid_async(child_pid, pid_guard, frozen_script);
+            reap_direct_child_async(child, pid_guard, frozen_script);
             return Err(err);
         }
         Err(mpsc::TryRecvError::Disconnected) => {
-            reap_pid_async(child_pid, pid_guard, frozen_script);
+            reap_direct_child_async(child, pid_guard, frozen_script);
             return Err(timed_out());
         }
         Err(mpsc::TryRecvError::Empty) => {
             let drain_wait = rem_now().min(Duration::from_millis(10));
             if drain_wait.is_zero() {
-                reap_pid_async(child_pid, pid_guard, frozen_script);
+                reap_direct_child_async(child, pid_guard, frozen_script);
                 return Err(timed_out());
             }
             match drain_stdout_bounded(
@@ -261,7 +253,7 @@ fn run_script_direct_inner(
             ) {
                 Ok(bytes) => bytes,
                 Err(err) => {
-                    reap_pid_async(child_pid, pid_guard, frozen_script);
+                    reap_direct_child_async(child, pid_guard, frozen_script);
                     return Err(err);
                 }
             }
@@ -356,9 +348,9 @@ pub(crate) fn invoke_script_plugin(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn()?;
-    let child_pid = child.id();
-    let pid_guard = core.bind_child_slot(reservation, &mut child)?;
+    let child = cmd.spawn()?;
+    let (mut child, pid_guard, frozen_script) =
+        core.bind_child_slot_with(reservation, child, frozen_script, drop)?;
     let Some(stdout) = child.stdout.take() else {
         reap_direct_child_async(child, pid_guard, frozen_script);
         return Err(PluginError::Execution("no stdout".into()));
@@ -391,23 +383,23 @@ pub(crate) fn invoke_script_plugin(
     let bytes = match out_rx.try_recv() {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(err)) => {
-            reap_pid_async(child_pid, pid_guard, frozen_script);
+            reap_direct_child_async(child, pid_guard, frozen_script);
             return Err(err);
         }
         Err(mpsc::TryRecvError::Disconnected) => {
-            reap_pid_async(child_pid, pid_guard, frozen_script);
+            reap_direct_child_async(child, pid_guard, frozen_script);
             return Err(timed_out());
         }
         Err(mpsc::TryRecvError::Empty) => {
             let drain_wait = rem_now().min(Duration::from_millis(10));
             if drain_wait.is_zero() {
-                reap_pid_async(child_pid, pid_guard, frozen_script);
+                reap_direct_child_async(child, pid_guard, frozen_script);
                 return Err(timed_out());
             }
             match drain_stdout_bounded(&out_rx, drain_wait, || core.is_shutting_down(), timed_out) {
                 Ok(bytes) => bytes,
                 Err(err) => {
-                    reap_pid_async(child_pid, pid_guard, frozen_script);
+                    reap_direct_child_async(child, pid_guard, frozen_script);
                     return Err(err);
                 }
             }
@@ -545,8 +537,8 @@ fn connect_script_host(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    let mut child = cmd.spawn().ok()?;
-    let pid_guard = core.bind_child_slot(reservation, &mut child).ok()?;
+    let child = cmd.spawn().ok()?;
+    let (mut child, pid_guard) = core.bind_child_slot(reservation, child, None).ok()?;
     let Some(out) = child.stdout.take() else {
         reap_script_child_async(child, pid_guard);
         return None;
