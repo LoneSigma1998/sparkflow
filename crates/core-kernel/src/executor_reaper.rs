@@ -25,7 +25,7 @@ pub(crate) const PIPE_DRAIN_INITIAL_GRACE: Duration = Duration::from_millis(50);
 pub(crate) const PIPE_DRAIN_FIRST_KILL_GRACE: Duration = Duration::from_millis(150);
 pub(crate) const PIPE_DRAIN_SECOND_KILL_GRACE: Duration = Duration::from_millis(50);
 const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const MAX_PENDING_PIPE_TEARDOWNS: usize = 256;
+pub(crate) const MAX_PENDING_PIPE_TEARDOWNS: usize = 256;
 
 /// Owned teardown record transferred by value to [`PipeTeardownReaper`] when a
 /// pipe worker remains blocked past the bounded action-path wait window.
@@ -38,6 +38,7 @@ pub(crate) struct PendingPipeTeardown {
 struct ReaperState {
     queue: Mutex<VecDeque<PendingPipeTeardown>>,
     cvar: Condvar,
+    shutdown: AtomicBool,
     pending: AtomicUsize,
     enqueued_total: AtomicU64,
     joined_total: AtomicU64,
@@ -49,6 +50,7 @@ impl ReaperState {
         Self {
             queue: Mutex::new(VecDeque::with_capacity(16)),
             cvar: Condvar::new(),
+            shutdown: AtomicBool::new(false),
             pending: AtomicUsize::new(0),
             enqueued_total: AtomicU64::new(0),
             joined_total: AtomicU64::new(0),
@@ -58,6 +60,10 @@ impl ReaperState {
 
     fn join_ready_batch(&self, ready: Vec<PendingPipeTeardown>) {
         for item in ready {
+            debug_assert!(
+                item.handle.is_finished(),
+                "join_ready_batch must only join already-finished JoinHandles"
+            );
             let pid = item.child_pid;
             let _ = item.handle.join();
             self.last_reaped_pid.store(pid, Ordering::Release);
@@ -71,6 +77,7 @@ impl ReaperState {
 /// descriptors are still held open by escaped descendants.
 pub(crate) struct PipeTeardownReaper {
     state: Arc<ReaperState>,
+    max_pending: usize,
 }
 
 static GLOBAL_PIPE_TEARDOWN_REAPER: OnceLock<PipeTeardownReaper> = OnceLock::new();
@@ -82,22 +89,35 @@ impl PipeTeardownReaper {
     }
 
     fn spawn() -> Self {
+        Self::spawn_with_capacity(MAX_PENDING_PIPE_TEARDOWNS)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_capacity(max_pending: usize) -> Self {
+        Self::spawn_with_capacity(max_pending)
+    }
+
+    fn spawn_with_capacity(max_pending: usize) -> Self {
         let state = Arc::new(ReaperState::new());
         let worker_state = Arc::clone(&state);
         // Best-effort single background reaper thread; if OS thread creation fails,
-        // `enqueue` still retains `JoinHandle` ownership and sweeps finished items.
+        // `enqueue` and `sweep_finished` still retain `JoinHandle` ownership and
+        // join finished items without blocking.
         let _ = thread::Builder::new()
             .name("sf-pipe-reaper".into())
             .spawn(move || reaper_loop(worker_state));
-        Self { state }
+        Self { state, max_pending }
     }
 
-    /// Transfers ownership of `item` into the bounded reaper queue without
-    /// blocking on an unbounded `join()` or silently detaching the `JoinHandle`.
+    /// Transfers ownership of `item` into the background reaper queue without
+    /// ever blocking on an unbounded `join()` or silently detaching the `JoinHandle`.
+    ///
+    /// Only already-finished handles (`handle.is_finished() == true`) are joined
+    /// synchronously in O(1); all still-running handles remain owned in
+    /// `ReaperState` until `reaper_loop` observes `is_finished() == true`.
     pub(crate) fn enqueue(&self, item: PendingPipeTeardown) {
         item.cancel.store(true, Ordering::Release);
         let mut ready = Vec::new();
-        let mut overflow_oldest = None;
         {
             let mut guard = self
                 .state
@@ -105,30 +125,36 @@ impl PipeTeardownReaper {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             extract_finished(&mut guard, &mut ready);
-            if guard.len() >= MAX_PENDING_PIPE_TEARDOWNS {
-                let (next_guard, _) = self
-                    .state
-                    .cvar
-                    .wait_timeout(guard, REAPER_POLL_INTERVAL)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard = next_guard;
-                extract_finished(&mut guard, &mut ready);
-                if guard.len() >= MAX_PENDING_PIPE_TEARDOWNS {
-                    overflow_oldest = guard.pop_front();
-                }
-            }
             guard.push_back(item);
             self.state.pending.fetch_add(1, Ordering::AcqRel);
             self.state.enqueued_total.fetch_add(1, Ordering::AcqRel);
             self.state.cvar.notify_one();
         }
-        self.state.join_ready_batch(ready);
-        if let Some(oldest) = overflow_oldest {
-            self.state.join_ready_batch(vec![oldest]);
+        if !ready.is_empty() {
+            self.state.join_ready_batch(ready);
         }
     }
 
-    #[cfg(test)]
+    /// Performs a non-blocking sweep of any already-finished handles in the queue.
+    pub(crate) fn sweep_finished(&self) {
+        let mut ready = Vec::new();
+        {
+            let mut guard = self
+                .state
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            extract_finished(&mut guard, &mut ready);
+        }
+        if !ready.is_empty() {
+            self.state.join_ready_batch(ready);
+        }
+    }
+
+    pub(crate) fn max_pending(&self) -> usize {
+        self.max_pending
+    }
+
     pub(crate) fn pending_count(&self) -> usize {
         self.state.pending.load(Ordering::Acquire)
     }
@@ -141,6 +167,20 @@ impl PipeTeardownReaper {
     #[cfg(test)]
     pub(crate) fn joined_count(&self) -> u64 {
         self.state.joined_total.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for PipeTeardownReaper {
+    fn drop(&mut self) {
+        {
+            let _guard = self
+                .state
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.state.shutdown.store(true, Ordering::Release);
+        }
+        self.state.cvar.notify_all();
     }
 }
 
@@ -169,6 +209,9 @@ fn reaper_loop(state: Arc<ReaperState>) {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             while guard.is_empty() {
+                if state.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
                 guard = state
                     .cvar
                     .wait(guard)

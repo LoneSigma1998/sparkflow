@@ -15,13 +15,16 @@ use std::{
 };
 use thiserror::Error;
 
-pub(crate) use crate::executor_reaper::{finish_stderr_drainer, finish_stdin_writer};
+pub(crate) use crate::executor_reaper::{
+    MAX_PENDING_PIPE_TEARDOWNS, PipeTeardownReaper, finish_stderr_drainer, finish_stdin_writer,
+};
 pub use crate::executor_validation::{validate_https_url, validate_path};
 #[cfg(any(windows, test))]
 pub(crate) use crate::executor_win_root::is_under_windows_system_root;
 use crate::executor_win_root::is_windows_absolute_path;
 pub use crate::executor_win_root::{
-    immutable_windows_system_root, trusted_windows_system_exe, validate_windows_system_executable,
+    immutable_windows_system_root, set_verified_windows_system_root, trusted_windows_system_exe,
+    validate_windows_system_executable,
 };
 
 const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
@@ -670,6 +673,19 @@ fn spawn_stdin_writer(
     Ok((rx, handle))
 }
 
+pub(crate) fn check_reaper_admission(reaper: &PipeTeardownReaper) -> Result<(), ActionError> {
+    let cap = reaper.max_pending().min(MAX_PENDING_PIPE_TEARDOWNS);
+    if reaper.pending_count() >= cap {
+        reaper.sweep_finished();
+        if reaper.pending_count() >= cap {
+            return Err(ActionError::ExecutionFailed(
+                "pipe teardown reaper at capacity; refusing new wait-with-timeout command".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
     #[cfg(windows)]
     {
@@ -690,6 +706,7 @@ fn run_command_spec(spec: &CommandSpec) -> Result<(), ActionError> {
     }
     match spec.launch_mode {
         LaunchMode::WaitWithTimeout(timeout) => {
+            check_reaper_admission(PipeTeardownReaper::global())?;
             let deadline = Instant::now() + timeout;
             #[cfg(unix)]
             {
