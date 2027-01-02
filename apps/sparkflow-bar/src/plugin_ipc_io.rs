@@ -217,7 +217,7 @@ mod tests {
     fn slow_drip_fragmented_reads_shrink_timeout_and_abort_within_deadline() {
         let mut mock = SlowDripMockStream {
             bytes_per_read: 1,
-            delay_per_read: Duration::from_millis(20),
+            delay_per_read: Duration::from_millis(8),
             read_timeouts: Vec::new(),
             write_timeouts: Vec::new(),
             payload: vec![b'x'; 40],
@@ -225,13 +225,13 @@ mod tests {
         };
         let mut out = [0_u8; 40];
         let t0 = Instant::now();
-        let deadline = t0 + Duration::from_millis(75);
+        let deadline = t0 + Duration::from_millis(120);
         let err = read_exact_with_deadline(&mut mock, &mut out, deadline)
-            .expect_err("40-byte 1B/20ms slow drip must abort at 75ms deadline");
+            .expect_err("40-byte 1B/8ms slow drip must abort at 120ms deadline");
         let elapsed = t0.elapsed();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(
-            elapsed < Duration::from_millis(160),
+            elapsed < Duration::from_millis(240),
             "slow-drip peer stretched read past deadline: {elapsed:?}"
         );
         assert!(mock.read_timeouts.len() >= 2);

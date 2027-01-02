@@ -44,7 +44,7 @@ jobs:
           fi
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo build -p sparkflow-wasm-host --locked
+          cargo build -p sparkflow-wasm-host -p sparkflow-script-host --locked
           cargo test --workspace --locked -- --test-threads=2
 
   studio-web:

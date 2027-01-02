@@ -656,9 +656,9 @@ fn measure_steady_state_multiturn(
     let engine = SearchEngine::new(combined_items, 64);
     let hot_queries = ["workflow", "文件 整理", "build rls", "🚀"];
     let clipboard_queries = [
-        "https://sparkflow.dev/docs",
+        "Clipboard URL",
         "smart-clipboard-json",
-        "会议纪要",
+        "剪贴板会议纪要",
         "cargo test -p sparkflow-bar",
     ];
 

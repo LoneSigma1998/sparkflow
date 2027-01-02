@@ -119,7 +119,9 @@ impl Drop for IrpSlotReservation<'_> {
 
 #[cfg(any(windows, test))]
 pub(crate) mod win_helpers {
-    use super::{FILE_FLAG_FIRST_PIPE_INSTANCE, OVERLAPPED_CANCEL_WAIT_MS};
+    use super::FILE_FLAG_FIRST_PIPE_INSTANCE;
+    #[cfg(test)]
+    use super::OVERLAPPED_CANCEL_WAIT_MS;
     use std::time::Duration;
 
     pub(crate) const WIN32_INFINITE: u32 = 0xFFFF_FFFF;

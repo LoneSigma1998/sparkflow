@@ -375,16 +375,13 @@ pub fn resolve_controlled_program(
 }
 
 fn is_executable_metadata(meta: &fs::Metadata) -> bool {
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
-        (meta.permissions().mode() & 0o111) != 0
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
