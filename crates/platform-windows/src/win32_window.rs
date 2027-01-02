@@ -111,6 +111,7 @@ pub(crate) struct PanelRuntimeState {
     decisions: Option<DecisionSink>,
     open_studio: Option<OpenStudioCallback>,
     should_hide_hook: Option<ShouldHideHook>,
+    refresh_handle: Option<crate::types::PanelRefreshHandle>,
     pub(crate) clipboard_worker: Option<WindowsClipboardWorker>,
     pub(crate) clipboard_tick_sender: Option<ClipboardTickSender>,
     pub(crate) media_cache: WinMediaCache,
@@ -505,6 +506,9 @@ impl PanelRuntimeState {
     }
 
     pub(crate) fn cleanup_resources(&mut self) {
+        if let Some(handle) = self.refresh_handle.take() {
+            handle.unbind();
+        }
         self.hwnd_atomic.store(0, Ordering::Release);
         if !self.hwnd.is_null() {
             clear_panel_hwnd(self.hwnd);
@@ -714,6 +718,7 @@ impl PanelWindowGuard {
             decisions,
             open_studio: options.open_studio,
             should_hide_hook: options.should_hide_hook,
+            refresh_handle: options.refresh_handle,
             clipboard_worker: None,
             clipboard_tick_sender: None,
             media_cache,
@@ -734,6 +739,10 @@ impl PanelWindowGuard {
         }));
 
         let mut guard = Self { state_ptr };
+        let bound_refresh = guard.state().refresh_callback();
+        if let Some(handle) = guard.state().refresh_handle.as_ref() {
+            handle.bind(bound_refresh);
+        }
         unsafe {
             let _ = set_window_long_ptr(hwnd, GWLP_USERDATA, state_ptr as isize);
             let _ = set_window_long_ptr(edit_hwnd, GWLP_USERDATA, state_ptr as isize);

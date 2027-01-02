@@ -327,11 +327,11 @@ pub use render_plan::{
 };
 pub use types::{
     ClipboardEventSink, DecisionSink, IntentSink, MAX_CLIPBOARD_TEXT_BYTES, NativeClipboardEvent,
-    OpenStudioCallback, PASSWORD_MANAGER_PROCESSES, RefreshCallback, RenderMetrics, RenderMode,
-    ResidentOptions, SENSITIVE_CLIPBOARD_FORMATS, ScreenshotResult, ShouldHideHook, SnapshotSource,
-    Win32HotkeySpec, build_clipboard_event, encode_rgba_png, extract_copy_text, hotkey_mod,
-    is_password_manager_process, is_sensitive_clipboard_formats, is_supported_media_file_path,
-    parse_hotkey,
+    OpenStudioCallback, PASSWORD_MANAGER_PROCESSES, PanelRefreshHandle, RefreshCallback,
+    RenderMetrics, RenderMode, ResidentOptions, SENSITIVE_CLIPBOARD_FORMATS, ScreenshotResult,
+    ShouldHideHook, SnapshotSource, Win32HotkeySpec, build_clipboard_event, encode_rgba_png,
+    extract_copy_text, hotkey_mod, is_password_manager_process, is_sensitive_clipboard_formats,
+    is_supported_media_file_path, parse_hotkey,
 };
 pub use uia::{UiaControlType, UiaNode, UiaToggleState, UiaTree, build_uia_tree};
 pub use viewport::{

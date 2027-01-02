@@ -6,7 +6,7 @@
 //! compile and test the exact same public API contract deterministically.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sparkflow_ui_protocol::{
@@ -138,6 +138,57 @@ impl NativeClipboardEvent {
     }
 }
 
+/// Thread-safe handle for requesting a Win32 panel repaint from off-UI threads
+/// (for example after an asynchronous copy-only paste-delivery notice).
+#[derive(Clone, Default)]
+pub struct PanelRefreshHandle {
+    on_refresh: Arc<Mutex<Option<RefreshCallback>>>,
+}
+
+impl PanelRefreshHandle {
+    /// Creates an initially unbound refresh handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Binds the live Win32 `WM_APP_REFRESH` callback to this handle.
+    pub fn bind(&self, on_refresh: RefreshCallback) {
+        if let Ok(mut slot) = self.on_refresh.lock() {
+            *slot = Some(on_refresh);
+        }
+    }
+
+    /// Detaches the callback on panel teardown so no stale `HWND` is retained.
+    pub fn unbind(&self) {
+        if let Ok(mut slot) = self.on_refresh.lock() {
+            *slot = None;
+        }
+    }
+
+    /// Requests a panel repaint from the latest snapshot on the Win32 UI thread.
+    pub fn refresh(&self) {
+        let cb = self
+            .on_refresh
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(Arc::clone));
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+impl fmt::Debug for PanelRefreshHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bound = self.on_refresh.lock().ok().is_some_and(|s| s.is_some());
+        formatter
+            .debug_struct("PanelRefreshHandle")
+            .field("bound", &bound)
+            .finish()
+    }
+}
+
 /// Configuration for running Sparkflow as a resident Windows launcher with a
 /// system tray icon, dual global hotkeys, adaptive Dark/Light theming, and live
 /// clipboard monitoring.
@@ -160,6 +211,8 @@ pub struct ResidentOptions {
     /// Optional live Win32 clipboard listener sink pushed to the runtime when
     /// `WM_CLIPBOARDUPDATE` fires.
     pub on_clipboard_event: Option<ClipboardEventSink>,
+    /// Optional thread-safe refresh handle bound to the live panel's `WM_APP_REFRESH`.
+    pub refresh_handle: Option<PanelRefreshHandle>,
 }
 
 impl Default for ResidentOptions {
@@ -172,6 +225,7 @@ impl Default for ResidentOptions {
             open_studio: None,
             should_hide_hook: None,
             on_clipboard_event: None,
+            refresh_handle: None,
         }
     }
 }
@@ -218,6 +272,12 @@ impl ResidentOptions {
         self.on_clipboard_event = Some(sink);
         self
     }
+
+    #[must_use]
+    pub fn with_refresh_handle(mut self, handle: PanelRefreshHandle) -> Self {
+        self.refresh_handle = Some(handle);
+        self
+    }
 }
 
 impl fmt::Debug for ResidentOptions {
@@ -231,6 +291,7 @@ impl fmt::Debug for ResidentOptions {
             .field("open_studio", &self.open_studio.is_some())
             .field("should_hide_hook", &self.should_hide_hook.is_some())
             .field("on_clipboard_event", &self.on_clipboard_event.is_some())
+            .field("refresh_handle", &self.refresh_handle.is_some())
             .finish()
     }
 }

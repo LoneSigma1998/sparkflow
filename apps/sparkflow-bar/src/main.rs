@@ -170,10 +170,16 @@ fn windows_paste_feedback(
 fn handle_windows_paste_outcome(
     runtime: &dyn BarRuntime,
     result: Result<sparkflow_platform_windows::PasteDeliveryOutcome, String>,
+    refresh_handle: &sparkflow_platform_windows::PanelRefreshHandle,
 ) -> bool {
     if let Some((title, body)) = windows_paste_feedback(result) {
         eprintln!("sparkflow-bar: {title}: {body}");
-        runtime.report_paste_delivery_notice(title.to_owned(), body);
+        let refresh = refresh_handle.clone();
+        runtime.report_paste_delivery_notice_with_refresh(
+            title.to_owned(),
+            body,
+            Some(Arc::new(move || refresh.refresh())),
+        );
         return false;
     }
     true
@@ -314,18 +320,46 @@ fn main() {
         });
         let hide_runtime = Arc::clone(&runtime);
         let studio_launcher = Arc::clone(&open_studio);
+        let refresh_handle = sparkflow_platform_macos::PanelRefreshHandle::new();
+        let paste_refresh_handle = refresh_handle.clone();
         let should_hide_hook: sparkflow_platform_macos::ShouldHideHook = Arc::new(move || {
             if hide_runtime.consume_open_studio_request() {
                 studio_launcher();
             }
             if let Some(paste_text) = hide_runtime.consume_paste_to_frontmost_text() {
+                use std::sync::atomic::{AtomicBool, Ordering};
+
+                let in_sync_phase = Arc::new(AtomicBool::new(true));
+                let in_sync_phase_cb = Arc::clone(&in_sync_phase);
+                let sync_keep_open = Arc::new(AtomicBool::new(false));
+                let sync_keep_open_cb = Arc::clone(&sync_keep_open);
                 let feedback_runtime = Arc::clone(&hide_runtime);
+                let notice_refresh = paste_refresh_handle.clone();
                 sparkflow_platform_macos::paste_to_previous_app_async(&paste_text, move |result| {
                     if let Some((title, body)) = macos_paste_feedback(result) {
                         eprintln!("sparkflow-bar: {title}: {body}");
-                        feedback_runtime.report_paste_delivery_notice(title.to_owned(), body);
+                        let was_sync = in_sync_phase_cb.load(Ordering::Acquire);
+                        if was_sync {
+                            sync_keep_open_cb.store(true, Ordering::Release);
+                        }
+                        let refresh = notice_refresh.clone();
+                        feedback_runtime.report_paste_delivery_notice_with_refresh(
+                            title.to_owned(),
+                            body,
+                            Some(Arc::new(move || {
+                                if was_sync {
+                                    refresh.refresh();
+                                } else {
+                                    refresh.show_and_refresh();
+                                }
+                            })),
+                        );
                     }
                 });
+                in_sync_phase.store(false, Ordering::Release);
+                if sync_keep_open.load(Ordering::Acquire) {
+                    return false;
+                }
             }
             hide_runtime.should_hide_after_action()
         });
@@ -336,7 +370,8 @@ fn main() {
             .with_enable_hotkey(!options.no_hotkey)
             .with_theme_mode(native_theme_mode(options.theme))
             .with_open_studio(open_studio)
-            .with_should_hide_hook(should_hide_hook);
+            .with_should_hide_hook(should_hide_hook)
+            .with_refresh_handle(refresh_handle);
         if let Some(kr) = kernel_runtime {
             let clipboard_sink: sparkflow_platform_macos::ClipboardEventSink =
                 Arc::new(move |event| {
@@ -421,6 +456,8 @@ fn main() {
         });
         let hide_runtime = Arc::clone(&runtime);
         let studio_launcher = Arc::clone(&open_studio);
+        let win_refresh_handle = sparkflow_platform_windows::PanelRefreshHandle::new();
+        let paste_refresh_handle = win_refresh_handle.clone();
         let should_hide_hook: sparkflow_platform_windows::ShouldHideHook = Arc::new(move || {
             if hide_runtime.consume_open_studio_request() {
                 studio_launcher();
@@ -428,14 +465,19 @@ fn main() {
             if let Some(paste_text) = hide_runtime.consume_paste_to_frontmost_text() {
                 let result =
                     sparkflow_platform_windows::paste_to_previous_app_detailed(&paste_text);
-                if !handle_windows_paste_outcome(hide_runtime.as_ref(), result) {
+                if !handle_windows_paste_outcome(
+                    hide_runtime.as_ref(),
+                    result,
+                    &paste_refresh_handle,
+                ) {
                     return false;
                 }
             }
             hide_runtime.should_hide_after_action()
         });
         let mut resident_options =
-            build_win_resident_options(&options, open_studio, should_hide_hook);
+            build_win_resident_options(&options, open_studio, should_hide_hook)
+                .with_refresh_handle(win_refresh_handle);
         if let Some(kr) = kernel_runtime {
             let clipboard_sink: sparkflow_platform_windows::ClipboardEventSink =
                 Arc::new(move |event| {
@@ -635,17 +677,28 @@ mod tests {
         assert!(body.contains("clipboard locked"));
 
         let runtime = LocalSnapshotRuntime::new(demo_snapshot(ScreenshotMode::List));
+        let refresh = sparkflow_platform_windows::PanelRefreshHandle::new();
+        let refresh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&refresh_hits);
+        refresh.bind(Arc::new(move || {
+            hits_cb.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }));
         assert!(handle_windows_paste_outcome(
             &runtime,
-            Ok(PasteDeliveryOutcome::Pasted)
+            Ok(PasteDeliveryOutcome::Pasted),
+            &refresh,
+        ));
+        assert_eq!(refresh_hits.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(!handle_windows_paste_outcome(
+            &runtime,
+            Ok(PasteDeliveryOutcome::CopiedOnlyForegroundLost),
+            &refresh,
         ));
         assert!(!handle_windows_paste_outcome(
             &runtime,
-            Ok(PasteDeliveryOutcome::CopiedOnlyForegroundLost)
+            Ok(PasteDeliveryOutcome::CopiedOnlyWriteFailed),
+            &refresh,
         ));
-        assert!(!handle_windows_paste_outcome(
-            &runtime,
-            Ok(PasteDeliveryOutcome::CopiedOnlyWriteFailed)
-        ));
+        assert_eq!(refresh_hits.load(std::sync::atomic::Ordering::Acquire), 2);
     }
 }
