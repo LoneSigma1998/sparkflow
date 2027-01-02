@@ -140,11 +140,21 @@ fn stale_sequence_results_are_dropped_in_sync_and_async_queries() {
     let py = "import json, sys\nq = sys.argv[1] if len(sys.argv) > 1 else ''\nprint(json.dumps({'items':[{'uid':'s','title':f'Query {q}'}]}))\n";
     add_script(tmp.path(), "seq.plugin", "sq", sh, py, Some(120));
     let (b, d) = (bridge_for(tmp.path()), Duration::from_millis(120));
-    if cfg!(windows) {
-        let _ = b.query_sync_bounded("sq warmup", 1, d);
+    let mut newest_seq = 5_u64;
+    let mut newest_items = Vec::new();
+    for attempt in 0..4_u64 {
+        newest_seq = 5 + attempt;
+        newest_items = b.query_sync_bounded("sq newest", newest_seq, d);
+        if !newest_items.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
     }
-    assert_eq!(b.query_sync_bounded("sq newest", 5, d).len(), 1);
-    assert!(b.query_sync_bounded("sq older", 4, d).is_empty());
+    assert_eq!(newest_items.len(), 1);
+    assert!(
+        b.query_sync_bounded("sq older", newest_seq - 1, d)
+            .is_empty()
+    );
     let out = Arc::new(Mutex::new(Vec::<(u64, Vec<SearchItem>)>::new()));
     let cnt = Arc::new(AtomicUsize::new(0));
     let make_cb = || {

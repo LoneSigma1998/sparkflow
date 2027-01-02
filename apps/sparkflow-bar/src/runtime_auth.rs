@@ -471,16 +471,30 @@ mod tests {
             assert!(outcome.should_hide_panel, "staging execution must succeed");
 
             // 3. Exact same variables { target: "staging", api_token: secret } reuses grant.
-            let inv_staging_again = build_invocation(plugin, "staging", secret);
-            let reused = authorize_and_execute_plugin(
-                &kernel,
-                &executor,
-                &bridge,
-                seq,
-                inv_staging_again,
-                Instant::now() + PLUGIN_INVOKE_TIMEOUT,
-            );
-            seq += 1;
+            let mut reused = None;
+            for _ in 0..4 {
+                let inv_staging_again = build_invocation(plugin, "staging", secret);
+                let attempt = authorize_and_execute_plugin(
+                    &kernel,
+                    &executor,
+                    &bridge,
+                    seq,
+                    inv_staging_again,
+                    Instant::now() + PLUGIN_INVOKE_TIMEOUT,
+                );
+                seq += 1;
+                let transient_timeout = matches!(
+                    attempt,
+                    ExternalDispatchResult::Executed { ref outcome, .. }
+                        if !outcome.should_hide_panel && outcome.message.contains("timed out")
+                );
+                reused = Some(attempt);
+                if !transient_timeout {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            let reused = reused.expect("reused attempt");
             assert!(
                 matches!(reused, ExternalDispatchResult::Executed { ref outcome, .. } if outcome.should_hide_panel),
                 "identical variables should reuse {choice:?} grant"

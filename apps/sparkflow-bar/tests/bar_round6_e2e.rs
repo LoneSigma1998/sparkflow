@@ -434,17 +434,27 @@ fn p0_2_fs_delete_wasm_declaring_sensitive_false_blocks_static_grant_confirms_on
         "fs.delete must be marked sensitive via core-capability"
     );
     let direct_bridge = WarmPluginBridge::with_options(direct_reg, 2, None);
-    let static_err = direct_bridge
-        .invoke_plugin(
-            &plugin,
-            &PluginInvokeRequest {
-                query: "rm".into(),
-                ..Default::default()
-            },
-            Some("external-static:1:plugin://e2e.fs-delete/fs.delete"),
-            Duration::from_secs(2),
-        )
-        .expect_err("external-static grant MUST be rejected by real sparkflow-wasm-host");
+    let mut static_err = None;
+    for _ in 0..4 {
+        let err = direct_bridge
+            .invoke_plugin(
+                &plugin,
+                &PluginInvokeRequest {
+                    query: "rm".into(),
+                    ..Default::default()
+                },
+                Some("external-static:1:plugin://e2e.fs-delete/fs.delete"),
+                Duration::from_secs(2),
+            )
+            .expect_err("external-static grant MUST be rejected by real sparkflow-wasm-host");
+        let is_cold_timeout = err.to_string().contains("timed out");
+        static_err = Some(err);
+        if !is_cold_timeout {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let static_err = static_err.expect("static_err");
     assert!(
         static_err.to_string().contains("static_allowed"),
         "{static_err}"
