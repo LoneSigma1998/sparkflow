@@ -30,12 +30,11 @@ fn shell_program_and_echo_json_args() -> (&'static str, Vec<String>) {
 
 #[cfg(windows)]
 fn shell_program_and_echo_json_args() -> (&'static str, Vec<String>) {
+    // Pass JSON via a non-sensitive env var so `cmd.exe /C echo %SF_XPLAT_JSON%`
+    // has zero quote-escaping ambiguity across Win32 CRT quoting vs `cmd.exe`.
     (
         "cmd.exe",
-        vec![
-            "/C".into(),
-            "echo {\"items\":[{\"title\":\"CrossPlatform\",\"arg\":\"ok\"}]}".into(),
-        ],
+        vec!["/C".into(), "echo".into(), "%SF_XPLAT_JSON%".into()],
     )
 }
 
@@ -65,6 +64,11 @@ fn server_and_client_work_natively_over_local_ipc_on_unix_and_windows() {
     let (program, args) = shell_program_and_echo_json_args();
     let mut query_spec = ScriptSpec::new(program);
     query_spec.args = args;
+    #[cfg(windows)]
+    query_spec.env.insert(
+        "SF_XPLAT_JSON".into(),
+        r#"{"items":[{"title":"CrossPlatform","arg":"ok"}]}"#.into(),
+    );
     let (output, alfred) = client
         .query_alfred_filter("xplat-alfred", query_spec)
         .expect("query alfred filter");
