@@ -1,27 +1,40 @@
-//! Authenticated cross-process Core Approved Grant Tokens (`P1-9`).
+//! Authenticated cross-process Core Approved Grant Tokens (`P1-9`, `P0-2` v2).
 //!
 //! When Core approves a `PermissionConfirm` dialog, Core mints a short-lived,
-//! single-use [`ApprovedGrantToken`] authenticated with HMAC-SHA256 using the
-//! per-launch IPC `session_token` shared between Core and `sparkflow-wasm-host`.
-//! `sparkflow-wasm-host` verifies the MAC in constant time, enforces TTL and
-//! clock-skew ceilings, checks workflow/capability/params binding, and rejects
-//! any nonce replay before installing a single-use grant into its local
-//! `CapabilityBroker`.
+//! single-use v2 [`ApprovedGrantToken`] authenticated with HMAC-SHA256 using
+//! the per-launch IPC `session_token` shared between Core and
+//! `sparkflow-wasm-host`. Every trust-context field (`token_version`,
+//! `grant_id`, `nonce`, `workflow_id`, `module_hash`, `workflow_hash`,
+//! `dependency_lock_hash`, `policy_version`, `signer`, `capability`,
+//! `canonical_params_digest`, `resource_scope`, `effect`, `sensitive`,
+//! `batch`, `cross_boundary_write`, `approval_source`, `issued_at_ms`,
+//! `expires_at_ms`) is bound into the HMAC payload and verified fail-closed
+//! against [`ExpectedGrantContext`].
 
 use crate::HostError;
-use crate::dispatch::validate_workflow_hash;
+use crate::dispatch::{
+    is_inherently_sensitive_capability, validate_policy_version, validate_workflow_hash,
+};
 use crate::helpers::encode_hex;
 use getrandom::fill as random_fill;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sparkflow_core_capability::EffectClass as CoreEffectClass;
 use std::collections::{BTreeMap, HashMap};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
-/// Maximum permitted lifetime (`expires_at_unix_ms - issued_at_unix_ms`) for an
+/// Current supported schema version for [`ApprovedGrantToken`].
+pub const APPROVED_GRANT_TOKEN_VERSION: u32 = 2;
+/// Approval source indicating explicit interactive user approval (`PermissionConfirm`).
+pub const APPROVAL_SOURCE_USER_APPROVED: &str = "user_approved";
+/// Approval source indicating a static-policy allow (strictly rejected for any
+/// non-pure, risk-flagged, or inherently sensitive invocation).
+pub const APPROVAL_SOURCE_STATIC_ALLOWED: &str = "static_allowed";
+/// Maximum permitted lifetime (`expires_at_ms - issued_at_ms`) for an
 /// [`ApprovedGrantToken`] (60 seconds).
 pub const MAX_APPROVED_GRANT_TTL_MS: u64 = 60_000;
-/// Maximum allowed clock skew before `issued_at_unix_ms` (5 seconds).
+/// Maximum allowed clock skew before `issued_at_ms` (5 seconds).
 pub const MAX_APPROVED_GRANT_CLOCK_SKEW_MS: u64 = 5_000;
 /// Entropy size of a grant nonce in bytes (128 bits = 32 hex characters).
 pub const GRANT_NONCE_BYTES: usize = 16;
@@ -30,38 +43,91 @@ pub const MAX_APPROVED_GRANTS_PER_INVOKE: usize = 16;
 /// Bounded maximum number of live nonces tracked per host session.
 pub(crate) const MAX_REPLAY_CACHE_ENTRIES: usize = 4_096;
 
-const APPROVED_GRANT_MAC_DOMAIN: &[u8] = b"sparkflow:approved-grant-token:v1\0";
+const APPROVED_GRANT_MAC_DOMAIN: &[u8] = b"sparkflow:approved-grant-token:v2\0";
 const CANONICAL_PARAMS_DIGEST_DOMAIN: &[u8] = b"sparkflow:approved-grant-params:v1\0";
 const HMAC_BLOCK_SIZE: usize = 64;
 const MAX_FIELD_LEN: usize = 256;
 
-/// Unsigned payload of an [`ApprovedGrantToken`].
+/// Canonical lowercase wire representation of [`CoreEffectClass`].
+pub const fn effect_class_name(effect: CoreEffectClass) -> &'static str {
+    match effect {
+        CoreEffectClass::Pure => "pure",
+        CoreEffectClass::Reversible => "reversible",
+        CoreEffectClass::Compensable => "compensable",
+        CoreEffectClass::Irreversible => "irreversible",
+    }
+}
+
+/// Returns `true` iff `value` is a canonical lowercase effect name.
+pub fn is_valid_effect_name(value: &str) -> bool {
+    matches!(
+        value,
+        "pure" | "reversible" | "compensable" | "irreversible"
+    )
+}
+
+/// Returns `true` iff `value` is a recognized approval source identifier.
+pub fn is_valid_approval_source(value: &str) -> bool {
+    matches!(
+        value,
+        APPROVAL_SOURCE_USER_APPROVED | APPROVAL_SOURCE_STATIC_ALLOWED
+    )
+}
+
+/// Unsigned v2 payload of an [`ApprovedGrantToken`] binding the complete
+/// cryptographic trust context into the HMAC-SHA256 tag.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovedGrantPayload {
+    pub token_version: u32,
     pub grant_id: String,
     pub nonce: String,
     pub workflow_id: String,
+    pub module_hash: String,
     pub workflow_hash: String,
+    pub dependency_lock_hash: String,
+    pub policy_version: String,
+    pub signer: String,
     pub capability: String,
     pub canonical_params_digest: String,
-    pub issued_at_unix_ms: u64,
-    pub expires_at_unix_ms: u64,
+    pub resource_scope: String,
+    pub effect: String,
+    pub sensitive: bool,
+    pub batch: bool,
+    pub cross_boundary_write: bool,
+    pub approval_source: String,
+    #[serde(alias = "issued_at_unix_ms")]
+    pub issued_at_ms: u64,
+    #[serde(alias = "expires_at_unix_ms")]
+    pub expires_at_ms: u64,
 }
 
-/// HMAC-SHA256-authenticated single-use capability grant minted by Core for a
-/// specific WASM host invocation.
+/// HMAC-SHA256-authenticated single-use v2 capability grant minted by Core for
+/// a specific WASM host invocation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovedGrantToken {
+    pub token_version: u32,
     pub grant_id: String,
     pub nonce: String,
     pub workflow_id: String,
+    pub module_hash: String,
     pub workflow_hash: String,
+    pub dependency_lock_hash: String,
+    pub policy_version: String,
+    pub signer: String,
     pub capability: String,
     pub canonical_params_digest: String,
-    pub issued_at_unix_ms: u64,
-    pub expires_at_unix_ms: u64,
+    pub resource_scope: String,
+    pub effect: String,
+    pub sensitive: bool,
+    pub batch: bool,
+    pub cross_boundary_write: bool,
+    pub approval_source: String,
+    #[serde(alias = "issued_at_unix_ms")]
+    pub issued_at_ms: u64,
+    #[serde(alias = "expires_at_unix_ms")]
+    pub expires_at_ms: u64,
     pub mac_hex: String,
 }
 
@@ -70,14 +136,25 @@ impl ApprovedGrantToken {
     pub fn sign(session_token: &str, payload: ApprovedGrantPayload) -> Self {
         let mac_hex = compute_approved_grant_mac(session_token, &payload);
         Self {
+            token_version: payload.token_version,
             grant_id: payload.grant_id,
             nonce: payload.nonce,
             workflow_id: payload.workflow_id,
+            module_hash: payload.module_hash,
             workflow_hash: payload.workflow_hash,
+            dependency_lock_hash: payload.dependency_lock_hash,
+            policy_version: payload.policy_version,
+            signer: payload.signer,
             capability: payload.capability,
             canonical_params_digest: payload.canonical_params_digest,
-            issued_at_unix_ms: payload.issued_at_unix_ms,
-            expires_at_unix_ms: payload.expires_at_unix_ms,
+            resource_scope: payload.resource_scope,
+            effect: payload.effect,
+            sensitive: payload.sensitive,
+            batch: payload.batch,
+            cross_boundary_write: payload.cross_boundary_write,
+            approval_source: payload.approval_source,
+            issued_at_ms: payload.issued_at_ms,
+            expires_at_ms: payload.expires_at_ms,
             mac_hex,
         }
     }
@@ -85,33 +162,61 @@ impl ApprovedGrantToken {
     /// Extracts the unsigned payload covered by `mac_hex`.
     pub fn payload(&self) -> ApprovedGrantPayload {
         ApprovedGrantPayload {
+            token_version: self.token_version,
             grant_id: self.grant_id.clone(),
             nonce: self.nonce.clone(),
             workflow_id: self.workflow_id.clone(),
+            module_hash: self.module_hash.clone(),
             workflow_hash: self.workflow_hash.clone(),
+            dependency_lock_hash: self.dependency_lock_hash.clone(),
+            policy_version: self.policy_version.clone(),
+            signer: self.signer.clone(),
             capability: self.capability.clone(),
             canonical_params_digest: self.canonical_params_digest.clone(),
-            issued_at_unix_ms: self.issued_at_unix_ms,
-            expires_at_unix_ms: self.expires_at_unix_ms,
+            resource_scope: self.resource_scope.clone(),
+            effect: self.effect.clone(),
+            sensitive: self.sensitive,
+            batch: self.batch,
+            cross_boundary_write: self.cross_boundary_write,
+            approval_source: self.approval_source.clone(),
+            issued_at_ms: self.issued_at_ms,
+            expires_at_ms: self.expires_at_ms,
         }
     }
 }
 
-/// Expected invocation context verified against an [`ApprovedGrantToken`].
+/// Complete expected trust context verified against an [`ApprovedGrantToken`].
 #[derive(Clone, Copy, Debug)]
-pub struct GrantVerificationContext<'a> {
+pub struct ExpectedGrantContext<'a> {
     pub workflow_id: &'a str,
+    pub module_hash: &'a str,
     pub workflow_hash: &'a str,
+    pub dependency_lock_hash: &'a str,
+    pub policy_version: &'a str,
+    pub signer: &'a str,
     pub capability: &'a str,
     pub expected_params_digest: &'a str,
+    pub resource_scope: &'a str,
+    pub effect: &'a str,
+    pub sensitive: bool,
+    pub batch: bool,
+    pub cross_boundary_write: bool,
+    pub approval_source: &'a str,
     pub now_unix_ms: u64,
 }
+
+/// Backwards-compatible alias for [`ExpectedGrantContext`].
+pub type GrantVerificationContext<'a> = ExpectedGrantContext<'a>;
 
 /// Explicit fail-closed verification errors for [`ApprovedGrantToken`].
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ApprovedGrantError {
     #[error("approved grant verification requires an authenticated session token")]
     EmptySessionToken,
+    #[error(
+        "approved grant token_version {0} is unsupported (expected {APPROVED_GRANT_TOKEN_VERSION})"
+    )]
+    UnsupportedTokenVersion(u32),
     #[error("approved grant field `{0}` is malformed")]
     MalformedField(&'static str),
     #[error("approved grant MAC verification failed")]
@@ -124,12 +229,32 @@ pub enum ApprovedGrantError {
     Expired,
     #[error("approved grant workflow_id does not match loaded module")]
     WorkflowIdMismatch,
+    #[error("approved grant module_hash does not match loaded WASM module")]
+    ModuleHashMismatch,
     #[error("approved grant workflow_hash does not match loaded module")]
     WorkflowHashMismatch,
+    #[error("approved grant dependency_lock_hash does not match registered plugin")]
+    DependencyLockHashMismatch,
+    #[error("approved grant policy_version does not match registered plugin")]
+    PolicyVersionMismatch,
+    #[error("approved grant signer does not match registered plugin")]
+    SignerMismatch,
     #[error("approved grant capability does not match invocation")]
     CapabilityMismatch,
     #[error("approved grant canonical_params_digest does not match invocation")]
     ParamsDigestMismatch,
+    #[error("approved grant resource_scope does not match invocation")]
+    ResourceScopeMismatch,
+    #[error("approved grant effect does not match invocation")]
+    EffectMismatch,
+    #[error("approved grant risk flag `{0}` does not match invocation")]
+    RiskFlagMismatch(&'static str),
+    #[error(
+        "approved grant approval_source `static_allowed` is rejected for privileged or non-pure invocations"
+    )]
+    StaticApprovalNotAllowed,
+    #[error("approved grant approval_source does not match required approval source")]
+    ApprovalSourceMismatch,
     #[error("approved grant_id does not match requested grant_id")]
     GrantIdMismatch,
     #[error("approved grant nonce replay detected")]
@@ -191,29 +316,48 @@ pub fn compute_approved_grant_mac(session_token: &str, token: &ApprovedGrantPayl
     encode_hex(&tag)
 }
 
-/// Verifies an [`ApprovedGrantToken`] fail-closed against the session token,
-/// wall-clock time bounds, module identity, and canonical parameter digest.
+/// Verifies a v2 [`ApprovedGrantToken`] fail-closed against the session token,
+/// wall-clock time bounds, and every field of [`ExpectedGrantContext`].
 pub fn verify_approved_grant_token(
     session_token: &str,
     token: &ApprovedGrantToken,
-    expected: &GrantVerificationContext<'_>,
+    expected: &ExpectedGrantContext<'_>,
 ) -> Result<(), ApprovedGrantError> {
     if session_token.is_empty() {
         return Err(ApprovedGrantError::EmptySessionToken);
     }
+    if token.token_version != APPROVED_GRANT_TOKEN_VERSION {
+        return Err(ApprovedGrantError::UnsupportedTokenVersion(
+            token.token_version,
+        ));
+    }
     validate_identifier(&token.grant_id, "grant_id")?;
     validate_hex_exact(&token.nonce, GRANT_NONCE_BYTES * 2, "nonce")?;
     validate_identifier(&token.workflow_id, "workflow_id")?;
-    let normalized_token_hash = validate_workflow_hash(&token.workflow_hash)
+    let normalized_token_module_hash = validate_workflow_hash(&token.module_hash)
+        .map_err(|_| ApprovedGrantError::MalformedField("module_hash"))?;
+    let normalized_token_wf_hash = validate_workflow_hash(&token.workflow_hash)
         .map_err(|_| ApprovedGrantError::MalformedField("workflow_hash"))?;
+    let normalized_token_lock_hash = validate_workflow_hash(&token.dependency_lock_hash)
+        .map_err(|_| ApprovedGrantError::MalformedField("dependency_lock_hash"))?;
+    validate_policy_version(&token.policy_version)
+        .map_err(|_| ApprovedGrantError::MalformedField("policy_version"))?;
+    validate_identifier(&token.signer, "signer")?;
     validate_identifier(&token.capability, "capability")?;
     let token_params_digest = decode_hex_32(&token.canonical_params_digest).ok_or(
         ApprovedGrantError::MalformedField("canonical_params_digest"),
     )?;
+    validate_identifier(&token.resource_scope, "resource_scope")?;
+    if !is_valid_effect_name(&token.effect) {
+        return Err(ApprovedGrantError::MalformedField("effect"));
+    }
+    if !is_valid_approval_source(&token.approval_source) {
+        return Err(ApprovedGrantError::MalformedField("approval_source"));
+    }
     let provided_mac =
         decode_hex_32(&token.mac_hex).ok_or(ApprovedGrantError::MalformedField("mac_hex"))?;
 
-    // 1. Constant-time HMAC-SHA256 verification.
+    // 1. Constant-time HMAC-SHA256 verification over all v2 claims.
     let key = normalize_mac_key(session_token);
     let payload = token.payload();
     let expected_mac = hmac_sha256(&key, &serialize_grant_payload(&payload));
@@ -222,32 +366,48 @@ pub fn verify_approved_grant_token(
     }
 
     // 2. Strict TTL and clock-skew window checks.
-    if token.expires_at_unix_ms <= token.issued_at_unix_ms {
+    if token.expires_at_ms <= token.issued_at_ms {
         return Err(ApprovedGrantError::InvalidTtl);
     }
-    let ttl_ms = token.expires_at_unix_ms - token.issued_at_unix_ms;
+    let ttl_ms = token.expires_at_ms - token.issued_at_ms;
     if ttl_ms > MAX_APPROVED_GRANT_TTL_MS {
         return Err(ApprovedGrantError::InvalidTtl);
     }
     if expected
         .now_unix_ms
         .saturating_add(MAX_APPROVED_GRANT_CLOCK_SKEW_MS)
-        < token.issued_at_unix_ms
+        < token.issued_at_ms
     {
         return Err(ApprovedGrantError::NotYetValid);
     }
-    if expected.now_unix_ms > token.expires_at_unix_ms {
+    if expected.now_unix_ms > token.expires_at_ms {
         return Err(ApprovedGrantError::Expired);
     }
 
-    // 3. Exact workflow_id, workflow_hash, capability, and params binding checks.
+    // 3. Exact cryptographic trust-context binding checks.
     if token.workflow_id != expected.workflow_id {
         return Err(ApprovedGrantError::WorkflowIdMismatch);
     }
-    let normalized_expected_hash = validate_workflow_hash(expected.workflow_hash)
+    let normalized_expected_module_hash = validate_workflow_hash(expected.module_hash)
+        .map_err(|_| ApprovedGrantError::ModuleHashMismatch)?;
+    if normalized_token_module_hash != normalized_expected_module_hash {
+        return Err(ApprovedGrantError::ModuleHashMismatch);
+    }
+    let normalized_expected_wf_hash = validate_workflow_hash(expected.workflow_hash)
         .map_err(|_| ApprovedGrantError::WorkflowHashMismatch)?;
-    if normalized_token_hash != normalized_expected_hash {
+    if normalized_token_wf_hash != normalized_expected_wf_hash {
         return Err(ApprovedGrantError::WorkflowHashMismatch);
+    }
+    let normalized_expected_lock_hash = validate_workflow_hash(expected.dependency_lock_hash)
+        .map_err(|_| ApprovedGrantError::DependencyLockHashMismatch)?;
+    if normalized_token_lock_hash != normalized_expected_lock_hash {
+        return Err(ApprovedGrantError::DependencyLockHashMismatch);
+    }
+    if token.policy_version != expected.policy_version {
+        return Err(ApprovedGrantError::PolicyVersionMismatch);
+    }
+    if token.signer != expected.signer {
+        return Err(ApprovedGrantError::SignerMismatch);
     }
     if token.capability != expected.capability {
         return Err(ApprovedGrantError::CapabilityMismatch);
@@ -256,6 +416,38 @@ pub fn verify_approved_grant_token(
         .ok_or(ApprovedGrantError::ParamsDigestMismatch)?;
     if !bool::from(token_params_digest.ct_eq(&expected_params_digest)) {
         return Err(ApprovedGrantError::ParamsDigestMismatch);
+    }
+    if token.resource_scope != expected.resource_scope {
+        return Err(ApprovedGrantError::ResourceScopeMismatch);
+    }
+    if !is_valid_effect_name(expected.effect) || token.effect != expected.effect {
+        return Err(ApprovedGrantError::EffectMismatch);
+    }
+    if token.sensitive != expected.sensitive {
+        return Err(ApprovedGrantError::RiskFlagMismatch("sensitive"));
+    }
+    if token.batch != expected.batch {
+        return Err(ApprovedGrantError::RiskFlagMismatch("batch"));
+    }
+    if token.cross_boundary_write != expected.cross_boundary_write {
+        return Err(ApprovedGrantError::RiskFlagMismatch("cross_boundary_write"));
+    }
+
+    // 4. Defense-in-depth approval_source enforcement (`P0-2`):
+    //    `static_allowed` is NEVER valid for inherently sensitive capabilities,
+    //    non-pure effects, or any risk-flagged invocation.
+    let requires_user_approval = is_inherently_sensitive_capability(&token.capability)
+        || token.effect != "pure"
+        || token.sensitive
+        || token.batch
+        || token.cross_boundary_write;
+    if token.approval_source == APPROVAL_SOURCE_STATIC_ALLOWED && requires_user_approval {
+        return Err(ApprovedGrantError::StaticApprovalNotAllowed);
+    }
+    if !is_valid_approval_source(expected.approval_source)
+        || token.approval_source != expected.approval_source
+    {
+        return Err(ApprovedGrantError::ApprovalSourceMismatch);
     }
 
     Ok(())
@@ -352,16 +544,27 @@ fn normalize_mac_key(session_token: &str) -> Vec<u8> {
 }
 
 fn serialize_grant_payload(payload: &ApprovedGrantPayload) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256);
+    let mut out = Vec::with_capacity(512);
     out.extend_from_slice(APPROVED_GRANT_MAC_DOMAIN);
+    out.extend_from_slice(&payload.token_version.to_le_bytes());
     push_len_prefixed(&mut out, &payload.grant_id);
     push_len_prefixed(&mut out, &payload.nonce);
     push_len_prefixed(&mut out, &payload.workflow_id);
+    push_len_prefixed(&mut out, &payload.module_hash);
     push_len_prefixed(&mut out, &payload.workflow_hash);
+    push_len_prefixed(&mut out, &payload.dependency_lock_hash);
+    push_len_prefixed(&mut out, &payload.policy_version);
+    push_len_prefixed(&mut out, &payload.signer);
     push_len_prefixed(&mut out, &payload.capability);
     push_len_prefixed(&mut out, &payload.canonical_params_digest);
-    out.extend_from_slice(&payload.issued_at_unix_ms.to_le_bytes());
-    out.extend_from_slice(&payload.expires_at_unix_ms.to_le_bytes());
+    push_len_prefixed(&mut out, &payload.resource_scope);
+    push_len_prefixed(&mut out, &payload.effect);
+    out.push(u8::from(payload.sensitive));
+    out.push(u8::from(payload.batch));
+    out.push(u8::from(payload.cross_boundary_write));
+    push_len_prefixed(&mut out, &payload.approval_source);
+    out.extend_from_slice(&payload.issued_at_ms.to_le_bytes());
+    out.extend_from_slice(&payload.expires_at_ms.to_le_bytes());
     out
 }
 
@@ -438,7 +641,6 @@ mod tests {
 
     #[test]
     fn hmac_sha256_matches_rfc_4231_test_vectors() {
-        // RFC 4231 Test Case 1
         let key1 = [0x0b_u8; 20];
         let mac1 = hmac_sha256(&key1, b"Hi There");
         assert_eq!(
@@ -446,14 +648,12 @@ mod tests {
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
 
-        // RFC 4231 Test Case 2
         let mac2 = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
         assert_eq!(
             encode_hex(&mac2),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
 
-        // RFC 4231 Test Case 6 (key > 64-byte block size)
         let key6 = [0xaa_u8; 131];
         let mac6 = hmac_sha256(
             &key6,
@@ -530,13 +730,11 @@ mod tests {
             .expect("second nonce");
         assert_eq!(cache.len(), 2);
 
-        // Unexpired entries cannot be evicted -> fail closed.
         assert_eq!(
             cache.check_and_record_batch(&[(n3.clone(), 250)], 90),
             Err(ApprovedGrantError::ReplayCacheFull)
         );
 
-        // Once n1 expires (now=101 > 100), it is pruned and n3 fits.
         cache
             .check_and_record_batch(&[(n3, 250)], 101)
             .expect("n3 fits after n1 expires");
