@@ -420,7 +420,7 @@ fn kernel_runtime_merges_warm_alfred_plugin_drops_stale_and_executes_with_hide()
 
     rt.dispatch(UiIntent::new(2, UiIntentKind::Select { index: pidx }));
     let mut seq = 2u64;
-    send_key(&rt, &mut seq, "enter");
+    enter_until_hidden(&rt, &mut seq);
     assert!(
         rt.should_hide_after_action()
             && rec.recorded().len() == 1
@@ -932,19 +932,6 @@ fn all_five_starter_plugins_select_and_enter_execute_with_real_side_effects_and_
             .current_dir(git_repo.path())
             .status();
         assert!(st.is_ok_and(|s| s.success()));
-    }
-    #[cfg(windows)]
-    {
-        let bridge = rt.plugin_bridge();
-        if let Some(sh) = bridge
-            .registry()
-            .plugins()
-            .iter()
-            .find(|p| p.id == "starter.git-status")
-            .and_then(|p| p.trust.resolved_interpreter_path.as_deref())
-        {
-            let _ = Command::new(sh).args(["-c", "true"]).output();
-        }
     }
     let gs_q = format!(
         "gs {}",

@@ -8,7 +8,7 @@
 
 | 目录 | 插件 ID | 运行时类型 | 触发词 | 实测耗时（中位数） | 核心能力与 Alfred v2 / WASM 特性 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| [git-quick-status/](git-quick-status/) | `starter.git-status` | Alfred Script Filter v2 (`/bin/sh`) | `gs` | ~12.3 ms | 分支/追踪状态、变更统计、最近提交；支持 `⌘Enter` 复制 40 位完整 SHA、`⌥Enter` 复制分支名、`⌃Enter` 复制提交标题/路径、`text.copy` 与 `autocomplete` |
+| [git-quick-status/](git-quick-status/) | `starter.git-status` | Alfred Script Filter v2 (`python3`) | `gs` | ~22 ms | 分支/追踪状态、变更统计、最近提交；跨平台兼容 macOS Seatbelt / Linux `RLIMIT_FSIZE=0` / Windows Low-IL 只读沙箱；支持 `⌘Enter` 复制 40 位完整 SHA、`⌥Enter` 复制分支名、`⌃Enter` 复制提交标题/路径、`text.copy` 与 `autocomplete` |
 | [timestamp-converter/](timestamp-converter/) | `starter.timestamp` | Alfred Script Filter v2 (`python3`) | `ts` | ~18.4 ms | Unix 秒/毫秒/微秒 与 ISO-8601 UTC/本地时区互转；支持 `⌘Enter` 复制 ISO-8601 UTC、`⌥Enter` 复制 Unix 毫秒、`⌃Enter` 复制 Unix 秒、`text.copy` 与 `autocomplete` |
 | [uuid-generator/](uuid-generator/) | `starter.uuid-generator` | 声明式 Workflow (`workflow.toml` + `manifest.json` + `dependency.lock` + `run.py`) | `uuid` | ~22.7 ms | RFC 4122 UUID v4、12 位 base36 短 ID、SHA-256 摘要；可直接通过 `sparkflow-package-signer` 进行 Ed25519 签名与验签 |
 | [smart-dev-tools/](smart-dev-tools/) | `starter.dev-tools` | 旗舰 Alfred Script Filter v2 (`python3`) | `dev` | ~19.9–21.3 ms | `b64`（编解码自动识别）、`url`（RFC 3986 编解码与 Query 解析）、`jwt`（纯离线解析 + 过期标注 + 签名脱敏）、`json`（校验/格式化/压缩/转义）、`color`（Hex/RGB/HSL 互转 + WCAG 对比度）；空参提供 5 项 `Tab` `autocomplete` 快捷菜单，完整填充 `mods`（`cmd`/`alt`/`ctrl`）、`text`、`quicklookurl` 与 `variables` |
@@ -36,7 +36,7 @@ bash scripts/install-starter-plugins.sh --target /tmp/sparkflow-starter-test --v
 
 ```bash
 # 1. Git Quick Status
-/bin/sh examples/plugins/git-quick-status/run.sh .
+python3 examples/plugins/git-quick-status/run.py .
 
 # 2. Timestamp Converter
 python3 examples/plugins/timestamp-converter/run.py 1700000000

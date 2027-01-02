@@ -2,7 +2,7 @@
   "id": "starter.git-status",
   "name": "Git Quick Status",
   "keyword": "gs",
-  "script": "run.sh",
-  "interpreter": "/bin/sh",
+  "script": "run.py",
+  "interpreter": "python3",
   "timeout_ms": 120
 }

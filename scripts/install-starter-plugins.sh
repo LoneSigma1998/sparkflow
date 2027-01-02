@@ -218,7 +218,7 @@ def validate_script_plugin_json(plugin_dir, expected_id, expected_keyword, expec
 
 # 1. Verify git-quick-status (Alfred v2 mods + text.copy + autocomplete)
 gs_dir = os.path.join(target_dir, "git-quick-status")
-gs_meta = validate_script_plugin_json(gs_dir, "starter.git-status", "gs", "run.sh")
+gs_meta = validate_script_plugin_json(gs_dir, "starter.git-status", "gs", "run.py")
 gs_script = os.path.join(gs_dir, gs_meta["script"])
 assert os.access(gs_script, os.X_OK), f"{gs_script} must be executable"
 
@@ -237,7 +237,7 @@ try:
         git_target = temp_git_dir
 
     gs_res = subprocess.run(
-        [gs_meta["interpreter"], gs_script, git_target],
+        [sys.executable, "-I", "-B", "-S", gs_script, git_target],
         capture_output=True,
         text=True,
         check=True,

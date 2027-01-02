@@ -485,7 +485,10 @@ export function runPluginInstallStep({ repoRoot, workDir, env, platform = proces
 
 export function verifyGitQuickStatusPlugin({ pluginDir, workDir, env, platform = process.platform }) {
   const meta = JSON.parse(fs.readFileSync(path.join(pluginDir, 'plugin.json'), 'utf8'));
-  const scriptPath = path.join(pluginDir, meta.script), shell = resolvePosixShell(meta.interpreter, env, platform);
+  const scriptPath = path.join(pluginDir, meta.script);
+  const usePython = meta.interpreter === 'python3';
+  const py = usePython ? resolvePythonInterpreter(env, platform) : null;
+  const shell = usePython ? null : resolvePosixShell(meta.interpreter, env, platform);
   const repoDir = path.join(workDir, 'e2e-git-repo'), emptyGitConfig = path.join(workDir, 'empty.gitconfig');
   fs.rmSync(repoDir, { recursive: true, force: true }); fs.mkdirSync(repoDir, { recursive: true }); fs.writeFileSync(emptyGitConfig, '', 'utf8');
   const gitEnv = { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: emptyGitConfig };
@@ -496,8 +499,9 @@ export function verifyGitQuickStatusPlugin({ pluginDir, workDir, env, platform =
   fs.writeFileSync(path.join(repoDir, 'tracked.txt'), 'initial\nmodified\n', 'utf8');
   fs.writeFileSync(path.join(repoDir, 'untracked.txt'), 'untracked\n', 'utf8');
   const queryRepo = platform === 'win32' ? repoDir.replace(/\\/g, '/') : repoDir;
-  const scriptArg = platform === 'win32' ? scriptPath.replace(/\\/g, '/') : scriptPath;
-  const data = parseAndValidateAlfredV2(runCommand(shell, [scriptArg, queryRepo], { cwd: workDir, env: gitEnv, label: 'git-quick-status E2E' }).stdout, 'git-quick-status', { minItems: 3 });
+  const scriptArg = platform === 'win32' && !usePython ? scriptPath.replace(/\\/g, '/') : scriptPath;
+  const [execCmd, execArgs] = usePython ? [py.command, [...py.prefixArgs, scriptArg, queryRepo]] : [shell, [scriptArg, queryRepo]];
+  const data = parseAndValidateAlfredV2(runCommand(execCmd, execArgs, { cwd: workDir, env: gitEnv, label: 'git-quick-status E2E' }).stdout, 'git-quick-status', { minItems: 3 });
   assertCond(data.variables?.plugin === 'starter.git-status' && data.variables?.error !== 'true', 'git-quick-status: invalid variables');
   const [branch, changes, commit] = data.items;
   assertCond(branch.uid === 'starter.git-status.branch' && branch.title.startsWith('Branch: ') && branch.valid === true && branch.arg?.length > 0, `git-quick-status: invalid branch item: ${JSON.stringify(branch)}`);

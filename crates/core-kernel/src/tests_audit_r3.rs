@@ -125,9 +125,9 @@ fn r3_p1_5_finish_stderr_drainer_joins_reader_thread_on_eof_and_cancel() {
     let exited_late_worker = Arc::clone(&exited_late);
     let handle_late = thread::spawn(move || {
         while !cancel_late_worker.load(Ordering::Acquire) {
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(2));
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
         let _ = tx_late.try_send("bounded-late-stderr".into());
         exited_late_worker.store(true, Ordering::Release);
     });
