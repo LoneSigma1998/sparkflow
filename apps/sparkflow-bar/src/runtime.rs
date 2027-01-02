@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
@@ -18,8 +18,8 @@ use sparkflow_ui_protocol::{
 
 use crate::plugins::WarmPluginBridge;
 use crate::runtime_worker::{
-    QueuedIntent, SYNC_DISPATCH_TIMEOUT, SharedRuntimeState, WORKER_QUEUE_CAPACITY, WorkerCommand,
-    enqueue_non_blocking, resolve_non_plugin_copy_payload, spawn_kernel_worker,
+    QueuedIntent, SYNC_DISPATCH_TIMEOUT, SharedRuntimeState, WorkerCommand, enqueue_non_blocking,
+    resolve_non_plugin_copy_payload, spawn_kernel_worker,
 };
 
 /// Immutable state and intent boundary shared by native shells.
@@ -49,11 +49,17 @@ pub trait BarRuntime: Send + Sync {
     fn should_hide_after_action(&self) -> bool {
         false
     }
+    fn should_hide_for_sequence(&self, _sequence: u64) -> bool {
+        self.should_hide_after_action()
+    }
     fn consume_open_studio_request(&self) -> bool {
         false
     }
     fn consume_paste_to_frontmost_text(&self) -> Option<String> {
         None
+    }
+    fn consume_paste_to_frontmost_text_for_sequence(&self, _sequence: u64) -> Option<String> {
+        self.consume_paste_to_frontmost_text()
     }
     fn report_paste_delivery_notice(&self, title: String, body: String) {
         self.report_paste_delivery_notice_with_refresh(title, body, None);
@@ -82,7 +88,6 @@ pub struct KernelRuntime {
     kernel: Arc<SparkflowKernel>,
     bridge: Arc<WarmPluginBridge>,
     shared: Arc<SharedRuntimeState>,
-    work_tx: Option<Arc<SyncSender<WorkerCommand>>>,
     paste_notice_completions: Arc<Mutex<VecDeque<RuntimeCompletion>>>,
     worker_handle: Option<JoinHandle<()>>,
     next_sequence: AtomicU64,
@@ -91,11 +96,7 @@ pub struct KernelRuntime {
 impl Drop for KernelRuntime {
     fn drop(&mut self) {
         self.shared.rerun_generation.fetch_add(1, Ordering::AcqRel);
-        self.shared.shutting_down.store(true, Ordering::Release);
-        if let Some(tx) = self.work_tx.take() {
-            let _ = tx.try_send(WorkerCommand::Shutdown);
-            drop(tx);
-        }
+        self.shared.notify_shutdown();
         if let Some(handle) = self.worker_handle.take()
             && handle.thread().id() != thread::current().id()
         {
@@ -160,8 +161,6 @@ impl KernelRuntime {
         let initial = kernel.snapshot();
         let initial_seq = initial.sequence;
         let shared = Arc::new(SharedRuntimeState::new(initial));
-        let (tx, rx) = sync_channel::<WorkerCommand>(WORKER_QUEUE_CAPACITY);
-        let work_tx = Arc::new(tx);
         let paste_notice_completions = Arc::new(Mutex::new(VecDeque::new()));
         let worker_handle = spawn_kernel_worker(
             Arc::clone(&kernel),
@@ -169,14 +168,11 @@ impl KernelRuntime {
             Arc::clone(&bridge),
             Arc::clone(&shared),
             Arc::clone(&paste_notice_completions),
-            Arc::downgrade(&work_tx),
-            rx,
         )?;
         Ok(Self {
             kernel,
             bridge,
             shared,
-            work_tx: Some(work_tx),
             paste_notice_completions,
             worker_handle: Some(worker_handle),
             next_sequence: AtomicU64::new(initial_seq),
@@ -193,6 +189,16 @@ impl KernelRuntime {
         Arc::clone(&self.bridge)
     }
 
+    #[cfg(test)]
+    pub(crate) fn max_observed_queue_len(&self) -> usize {
+        self.shared.max_observed_queue_len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saturated_drop_count(&self) -> u64 {
+        self.shared.saturated_drop_count()
+    }
+
     pub fn ingest_clipboard_capture(
         &self,
         capture: ClipboardCapture,
@@ -207,7 +213,6 @@ impl KernelRuntime {
     ) -> Result<ClipboardOutcome, KernelError> {
         let (reply_tx, reply_rx) = sync_channel(1);
         enqueue_non_blocking(
-            self.work_tx.as_ref(),
             &self.shared,
             WorkerCommand::ClipboardCaptureAt {
                 capture,
@@ -221,11 +226,7 @@ impl KernelRuntime {
     }
 
     pub fn enqueue_clipboard_capture(&self, capture: ClipboardCapture) {
-        enqueue_non_blocking(
-            self.work_tx.as_ref(),
-            &self.shared,
-            WorkerCommand::ClipboardCapture(capture),
-        );
+        enqueue_non_blocking(&self.shared, WorkerCommand::ClipboardCapture(capture));
     }
 
     fn accept_sequence(&self, requested: u64) -> Option<u64> {
@@ -266,7 +267,7 @@ impl BarRuntime for KernelRuntime {
             Arc::new(|| {}),
             Some(done_tx),
         ));
-        enqueue_non_blocking(self.work_tx.as_ref(), &self.shared, cmd);
+        enqueue_non_blocking(&self.shared, cmd);
         let _ = done_rx.recv_timeout(SYNC_DISPATCH_TIMEOUT);
     }
 
@@ -280,14 +281,13 @@ impl BarRuntime for KernelRuntime {
             completion,
             None,
         ));
-        enqueue_non_blocking(self.work_tx.as_ref(), &self.shared, cmd);
+        enqueue_non_blocking(&self.shared, cmd);
     }
 
     fn dispatch_decision(&self, index: usize) {
         let sequence = self.alloc_sequence();
         let (done_tx, done_rx) = sync_channel(1);
         enqueue_non_blocking(
-            self.work_tx.as_ref(),
             &self.shared,
             WorkerCommand::Confirm {
                 choice: decision_choice(index),
@@ -302,7 +302,6 @@ impl BarRuntime for KernelRuntime {
     fn dispatch_decision_with_refresh(&self, index: usize, completion: RuntimeCompletion) {
         let sequence = self.alloc_sequence();
         enqueue_non_blocking(
-            self.work_tx.as_ref(),
             &self.shared,
             WorkerCommand::Confirm {
                 choice: decision_choice(index),
@@ -318,7 +317,11 @@ impl BarRuntime for KernelRuntime {
     }
 
     fn should_hide_after_action(&self) -> bool {
-        self.shared.pending_hide.load(Ordering::Acquire)
+        self.should_hide_for_sequence(self.snapshot().sequence)
+    }
+
+    fn should_hide_for_sequence(&self, sequence: u64) -> bool {
+        self.shared.should_hide_for_sequence(sequence)
     }
 
     fn consume_open_studio_request(&self) -> bool {
@@ -328,7 +331,11 @@ impl BarRuntime for KernelRuntime {
     }
 
     fn consume_paste_to_frontmost_text(&self) -> Option<String> {
-        self.shared.pending_paste_text.lock().ok()?.take()
+        self.consume_paste_to_frontmost_text_for_sequence(self.snapshot().sequence)
+    }
+
+    fn consume_paste_to_frontmost_text_for_sequence(&self, sequence: u64) -> Option<String> {
+        self.shared.consume_paste_for_sequence(sequence)
     }
 
     fn report_paste_delivery_notice(&self, title: String, body: String) {
@@ -342,7 +349,7 @@ impl BarRuntime for KernelRuntime {
         completion: Option<RuntimeCompletion>,
     ) {
         if let Some(done) = completion {
-            if self.work_tx.is_none() {
+            if self.shared.shutting_down.load(Ordering::Acquire) {
                 done();
             } else if let Ok(mut queue) = self.paste_notice_completions.lock() {
                 if queue.len() >= 16 {
@@ -352,7 +359,6 @@ impl BarRuntime for KernelRuntime {
             }
         }
         enqueue_non_blocking(
-            self.work_tx.as_ref(),
             &self.shared,
             WorkerCommand::PasteDeliveryNotice { title, body },
         );

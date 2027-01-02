@@ -258,14 +258,18 @@ fn main() {
         kernel_runtime = Some(Arc::clone(&kr));
         kr
     };
-    if options.measure_rss && options.screenshot.is_none() && (!options.demo || options.steady) {
-        let sequence = runtime.snapshot().sequence.saturating_add(1);
-        runtime.dispatch(sparkflow_ui_protocol::UiIntent::new(
-            sequence,
-            sparkflow_ui_protocol::UiIntentKind::SearchChanged {
-                query: "sqrt(9)".into(),
-            },
-        ));
+    if options.measure_rss && options.screenshot.is_none() {
+        if options.steady && !options.demo {
+            warm_steady_state_workload(runtime.as_ref(), kernel_runtime.as_deref());
+        } else if !options.demo || options.steady {
+            let sequence = runtime.snapshot().sequence.saturating_add(1);
+            runtime.dispatch(sparkflow_ui_protocol::UiIntent::new(
+                sequence,
+                sparkflow_ui_protocol::UiIntentKind::SearchChanged {
+                    query: "sqrt(9)".into(),
+                },
+            ));
+        }
     }
     let snapshot = runtime.snapshot();
 
@@ -323,10 +327,13 @@ fn main() {
         let refresh_handle = sparkflow_platform_macos::PanelRefreshHandle::new();
         let paste_refresh_handle = refresh_handle.clone();
         let should_hide_hook: sparkflow_platform_macos::ShouldHideHook = Arc::new(move || {
+            let current_seq = hide_runtime.snapshot().sequence;
             if hide_runtime.consume_open_studio_request() {
                 studio_launcher();
             }
-            if let Some(paste_text) = hide_runtime.consume_paste_to_frontmost_text() {
+            if let Some(paste_text) =
+                hide_runtime.consume_paste_to_frontmost_text_for_sequence(current_seq)
+            {
                 use std::sync::atomic::{AtomicBool, Ordering};
 
                 let in_sync_phase = Arc::new(AtomicBool::new(true));
@@ -361,7 +368,7 @@ fn main() {
                     return false;
                 }
             }
-            hide_runtime.should_hide_after_action()
+            hide_runtime.should_hide_for_sequence(current_seq)
         });
         let secondary_hotkey = resolved_secondary_hotkey(&options);
         let mut resident_options = sparkflow_platform_macos::ResidentOptions::default()
@@ -459,10 +466,13 @@ fn main() {
         let win_refresh_handle = sparkflow_platform_windows::PanelRefreshHandle::new();
         let paste_refresh_handle = win_refresh_handle.clone();
         let should_hide_hook: sparkflow_platform_windows::ShouldHideHook = Arc::new(move || {
+            let current_seq = hide_runtime.snapshot().sequence;
             if hide_runtime.consume_open_studio_request() {
                 studio_launcher();
             }
-            if let Some(paste_text) = hide_runtime.consume_paste_to_frontmost_text() {
+            if let Some(paste_text) =
+                hide_runtime.consume_paste_to_frontmost_text_for_sequence(current_seq)
+            {
                 let result =
                     sparkflow_platform_windows::paste_to_previous_app_detailed(&paste_text);
                 if !handle_windows_paste_outcome(
@@ -473,7 +483,7 @@ fn main() {
                     return false;
                 }
             }
-            hide_runtime.should_hide_after_action()
+            hide_runtime.should_hide_for_sequence(current_seq)
         });
         let mut resident_options =
             build_win_resident_options(&options, open_studio, should_hide_hook)
@@ -534,6 +544,129 @@ fn print_win_rss_sample() {
     );
 }
 
+fn warm_steady_state_workload(runtime: &dyn BarRuntime, kernel_runtime: Option<&KernelRuntime>) {
+    use sparkflow_core_kernel::ClipboardCapture;
+    use sparkflow_ui_protocol::{UiIntent, UiIntentKind};
+
+    let mut seq = runtime.snapshot().sequence;
+    let mut dispatch = |kind: UiIntentKind| {
+        seq = seq.max(runtime.snapshot().sequence).saturating_add(1);
+        runtime.dispatch(UiIntent::new(seq, kind));
+    };
+
+    if let Some(kr) = kernel_runtime {
+        let samples = [
+            (
+                "Notes",
+                "Quarterly launch checklist: review telemetry, audit log, and release notes",
+            ),
+            (
+                "Terminal",
+                "cargo test -p sparkflow-bar --lib --bins -- --test-threads=2",
+            ),
+            (
+                "Browser",
+                "https://docs.sparkflow.dev/architecture/hot-path-budgets",
+            ),
+            (
+                "Editor",
+                "{\"workflow\":\"daily-standup\",\"effect\":\"pure\",\"version\":1}",
+            ),
+            (
+                "Mail",
+                "Action items: confirm installer notarization and Windows Authenticode signing",
+            ),
+            (
+                "Notes",
+                "fn render_snapshot(snap: &UiStateSnapshot) -> Result<(), RenderError>",
+            ),
+            ("Terminal", "git log --oneline -n 12 --stat"),
+            (
+                "Browser",
+                "https://docs.sparkflow.dev/plugins/script-filter-v2",
+            ),
+            (
+                "Editor",
+                "SELECT count(*) FROM clipboard_items WHERE created_at > 0;",
+            ),
+            (
+                "Notes",
+                "Release RSS budget: sparkflow-bar steady state <= 70 MiB",
+            ),
+            ("Terminal", "node tools/lint/run-all.mjs"),
+            (
+                "Editor",
+                "Sparkflow Smart Clipboard steady-state warmup sample entry #12",
+            ),
+        ];
+        for (source_app, text) in samples {
+            let _ = kr.ingest_clipboard_capture(ClipboardCapture {
+                source_app: source_app.into(),
+                source_bundle_id: None,
+                text: Some(text.into()),
+                media_path: None,
+                is_concealed: false,
+                is_transient: false,
+            });
+        }
+        // Exercise Smart Clipboard browse, filter, and dismiss before list queries.
+        for key in [
+            sparkflow_bar::DEFAULT_CLIPBOARD_HOTKEY,
+            "ArrowDown",
+            "ArrowDown",
+            "ArrowUp",
+            "cmd+f",
+            "cmd+2",
+            "cmd+1",
+            "escape",
+        ] {
+            dispatch(UiIntentKind::KeyPress { key: key.into() });
+        }
+    }
+
+    for (query, select_idx) in [
+        ("sqrt(9)", 0),
+        ("128 * 42 + 7", 0),
+        ("clipboard", 1),
+        ("system", 1),
+        ("settings", 0),
+        ("studio", 0),
+    ] {
+        dispatch(UiIntentKind::SearchChanged {
+            query: query.into(),
+        });
+        dispatch(UiIntentKind::Select { index: select_idx });
+    }
+
+    let mut warmed_plugins = false;
+    if let Some(kr) = kernel_runtime {
+        let keywords: Vec<String> = kr
+            .plugin_bridge()
+            .registry()
+            .plugins()
+            .iter()
+            .take(3)
+            .map(|p| p.keyword.clone())
+            .filter(|kw| !kw.is_empty())
+            .collect();
+        for kw in keywords {
+            warmed_plugins = true;
+            dispatch(UiIntentKind::SearchChanged {
+                query: format!("{kw} sample"),
+            });
+            dispatch(UiIntentKind::Select { index: 0 });
+        }
+    }
+
+    dispatch(UiIntentKind::SearchChanged {
+        query: "sqrt(9)".into(),
+    });
+    dispatch(UiIntentKind::Select { index: 0 });
+    if warmed_plugins {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn default_data_dir() -> PathBuf {
     if let Some(path) = std::env::var_os("SPARKFLOW_DATA_DIR") {
         return path.into();
@@ -586,6 +719,42 @@ fn print_metrics(memory: sparkflow_platform_macos::MemorySample, elapsed: std::t
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p1_21_warm_steady_state_workload_populates_clipboard_and_exercises_queries() {
+        let data_dir = tempfile::tempdir().expect("tempdir");
+        let plugins_dir = tempfile::tempdir().expect("plugins dir");
+        let mut config = KernelConfig::new(data_dir.path());
+        config.clipboard_ttl = std::time::Duration::from_secs(86_400);
+        let kr =
+            KernelRuntime::open_with_plugins_dir(config, plugins_dir.path()).expect("kernel opens");
+        let seq_before = kr.snapshot().sequence;
+
+        warm_steady_state_workload(&kr, Some(&kr));
+
+        let snap = kr.snapshot();
+        assert!(
+            snap.sequence >= seq_before + 10,
+            "steady workload must run multiple queries & selections (before={seq_before}, after={})",
+            snap.sequence
+        );
+        assert_eq!(snap.keyboard.search_query, "sqrt(9)");
+        sparkflow_ui_protocol::validate_snapshot(
+            &snap,
+            &sparkflow_ui_protocol::UiLimits::default(),
+        )
+        .expect("post-warmup snapshot must be protocol-valid");
+        let clipboard_entries = kr
+            .kernel()
+            .clipboard()
+            .search("", 20)
+            .expect("read clipboard vault");
+        assert!(
+            clipboard_entries.len() >= 10,
+            "steady workload must populate representative Smart Clipboard entries (got {})",
+            clipboard_entries.len()
+        );
+    }
 
     #[test]
     fn resolved_secondary_hotkey_matches_platform_default_and_respects_no_hotkey() {
