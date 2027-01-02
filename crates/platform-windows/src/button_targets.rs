@@ -202,16 +202,26 @@ pub fn is_smart_clipboard_snapshot(node: &SemanticNode) -> bool {
     node.children.iter().any(is_smart_clipboard_snapshot)
 }
 
-/// Returns whether a snapshot currently mounts a dismissible Smart Clipboard
-/// overlay (`sc-calendar` month picker or `sc-filter-*` category filter bar)
-/// so progressive `Esc` closes the overlay before wiping query text or hiding.
+/// Returns whether a snapshot currently mounts a dismissible overlay
+/// (`sc-calendar` month picker, `sc-filter-*` category filter bar, or
+/// `largetype-overlay` Large Type presentation) so progressive `Esc` closes
+/// the overlay before wiping query text or hiding.
 #[must_use]
 pub fn snapshot_has_dismissible_overlay(snapshot: &UiStateSnapshot) -> bool {
     node_has_dismissible_overlay(&snapshot.root)
 }
 
+fn is_dismissible_overlay_id(id: &str) -> bool {
+    id == "sc-calendar" || id.starts_with("sc-filter-") || id == "largetype-overlay"
+}
+
 fn node_has_dismissible_overlay(node: &SemanticNode) -> bool {
-    if node.id == "sc-calendar" || node.id.starts_with("sc-filter-") {
+    if is_dismissible_overlay_id(&node.id)
+        || node
+            .component
+            .common()
+            .is_some_and(|common| is_dismissible_overlay_id(&common.id))
+    {
         return true;
     }
     node.children.iter().any(node_has_dismissible_overlay)
@@ -640,7 +650,8 @@ mod tests {
     use crate::layout::{LayoutInput, PlainSurfaceLayout};
     use crate::render_plan::compile_render_plan_with_theme;
     use sparkflow_ui_protocol::{
-        ActionCard, Chip, ChipTone, List, PrimitiveCommon, RiskLevel, SearchField, UiCapabilities,
+        ActionCard, Chip, ChipTone, List, Notice, NoticeTone, PrimitiveCommon, RiskLevel,
+        SearchField, UiCapabilities,
     };
 
     fn make_button(id: &str, label: &str, action: &str, kind: ButtonKind) -> SemanticNode {
@@ -1137,5 +1148,39 @@ mod tests {
             }),
         ));
         assert!(snapshot_has_dismissible_overlay(&with_filter_bar));
+    }
+
+    #[test]
+    fn dismissible_overlay_detection_matches_largetype_overlay_and_ignores_normal_list() {
+        let notice = |node_id: &str, common_id: &str| {
+            SemanticNode::new(
+                node_id,
+                "Large Type",
+                Component::Notice(Notice {
+                    common: PrimitiveCommon::new(common_id, "Large Type"),
+                    tone: NoticeTone::Info,
+                    title: "Large Type".into(),
+                    body: "Preview".into(),
+                }),
+            )
+        };
+        let mut snap = smart_clipboard_snapshot(false, false, false, false);
+        snap.root.children.clear();
+        assert!(!is_smart_clipboard_snapshot(&snap.root));
+        assert!(!snapshot_has_dismissible_overlay(&snap));
+
+        snap.root.children = vec![notice("status-notice", "status-notice")];
+        assert!(!snapshot_has_dismissible_overlay(&snap));
+
+        snap.root.children = vec![notice("largetype-overlay", "notice-inner")];
+        assert!(snapshot_has_dismissible_overlay(&snap));
+
+        snap.root.children = vec![notice("overlay-wrapper", "largetype-overlay")];
+        assert!(snapshot_has_dismissible_overlay(&snap));
+
+        let mut other = make_button("largetype-overlay", "LT", "noop", ButtonKind::Secondary);
+        other.id = "button-wrapper".into();
+        snap.root.children = vec![other];
+        assert!(snapshot_has_dismissible_overlay(&snap));
     }
 }
