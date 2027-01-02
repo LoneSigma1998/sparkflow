@@ -22,8 +22,12 @@ pub use crate::contrast::{
     SurfaceContrastTokens, ThemeMode, WCAG_AA_NORMAL_TEXT_RATIO, light_plain_surface_theme_tokens,
     obsidian_dark_theme_tokens,
 };
+use std::sync::Arc;
+
 use crate::keyboard::{WindowsKeyboardHint, windows_keyboard_hints};
 use crate::layout::{LayoutGeometry, PixelRect};
+use crate::media_cache::MediaLookup;
+use crate::media_decode::DecodedBitmap;
 pub use crate::preview::{
     ChipPlan, MediaPreviewPlan, MediaPreviewRejection, MediaPreviewStatus, ValidatedMediaSource,
     fit_media_rect, is_chip_active, validate_media_preview_source,
@@ -74,6 +78,12 @@ pub enum D2dDrawCommand {
         name: String,
         stroke: Color,
         stroke_width: f32,
+    },
+    DrawBitmap {
+        rect: PixelRect,
+        asset_key: String,
+        #[serde(with = "crate::media_decode::arc_bitmap_serde")]
+        bitmap: Arc<DecodedBitmap>,
     },
     Clip {
         rect: PixelRect,
@@ -307,12 +317,28 @@ pub fn compile_render_plan_with_theme(
     )
 }
 
-/// Compiles a deterministic `RenderPlan` with full viewport and theme options.
+/// Compiles a deterministic `RenderPlan` with full viewport and theme options
+/// without touching the filesystem (local media files resolve to `Loading`
+/// unless resolved via [`compile_render_plan_with_media`]).
 pub fn compile_render_plan_with_options(
     snapshot: &UiStateSnapshot,
     layout: &LayoutGeometry,
     options: RenderPlanOptions,
 ) -> Result<RenderPlan, RenderPlanError> {
+    compile_render_plan_with_media(snapshot, layout, options, |_| MediaLookup::Loading)
+}
+
+/// Compiles a deterministic `RenderPlan` using an explicit non-blocking
+/// in-memory media lookup callback (`WinMediaCache::lookup_or_enqueue`).
+pub fn compile_render_plan_with_media<F>(
+    snapshot: &UiStateSnapshot,
+    layout: &LayoutGeometry,
+    options: RenderPlanOptions,
+    mut media_lookup: F,
+) -> Result<RenderPlan, RenderPlanError>
+where
+    F: FnMut(&str) -> MediaLookup,
+{
     if snapshot.protocol_version != sparkflow_ui_protocol::UI_PROTOCOL_VERSION {
         return Err(RenderPlanError::UnsupportedProtocol(
             snapshot.protocol_version,
@@ -407,6 +433,7 @@ pub fn compile_render_plan_with_options(
         &mut flow,
         &mut commands,
         &mut controls,
+        &mut media_lookup,
     );
     flow.flush_buttons();
 
@@ -441,6 +468,7 @@ fn walk(
     flow: &mut Flow<'_>,
     commands: &mut Vec<D2dDrawCommand>,
     controls: &mut Vec<NativeControlSync>,
+    media_lookup: &mut dyn FnMut(&str) -> MediaLookup,
 ) {
     if node.id == "sc-calendar" {
         flow.flush_buttons();
@@ -509,7 +537,7 @@ fn walk(
                 || matches!(v.common.id.as_str(), "root" | "buttons")
             {
                 for child in &node.children {
-                    walk(child, snapshot, flow, commands, controls);
+                    walk(child, snapshot, flow, commands, controls, media_lookup);
                 }
                 return;
             }
@@ -603,7 +631,7 @@ fn walk(
             // `right_content` or push detail cards off-screen.
             for child in &node.children {
                 if !matches!(child.component, Component::ListItem(_)) {
-                    walk(child, snapshot, flow, commands, controls);
+                    walk(child, snapshot, flow, commands, controls, media_lookup);
                 }
             }
             return;
@@ -808,13 +836,14 @@ fn walk(
         }
         Component::MediaPreview(v) => {
             let container_rect = flow.next(132);
-            let preview_plan = plan_media_preview(
+            let (preview_plan, decoded_bitmap) = plan_media_preview(
                 &node.id,
                 v,
                 container_rect,
                 flow.scale(22),
                 flow.scale(8),
                 snapshot.capabilities.max_image_pixels,
+                media_lookup,
             );
             commands.push(D2dDrawCommand::FillRect {
                 rect: preview_plan.container_rect,
@@ -831,20 +860,31 @@ fn walk(
                 MediaPreviewStatus::MissingFile | MediaPreviewStatus::Rejected
             );
             if !preview_plan.image_rect.is_empty() {
-                commands.push(D2dDrawCommand::DrawIcon {
-                    rect: preview_plan.image_rect,
-                    name: if is_fallback {
-                        "media-fallback".into()
-                    } else {
-                        "media-preview".into()
-                    },
-                    stroke: if is_fallback {
-                        flow.tokens.text_muted
-                    } else {
-                        flow.accent
-                    },
-                    stroke_width: 1.8,
-                });
+                if let Some(bitmap) = decoded_bitmap {
+                    commands.push(D2dDrawCommand::DrawBitmap {
+                        rect: preview_plan.image_rect,
+                        asset_key: preview_plan
+                            .resolved_path
+                            .clone()
+                            .unwrap_or_else(|| preview_plan.source.clone()),
+                        bitmap,
+                    });
+                } else {
+                    commands.push(D2dDrawCommand::DrawIcon {
+                        rect: preview_plan.image_rect,
+                        name: if is_fallback {
+                            "media-fallback".into()
+                        } else {
+                            "media-preview".into()
+                        },
+                        stroke: if is_fallback {
+                            flow.tokens.text_muted
+                        } else {
+                            flow.accent
+                        },
+                        stroke_width: 1.8,
+                    });
+                }
             }
             let caption = preview_plan.fallback_label.clone().unwrap_or_else(|| {
                 format!(
@@ -964,7 +1004,7 @@ fn walk(
         }
     }
     for child in &node.children {
-        walk(child, snapshot, flow, commands, controls);
+        walk(child, snapshot, flow, commands, controls, media_lookup);
     }
 }
 

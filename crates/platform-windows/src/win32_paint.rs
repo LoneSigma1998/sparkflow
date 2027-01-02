@@ -11,14 +11,17 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER,
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
     DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE, FW_BOLD, FW_NORMAL,
-    FW_SEMIBOLD, FillRect, GetDC, GetStockObject, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, HRGN,
-    LineTo, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RGBQUAD, ReleaseDC,
-    RoundRect, SRCCOPY, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    FW_SEMIBOLD, FillRect, GetDC, GetStockObject, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+    HPEN, HRGN, LineTo, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RGBQUAD,
+    ReleaseDC, RoundRect, SRCCOPY, SelectClipRgn, SelectObject, SetBkMode, SetBrushOrgEx,
+    SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
 };
 
 use crate::button_targets::ButtonHitTarget;
 use crate::contrast::Color;
 use crate::layout::{LayoutGeometry, PixelRect};
+use crate::media_decode::DecodedBitmap;
+use crate::preview::fit_media_rect;
 use crate::render_plan::{D2dDrawCommand, DrawTextStyle, RenderPlan};
 use crate::types::encode_rgba_png;
 
@@ -415,6 +418,11 @@ fn paint_plan_to_dc(hdc: HDC, plan: &RenderPlan, layout: &LayoutGeometry, live_e
                     draw_icon_gdi(hdc, *rect, name, *stroke, stroke_width.round() as i32);
                 }
             }
+            D2dDrawCommand::DrawBitmap { rect, bitmap, .. } => {
+                if !rect.is_empty() {
+                    draw_bitmap_gdi(hdc, *rect, bitmap);
+                }
+            }
             D2dDrawCommand::Clip { rect } => {
                 let clipped = PixelRect::new(
                     rect.x,
@@ -585,6 +593,67 @@ fn stroke_rect_gdi(hdc: HDC, rect: PixelRect, color: Color, width: i32, radius: 
         );
         let _ = SelectObject(hdc, prev_pen);
         let _ = SelectObject(hdc, prev_brush);
+    }
+}
+
+fn draw_bitmap_gdi(hdc: HDC, rect: PixelRect, bitmap: &DecodedBitmap) {
+    if rect.is_empty() || bitmap.width == 0 || bitmap.height == 0 {
+        return;
+    }
+    let expected = (bitmap.width as usize)
+        .saturating_mul(bitmap.height as usize)
+        .saturating_mul(4);
+    if bitmap.bgra.len() != expected {
+        return;
+    }
+    let dest = fit_media_rect(rect, bitmap.width, bitmap.height);
+    if dest.is_empty() {
+        return;
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bitmap.width as i32,
+            biHeight: -(bitmap.height as i32), // top-down 32bpp BGRA DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: 0,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        },
+        bmiColors: [RGBQUAD {
+            rgbBlue: 0,
+            rgbGreen: 0,
+            rgbRed: 0,
+            rgbReserved: 0,
+        }],
+    };
+
+    unsafe {
+        let prev_mode = SetStretchBltMode(hdc, HALFTONE);
+        let _ = SetBrushOrgEx(hdc, 0, 0, null_mut());
+        let _ = StretchDIBits(
+            hdc,
+            dest.x,
+            dest.y,
+            dest.width,
+            dest.height,
+            0,
+            0,
+            bitmap.width as i32,
+            bitmap.height as i32,
+            bitmap.bgra.as_ptr().cast(),
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        if prev_mode != 0 {
+            let _ = SetStretchBltMode(hdc, prev_mode);
+        }
     }
 }
 

@@ -5,7 +5,6 @@
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
-use std::time::Duration;
 
 use sparkflow_ui_protocol::{
     Component, KeyboardMode, SemanticNode, UiIntent, UiIntentKind, UiStateSnapshot,
@@ -34,17 +33,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::button_targets::{
     PermissionDecision, is_smart_clipboard_snapshot, snapshot_has_dismissible_overlay,
 };
+use crate::clipboard_paste::{
+    clear_panel_hwnd, record_panel_hwnd, write_clipboard_unicode_text_owned,
+};
 use crate::contrast::ThemeMode;
 use crate::keyboard::{SearchInputCursor, WindowsKeyCommand, WindowsKeyContext};
 use crate::layout::{LayoutGeometry, LayoutInput, PlainSurfaceLayout};
-use crate::render_plan::{RenderPlan, RenderPlanOptions, compile_render_plan_with_options};
+use crate::media_cache::{MediaLookup, WinMediaCache};
+use crate::render_plan::{RenderPlan, RenderPlanOptions, compile_render_plan_with_media};
 use crate::types::{
     DecisionSink, IntentSink, OpenStudioCallback, RefreshCallback, RenderMode, ResidentOptions,
     ShouldHideHook, SnapshotSource, extract_copy_text,
 };
-use crate::win32_clipboard::{
-    ClipboardTickSender, WindowsClipboardWorker, write_clipboard_unicode_text,
-};
+use crate::viewport::resolve_quick_select_item_id;
+use crate::win32_clipboard::{ClipboardTickSender, WindowsClipboardWorker};
 use crate::win32_paint::{
     PaintHitTargets, color_to_colorref, compute_hit_targets, create_gdi_font, to_wide_null,
 };
@@ -58,8 +60,6 @@ use crate::win32_wndproc::{
 
 /// System tray icon callback message (`NOTIFYICONDATAW.uCallbackMessage`).
 pub(crate) const WM_APP_TRAY: u32 = WM_APP + 2;
-/// Strictly bounded clipboard worker teardown budget on the Win32 UI thread (`WM_DESTROY`).
-const CLIPBOARD_UI_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(50);
 
 pub(crate) const IDC_SEARCH_EDIT: usize = 101;
 pub(crate) const TRAY_ICON_ID: u32 = 1;
@@ -113,6 +113,7 @@ pub(crate) struct PanelRuntimeState {
     should_hide_hook: Option<ShouldHideHook>,
     pub(crate) clipboard_worker: Option<WindowsClipboardWorker>,
     pub(crate) clipboard_tick_sender: Option<ClipboardTickSender>,
+    pub(crate) media_cache: WinMediaCache,
     pub(crate) secondary_hotkey_key: Option<String>,
     sequence: Arc<AtomicU64>,
     viewport_offset: usize,
@@ -167,7 +168,8 @@ impl PanelRuntimeState {
                 )
             };
         let dpi_percent = ((self.shell.config.dpi.clamp(96, 288) * 100) / 96).clamp(100, 300);
-        if let Ok((layout, plan)) = compile_snapshot_plan(
+        let refresh = self.refresh_callback();
+        if let Ok((layout, plan)) = compile_snapshot_plan_with_media(
             &self.snapshot,
             width,
             height,
@@ -176,6 +178,7 @@ impl PanelRuntimeState {
             self.theme_mode,
             self.system_dark,
             self.visible,
+            Some((&self.media_cache, refresh)),
         ) {
             if let Some(vp) = plan.viewport {
                 self.viewport_offset = vp.offset;
@@ -389,9 +392,36 @@ impl PanelRuntimeState {
                 );
             }
             WindowsKeyCommand::OpenStudio => self.trigger_open_studio(),
-            WindowsKeyCommand::CopySelectedResult | WindowsKeyCommand::CopyWithoutClosing => {
+            WindowsKeyCommand::QuickSelect { slot } => {
+                if let Some(item_id) = resolve_quick_select_item_id(
+                    &self.snapshot,
+                    self.plan.viewport,
+                    self.plan.sequence,
+                    slot,
+                ) {
+                    self.dispatch_intent(
+                        UiIntentKind::Execute {
+                            workflow_id: item_id,
+                        },
+                        true,
+                    );
+                }
+            }
+            WindowsKeyCommand::CopySelectedResult => {
                 if let Some(text) = extract_copy_text(&self.snapshot) {
-                    let _ = write_clipboard_unicode_text(&text);
+                    let _ = write_clipboard_unicode_text_owned(Some(self.hwnd), &text);
+                }
+                if let Some(intent) = command.to_ui_intent(self.next_sequence())
+                    && let Some(sink) = &self.sink
+                {
+                    sink(intent, self.refresh_callback());
+                }
+            }
+            WindowsKeyCommand::CopyWithoutClosing => {
+                if self.sink.is_none()
+                    && let Some(text) = extract_copy_text(&self.snapshot)
+                {
+                    let _ = write_clipboard_unicode_text_owned(Some(self.hwnd), &text);
                 }
                 if let Some(intent) = command.to_ui_intent(self.next_sequence())
                     && let Some(sink) = &self.sink
@@ -404,7 +434,6 @@ impl PanelRuntimeState {
                     other,
                     WindowsKeyCommand::ExecuteSelected
                         | WindowsKeyCommand::ExecuteWithModifier { .. }
-                        | WindowsKeyCommand::QuickSelect { .. }
                 ) {
                     self.pending_hide_check = true;
                 }
@@ -477,6 +506,9 @@ impl PanelRuntimeState {
 
     pub(crate) fn cleanup_resources(&mut self) {
         self.hwnd_atomic.store(0, Ordering::Release);
+        if !self.hwnd.is_null() {
+            clear_panel_hwnd(self.hwnd);
+        }
 
         if self.clipboard_listener_installed && !self.hwnd.is_null() {
             unsafe {
@@ -486,7 +518,8 @@ impl PanelRuntimeState {
         }
         self.clipboard_tick_sender = None;
         if let Some(mut worker) = self.clipboard_worker.take() {
-            let _ = worker.shutdown_bounded(CLIPBOARD_UI_SHUTDOWN_TIMEOUT);
+            // Strictly non-blocking UI-thread handoff: zero condvar wait, zero .join().
+            worker.shutdown_nonblocking();
         }
 
         for id in self.registered_hotkeys.drain(..) {
@@ -604,6 +637,18 @@ impl PanelWindowGuard {
         if hwnd.is_null() {
             return Err("CreateWindowExW failed to create Sparkflow panel window".to_owned());
         }
+        record_panel_hwnd(hwnd);
+
+        let media_cache = match WinMediaCache::new() {
+            Ok(cache) => cache,
+            Err(err) => {
+                clear_panel_hwnd(hwnd);
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(err);
+            }
+        };
 
         unsafe {
             let _ = Win32Shell::configure_dwm(hwnd);
@@ -671,6 +716,7 @@ impl PanelWindowGuard {
             should_hide_hook: options.should_hide_hook,
             clipboard_worker: None,
             clipboard_tick_sender: None,
+            media_cache,
             secondary_hotkey_key,
             sequence: Arc::new(AtomicU64::new(seq)),
             viewport_offset: 0,
@@ -730,7 +776,7 @@ impl PanelWindowGuard {
                     let state = guard.state_mut();
                     state.clipboard_tick_sender = None;
                     if let Some(mut worker) = state.clipboard_worker.take() {
-                        let _ = worker.shutdown_bounded(CLIPBOARD_UI_SHUTDOWN_TIMEOUT);
+                        worker.shutdown_nonblocking();
                     }
                 }
             }
@@ -745,7 +791,7 @@ impl PanelWindowGuard {
         let state = self.state_mut();
         state.clipboard_tick_sender = Some(tick_sender);
         if let Some(mut previous) = state.clipboard_worker.replace(worker) {
-            let _ = previous.shutdown_bounded(CLIPBOARD_UI_SHUTDOWN_TIMEOUT);
+            previous.shutdown_nonblocking();
         }
     }
 
@@ -797,6 +843,31 @@ pub(crate) fn compile_snapshot_plan(
     system_dark: bool,
     focused: bool,
 ) -> Result<(LayoutGeometry, RenderPlan), String> {
+    compile_snapshot_plan_with_media(
+        snapshot,
+        width,
+        height,
+        dpi_percent,
+        previous_viewport_offset,
+        theme_mode,
+        system_dark,
+        focused,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_snapshot_plan_with_media(
+    snapshot: &UiStateSnapshot,
+    width: i32,
+    height: i32,
+    dpi_percent: u32,
+    previous_viewport_offset: usize,
+    theme_mode: ThemeMode,
+    system_dark: bool,
+    focused: bool,
+    media_cache: Option<(&WinMediaCache, RefreshCallback)>,
+) -> Result<(LayoutGeometry, RenderPlan), String> {
     let layout = PlainSurfaceLayout::compute(LayoutInput {
         width: width.max(320),
         height: height.max(240),
@@ -805,16 +876,17 @@ pub(crate) fn compile_snapshot_plan(
         focused,
     })
     .map_err(|err| format!("layout computation failed: {err}"))?;
-    let plan = compile_render_plan_with_options(
-        snapshot,
-        &layout,
-        RenderPlanOptions {
-            previous_viewport_offset,
-            theme_mode,
-            system_dark,
-        },
-    )
-    .map_err(|err| format!("render plan compilation failed: {err}"))?;
+    let options = RenderPlanOptions {
+        previous_viewport_offset,
+        theme_mode,
+        system_dark,
+    };
+    let plan =
+        compile_render_plan_with_media(snapshot, &layout, options, |path| match &media_cache {
+            Some((cache, refresh)) => cache.lookup_or_enqueue(path, Some(Arc::clone(refresh))),
+            None => MediaLookup::Loading,
+        })
+        .map_err(|err| format!("render plan compilation failed: {err}"))?;
     Ok((layout, plan))
 }
 

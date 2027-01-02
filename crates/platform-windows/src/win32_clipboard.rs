@@ -23,11 +23,10 @@ use std::fmt;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
-use crate::clipboard_reaper::ClipboardWorkerReaper;
+use crate::clipboard_reaper::{ClipboardWorkerReaper, ReaperSlotReservation};
 use crate::types::{ClipboardEventSink, NativeClipboardEvent};
 
 /// Bounded tick queue depth between `WM_CLIPBOARDUPDATE` on the UI thread and
@@ -35,22 +34,6 @@ use crate::types::{ClipboardEventSink, NativeClipboardEvent};
 pub(crate) const CLIPBOARD_TICK_CHANNEL_CAPACITY: usize = 4;
 /// Dedicated OS thread name for off-UI-thread Windows clipboard capture.
 pub(crate) const CLIPBOARD_WORKER_THREAD_NAME: &str = "sparkflow-windows-clipboard";
-/// Default bounded wait used by [`WindowsClipboardWorker::shutdown`] and `Drop`
-/// when [`WindowsClipboardWorker::shutdown_bounded`] was not called explicitly.
-const CLIPBOARD_DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
-
-struct WorkerExitGuard {
-    finished: Arc<(Mutex<bool>, Condvar)>,
-}
-
-impl Drop for WorkerExitGuard {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.finished;
-        let mut done = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *done = true;
-        cvar.notify_all();
-    }
-}
 
 /// Sentinel indicating no internal Sparkflow clipboard sequence has been
 /// recorded yet (outside the `u32` range so `0` and `u32::MAX` are valid).
@@ -151,7 +134,7 @@ pub struct WindowsClipboardWorker {
     sender_slot: Arc<Mutex<Option<SyncSender<u32>>>>,
     latest_sequence: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
-    finished: Arc<(Mutex<bool>, Condvar)>,
+    reaper_reservation: Option<ReaperSlotReservation>,
     shutdown_attempted: bool,
     pub(crate) join_handle: Option<JoinHandle<()>>,
 }
@@ -183,32 +166,22 @@ impl WindowsClipboardWorker {
     where
         F: FnMut(u32, &AtomicBool) -> Option<NativeClipboardEvent> + Send + 'static,
     {
-        let reaper = ClipboardWorkerReaper::global();
-        if reaper.is_at_capacity() {
-            return Err(format!(
-                "refusing to spawn Windows clipboard worker: reaper at capacity ({} pending handles)",
-                reaper.pending_count()
-            ));
-        }
+        // Atomically verify reaper thread spawn AND reserve a capacity slot
+        // BEFORE spawning the clipboard worker thread. If worker spawn fails,
+        // `reservation` drops and releases the slot automatically.
+        let reservation = ClipboardWorkerReaper::global().reserve_slot()?;
 
         let (tx, rx) = mpsc::sync_channel::<u32>(CLIPBOARD_TICK_CHANNEL_CAPACITY);
         let sender_slot = Arc::new(Mutex::new(Some(tx)));
         let latest_sequence = Arc::new(AtomicU32::new(0));
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let finished = Arc::new((Mutex::new(false), Condvar::new()));
 
         let worker_latest = Arc::clone(&latest_sequence);
         let worker_stop = Arc::clone(&stop_flag);
-        let worker_finished = Arc::clone(&finished);
 
         let join_handle = thread::Builder::new()
             .name(CLIPBOARD_WORKER_THREAD_NAME.to_owned())
             .spawn(move || {
-                // Declared first so `_exit_guard` drops last (after `capture`
-                // and `on_event`), signaling completion even on panic unwind.
-                let _exit_guard = WorkerExitGuard {
-                    finished: worker_finished,
-                };
                 let mut capture = capture;
                 let on_event = on_event;
                 let mut last_processed: Option<u32> = None;
@@ -242,7 +215,7 @@ impl WindowsClipboardWorker {
             sender_slot,
             latest_sequence,
             stop_flag,
-            finished,
+            reaper_reservation: Some(reservation),
             shutdown_attempted: false,
             join_handle: Some(join_handle),
         })
@@ -258,16 +231,10 @@ impl WindowsClipboardWorker {
         }
     }
 
-    /// Signals stop, synchronously drops the sole `SyncSender<u32>`, and waits
-    /// up to `timeout` for the worker thread to finish before joining it.
-    ///
-    /// Returns `true` when the worker exited within `timeout` and was joined
-    /// cleanly, or `false` promptly when `timeout` elapsed while an OS call was
-    /// still blocked in kernel so UI teardown (`WM_DESTROY`) never stalls. On
-    /// timeout, ownership of the unfinished [`JoinHandle`] is transferred to
-    /// [`ClipboardWorkerReaper`] (never dropped/detached) so it is joined
-    /// cleanly once the stalled OS call unblocks.
-    pub fn shutdown_bounded(&mut self, timeout: Duration) -> bool {
+    /// Signals stop, drops the sole `SyncSender<u32>`, and unconditionally
+    /// transfers `(reservation, JoinHandle)` to [`ClipboardWorkerReaper`]
+    /// without EVER waiting on a condvar or calling `.join()` on the UI thread.
+    pub fn shutdown_nonblocking(&mut self) {
         self.shutdown_attempted = true;
         self.stop_flag.store(true, Ordering::Release);
         {
@@ -278,89 +245,51 @@ impl WindowsClipboardWorker {
             guard.take();
         }
 
-        if let Some(handle_ref) = self.join_handle.as_ref()
-            && handle_ref.thread().id() == thread::current().id()
-        {
-            if let Some(handle) = self.join_handle.take() {
+        if let Some(handle) = self.join_handle.take() {
+            if let Some(reservation) = self.reaper_reservation.take() {
+                ClipboardWorkerReaper::global().enqueue_reserved(reservation, handle);
+            } else {
                 ClipboardWorkerReaper::global().enqueue(handle);
             }
-            return false;
-        }
-
-        let (lock, cvar) = &*self.finished;
-        let done = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (done, _) = cvar
-            .wait_timeout_while(done, timeout, |finished| !*finished)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let is_finished = *done;
-        drop(done);
-
-        if is_finished {
-            if let Some(handle) = self.join_handle.take() {
-                let _ = handle.join();
-            }
-            true
-        } else {
-            if let Some(handle) = self.join_handle.take() {
-                ClipboardWorkerReaper::global().enqueue(handle);
-            }
-            false
         }
     }
 
-    /// Signals stop, synchronously drops the sole `SyncSender<u32>`, and waits
-    /// up to the default bounded timeout (`100ms`) to join the worker thread.
+    /// Non-blocking alias for [`Self::shutdown_nonblocking`].
     pub fn shutdown(&mut self) {
-        let _ = self.shutdown_bounded(CLIPBOARD_DROP_SHUTDOWN_TIMEOUT);
+        self.shutdown_nonblocking();
     }
 }
 
 impl Drop for WindowsClipboardWorker {
     fn drop(&mut self) {
-        if !self.shutdown_attempted {
-            let _ = self.shutdown_bounded(CLIPBOARD_DROP_SHUTDOWN_TIMEOUT);
-        }
-        if let Some(handle) = self.join_handle.take() {
-            ClipboardWorkerReaper::global().enqueue(handle);
+        if !self.shutdown_attempted || self.join_handle.is_some() {
+            self.shutdown_nonblocking();
         }
     }
 }
 
 #[cfg(windows)]
-pub use native::paste_to_previous_app;
-#[cfg(windows)]
-pub(crate) use native::{record_previous_foreground, write_clipboard_unicode_text};
-
-#[cfg(windows)]
 mod native {
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-        GetClipboardFormatNameW, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-        OpenClipboard, SetClipboardData,
+        CloseClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW,
+        GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     };
-    use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
-    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL,
-    };
     use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
+        GetForegroundWindow, GetWindowThreadProcessId,
     };
 
-    use super::{
-        WindowsClipboardWorker, is_internal_clipboard_sequence, record_internal_clipboard_sequence,
-    };
+    use super::{WindowsClipboardWorker, is_internal_clipboard_sequence};
     use crate::types::{
         ClipboardEventSink, MAX_CLIPBOARD_TEXT_BYTES, NativeClipboardEvent,
         is_password_manager_process, is_supported_media_file_path,
@@ -376,25 +305,6 @@ mod native {
     const CLIPBOARD_OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
     /// Poll interval during `OpenClipboard` retry sleeps so shutdown aborts promptly.
     const CLIPBOARD_OPEN_RETRY_POLL_SLICE: Duration = Duration::from_millis(2);
-
-    /// Tracks the last non-Sparkflow foreground `HWND` captured before showing the panel.
-    static LAST_PREVIOUS_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
-
-    /// Records the previously active foreground window handle for safe focus
-    /// restoration during hide / [`paste_to_previous_app`].
-    pub(crate) fn record_previous_foreground(hwnd: HWND) {
-        let raw = hwnd as isize;
-        if raw != 0 {
-            LAST_PREVIOUS_FOREGROUND.store(raw, Ordering::Release);
-        }
-    }
-
-    /// Returns the most recently recorded non-Sparkflow foreground `HWND`, if any.
-    #[must_use]
-    fn last_previous_foreground() -> Option<HWND> {
-        let raw = LAST_PREVIOUS_FOREGROUND.load(Ordering::Acquire);
-        (raw != 0).then_some(raw as HWND)
-    }
 
     impl WindowsClipboardWorker {
         /// Spawns the production Win32 clipboard worker thread that performs all
@@ -713,113 +623,13 @@ mod native {
             .to_owned();
         Some((exe_name, Some(full_path)))
     }
-
-    /// Writes `text` to the Windows clipboard as `CF_UNICODETEXT` (without pasting).
-    pub(crate) fn write_clipboard_unicode_text(text: &str) -> Result<(), String> {
-        let mut utf16: Vec<u16> = text.encode_utf16().collect();
-        utf16.push(0);
-        let byte_len = utf16
-            .len()
-            .checked_mul(std::mem::size_of::<u16>())
-            .ok_or_else(|| "clipboard text length overflow".to_owned())?;
-
-        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
-        if hmem.is_null() {
-            return Err("GlobalAlloc failed for clipboard text".to_owned());
-        }
-        let locked = unsafe { GlobalLock(hmem) } as *mut u16;
-        if locked.is_null() {
-            unsafe {
-                let _ = GlobalFree(hmem);
-            }
-            return Err("GlobalLock failed for clipboard text".to_owned());
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(utf16.as_ptr(), locked, utf16.len());
-            let _ = GlobalUnlock(hmem);
-        }
-
-        let Some(_lock) = ClipboardLock::try_open() else {
-            unsafe {
-                let _ = GlobalFree(hmem);
-            }
-            return Err("OpenClipboard failed".to_owned());
-        };
-        if unsafe { EmptyClipboard() } == 0 {
-            unsafe {
-                let _ = GlobalFree(hmem);
-            }
-            return Err("EmptyClipboard failed".to_owned());
-        }
-        let placed = unsafe { SetClipboardData(CF_UNICODETEXT, hmem) };
-        if placed.is_null() {
-            unsafe {
-                let _ = GlobalFree(hmem);
-            }
-            return Err("SetClipboardData(CF_UNICODETEXT) failed".to_owned());
-        }
-        // Ownership of `hmem` now belongs to Windows; record sequence number to prevent self-echo.
-        record_internal_clipboard_sequence(unsafe { GetClipboardSequenceNumber() });
-        Ok(())
-    }
-
-    /// Writes `text` to the Windows clipboard (`CF_UNICODETEXT`), restores focus to
-    /// the previously active foreground window (`SetForegroundWindow`), and
-    /// synthesizes `Ctrl+V` via `SendInput`.
-    pub fn paste_to_previous_app(text: &str) -> Result<(), String> {
-        write_clipboard_unicode_text(text)?;
-
-        if let Some(previous) = last_previous_foreground()
-            && !previous.is_null()
-            && unsafe { IsWindow(previous) } != 0
-        {
-            unsafe {
-                let _ = SetForegroundWindow(previous);
-            }
-        }
-
-        let inputs = [
-            key_input(VK_CONTROL, 0),
-            key_input(u16::from(b'V'), 0),
-            key_input(u16::from(b'V'), KEYEVENTF_KEYUP),
-            key_input(VK_CONTROL, KEYEVENTF_KEYUP),
-        ];
-        let sent = unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                std::mem::size_of::<INPUT>() as i32,
-            )
-        };
-        if sent != inputs.len() as u32 {
-            return Err(format!(
-                "SendInput delivered {sent} of {} Ctrl+V events",
-                inputs.len()
-            ));
-        }
-        Ok(())
-    }
-
-    const fn key_input(vk: u16, flags: u32) -> INPUT {
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Condvar;
     use std::thread::ThreadId;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::types::{MAX_CLIPBOARD_TEXT_BYTES, build_clipboard_event};
@@ -922,6 +732,7 @@ mod tests {
         assert!(event_rx.recv_timeout(Duration::from_millis(80)).is_err());
 
         drop(worker);
+        assert!(ClipboardWorkerReaper::global().wait_until_idle(Duration::from_secs(2)));
         assert_eq!(*captured_sequences.lock().expect("lock"), vec![1, 21]);
     }
 
@@ -1059,8 +870,8 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("worker delivered non-sensitive seq 7");
 
-        // Joining on drop guarantees all callback deliveries have completed.
         drop(worker);
+        assert!(ClipboardWorkerReaper::global().wait_until_idle(Duration::from_secs(2)));
 
         let delivered = emitted.lock().expect("lock");
         assert_eq!(delivered.len(), 1);
@@ -1114,9 +925,10 @@ mod tests {
         let drop_started = Instant::now();
         drop(worker);
         assert!(
-            drop_started.elapsed() < Duration::from_secs(2),
-            "worker drop hung during shutdown"
+            drop_started.elapsed() < Duration::from_millis(20),
+            "worker drop blocked during non-blocking handoff"
         );
+        assert!(ClipboardWorkerReaper::global().wait_until_idle(Duration::from_secs(2)));
         assert!(worker_exited.load(Ordering::Acquire));
         assert_eq!(sender.try_notify(2), TickDispatch::Closed);
     }

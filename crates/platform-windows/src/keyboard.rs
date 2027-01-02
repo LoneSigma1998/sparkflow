@@ -17,26 +17,35 @@ pub mod vk {
     pub const DOWN: u32 = 0x28;
     pub const DELETE: u32 = 0x2E;
     pub const KEY_1: u32 = 0x31;
+    pub const KEY_5: u32 = 0x35;
     pub const KEY_9: u32 = 0x39;
     pub const KEY_C: u32 = 0x43;
     pub const KEY_D: u32 = 0x44;
     pub const KEY_F: u32 = 0x46;
     pub const KEY_K: u32 = 0x4B;
+    pub const KEY_L: u32 = 0x4C;
     pub const KEY_N: u32 = 0x4E;
     pub const KEY_P: u32 = 0x50;
     pub const KEY_V: u32 = 0x56;
+    pub const KEY_Y: u32 = 0x59;
     pub const NUMPAD_1: u32 = 0x61;
+    pub const NUMPAD_5: u32 = 0x65;
     pub const NUMPAD_9: u32 = 0x69;
     pub const PROCESSKEY: u32 = 0xE5;
 }
 
 /// Active modifier flags for a Win32 key event.
+///
+/// `alt_gr` distinguishes European Windows keyboard AltGr (`VK_LCONTROL` +
+/// `VK_RMENU`) from an explicit `Ctrl+Alt` shortcut chord.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyModifiers {
     pub ctrl: bool,
     pub alt: bool,
     pub shift: bool,
+    #[serde(default)]
+    pub alt_gr: bool,
 }
 
 impl KeyModifiers {
@@ -46,6 +55,7 @@ impl KeyModifiers {
             ctrl: false,
             alt: false,
             shift: false,
+            alt_gr: false,
         }
     }
 
@@ -55,6 +65,7 @@ impl KeyModifiers {
             ctrl: true,
             alt: false,
             shift: false,
+            alt_gr: false,
         }
     }
 
@@ -64,6 +75,7 @@ impl KeyModifiers {
             ctrl: false,
             alt: true,
             shift: false,
+            alt_gr: false,
         }
     }
 
@@ -73,6 +85,7 @@ impl KeyModifiers {
             ctrl: false,
             alt: false,
             shift: true,
+            alt_gr: false,
         }
     }
 
@@ -82,12 +95,55 @@ impl KeyModifiers {
             ctrl: true,
             alt: false,
             shift: true,
+            alt_gr: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn alt_shift() -> Self {
+        Self {
+            ctrl: false,
+            alt: true,
+            shift: true,
+            alt_gr: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn ctrl_alt() -> Self {
+        Self {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            alt_gr: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn ctrl_alt_shift() -> Self {
+        Self {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            alt_gr: false,
+        }
+    }
+
+    /// Represents Windows AltGr (`VK_LCONTROL` + `VK_RMENU`) on international
+    /// keyboard layouts so shortcuts never hijack AltGr character composition.
+    #[must_use]
+    pub const fn alt_gr() -> Self {
+        Self {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            alt_gr: true,
         }
     }
 
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        !self.ctrl && !self.alt && !self.shift
+        !self.ctrl && !self.alt && !self.shift && !self.alt_gr
     }
 }
 
@@ -163,8 +219,7 @@ pub struct WindowsKeyContext {
     pub mode: KeyboardMode,
     pub ime_composing: bool,
     pub cursor: SearchInputCursor,
-    /// True when the Smart Clipboard view is active so `Ctrl+P` triggers
-    /// QuickLook while normal List mode retains `Ctrl+P` upward navigation.
+    /// True when the Smart Clipboard view is active.
     #[serde(default)]
     pub smart_clipboard: bool,
     /// True when a dismissible overlay (`sc-calendar`, `sc-filter-*` category
@@ -255,29 +310,43 @@ impl DateStepDirection {
     }
 }
 
-/// Alfred v2 Script Filter `mods` execution modifier (`Ctrl+Enter` / `Alt+Enter`).
+/// Alfred v2 Script Filter `mods` execution modifier chord (canonically sorted
+/// alphabetically: `alt`, `ctrl`, `shift`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionModifier {
-    Ctrl,
     Alt,
+    Ctrl,
+    AltCtrl,
+    AltShift,
+    CtrlShift,
+    AltCtrlShift,
 }
 
 impl ExecutionModifier {
-    /// Returns the Alfred v2 `mods` object key (`"ctrl"` or `"alt"`).
+    /// Returns the canonically sorted Alfred v2 `mods` object key.
     #[must_use]
     pub const fn alfred_mod_key(self) -> &'static str {
         match self {
-            Self::Ctrl => "ctrl",
             Self::Alt => "alt",
+            Self::Ctrl => "ctrl",
+            Self::AltCtrl => "alt+ctrl",
+            Self::AltShift => "alt+shift",
+            Self::CtrlShift => "ctrl+shift",
+            Self::AltCtrlShift => "alt+ctrl+shift",
         }
     }
 
+    /// Returns the canonically sorted `<mods>+enter` protocol key.
     #[must_use]
     pub const fn protocol_key(self) -> &'static str {
         match self {
-            Self::Ctrl => "ctrl+enter",
             Self::Alt => "alt+enter",
+            Self::Ctrl => "ctrl+enter",
+            Self::AltCtrl => "alt+ctrl+enter",
+            Self::AltShift => "alt+shift+enter",
+            Self::CtrlShift => "ctrl+shift+enter",
+            Self::AltCtrlShift => "alt+ctrl+shift+enter",
         }
     }
 }
@@ -291,8 +360,10 @@ pub enum WindowsKeyCommand {
     ExecuteSelected,
     ExecuteWithModifier { modifier: ExecutionModifier },
     QuickSelect { slot: u8 },
+    SelectCategory { slot: u8 },
     CopySelectedResult,
     CopyWithoutClosing,
+    ShowLargeType,
     OpenUniversalActions,
     TabAction,
     OpenStudio,
@@ -302,6 +373,7 @@ pub enum WindowsKeyCommand {
     StepDateFilter { direction: DateStepDirection },
     ToggleSemanticSearch,
     ToggleQuickLook,
+    QuickLook,
     DeleteSelectedAndAdvance,
     ResetFilters,
     ReturnToList,
@@ -322,8 +394,10 @@ impl WindowsKeyCommand {
             Self::ExecuteSelected => Some("enter".into()),
             Self::ExecuteWithModifier { modifier } => Some(modifier.protocol_key().into()),
             Self::QuickSelect { slot } => Some(format!("alt+{slot}")),
+            Self::SelectCategory { slot } => Some(format!("ctrl+{slot}")),
             Self::CopySelectedResult => Some("ctrl+c".into()),
             Self::CopyWithoutClosing => Some("ctrl+shift+c".into()),
+            Self::ShowLargeType => Some("ctrl+l".into()),
             Self::OpenUniversalActions => Some("right".into()),
             Self::TabAction => Some("tab".into()),
             Self::OpenStudio => Some("shift+enter".into()),
@@ -333,6 +407,7 @@ impl WindowsKeyCommand {
             Self::StepDateFilter { direction } => Some(direction.protocol_key().into()),
             Self::ToggleSemanticSearch => Some("ctrl+k".into()),
             Self::ToggleQuickLook => Some("ctrl+p".into()),
+            Self::QuickLook => Some("ctrl+y".into()),
             Self::DeleteSelectedAndAdvance => Some("delete".into()),
             Self::ResetFilters => Some("ctrl+backspace".into()),
             Self::ReturnToList | Self::ClearSearchQuery => Some("escape".into()),
@@ -376,10 +451,12 @@ pub struct WindowsKeyboardHint {
 pub fn windows_keyboard_hints(mode: KeyboardMode) -> Vec<WindowsKeyboardHint> {
     let pairs: &[(&str, &str)] = match mode {
         KeyboardMode::List => &[
-            ("↑/↓ / Ctrl+N/P", "选择"),
-            ("Alt+1–9 / Ctrl+1–9", "直达"),
+            ("↑/↓ / Ctrl+N", "选择"),
+            ("Alt+1–9", "直达"),
             ("Enter", "执行"),
             ("Ctrl+Enter / Alt+Enter", "修饰键执行"),
+            ("Ctrl+L", "大字预览"),
+            ("Ctrl+Y / Ctrl+P", "QuickLook"),
             ("Ctrl+C", "复制结果"),
             ("Ctrl+Shift+V", "Smart Clipboard"),
             ("→", "操作菜单"),
@@ -412,11 +489,11 @@ pub fn windows_keyboard_hints(mode: KeyboardMode) -> Vec<WindowsKeyboardHint> {
 #[must_use]
 pub fn windows_smart_clipboard_hints() -> Vec<WindowsKeyboardHint> {
     const PAIRS: &[(&str, &str)] = &[
-        ("Ctrl+F", "分类胶囊"),
+        ("Ctrl+F / Ctrl+1–5", "分类筛选"),
         ("Ctrl+D", "日期筛选"),
         ("Alt+←/→/↑/↓", "日期步进"),
         ("Ctrl+K", "脱敏语义搜索"),
-        ("Ctrl+P", "QuickLook"),
+        ("Ctrl+P / Ctrl+Y", "QuickLook"),
         ("Ctrl+Shift+C", "复制不关窗"),
         ("Delete", "删除并续选"),
         ("Ctrl+Backspace", "重置筛选"),
@@ -466,12 +543,7 @@ pub fn map_windows_key(
     }
 
     match context.mode {
-        KeyboardMode::List => map_list_key(
-            virtual_key,
-            modifiers,
-            context.cursor,
-            context.smart_clipboard,
-        ),
+        KeyboardMode::List => map_list_key(virtual_key, modifiers, context.cursor),
         KeyboardMode::PopoverForm => map_popover_form_key(virtual_key, modifiers),
         KeyboardMode::PermissionConfirm => map_permission_confirm_key(virtual_key, modifiers),
     }
@@ -481,14 +553,57 @@ fn map_list_key(
     virtual_key: u32,
     modifiers: KeyModifiers,
     cursor: SearchInputCursor,
-    smart_clipboard: bool,
 ) -> WindowsKeyCommand {
-    // Alt+1..9 or Ctrl+1..9 quick select (XOR prevents hijacking European AltGr = Ctrl+Alt).
-    if (modifiers.alt ^ modifiers.ctrl)
+    // Never hijack Windows European AltGr (`VK_LCONTROL` + `VK_RMENU`).
+    if modifiers.alt_gr {
+        return WindowsKeyCommand::Ignored;
+    }
+
+    // Multi-modifier Enter chords (canonically sorted: alt, ctrl, shift).
+    // Plain Shift+Enter stays OpenStudio; non-AltGr Ctrl+Alt+Enter & others route
+    // to Alfred v2 Script Filter `mods`.
+    if virtual_key == vk::RETURN && !modifiers.is_empty() {
+        return match (modifiers.alt, modifiers.ctrl, modifiers.shift) {
+            (false, false, true) => WindowsKeyCommand::OpenStudio,
+            (true, false, false) => WindowsKeyCommand::ExecuteWithModifier {
+                modifier: ExecutionModifier::Alt,
+            },
+            (false, true, false) => WindowsKeyCommand::ExecuteWithModifier {
+                modifier: ExecutionModifier::Ctrl,
+            },
+            (true, true, false) => WindowsKeyCommand::ExecuteWithModifier {
+                modifier: ExecutionModifier::AltCtrl,
+            },
+            (true, false, true) => WindowsKeyCommand::ExecuteWithModifier {
+                modifier: ExecutionModifier::AltShift,
+            },
+            (false, true, true) => WindowsKeyCommand::ExecuteWithModifier {
+                modifier: ExecutionModifier::CtrlShift,
+            },
+            (true, true, true) => WindowsKeyCommand::ExecuteWithModifier {
+                modifier: ExecutionModifier::AltCtrlShift,
+            },
+            (false, false, false) => WindowsKeyCommand::ExecuteSelected,
+        };
+    }
+
+    // Alt+1..9 viewport-aware quick select (NEVER collides with Ctrl+1..5 categories).
+    if modifiers.alt
+        && !modifiers.ctrl
         && !modifiers.shift
         && let Some(slot) = digit_slot(virtual_key)
     {
         return WindowsKeyCommand::QuickSelect { slot };
+    }
+
+    // Preserve Ctrl+1..5 with `ctrl` modifier so Smart Clipboard category tabs work.
+    if modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.shift
+        && let Some(slot) = digit_slot(virtual_key)
+        && (1..=5).contains(&slot)
+    {
+        return WindowsKeyCommand::SelectCategory { slot };
     }
 
     // Ctrl+Shift shortcuts: Smart Clipboard entry & copy without closing.
@@ -500,17 +615,15 @@ fn map_list_key(
         };
     }
 
-    // Ctrl-only shortcuts (never collides with AltGr = Ctrl+Alt).
+    // Ctrl-only shortcuts (never collides with AltGr).
     if modifiers.ctrl && !modifiers.alt && !modifiers.shift {
         return match virtual_key {
             vk::KEY_N => WindowsKeyCommand::MoveDown,
-            vk::KEY_P => {
-                if smart_clipboard {
-                    WindowsKeyCommand::ToggleQuickLook
-                } else {
-                    WindowsKeyCommand::MoveUp
-                }
-            }
+            // Preserve `ctrl+p` so Core dispatches plugin/Smart Clipboard QuickLook
+            // first and falls back to moving selection up on plain items.
+            vk::KEY_P => WindowsKeyCommand::ToggleQuickLook,
+            vk::KEY_Y => WindowsKeyCommand::QuickLook,
+            vk::KEY_L => WindowsKeyCommand::ShowLargeType,
             vk::KEY_C => {
                 if cursor.has_selection {
                     WindowsKeyCommand::PassThroughToEdit
@@ -522,14 +635,11 @@ fn map_list_key(
             vk::KEY_D => WindowsKeyCommand::ToggleDateFilter,
             vk::KEY_K => WindowsKeyCommand::ToggleSemanticSearch,
             vk::BACK => WindowsKeyCommand::ResetFilters,
-            vk::RETURN => WindowsKeyCommand::ExecuteWithModifier {
-                modifier: ExecutionModifier::Ctrl,
-            },
             _ => WindowsKeyCommand::Ignored,
         };
     }
 
-    // Alt-only shortcuts: date stepping & Alfred v2 Alt+Enter modifier execution.
+    // Alt-only shortcuts: date stepping.
     if modifiers.alt && !modifiers.ctrl && !modifiers.shift {
         return match virtual_key {
             vk::LEFT => WindowsKeyCommand::StepDateFilter {
@@ -544,16 +654,8 @@ fn map_list_key(
             vk::DOWN => WindowsKeyCommand::StepDateFilter {
                 direction: DateStepDirection::Down,
             },
-            vk::RETURN => WindowsKeyCommand::ExecuteWithModifier {
-                modifier: ExecutionModifier::Alt,
-            },
             _ => WindowsKeyCommand::Ignored,
         };
-    }
-
-    // Shift+Enter opens Studio.
-    if modifiers.shift && !modifiers.ctrl && !modifiers.alt && virtual_key == vk::RETURN {
-        return WindowsKeyCommand::OpenStudio;
     }
 
     if !modifiers.is_empty() {
@@ -585,6 +687,9 @@ fn map_list_key(
 }
 
 fn map_popover_form_key(virtual_key: u32, modifiers: KeyModifiers) -> WindowsKeyCommand {
+    if modifiers.alt_gr {
+        return WindowsKeyCommand::Ignored;
+    }
     if modifiers.ctrl && !modifiers.alt && !modifiers.shift {
         return match virtual_key {
             vk::KEY_N => WindowsKeyCommand::MoveDown,
@@ -627,411 +732,5 @@ const fn digit_slot(virtual_key: u32) -> Option<u8> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeSet;
-
-    #[test]
-    fn ctrl_n_p_and_quick_select_alt_ctrl_1_to_9_work_in_list_mode() {
-        let ctx = WindowsKeyContext::list(false, SearchInputCursor::at_end(3));
-        assert_eq!(
-            map_windows_key(vk::KEY_N, KeyModifiers::ctrl(), ctx),
-            WindowsKeyCommand::MoveDown
-        );
-        assert_eq!(
-            map_windows_key(vk::KEY_P, KeyModifiers::ctrl(), ctx),
-            WindowsKeyCommand::MoveUp
-        );
-
-        for slot in 1..=9_u8 {
-            let key = vk::KEY_1 + u32::from(slot - 1);
-            let numpad = vk::NUMPAD_1 + u32::from(slot - 1);
-            assert_eq!(
-                map_windows_key(key, KeyModifiers::alt(), ctx),
-                WindowsKeyCommand::QuickSelect { slot }
-            );
-            assert_eq!(
-                map_windows_key(key, KeyModifiers::ctrl(), ctx),
-                WindowsKeyCommand::QuickSelect { slot }
-            );
-            assert_eq!(
-                map_windows_key(numpad, KeyModifiers::alt(), ctx),
-                WindowsKeyCommand::QuickSelect { slot }
-            );
-            // AltGr (Ctrl+Alt) must never hijack quick-select.
-            assert_eq!(
-                map_windows_key(
-                    key,
-                    KeyModifiers {
-                        ctrl: true,
-                        alt: true,
-                        shift: false,
-                    },
-                    ctx
-                ),
-                WindowsKeyCommand::Ignored
-            );
-        }
-    }
-
-    #[test]
-    fn cursor_aware_right_arrow_only_opens_universal_actions_when_empty_or_at_end() {
-        let empty = WindowsKeyContext::list(false, SearchInputCursor::empty());
-        assert_eq!(
-            map_windows_key(vk::RIGHT, KeyModifiers::none(), empty),
-            WindowsKeyCommand::OpenUniversalActions
-        );
-
-        let at_end = WindowsKeyContext::list(false, SearchInputCursor::at_end(5));
-        assert_eq!(
-            map_windows_key(vk::RIGHT, KeyModifiers::none(), at_end),
-            WindowsKeyCommand::OpenUniversalActions
-        );
-
-        let mid_text = WindowsKeyContext::list(false, SearchInputCursor::at(5, 2));
-        assert_eq!(
-            map_windows_key(vk::RIGHT, KeyModifiers::none(), mid_text),
-            WindowsKeyCommand::PassThroughToEdit
-        );
-
-        let selected =
-            WindowsKeyContext::list(false, SearchInputCursor::at_end(5).with_selection());
-        assert_eq!(
-            map_windows_key(vk::RIGHT, KeyModifiers::none(), selected),
-            WindowsKeyCommand::PassThroughToEdit
-        );
-    }
-
-    #[test]
-    fn ctrl_c_tab_and_shift_enter_match_alfred6_contract() {
-        let ctx = WindowsKeyContext::list(false, SearchInputCursor::at_end(4));
-        assert_eq!(
-            map_windows_key(vk::KEY_C, KeyModifiers::ctrl(), ctx),
-            WindowsKeyCommand::CopySelectedResult
-        );
-        assert_eq!(
-            map_windows_key(vk::TAB, KeyModifiers::none(), ctx),
-            WindowsKeyCommand::TabAction
-        );
-        let studio = map_windows_key(vk::RETURN, KeyModifiers::shift(), ctx);
-        assert_eq!(studio, WindowsKeyCommand::OpenStudio);
-        assert_eq!(studio.protocol_key().as_deref(), Some("shift+enter"));
-
-        // When query text is actively highlighted, Ctrl+C passes through to the Edit control.
-        let selected_ctx =
-            WindowsKeyContext::list(false, SearchInputCursor::at_end(4).with_selection());
-        assert_eq!(
-            map_windows_key(vk::KEY_C, KeyModifiers::ctrl(), selected_ctx),
-            WindowsKeyCommand::PassThroughToEdit
-        );
-    }
-
-    #[test]
-    fn two_stage_escape_transitions_confirm_popover_nonempty_and_empty_list() {
-        let confirm = WindowsKeyContext::permission_confirm(false);
-        assert_eq!(
-            map_windows_key(vk::ESCAPE, KeyModifiers::none(), confirm),
-            WindowsKeyCommand::ReturnToList
-        );
-
-        let popover = WindowsKeyContext::popover_form(false);
-        assert_eq!(
-            map_windows_key(vk::ESCAPE, KeyModifiers::none(), popover),
-            WindowsKeyCommand::ReturnToList
-        );
-
-        let non_empty_list = WindowsKeyContext::list(false, SearchInputCursor::at_end(7));
-        let stage1 = map_windows_key(vk::ESCAPE, KeyModifiers::none(), non_empty_list);
-        assert_eq!(stage1, WindowsKeyCommand::ClearSearchQuery);
-        assert!(!stage1.should_hide_and_restore_focus());
-        assert_eq!(stage1.protocol_key().as_deref(), Some("escape"));
-
-        let empty_list = WindowsKeyContext::list(false, SearchInputCursor::empty());
-        let stage2 = map_windows_key(vk::ESCAPE, KeyModifiers::none(), empty_list);
-        assert_eq!(stage2, WindowsKeyCommand::HideAndRestoreFocus);
-        assert!(stage2.should_hide_and_restore_focus());
-        assert!(matches!(
-            stage2.to_ui_intent(9),
-            Some(UiIntent {
-                sequence: 9,
-                kind: UiIntentKind::Dismiss,
-            })
-        ));
-    }
-
-    #[test]
-    fn ime_composing_and_process_key_never_trigger_launcher_actions() {
-        let composing = WindowsKeyContext::list(true, SearchInputCursor::empty());
-        for key in [vk::ESCAPE, vk::RETURN, vk::TAB, vk::RIGHT, vk::UP, vk::DOWN] {
-            assert_eq!(
-                map_windows_key(key, KeyModifiers::none(), composing),
-                WindowsKeyCommand::PassThroughToEdit
-            );
-        }
-        assert_eq!(
-            map_windows_key(
-                vk::PROCESSKEY,
-                KeyModifiers::none(),
-                WindowsKeyContext::list(false, SearchInputCursor::empty())
-            ),
-            WindowsKeyCommand::Ignored
-        );
-    }
-
-    #[test]
-    fn keyboard_hints_are_mode_local_with_unique_keys() {
-        for mode in [
-            KeyboardMode::List,
-            KeyboardMode::PopoverForm,
-            KeyboardMode::PermissionConfirm,
-        ] {
-            let hints = windows_keyboard_hints(mode);
-            assert!(!hints.is_empty());
-            let mut seen = BTreeSet::new();
-            for hint in &hints {
-                assert_eq!(hint.mode, mode);
-                assert!(seen.insert(hint.key.as_str()));
-                assert!(!hint.label.trim().is_empty());
-            }
-            if !matches!(mode, KeyboardMode::List) {
-                assert!(!seen.contains("Alt+1–9 / Ctrl+1–9"));
-                assert!(!seen.contains("Shift+Enter"));
-                assert!(!seen.contains("Ctrl+C"));
-            }
-        }
-        let cb_hints = windows_smart_clipboard_hints();
-        assert_eq!(cb_hints.len(), 8);
-        let mut cb_keys = BTreeSet::new();
-        for hint in &cb_hints {
-            assert_eq!(hint.mode, KeyboardMode::List);
-            assert!(cb_keys.insert(hint.key.as_str()));
-        }
-    }
-
-    #[test]
-    fn smart_clipboard_and_alfred_v2_modifier_shortcuts_map_cleanly_under_ime_guard() {
-        let cb = WindowsKeyContext::smart_clipboard(false, SearchInputCursor::at_end(2));
-
-        let cases = [
-            (
-                vk::KEY_F,
-                KeyModifiers::ctrl(),
-                WindowsKeyCommand::CycleCategoryChip,
-                "ctrl+f",
-            ),
-            (
-                vk::KEY_D,
-                KeyModifiers::ctrl(),
-                WindowsKeyCommand::ToggleDateFilter,
-                "ctrl+d",
-            ),
-            (
-                vk::KEY_K,
-                KeyModifiers::ctrl(),
-                WindowsKeyCommand::ToggleSemanticSearch,
-                "ctrl+k",
-            ),
-            (
-                vk::KEY_P,
-                KeyModifiers::ctrl(),
-                WindowsKeyCommand::ToggleQuickLook,
-                "ctrl+p",
-            ),
-            (
-                vk::KEY_C,
-                KeyModifiers::ctrl_shift(),
-                WindowsKeyCommand::CopyWithoutClosing,
-                "ctrl+shift+c",
-            ),
-            (
-                vk::KEY_V,
-                KeyModifiers::ctrl_shift(),
-                WindowsKeyCommand::OpenSmartClipboard,
-                "ctrl+shift+v",
-            ),
-            (
-                vk::DELETE,
-                KeyModifiers::none(),
-                WindowsKeyCommand::DeleteSelectedAndAdvance,
-                "delete",
-            ),
-            (
-                vk::BACK,
-                KeyModifiers::ctrl(),
-                WindowsKeyCommand::ResetFilters,
-                "ctrl+backspace",
-            ),
-            (
-                vk::LEFT,
-                KeyModifiers::alt(),
-                WindowsKeyCommand::StepDateFilter {
-                    direction: DateStepDirection::Left,
-                },
-                "alt+left",
-            ),
-            (
-                vk::RIGHT,
-                KeyModifiers::alt(),
-                WindowsKeyCommand::StepDateFilter {
-                    direction: DateStepDirection::Right,
-                },
-                "alt+right",
-            ),
-            (
-                vk::UP,
-                KeyModifiers::alt(),
-                WindowsKeyCommand::StepDateFilter {
-                    direction: DateStepDirection::Up,
-                },
-                "alt+up",
-            ),
-            (
-                vk::DOWN,
-                KeyModifiers::alt(),
-                WindowsKeyCommand::StepDateFilter {
-                    direction: DateStepDirection::Down,
-                },
-                "alt+down",
-            ),
-            (
-                vk::RETURN,
-                KeyModifiers::ctrl(),
-                WindowsKeyCommand::ExecuteWithModifier {
-                    modifier: ExecutionModifier::Ctrl,
-                },
-                "ctrl+enter",
-            ),
-            (
-                vk::RETURN,
-                KeyModifiers::alt(),
-                WindowsKeyCommand::ExecuteWithModifier {
-                    modifier: ExecutionModifier::Alt,
-                },
-                "alt+enter",
-            ),
-        ];
-
-        let ime_cb = WindowsKeyContext::smart_clipboard(true, SearchInputCursor::at_end(2));
-        for (key, mods, expected_cmd, expected_protocol) in cases {
-            let cmd = map_windows_key(key, mods, cb);
-            assert_eq!(cmd, expected_cmd);
-            assert_eq!(cmd.protocol_key().as_deref(), Some(expected_protocol));
-            assert!(!cmd.should_hide_and_restore_focus());
-            assert!(matches!(
-                cmd.to_ui_intent(42),
-                Some(UiIntent {
-                    sequence: 42,
-                    kind: UiIntentKind::KeyPress { ref key },
-                }) if key == expected_protocol
-            ));
-            // Strict IME protection blocks every Smart Clipboard & Alfred v2 shortcut.
-            assert_eq!(
-                map_windows_key(key, mods, ime_cb),
-                WindowsKeyCommand::PassThroughToEdit
-            );
-        }
-
-        assert_eq!(ExecutionModifier::Ctrl.alfred_mod_key(), "ctrl");
-        assert_eq!(ExecutionModifier::Alt.alfred_mod_key(), "alt");
-
-        // Mid-text Delete keeps editing the query rather than deleting a clipboard item.
-        let mid_edit = WindowsKeyContext::smart_clipboard(false, SearchInputCursor::at(5, 2));
-        assert_eq!(
-            map_windows_key(vk::DELETE, KeyModifiers::none(), mid_edit),
-            WindowsKeyCommand::PassThroughToEdit
-        );
-
-        // AltGr (Ctrl+Alt) never hijacks Alt+Arrows or Ctrl/Alt+Enter.
-        let altgr = KeyModifiers {
-            ctrl: true,
-            alt: true,
-            shift: false,
-        };
-        for key in [vk::LEFT, vk::RIGHT, vk::UP, vk::DOWN, vk::RETURN] {
-            assert_eq!(map_windows_key(key, altgr, cb), WindowsKeyCommand::Ignored);
-        }
-    }
-
-    #[test]
-    fn progressive_escape_dismisses_smart_clipboard_overlays_before_clearing_or_hiding() {
-        // 1. List + dismissible overlay + empty query -> ReturnToList (NEVER HideAndRestoreFocus).
-        let overlay_empty = WindowsKeyContext::smart_clipboard(false, SearchInputCursor::empty())
-            .with_dismissible_overlay(true);
-        let cmd_empty = map_windows_key(vk::ESCAPE, KeyModifiers::none(), overlay_empty);
-        assert_eq!(cmd_empty, WindowsKeyCommand::ReturnToList);
-        assert!(!cmd_empty.should_hide_and_restore_focus());
-        assert!(matches!(
-            cmd_empty.to_ui_intent(1),
-            Some(UiIntent {
-                sequence: 1,
-                kind: UiIntentKind::KeyPress { ref key },
-            }) if key == "escape"
-        ));
-
-        // 2. List + dismissible overlay + non-empty query -> ReturnToList (NEVER ClearSearchQuery).
-        let overlay_non_empty =
-            WindowsKeyContext::smart_clipboard(false, SearchInputCursor::at_end(6))
-                .with_dismissible_overlay(true);
-        let cmd_non_empty = map_windows_key(vk::ESCAPE, KeyModifiers::none(), overlay_non_empty);
-        assert_eq!(cmd_non_empty, WindowsKeyCommand::ReturnToList);
-        assert!(!cmd_non_empty.should_hide_and_restore_focus());
-
-        // 3. List + no dismissible overlay -> preserves ClearSearchQuery / HideAndRestoreFocus.
-        let no_overlay_non_empty =
-            WindowsKeyContext::smart_clipboard(false, SearchInputCursor::at_end(6))
-                .with_dismissible_overlay(false);
-        assert_eq!(
-            map_windows_key(vk::ESCAPE, KeyModifiers::none(), no_overlay_non_empty),
-            WindowsKeyCommand::ClearSearchQuery
-        );
-
-        let no_overlay_empty =
-            WindowsKeyContext::smart_clipboard(false, SearchInputCursor::empty())
-                .with_dismissible_overlay(false);
-        assert_eq!(
-            map_windows_key(vk::ESCAPE, KeyModifiers::none(), no_overlay_empty),
-            WindowsKeyCommand::HideAndRestoreFocus
-        );
-    }
-
-    #[test]
-    fn progressive_escape_dismisses_largetype_overlay_in_list_mode_for_empty_and_non_empty_query() {
-        for (query, seq) in [("", 101_u64), ("v2 run", 102_u64)] {
-            let ctx = WindowsKeyContext::list(false, SearchInputCursor::at_end(query.len()))
-                .with_dismissible_overlay(true);
-            let cmd = map_windows_key(vk::ESCAPE, KeyModifiers::none(), ctx);
-            assert_eq!(cmd, WindowsKeyCommand::ReturnToList, "query={query:?}");
-            assert!(!cmd.should_hide_and_restore_focus());
-            assert_eq!(cmd.protocol_key().as_deref(), Some("escape"));
-            assert!(matches!(
-                cmd.to_ui_intent(seq),
-                Some(UiIntent {
-                    sequence,
-                    kind: UiIntentKind::KeyPress { ref key },
-                }) if sequence == seq && key == "escape"
-            ));
-        }
-
-        // Once the overlay is dismissed, Escape reverts to ClearSearchQuery / HideAndRestoreFocus.
-        let non_empty = WindowsKeyContext::list(false, SearchInputCursor::at_end("v2 run".len()))
-            .with_dismissible_overlay(false);
-        assert_eq!(
-            map_windows_key(vk::ESCAPE, KeyModifiers::none(), non_empty),
-            WindowsKeyCommand::ClearSearchQuery
-        );
-
-        let empty = WindowsKeyContext::list(false, SearchInputCursor::at_end("".len()))
-            .with_dismissible_overlay(false);
-        let hide = map_windows_key(vk::ESCAPE, KeyModifiers::none(), empty);
-        assert_eq!(hide, WindowsKeyCommand::HideAndRestoreFocus);
-        assert!(hide.should_hide_and_restore_focus());
-
-        // Active IME composition still wins over overlay Escape routing.
-        let ime_ctx = WindowsKeyContext::list(true, SearchInputCursor::at_end("v2 run".len()))
-            .with_dismissible_overlay(true);
-        assert_eq!(
-            map_windows_key(vk::ESCAPE, KeyModifiers::none(), ime_ctx),
-            WindowsKeyCommand::PassThroughToEdit
-        );
-    }
-}
+#[path = "keyboard_tests.rs"]
+mod tests;
