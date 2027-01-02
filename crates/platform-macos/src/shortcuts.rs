@@ -273,8 +273,9 @@ pub fn classify_key_event(
 
 /// Progressive Escape state transition:
 /// - Modal (`PermissionConfirm` / `PopoverForm`) -> return to List
-/// - List with an open Smart Clipboard overlay (`sc-calendar` or `sc-filter-*`)
-///   -> dispatch `escape` to Core (`ExitModalMode`) without hiding or clearing
+/// - List with an open dismissible overlay (`sc-calendar`, `sc-filter-*`, or
+///   Large Type `largetype-overlay`) -> dispatch `escape` to Core
+///   (`ExitModalMode`) without hiding or clearing
 /// - List with non-empty query -> clear search text
 /// - List with empty query -> hide panel and restore previous app
 #[must_use]
@@ -588,8 +589,10 @@ fn key_code_label(key_code: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::smart_controls::snapshot_has_dismissible_overlay;
     use sparkflow_ui_protocol::{
-        KeyboardState, List, Metric, PrimitiveCommon, UiCapabilities, UiStateSnapshot,
+        KeyboardState, List, Metric, Notice, NoticeTone, PrimitiveCommon, UiCapabilities,
+        UiStateSnapshot,
     };
 
     #[test]
@@ -905,6 +908,100 @@ mod tests {
         );
         assert_eq!(
             classify_escape(KeyboardMode::List, true, false),
+            KeyAction::HidePanel
+        );
+    }
+
+    #[test]
+    fn progressive_escape_dismisses_largetype_overlay_for_empty_and_nonempty_queries() {
+        let mut snapshot = UiStateSnapshot {
+            protocol_version: 1,
+            sequence: 10,
+            keyboard: KeyboardState::new(KeyboardMode::List, 1, 0),
+            capabilities: UiCapabilities::default(),
+            root: SemanticNode::new(
+                "root",
+                "Root",
+                Component::List(List {
+                    common: PrimitiveCommon::new("results", "Results"),
+                    items: vec!["V2 Item".into()],
+                    selected_index: 0,
+                    empty_label: String::new(),
+                }),
+            )
+            .with_children(vec![SemanticNode::new(
+                "largetype-overlay",
+                "大字预览 (Large Type)",
+                Component::Notice(Notice {
+                    common: PrimitiveCommon::new("largetype-overlay", "大字预览 (Large Type)"),
+                    tone: NoticeTone::Info,
+                    title: "Large Type · 按 Esc 退出".into(),
+                    body: "Large Banner V2".into(),
+                }),
+            )]),
+            execution: None,
+        };
+
+        let has_overlay = snapshot_has_dismissible_overlay(&snapshot);
+        assert!(has_overlay);
+
+        for search_query in ["", "v2 run"] {
+            let cursor = CursorState {
+                focused: true,
+                text_len: search_query.len(),
+                cursor_pos: search_query.len(),
+                selection_len: 0,
+                has_marked_text: false,
+            };
+            assert_eq!(
+                classify_escape(snapshot.keyboard.mode, search_query.is_empty(), has_overlay),
+                KeyAction::ExitModalMode,
+                "classify_escape must dismiss largetype-overlay for query {search_query:?}"
+            );
+            assert_eq!(
+                classify_key_event(
+                    KEY_CODE_ESCAPE,
+                    KeyModifiers::none(),
+                    cursor,
+                    snapshot.keyboard.mode,
+                    search_query.is_empty(),
+                    has_overlay,
+                ),
+                KeyAction::ExitModalMode,
+                "Escape key must emit ExitModalMode for query {search_query:?}"
+            );
+        }
+
+        // After Large Type is dismissed, Esc resumes ClearSearch ("v2 run") / HidePanel ("").
+        snapshot.root.children.clear();
+        let after_dismiss = snapshot_has_dismissible_overlay(&snapshot);
+        assert!(!after_dismiss);
+        assert_eq!(
+            classify_key_event(
+                KEY_CODE_ESCAPE,
+                KeyModifiers::none(),
+                CursorState {
+                    focused: true,
+                    text_len: "v2 run".len(),
+                    cursor_pos: "v2 run".len(),
+                    selection_len: 0,
+                    has_marked_text: false,
+                },
+                snapshot.keyboard.mode,
+                false,
+                after_dismiss,
+            ),
+            KeyAction::ClearSearch
+        );
+        assert_eq!(
+            classify_key_event(
+                KEY_CODE_ESCAPE,
+                KeyModifiers::none(),
+                CursorState::default(),
+                snapshot.keyboard.mode,
+                true,
+                after_dismiss,
+            ),
             KeyAction::HidePanel
         );
     }

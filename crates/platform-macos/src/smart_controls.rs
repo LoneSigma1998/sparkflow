@@ -18,6 +18,8 @@ use crate::types::{DecisionSink, IntentSink, RefreshCallback};
 pub const SEARCH_ROW_CONTROL_IDS: [&str; 3] = ["sc-btn-filter", "sc-btn-date", "sc-btn-semantic"];
 /// Node ID for the on-demand Smart Clipboard month calendar container.
 pub const CALENDAR_NODE_ID: &str = "sc-calendar";
+/// Node ID for the on-demand Large Type (`⌘L`) presentation overlay.
+pub const LARGETYPE_OVERLAY_NODE_ID: &str = "largetype-overlay";
 /// Quiet icon button width & height in points (28×28pt Alfred 6 baseline).
 pub const SEARCH_ROW_CONTROL_SIZE: f64 = 28.0;
 /// Horizontal spacing between adjacent quiet icon buttons in the search row.
@@ -381,15 +383,17 @@ pub fn find_calendar_node(root: &SemanticNode) -> Option<&SemanticNode> {
     root.children.iter().find_map(find_calendar_node)
 }
 
-/// Returns `true` when the snapshot currently mounts a dismissible Smart
-/// Clipboard overlay (`sc-calendar` month calendar or any `sc-filter-*`
-/// category filter bar chip/node).
+/// Returns `true` when the snapshot currently mounts a dismissible overlay:
+/// Smart Clipboard (`sc-calendar` or `sc-filter-*`) or Large Type (`largetype-overlay`).
 #[must_use]
 pub fn snapshot_has_dismissible_overlay(snapshot: &UiStateSnapshot) -> bool {
-    find_calendar_node(&snapshot.root).is_some() || has_filter_bar_node(&snapshot.root)
+    has_dismissible_overlay_node(&snapshot.root)
 }
 
-fn has_filter_bar_node(node: &SemanticNode) -> bool {
+fn has_dismissible_overlay_node(node: &SemanticNode) -> bool {
+    if is_calendar_node(node) || is_largetype_overlay_node(node) {
+        return true;
+    }
     if node.id.starts_with("sc-filter-") {
         return true;
     }
@@ -399,7 +403,15 @@ fn has_filter_bar_node(node: &SemanticNode) -> bool {
     ) {
         return true;
     }
-    node.children.iter().any(has_filter_bar_node)
+    node.children.iter().any(has_dismissible_overlay_node)
+}
+
+fn is_largetype_overlay_node(node: &SemanticNode) -> bool {
+    node.id == LARGETYPE_OVERLAY_NODE_ID
+        || node
+            .component
+            .common()
+            .is_some_and(|common| common.id == LARGETYPE_OVERLAY_NODE_ID)
 }
 
 fn is_calendar_node(node: &SemanticNode) -> bool {
@@ -713,8 +725,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use sparkflow_ui_protocol::{
-        ActionCard, ChipTone, KeyboardState, List, PrimitiveCommon, RiskLevel, SearchField,
-        ThemeTokens, UiCapabilities,
+        ActionCard, ChipTone, KeyboardState, List, Notice, NoticeTone, PrimitiveCommon, RiskLevel,
+        SearchField, ThemeTokens, UiCapabilities,
     };
 
     use super::*;
@@ -1088,47 +1100,92 @@ mod tests {
 
     #[test]
     fn snapshot_has_dismissible_overlay_detects_calendar_and_filter_bar_only() {
-        let base = sample_smart_clipboard_snapshot(false, false, false, false);
-        assert!(!snapshot_has_dismissible_overlay(&base));
-
-        let with_calendar = sample_smart_clipboard_snapshot(false, true, false, true);
-        assert!(snapshot_has_dismissible_overlay(&with_calendar));
+        let chip = |id: &str, text: &str, removable: bool| {
+            SemanticNode::new(
+                id,
+                text,
+                Component::Chip(Chip {
+                    common: PrimitiveCommon::new(id, text),
+                    text: text.into(),
+                    tone: ChipTone::Accent,
+                    removable,
+                }),
+            )
+        };
+        assert!(!snapshot_has_dismissible_overlay(
+            &sample_smart_clipboard_snapshot(false, false, false, false)
+        ));
+        assert!(snapshot_has_dismissible_overlay(
+            &sample_smart_clipboard_snapshot(false, true, false, true)
+        ));
 
         let mut with_filter_bar = sample_smart_clipboard_snapshot(true, false, false, false);
-        with_filter_bar.root.children.push(SemanticNode::new(
-            "sc-filter-all",
-            "分类筛选 全部",
-            Component::Chip(Chip {
-                common: PrimitiveCommon::new("sc-filter-all", "分类筛选 全部"),
-                text: "全部".into(),
-                tone: ChipTone::Accent,
-                removable: false,
-            }),
-        ));
+        with_filter_bar
+            .root
+            .children
+            .push(chip("sc-filter-all", "全部", false));
         assert!(snapshot_has_dismissible_overlay(&with_filter_bar));
 
         // Status chips like sc-date-chip / sc-semantic-chip are NOT dismissible overlays.
         let mut with_status_chips = sample_smart_clipboard_snapshot(false, true, true, false);
-        with_status_chips.root.children.push(SemanticNode::new(
-            "sc-date-chip",
-            "今天",
-            Component::Chip(Chip {
-                common: PrimitiveCommon::new("sc-date-chip", "今天"),
-                text: "今天".into(),
-                tone: ChipTone::Accent,
-                removable: true,
-            }),
-        ));
-        with_status_chips.root.children.push(SemanticNode::new(
-            "sc-semantic-chip",
-            "语义搜索 · 本地脱敏",
-            Component::Chip(Chip {
-                common: PrimitiveCommon::new("sc-semantic-chip", "语义搜索 · 本地脱敏"),
-                text: "语义搜索 · 本地脱敏".into(),
-                tone: ChipTone::Accent,
-                removable: true,
-            }),
-        ));
+        with_status_chips
+            .root
+            .children
+            .push(chip("sc-date-chip", "今天", true));
+        with_status_chips
+            .root
+            .children
+            .push(chip("sc-semantic-chip", "语义搜索 · 本地脱敏", true));
         assert!(!snapshot_has_dismissible_overlay(&with_status_chips));
+    }
+
+    #[test]
+    fn snapshot_has_dismissible_overlay_detects_largetype_overlay() {
+        let has_overlay = |child: SemanticNode| {
+            let mut snap = sample_smart_clipboard_snapshot(false, false, false, false);
+            snap.root.children.push(child);
+            snapshot_has_dismissible_overlay(&snap)
+        };
+        let notice = |node_id: &str, common_id: &str| {
+            SemanticNode::new(
+                node_id,
+                "大字预览 (Large Type)",
+                Component::Notice(Notice {
+                    common: PrimitiveCommon::new(common_id, "大字预览 (Large Type)"),
+                    tone: NoticeTone::Info,
+                    title: "Large Type · 按 Esc 退出".into(),
+                    body: "Hello Large Type".into(),
+                }),
+            )
+        };
+        let card = |node_id: &str, common_id: &str| {
+            SemanticNode::new(
+                node_id,
+                "大字预览卡片",
+                Component::ActionCard(ActionCard {
+                    common: PrimitiveCommon::new(common_id, "大字预览卡片"),
+                    title: "Large Type".into(),
+                    summary: "body".into(),
+                    risk: RiskLevel::None,
+                }),
+            )
+        };
+
+        // Normal list (and non-overlay Notice) must return false.
+        assert!(!has_overlay(notice("status-notice", "status-notice")));
+        // Canonical `build_largetype_snapshot`: node.id + Notice common.id.
+        assert!(has_overlay(notice(
+            LARGETYPE_OVERLAY_NODE_ID,
+            LARGETYPE_OVERLAY_NODE_ID
+        )));
+        // SemanticNode id alone (`node.id == "largetype-overlay"`).
+        assert!(has_overlay(card(LARGETYPE_OVERLAY_NODE_ID, "detail-card")));
+        // Nested Component::Notice common.id alone.
+        assert!(has_overlay(
+            card("overlay-container", "overlay-container")
+                .with_children(vec![notice("notice-wrapper", LARGETYPE_OVERLAY_NODE_ID)])
+        ));
+        // Non-Notice component carrying common.id == "largetype-overlay".
+        assert!(has_overlay(card("card-wrapper", LARGETYPE_OVERLAY_NODE_ID)));
     }
 }
