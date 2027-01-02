@@ -2,12 +2,12 @@
 //! BGRA32 bitmaps (`<= 512×512`) for Windows right-pane media previews.
 //!
 //! Runs strictly on the background media worker thread (`sf-win-media`), never
-//! on the Win32 UI thread. Zero `unsafe` code so macOS, Linux, and Windows CI
-//! execute identical decoding and quota tests.
+//! on the Win32 UI thread. Zero `unsafe` code on non-Windows hosts so macOS,
+//! Linux, and Windows CI execute identical decoding, compositing, and quota tests.
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,8 @@ pub(crate) mod arc_bitmap_serde {
 /// Fail-closed media decode rejection reasons.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum MediaDecodeError {
+    #[error("unsafe media path rejected: {0}")]
+    UnsafePath(String),
     #[error("symlink or reparse point rejected")]
     SymlinkOrReparsePoint,
     #[error("media path is not a regular file")]
@@ -125,13 +127,21 @@ pub enum MediaDecodeError {
     CorruptData(String),
 }
 
-/// Reads and decodes a local PNG or BMP image file with strict non-reparse and
-/// size/dimension/pixel quotas, downscaling to `<= 512×512` BGRA32.
+/// Reads and decodes a local PNG or BMP image file with strict path validation,
+/// ancestor non-reparse verification, disk-handle/final-path checks (Windows),
+/// and size/dimension/pixel quotas, downscaling to `<= 512×512` BGRA32.
 ///
 /// Must ONLY be called from a background worker thread (never on the UI thread).
 pub fn decode_media_file(path: &Path) -> Result<DecodedBitmap, MediaDecodeError> {
+    let raw_path = path.to_string_lossy();
+    let safe_path = crate::preview::validate_local_media_path(&raw_path)
+        .map_err(|reason| MediaDecodeError::UnsafePath(format!("{reason:?}")))?;
+    let safe_path = Path::new(&safe_path);
+
+    verify_ancestors_no_reparse(safe_path)?;
+
     let link_meta =
-        fs::symlink_metadata(path).map_err(|err| MediaDecodeError::Io(err.to_string()))?;
+        fs::symlink_metadata(safe_path).map_err(|err| MediaDecodeError::Io(err.to_string()))?;
     if is_symlink_or_reparse(&link_meta) {
         return Err(MediaDecodeError::SymlinkOrReparsePoint);
     }
@@ -145,10 +155,13 @@ pub fn decode_media_file(path: &Path) -> Result<DecodedBitmap, MediaDecodeError>
         return Err(MediaDecodeError::FileTooLarge);
     }
 
-    let file = File::open(path).map_err(|err| MediaDecodeError::Io(err.to_string()))?;
+    let file = open_validated_media_file(safe_path)?;
     let opened_meta = file
         .metadata()
         .map_err(|err| MediaDecodeError::Io(err.to_string()))?;
+    if is_symlink_or_reparse(&opened_meta) {
+        return Err(MediaDecodeError::SymlinkOrReparsePoint);
+    }
     if !opened_meta.file_type().is_file() {
         return Err(MediaDecodeError::NotRegularFile);
     }
@@ -165,6 +178,98 @@ pub fn decode_media_file(path: &Path) -> Result<DecodedBitmap, MediaDecodeError>
     }
 
     decode_media_bytes(&bytes)
+}
+
+fn verify_ancestors_no_reparse(path: &Path) -> Result<(), MediaDecodeError> {
+    let mut prefix = PathBuf::new();
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
+        let is_leaf = components.peek().is_none();
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {
+                prefix.push(component.as_os_str());
+            }
+            Component::ParentDir => {
+                return Err(MediaDecodeError::UnsafePath(
+                    "parent directory traversal rejected".into(),
+                ));
+            }
+            Component::Normal(part) => {
+                prefix.push(part);
+                if is_leaf {
+                    break;
+                }
+                if is_macos_system_root_symlink(&prefix) {
+                    continue;
+                }
+                let meta = fs::symlink_metadata(&prefix)
+                    .map_err(|err| MediaDecodeError::Io(err.to_string()))?;
+                if is_symlink_or_reparse(&meta) {
+                    return Err(MediaDecodeError::SymlinkOrReparsePoint);
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(MediaDecodeError::NotRegularFile);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_macos_system_root_symlink(path: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
+/// Returns `true` iff `path` is a canonical local Windows drive path
+/// (`^[A-Za-z]:\\...`, rejecting UNC `\\`, `UNC\`, volume GUIDs, and ADS `:`).
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn is_local_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+        && !path[2..].contains(':')
+}
+
+#[cfg(windows)]
+fn open_validated_media_file(path: &Path) -> Result<File, MediaDecodeError> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|err| MediaDecodeError::Io(err.to_string()))?;
+
+    // SAFETY: `file.as_raw_handle()` is a live Win32 handle owned by `file`.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+        return Err(MediaDecodeError::NotRegularFile);
+    }
+
+    let final_path = crate::trusted_roots::final_path_by_handle(&file)
+        .map_err(|err| MediaDecodeError::Io(err.to_string()))?;
+    if !is_local_windows_drive_path(&final_path.to_string_lossy()) {
+        return Err(MediaDecodeError::UnsafePath(
+            "resolved handle path is not a local drive path".into(),
+        ));
+    }
+
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+fn open_validated_media_file(path: &Path) -> Result<File, MediaDecodeError> {
+    File::open(path).map_err(|err| MediaDecodeError::Io(err.to_string()))
 }
 
 #[cfg(windows)]
@@ -572,11 +677,49 @@ fn decode_bmp(bytes: &[u8]) -> Result<DecodedBitmap, MediaDecodeError> {
         }
     }
 
+    // Legacy 32bpp BI_RGB BMPs leave the 4th byte as 0x00 across all pixels;
+    // normalize to opaque 0xFF so they never render invisible when alpha-composited.
+    if bit_count == 32 && bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 0xFF;
+        }
+    }
+
     Ok(downscale_bgra_if_needed(width, height, bgra))
 }
 
-/// Downscales BGRA32 pixels using box averaging when either dimension exceeds
-/// [`MAX_OUTPUT_DIM`], preserving aspect ratio inside `<= 512×512`.
+#[inline]
+const fn blend_channel_over(src: u8, dst: u8, alpha: u8) -> u8 {
+    let a = alpha as u16;
+    let inv_a = 255u16 - a;
+    (((src as u16) * a + (dst as u16) * inv_a + 127) / 255) as u8
+}
+
+/// Pre-composites a straight-alpha BGRA32 [`DecodedBitmap`] source-over an
+/// opaque RGBA card background color (`[R, G, B, A]`), returning a flat opaque
+/// BGRA32 buffer (`alpha = 0xFF`) suitable for Win32 `StretchDIBits`.
+#[must_use]
+pub fn composite_bitmap_over_bgra(bmp: &DecodedBitmap, bg_rgba: [u8; 4]) -> Vec<u8> {
+    let [bg_r, bg_g, bg_b, _] = bg_rgba;
+    let mut out = Vec::with_capacity(bmp.bgra.len());
+    for &[sb, sg, sr, sa] in bmp.bgra.as_chunks::<4>().0 {
+        let (ob, og, or) = match sa {
+            0 => (bg_b, bg_g, bg_r),
+            255 => (sb, sg, sr),
+            a => (
+                blend_channel_over(sb, bg_b, a),
+                blend_channel_over(sg, bg_g, a),
+                blend_channel_over(sr, bg_r, a),
+            ),
+        };
+        out.extend_from_slice(&[ob, og, or, 0xFF]);
+    }
+    out
+}
+
+/// Downscales BGRA32 pixels using alpha-weighted box averaging when either
+/// dimension exceeds [`MAX_OUTPUT_DIM`], preserving aspect ratio inside
+/// `<= 512×512` without dark halo bleed from transparent pixels.
 fn downscale_bgra_if_needed(src_w: u32, src_h: u32, src: Vec<u8>) -> DecodedBitmap {
     if src_w <= MAX_OUTPUT_DIM && src_h <= MAX_OUTPUT_DIM {
         return DecodedBitmap {
@@ -615,18 +758,20 @@ fn downscale_bgra_if_needed(src_w: u32, src_h: u32, src: Vec<u8>) -> DecodedBitm
                 let row_base = (sy as usize) * (src_w as usize);
                 for sx in x0..x1 {
                     let o = (row_base + (sx as usize)) * 4;
-                    sb += u64::from(src[o]);
-                    sg += u64::from(src[o + 1]);
-                    sr += u64::from(src[o + 2]);
-                    sa += u64::from(src[o + 3]);
+                    let a = u64::from(src[o + 3]);
+                    sb += u64::from(src[o]) * a;
+                    sg += u64::from(src[o + 1]) * a;
+                    sr += u64::from(src[o + 2]) * a;
+                    sa += a;
                     count += 1;
                 }
             }
             let out_o = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
-            dst[out_o] = (sb / count) as u8;
-            dst[out_o + 1] = (sg / count) as u8;
-            dst[out_o + 2] = (sr / count) as u8;
-            dst[out_o + 3] = (sa / count) as u8;
+            let half_a = sa / 2;
+            dst[out_o] = (sb + half_a).checked_div(sa).unwrap_or(0).min(255) as u8;
+            dst[out_o + 1] = (sg + half_a).checked_div(sa).unwrap_or(0).min(255) as u8;
+            dst[out_o + 2] = (sr + half_a).checked_div(sa).unwrap_or(0).min(255) as u8;
+            dst[out_o + 3] = ((sa + count / 2) / count).min(255) as u8;
         }
     }
 
@@ -889,8 +1034,95 @@ mod tests {
             Err(MediaDecodeError::SymlinkOrReparsePoint)
         );
 
+        // Symlinked ancestor directory must be rejected fail-closed before opening.
+        let link_dir =
+            std::env::temp_dir().join(format!("sf-win-media-symdir-{}", std::process::id()));
+        let _ = fs::remove_file(&link_dir);
+        std::os::unix::fs::symlink(&dir, &link_dir).expect("create symlink dir");
+        assert_eq!(
+            decode_media_file(&link_dir.join("real.png")),
+            Err(MediaDecodeError::SymlinkOrReparsePoint)
+        );
+
+        let _ = fs::remove_file(&link_dir);
         let _ = fs::remove_file(&link);
         let _ = fs::remove_file(&target);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn decode_media_file_rejects_dos_devices_unc_and_validates_local_drive_paths() {
+        for bad in [
+            r"C:\Temp\CONIN$",
+            r"C:\Temp\COM1.png",
+            r"C:\Temp\NUL",
+            r"\\attacker\share\x.png",
+        ] {
+            assert!(
+                matches!(
+                    decode_media_file(Path::new(bad)),
+                    Err(MediaDecodeError::UnsafePath(_))
+                ),
+                "decode_media_file must reject {bad:?} fail-closed"
+            );
+        }
+        assert!(is_local_windows_drive_path(r"C:\Users\Alice\clip.png"));
+        assert!(!is_local_windows_drive_path(r"\\attacker\share\x.png"));
+        assert!(!is_local_windows_drive_path(
+            r"\\?\UNC\attacker\share\x.png"
+        ));
+        assert!(!is_local_windows_drive_path(r"UNC\attacker\share\x.png"));
+        assert!(!is_local_windows_drive_path("/drive-relative/x.png"));
+        assert!(!is_local_windows_drive_path(r"C:\Users\x.png:ads"));
+    }
+
+    #[test]
+    fn alpha_weighted_downscale_composite_and_legacy_32bpp_bmp_alpha() {
+        // 1. Legacy 32bpp BI_RGB BMP with all alpha == 0 normalizes to opaque 0xFF.
+        let legacy_bmp = build_bmp_32_top_down(2, 1, &[[10, 20, 30, 0], [40, 50, 60, 0]]);
+        let decoded_bmp = decode_media_bytes(&legacy_bmp).expect("decode legacy 32bpp BMP");
+        assert_eq!(decoded_bmp.pixel_at(0, 0), Some([10, 20, 30, 255]));
+        assert_eq!(decoded_bmp.pixel_at(1, 0), Some([40, 50, 60, 255]));
+
+        // 2. Alpha-weighted downscaling prevents dark halo bleed from alpha==0 pixels.
+        // 1024x2 RGBA PNG: even columns transparent black [0,0,0,0], odd columns opaque red [255,0,0,255].
+        let mut scanline = Vec::with_capacity(1 + 1024 * 4);
+        scanline.push(0);
+        for x in 0..1024u32 {
+            if x % 2 == 0 {
+                scanline.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                scanline.extend_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        let mut raw = Vec::with_capacity(2 * scanline.len());
+        raw.extend_from_slice(&scanline);
+        raw.extend_from_slice(&scanline);
+        let png = build_png(1024, 2, 6, None, None, &raw);
+        let scaled = decode_media_bytes(&png).expect("downscale transparent+red PNG");
+        assert_eq!((scaled.width, scaled.height), (512, 1));
+        // RGB stays pure red (R=255, G=0, B=0) with ~50% alpha, ZERO black-halo darkening!
+        let px = scaled.pixel_at(0, 0).expect("pixel 0,0");
+        assert_eq!([px[0], px[1], px[2]], [0, 0, 255]);
+        assert!((i16::from(px[3]) - 128).abs() <= 1);
+
+        // 3. composite_bitmap_over_bgra preserves Light & Dark card backgrounds in alpha==0 border.
+        let bmp = DecodedBitmap::from_bgra(
+            2,
+            1,
+            vec![
+                0, 0, 0, 0, // transparent pixel
+                40, 20, 220, 255, // opaque crimson BGRA
+            ],
+        )
+        .expect("bitmap");
+        let light_card = [0xF5, 0xF7, 0xFA, 0xFF]; // RGBA
+        let dark_card = [0x1E, 0x20, 0x28, 0xFF]; // RGBA
+        let over_light = composite_bitmap_over_bgra(&bmp, light_card);
+        let over_dark = composite_bitmap_over_bgra(&bmp, dark_card);
+        assert_eq!(&over_light[0..4], &[0xFA, 0xF7, 0xF5, 0xFF]);
+        assert_eq!(&over_light[4..8], &[40, 20, 220, 0xFF]);
+        assert_eq!(&over_dark[0..4], &[0x28, 0x20, 0x1E, 0xFF]);
+        assert_eq!(&over_dark[4..8], &[40, 20, 220, 0xFF]);
     }
 }

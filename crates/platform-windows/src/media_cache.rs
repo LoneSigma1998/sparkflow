@@ -491,9 +491,23 @@ fn blit_bitmap_bgra(
         for x in visible.x..visible.right() {
             let sx = ((((x - dest.x) as u64) * u64::from(bmp.width)) / dw)
                 .min(u64::from(bmp.width - 1)) as u32;
-            if let Some(px) = bmp.pixel_at(sx, sy) {
+            if let Some([sb, sg, sr, sa]) = bmp.pixel_at(sx, sy) {
                 let o = (dst_row + (x as usize)) * 4;
-                buf[o..o + 4].copy_from_slice(&px);
+                match sa {
+                    0 => {}
+                    255 => buf[o..o + 4].copy_from_slice(&[sb, sg, sr, 0xFF]),
+                    a => {
+                        let a16 = u16::from(a);
+                        let inv_a = 255u16 - a16;
+                        buf[o] =
+                            ((u16::from(sb) * a16 + u16::from(buf[o]) * inv_a + 127) / 255) as u8;
+                        buf[o + 1] = ((u16::from(sg) * a16 + u16::from(buf[o + 1]) * inv_a + 127)
+                            / 255) as u8;
+                        buf[o + 2] = ((u16::from(sr) * a16 + u16::from(buf[o + 2]) * inv_a + 127)
+                            / 255) as u8;
+                        buf[o + 3] = 0xFF;
+                    }
+                }
             }
         }
     }
@@ -748,5 +762,61 @@ mod tests {
         assert_eq!(cache.peek("a"), MediaLookup::Loading);
         assert!(matches!(cache.peek("b"), MediaLookup::Ready(_)));
         assert!(matches!(cache.peek("c"), MediaLookup::Ready(_)));
+    }
+
+    #[test]
+    fn transparent_png_composites_over_light_and_dark_card_backgrounds() {
+        // 8x8 PNG: transparent (alpha=0) outer border + opaque crimson center (2..6, 2..6).
+        let mut rgba = vec![0u8; 8 * 8 * 4];
+        for y in 2..6usize {
+            for x in 2..6usize {
+                let o = (y * 8 + x) * 4;
+                rgba[o..o + 4].copy_from_slice(&[220, 30, 50, 255]);
+            }
+        }
+        let png = encode_rgba_png(8, 8, &rgba).expect("encode transparent png");
+        let bmp = Arc::new(crate::media_decode::decode_media_bytes(&png).expect("decode png"));
+        let layout = PlainSurfaceLayout::compute(LayoutInput::default()).expect("layout");
+        let path = if cfg!(windows) {
+            r"C:\Temp\transparent-badge.png"
+        } else {
+            "/tmp/transparent-badge.png"
+        };
+        let snap = media_snapshot(10, path, "Transparent Badge");
+        let w = layout.window.width as u32;
+        let h = layout.window.height as u32;
+
+        for (theme_mode, system_dark) in [(ThemeMode::Light, false), (ThemeMode::Dark, true)] {
+            let opts = RenderPlanOptions {
+                previous_viewport_offset: 0,
+                theme_mode,
+                system_dark,
+            };
+            let bmp_ref = Arc::clone(&bmp);
+            let plan = compile_render_plan_with_media(&snap, &layout, opts, move |_| {
+                MediaLookup::Ready(Arc::clone(&bmp_ref))
+            })
+            .expect("plan");
+            let buf = composite_render_plan_bgra(&plan, w, h);
+            let rect = plan.media_previews[0].image_rect;
+            let card = plan.surface_tokens.card_background;
+            let expected_card_bgra = [card.blue, card.green, card.red, 0xFF];
+
+            // Top-left transparent border pixel MUST show the card background, NEVER black/white!
+            let bx = (rect.x + 1) as usize;
+            let by = (rect.y + 1) as usize;
+            let border_idx = (by * (w as usize) + bx) * 4;
+            assert_eq!(
+                &buf[border_idx..border_idx + 4],
+                &expected_card_bgra,
+                "transparent border must match card background in {theme_mode:?}"
+            );
+
+            // Center opaque pixel MUST show crimson BGRA = [50, 30, 220, 255].
+            let cx = (rect.x + rect.width / 2) as usize;
+            let cy = (rect.y + rect.height / 2) as usize;
+            let center_idx = (cy * (w as usize) + cx) * 4;
+            assert_eq!(&buf[center_idx..center_idx + 4], &[50, 30, 220, 255]);
+        }
     }
 }

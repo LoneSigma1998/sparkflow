@@ -27,6 +27,65 @@ pub enum PasteDeliveryOutcome {
     CopiedOnlyWriteFailed,
 }
 
+/// Virtual-key codes used when building the `SendInput(Ctrl+V)` sequence.
+#[cfg(any(windows, test))]
+pub(crate) mod paste_vk {
+    pub const SHIFT: u16 = 0x10;
+    pub const CONTROL: u16 = 0x11;
+    pub const MENU: u16 = 0x12;
+    pub const LSHIFT: u16 = 0xA0;
+    pub const RSHIFT: u16 = 0xA1;
+    pub const LMENU: u16 = 0xA4;
+    pub const RMENU: u16 = 0xA5;
+    pub const KEY_V: u16 = b'V' as u16;
+
+    /// Modifiers released before `VK_CONTROL` keydown so physical `Alt`/`Shift`
+    /// (e.g. during `Alt+1..9` quick-select) never synthesize `Ctrl+Alt+V` or
+    /// `Ctrl+Shift+V`.
+    pub const RELEASE_BEFORE_CTRL_V: [u16; 6] = [LMENU, RMENU, MENU, LSHIFT, RSHIFT, SHIFT];
+}
+
+/// Platform-independent keyboard input step used to construct the `SendInput`
+/// batch for `Ctrl+V` paste delivery.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyInputStep {
+    pub vk: u16,
+    pub key_up: bool,
+}
+
+/// Builds the ordered `Ctrl+V` keyboard input steps, prepending `KEYUP` events
+/// for any currently depressed `Alt`/`Shift` modifiers among
+/// `[VK_LMENU, VK_RMENU, VK_MENU, VK_LSHIFT, VK_RSHIFT, VK_SHIFT]` strictly
+/// BEFORE pressing `VK_CONTROL`.
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) fn build_ctrl_v_inputs(held_modifiers: &[u16]) -> Vec<KeyInputStep> {
+    let mut steps = Vec::with_capacity(paste_vk::RELEASE_BEFORE_CTRL_V.len() + 4);
+    for &vk in &paste_vk::RELEASE_BEFORE_CTRL_V {
+        if held_modifiers.contains(&vk) {
+            steps.push(KeyInputStep { vk, key_up: true });
+        }
+    }
+    steps.push(KeyInputStep {
+        vk: paste_vk::CONTROL,
+        key_up: false,
+    });
+    steps.push(KeyInputStep {
+        vk: paste_vk::KEY_V,
+        key_up: false,
+    });
+    steps.push(KeyInputStep {
+        vk: paste_vk::KEY_V,
+        key_up: true,
+    });
+    steps.push(KeyInputStep {
+        vk: paste_vk::CONTROL,
+        key_up: true,
+    });
+    steps
+}
+
 /// Pure, deterministic paste delivery state machine shared between the native
 /// Win32 entrypoint and cross-platform unit tests.
 #[cfg(any(windows, test))]
@@ -88,14 +147,25 @@ mod native {
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+        VK_CONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RMENU, VK_RSHIFT, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, GetForegroundWindow, HWND_MESSAGE, IsWindow,
         SetForegroundWindow,
     };
 
-    use super::{PasteDeliveryOutcome, deliver_paste_with_ops};
+    use super::{PasteDeliveryOutcome, build_ctrl_v_inputs, deliver_paste_with_ops, paste_vk};
+
+    const _: () = {
+        assert!(paste_vk::SHIFT == VK_SHIFT);
+        assert!(paste_vk::CONTROL == VK_CONTROL);
+        assert!(paste_vk::MENU == VK_MENU);
+        assert!(paste_vk::LSHIFT == VK_LSHIFT);
+        assert!(paste_vk::RSHIFT == VK_RSHIFT);
+        assert!(paste_vk::LMENU == VK_LMENU);
+        assert!(paste_vk::RMENU == VK_RMENU);
+    };
     use crate::win32_clipboard::record_internal_clipboard_sequence;
     use crate::win32_paint::to_wide_null;
 
@@ -321,12 +391,17 @@ mod native {
     }
 
     fn send_ctrl_v_input() -> Result<(), String> {
-        let inputs = [
-            key_input(VK_CONTROL, 0),
-            key_input(u16::from(b'V'), 0),
-            key_input(u16::from(b'V'), KEYEVENTF_KEYUP),
-            key_input(VK_CONTROL, KEYEVENTF_KEYUP),
-        ];
+        let mut held = Vec::with_capacity(paste_vk::RELEASE_BEFORE_CTRL_V.len());
+        for &vk in &paste_vk::RELEASE_BEFORE_CTRL_V {
+            // SAFETY: `GetAsyncKeyState` is a pure read-only Win32 key-state query.
+            if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                held.push(vk);
+            }
+        }
+        let inputs: Vec<INPUT> = build_ctrl_v_inputs(&held)
+            .into_iter()
+            .map(|step| key_input(step.vk, if step.key_up { KEYEVENTF_KEYUP } else { 0 }))
+            .collect();
         let sent = unsafe {
             SendInput(
                 inputs.len() as u32,
@@ -486,5 +561,90 @@ mod tests {
         assert_eq!(outcome, PasteDeliveryOutcome::Pasted);
         assert_eq!(written, "verified-paste");
         assert_eq!(sent, 1);
+    }
+
+    #[test]
+    fn build_ctrl_v_inputs_releases_held_alt_and_shift_strictly_before_ctrl_v() {
+        // No held modifiers -> plain Ctrl+V sequence.
+        assert_eq!(
+            build_ctrl_v_inputs(&[]),
+            vec![
+                KeyInputStep {
+                    vk: paste_vk::CONTROL,
+                    key_up: false,
+                },
+                KeyInputStep {
+                    vk: paste_vk::KEY_V,
+                    key_up: false,
+                },
+                KeyInputStep {
+                    vk: paste_vk::KEY_V,
+                    key_up: true,
+                },
+                KeyInputStep {
+                    vk: paste_vk::CONTROL,
+                    key_up: true,
+                },
+            ]
+        );
+
+        // Physical Left Alt held (Alt+1..9 paste) -> VK_LMENU KEYUP strictly before Ctrl+V!
+        assert_eq!(
+            build_ctrl_v_inputs(&[paste_vk::LMENU]),
+            vec![
+                KeyInputStep {
+                    vk: paste_vk::LMENU,
+                    key_up: true,
+                },
+                KeyInputStep {
+                    vk: paste_vk::CONTROL,
+                    key_up: false,
+                },
+                KeyInputStep {
+                    vk: paste_vk::KEY_V,
+                    key_up: false,
+                },
+                KeyInputStep {
+                    vk: paste_vk::KEY_V,
+                    key_up: true,
+                },
+                KeyInputStep {
+                    vk: paste_vk::CONTROL,
+                    key_up: true,
+                },
+            ]
+        );
+
+        // Multiple Alt/Shift modifiers held (plus unrelated key ignored).
+        let multi = build_ctrl_v_inputs(&[paste_vk::RMENU, paste_vk::LSHIFT, paste_vk::CONTROL]);
+        assert_eq!(
+            multi,
+            vec![
+                KeyInputStep {
+                    vk: paste_vk::RMENU,
+                    key_up: true,
+                },
+                KeyInputStep {
+                    vk: paste_vk::LSHIFT,
+                    key_up: true,
+                },
+                KeyInputStep {
+                    vk: paste_vk::CONTROL,
+                    key_up: false,
+                },
+                KeyInputStep {
+                    vk: paste_vk::KEY_V,
+                    key_up: false,
+                },
+                KeyInputStep {
+                    vk: paste_vk::KEY_V,
+                    key_up: true,
+                },
+                KeyInputStep {
+                    vk: paste_vk::CONTROL,
+                    key_up: true,
+                },
+            ]
+        );
     }
 }

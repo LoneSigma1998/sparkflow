@@ -461,7 +461,27 @@ pub(crate) fn plan_media_preview(
     )
 }
 
-fn validate_local_media_path(input: &str) -> Result<String, MediaPreviewRejection> {
+pub(crate) fn validate_local_media_path(input: &str) -> Result<String, MediaPreviewRejection> {
+    #[cfg(windows)]
+    {
+        validate_local_media_path_with_mode(input, true)
+    }
+    #[cfg(not(windows))]
+    {
+        validate_local_media_path_with_mode(input, false)
+    }
+}
+
+pub(crate) fn validate_local_media_path_with_mode(
+    input: &str,
+    windows_rules: bool,
+) -> Result<String, MediaPreviewRejection> {
+    if input.is_empty() {
+        return Err(MediaPreviewRejection::EmptySource);
+    }
+    if input.chars().any(char::is_control) {
+        return Err(MediaPreviewRejection::ControlCharacter);
+    }
     if input.starts_with("\\\\") || input.starts_with("//") {
         return Err(MediaPreviewRejection::UncOrDevicePath);
     }
@@ -479,11 +499,14 @@ fn validate_local_media_path(input: &str) -> Result<String, MediaPreviewRejectio
             if segment == ".." {
                 return Err(MediaPreviewRejection::PathTraversal);
             }
+            if is_reserved_windows_device_name(segment) {
+                return Err(MediaPreviewRejection::UncOrDevicePath);
+            }
         }
         return Ok(normalized);
     }
 
-    if let Some(stripped) = input.strip_prefix('/') {
+    if !windows_rules && let Some(stripped) = input.strip_prefix('/') {
         if input.contains('\\') {
             return Err(MediaPreviewRejection::UncOrDevicePath);
         }
@@ -491,11 +514,55 @@ fn validate_local_media_path(input: &str) -> Result<String, MediaPreviewRejectio
             if segment == ".." {
                 return Err(MediaPreviewRejection::PathTraversal);
             }
+            if is_reserved_windows_device_name(segment) {
+                return Err(MediaPreviewRejection::UncOrDevicePath);
+            }
         }
         return Ok(input.to_owned());
     }
 
     Err(MediaPreviewRejection::RelativePath)
+}
+
+fn is_reserved_windows_device_name(component: &str) -> bool {
+    let trimmed = component.trim_end_matches([' ', '.']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or(trimmed)
+        .trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn is_allowed_image_mime(mime: &str) -> bool {
@@ -580,6 +647,41 @@ mod tests {
                 MediaPreviewRejection::UncOrDevicePath,
             ),
             (
+                r"\\attacker\share\x.png",
+                "image/png",
+                MediaPreviewRejection::UncOrDevicePath,
+            ),
+            (
+                r"C:\Temp\CONIN$",
+                "image/png",
+                MediaPreviewRejection::UncOrDevicePath,
+            ),
+            (
+                r"C:\Temp\COM1.png",
+                "image/png",
+                MediaPreviewRejection::UncOrDevicePath,
+            ),
+            (
+                r"C:\Temp\NUL",
+                "image/png",
+                MediaPreviewRejection::UncOrDevicePath,
+            ),
+            (
+                r"C:\Temp\lpt9\preview.png",
+                "image/png",
+                MediaPreviewRejection::UncOrDevicePath,
+            ),
+            (
+                r"C:\Temp\clock$.bmp",
+                "image/bmp",
+                MediaPreviewRejection::UncOrDevicePath,
+            ),
+            (
+                r"C:\Temp\CONOUT$.png",
+                "image/png",
+                MediaPreviewRejection::UncOrDevicePath,
+            ),
+            (
                 "file://attacker/share/img.png",
                 "image/png",
                 MediaPreviewRejection::UncOrDevicePath,
@@ -631,6 +733,33 @@ mod tests {
         assert_eq!(
             validate_media_preview_source("asset:huge", "image/png", 10_000, 10_000, 20_000_000),
             Err(MediaPreviewRejection::PixelLimitExceeded)
+        );
+
+        // Windows rules reject drive-relative leading-'/' paths, UNC paths, and DOS devices.
+        assert_eq!(
+            validate_local_media_path_with_mode("/drive-relative/x.png", true),
+            Err(MediaPreviewRejection::RelativePath)
+        );
+        assert_eq!(
+            validate_local_media_path_with_mode(r"\\attacker\share\x.png", true),
+            Err(MediaPreviewRejection::UncOrDevicePath)
+        );
+        for dev in [
+            r"C:\Temp\CONIN$",
+            r"C:\Temp\COM1.png",
+            r"C:\Temp\NUL",
+            r"C:\Temp\aux.bmp",
+            r"C:\Temp\PRN\x.png",
+        ] {
+            assert_eq!(
+                validate_local_media_path_with_mode(dev, true),
+                Err(MediaPreviewRejection::UncOrDevicePath),
+                "Windows rules must reject DOS device path {dev:?}"
+            );
+        }
+        assert_eq!(
+            validate_local_media_path_with_mode(r"C:\Temp\console.png", true),
+            Ok(r"C:\Temp\console.png".into())
         );
     }
 

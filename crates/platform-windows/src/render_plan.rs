@@ -553,8 +553,12 @@ fn walk(
                 flow.previous_viewport_offset,
                 row_cap,
             );
-            let badges = viewport.shortcut_badges();
-            let badge_width = flow.scale(48);
+            let badges = if snapshot.keyboard.mode == sparkflow_ui_protocol::KeyboardMode::List {
+                viewport.shortcut_badges()
+            } else {
+                Vec::new()
+            };
+            let badge_width = if badges.is_empty() { 0 } else { flow.scale(48) };
             if v.items.is_empty() {
                 if !v.empty_label.is_empty()
                     && let Some(rect) = flow.rows.first().copied()
