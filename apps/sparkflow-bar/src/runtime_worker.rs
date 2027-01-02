@@ -5,8 +5,7 @@ mod runtime_queue;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -15,9 +14,7 @@ use sparkflow_core_kernel::{
     PermissionChoice, SparkflowKernel,
 };
 use sparkflow_core_search::SearchItem;
-use sparkflow_ui_protocol::{
-    Component, KeyboardMode, SemanticNode, UiIntent, UiIntentKind, UiStateSnapshot,
-};
+use sparkflow_ui_protocol::{KeyboardMode, UiIntent, UiIntentKind, UiStateSnapshot};
 
 use crate::plugin_merge::{
     collect_result_items, count_result_items, deduplicate_plugin_items, merge_plugin_items,
@@ -29,17 +26,18 @@ use crate::runtime::{
     parse_largetype_key, parse_plugin_copy_key, parse_plugin_exec_modifier,
     parse_quick_select_index, translate_smart_clipboard_chip_key,
 };
+pub(crate) use runtime_plugin_exec::resolve_non_plugin_copy_payload;
 use runtime_plugin_exec::{
     ExternalDispatchResult, PLUGIN_INVOKE_TIMEOUT, PendingPluginInvocation, PreparedPluginAction,
     ScheduledRerun, authorize_and_execute_plugin, build_paste_delivery_notice_snapshot,
-    clamp_rerun_duration, execute_authorized_plugin, execute_plugin_quicklook, find_owning_plugin,
-    is_direct_builtin_workflow_id, prepare_largetype_overlay, prepare_plugin_invocation,
-    record_rejected_quicklooks, resolve_copy_for_modifier,
+    build_warning_notice_snapshot, clamp_rerun_duration, execute_authorized_plugin,
+    execute_plugin_quicklook, find_owning_plugin, is_direct_builtin_workflow_id,
+    prepare_largetype_overlay, prepare_plugin_invocation, record_rejected_quicklooks,
+    resolve_copy_for_modifier,
 };
-use runtime_queue::{PendingPluginBatch, pop_coalesced, signal_waiters};
+use runtime_queue::{PendingPluginBatch, signal_waiters};
 pub(crate) use runtime_queue::{
-    QueuedIntent, SYNC_DISPATCH_TIMEOUT, SharedRuntimeState, WORKER_QUEUE_CAPACITY, WorkerCommand,
-    enqueue_non_blocking,
+    QueuedIntent, SYNC_DISPATCH_TIMEOUT, SharedRuntimeState, WorkerCommand, enqueue_non_blocking,
 };
 
 pub(crate) fn spawn_kernel_worker(
@@ -48,8 +46,6 @@ pub(crate) fn spawn_kernel_worker(
     bridge: Arc<WarmPluginBridge>,
     shared: Arc<SharedRuntimeState>,
     paste_notice_completions: Arc<Mutex<VecDeque<RuntimeCompletion>>>,
-    wake_tx: Weak<SyncSender<WorkerCommand>>,
-    rx: Receiver<WorkerCommand>,
 ) -> Result<JoinHandle<()>, KernelError> {
     let initial = shared.snapshot.load_full();
     let initial_seq = initial.sequence;
@@ -64,7 +60,6 @@ pub(crate) fn spawn_kernel_worker(
                 bridge,
                 shared,
                 paste_notice_completions,
-                wake_tx,
                 active_search_sequence: None,
                 active_query: None,
                 published_sequence: initial_seq,
@@ -79,7 +74,7 @@ pub(crate) fn spawn_kernel_worker(
                 pending_plugin_invocation: None,
                 largetype_restore: None,
             };
-            worker.run(rx);
+            worker.run();
         })
         .map_err(KernelError::Io)
 }
@@ -90,7 +85,6 @@ struct KernelWorker {
     bridge: Arc<WarmPluginBridge>,
     shared: Arc<SharedRuntimeState>,
     paste_notice_completions: Arc<Mutex<VecDeque<RuntimeCompletion>>>,
-    wake_tx: Weak<SyncSender<WorkerCommand>>,
     active_search_sequence: Option<u64>,
     active_query: Option<String>,
     published_sequence: u64,
@@ -107,93 +101,29 @@ struct KernelWorker {
 }
 
 impl KernelWorker {
-    fn run(&mut self, rx: Receiver<WorkerCommand>) {
-        let mut queue: VecDeque<WorkerCommand> = VecDeque::with_capacity(WORKER_QUEUE_CAPACITY);
+    fn run(&mut self) {
         loop {
+            let due_at = self.pending_rerun.as_ref().map(|r| r.due_at);
+            let next_cmd = self.shared.wait_next_command(due_at);
             if self.shared.shutting_down.load(Ordering::Acquire) {
                 break;
             }
-            if queue.is_empty() && !self.drain_overflow(&mut queue) {
-                if let Some(due_at) = self.pending_rerun.as_ref().map(|r| r.due_at) {
-                    let now = Instant::now();
-                    if now >= due_at {
-                        if let Some(due) = self.pending_rerun.take() {
+            match next_cmd {
+                Some(cmd) => self.handle_command(cmd),
+                None => {
+                    if let Some(due) = self.pending_rerun.take() {
+                        if Instant::now() >= due.due_at {
                             self.fire_scheduled_rerun(due);
+                        } else {
+                            self.pending_rerun = Some(due);
                         }
-                        continue;
-                    }
-                    match rx.recv_timeout(due_at.saturating_duration_since(now)) {
-                        Ok(cmd) => queue.push_back(cmd),
-                        Err(RecvTimeoutError::Timeout) => {
-                            if let Some(due) = self.pending_rerun.take() {
-                                self.fire_scheduled_rerun(due);
-                            }
-                            continue;
-                        }
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                } else {
-                    match rx.recv() {
-                        Ok(cmd) => queue.push_back(cmd),
-                        Err(_) => break,
                     }
                 }
             }
-            while let Ok(cmd) = rx.try_recv() {
-                queue.push_back(cmd);
-            }
-            self.drain_overflow(&mut queue);
-
-            if self.shared.shutting_down.load(Ordering::Acquire) {
-                break;
-            }
-            let Some(cmd) = pop_coalesced(&mut queue) else {
-                continue;
-            };
-            if matches!(cmd, WorkerCommand::Shutdown) {
-                break;
-            }
-            self.handle_command(cmd);
         }
         self.cancel_rerun();
-        while let Some(cmd) = queue.pop_front() {
-            if let WorkerCommand::Intent(mut q) = cmd {
-                q.signal_sync_waiters();
-            } else if let WorkerCommand::Confirm {
-                sync_done: Some(tx),
-                ..
-            } = cmd
-            {
-                let _ = tx.try_send(());
-            } else if let WorkerCommand::ClipboardCaptureAt { reply, .. } = cmd {
-                let _ = reply.try_send(Err(KernelError::Poisoned));
-            }
-        }
+        self.shared.drain_on_shutdown();
         self.flush_paste_notice_completions();
-    }
-
-    fn drain_overflow(&mut self, queue: &mut VecDeque<WorkerCommand>) -> bool {
-        let Ok(mut overflow) = self.shared.overflow.lock() else {
-            return false;
-        };
-        let mut drained = false;
-        if let Some(search) = overflow.latest_search.take() {
-            queue.push_back(WorkerCommand::Intent(search));
-            drained = true;
-        }
-        while let Some(action) = overflow.actions.pop_front() {
-            queue.push_back(action);
-            drained = true;
-        }
-        if let Some(capture) = overflow.latest_clipboard.take() {
-            queue.push_back(WorkerCommand::ClipboardCapture(capture));
-            drained = true;
-        }
-        if let Some(batch) = overflow.latest_plugin_batch.take() {
-            queue.push_back(WorkerCommand::PluginBatch(batch));
-            drained = true;
-        }
-        drained
     }
 
     fn cancel_rerun(&mut self) {
@@ -262,6 +192,7 @@ impl KernelWorker {
                     .published_snapshot_sequence
                     .max(current.sequence)
                     .saturating_add(1);
+                self.shared.set_keep_open_for_sequence(next_seq);
                 if let Some(updated) =
                     build_paste_delivery_notice_snapshot(&current, next_seq, &title, &body)
                 {
@@ -270,14 +201,21 @@ impl KernelWorker {
                     self.notice_seq_bump_pending = true;
                     self.shared.snapshot.store(updated);
                 }
-                self.shared.set_keep_open();
                 let _ = self.kernel.audit_log().append_value(
                     "smart_clipboard.paste_delivery",
                     serde_json::json!({ "title": title, "body": body }),
                 );
                 self.flush_paste_notice_completions();
             }
-            WorkerCommand::WakeOverflow | WorkerCommand::Shutdown => {}
+            WorkerCommand::FlushSaturationNotice => {
+                if self
+                    .shared
+                    .pending_saturation_notice
+                    .swap(false, Ordering::AcqRel)
+                {
+                    self.publish_queue_saturation_notice();
+                }
+            }
         }
     }
 
@@ -347,23 +285,19 @@ impl KernelWorker {
         completion: RuntimeCompletion,
     ) {
         let shared = Arc::clone(&self.shared);
-        let wake_tx = Weak::clone(&self.wake_tx);
         self.bridge.query_batch_async(
             query,
             sequence,
             Arc::new(move |result_seq, batch| {
-                if batch.items.is_empty() && batch.rerun_secs.is_none() {
-                    return;
-                }
-                shared.stash_overflow_command(WorkerCommand::PluginBatch(PendingPluginBatch {
-                    sequence: result_seq,
-                    rerun_generation,
-                    batch,
-                    completion: Arc::clone(&completion),
-                }));
-                if let Some(tx) = wake_tx.upgrade() {
-                    let _ = tx.try_send(WorkerCommand::WakeOverflow);
-                }
+                enqueue_non_blocking(
+                    &shared,
+                    WorkerCommand::PluginBatch(PendingPluginBatch {
+                        sequence: result_seq,
+                        rerun_generation,
+                        batch,
+                        completion: Arc::clone(&completion),
+                    }),
+                );
             }),
         );
     }
@@ -383,9 +317,13 @@ impl KernelWorker {
                 query: query.clone(),
             },
         ));
-        self.reset_from_kernel(Some(sequence), sequence);
+        self.reset_from_kernel_with_outcome(
+            Some(sequence),
+            sequence,
+            self.kernel.last_outcome(),
+            None,
+        );
         self.active_query = Some(query.clone());
-        self.shared.sync_outcome(self.kernel.last_outcome(), None);
         completion();
         if self.kernel.is_smart_clipboard_active()
             || query.trim().is_empty()
@@ -428,8 +366,9 @@ impl KernelWorker {
         let metas = pending.batch.meta_map();
         let items = pending.batch.into_search_items();
         let filtered = deduplicate_plugin_items(&base, items);
+        let had_plugin_rows = !self.plugin_items.is_empty() || !self.plugin_metas.is_empty();
+        self.local_count = count_result_items(&base);
         if !filtered.is_empty() {
-            self.local_count = count_result_items(&base);
             self.plugin_metas = filtered
                 .iter()
                 .filter_map(|it| metas.get(&it.id).map(|m| (it.id.clone(), m.clone())))
@@ -439,6 +378,22 @@ impl KernelWorker {
             if self.publish_merged(&base, selected) {
                 (pending.completion)();
             }
+        } else if had_plugin_rows {
+            // P1-17: Empty rerun/query batch clears stale plugin rows from state and snapshot.
+            self.plugin_items.clear();
+            self.plugin_metas.clear();
+            self.rejected_quicklooks.clear();
+            self.selected_index = base.keyboard.selected_index;
+            let mut cleared = (*base).clone();
+            let next_seq = self
+                .published_snapshot_sequence
+                .max(base.sequence)
+                .saturating_add(1);
+            cleared.sequence = next_seq;
+            self.published_snapshot_sequence = self.published_snapshot_sequence.max(next_seq);
+            self.notice_seq_bump_pending = true;
+            self.shared.snapshot.store(Arc::new(cleared));
+            (pending.completion)();
         }
         if let Some(secs) = rerun_secs
             && let Some(query) = self.active_query.clone()
@@ -479,8 +434,9 @@ impl KernelWorker {
         }
         let base = self.kernel.snapshot();
         self.published_sequence = self.published_sequence.max(seq);
-        if self.publish_merged(&base, next) {
-            self.shared.set_keep_open();
+        if self.publish_merged_with_outcome(&base, next, None, None) {
+            done();
+            return true;
         }
         done();
         true
@@ -505,17 +461,22 @@ impl KernelWorker {
                 &self.bridge,
                 &pending,
                 &approved.grant_id,
+                approved.approval_source,
                 exec_deadline,
             );
-            self.reset_from_kernel(None, eff_seq);
-            self.shared.sync_outcome(Some(outcome), None);
+            let show_error = !outcome.executed;
+            let err_msg = outcome.message.clone();
+            self.reset_from_kernel_with_outcome(None, eff_seq, Some(outcome), None);
+            if show_error {
+                self.publish_plugin_error_notice(&err_msg);
+            }
             completion();
             return;
         }
         self.pending_plugin_invocation = None;
-        self.reset_from_kernel(None, eff_seq);
+        let outcome = self.kernel.last_outcome();
         let paste = self.kernel.take_pending_paste_text();
-        self.shared.sync_outcome(self.kernel.last_outcome(), paste);
+        self.reset_from_kernel_with_outcome(None, eff_seq, outcome, paste);
         completion();
     }
 
@@ -608,16 +569,16 @@ impl KernelWorker {
     }
 
     fn dismiss_largetype(&mut self, seq: u64, done: RuntimeCompletion) {
+        let outcome = Some(ExecutionOutcome::keep_open(false, "已关闭大字预览"));
         if let Some(prev) = self.largetype_restore.take() {
             let mut restored = (*prev).clone();
             restored.sequence = seq.max(self.published_sequence);
             self.published_sequence = self.published_sequence.max(restored.sequence);
-            self.store_snapshot(Arc::new(restored));
+            self.store_snapshot_with_outcome(Arc::new(restored), outcome, None);
+        } else {
+            self.shared
+                .sync_outcome_for_sequence(self.published_snapshot_sequence, outcome, None);
         }
-        self.shared.sync_outcome(
-            Some(ExecutionOutcome::keep_open(false, "已关闭大字预览")),
-            None,
-        );
         done();
     }
 
@@ -634,8 +595,8 @@ impl KernelWorker {
         {
             self.largetype_restore = Some(Arc::new(snap.clone()));
             self.published_sequence = self.published_sequence.max(overlay.sequence);
-            self.store_snapshot(overlay);
-            self.shared.sync_outcome(
+            self.store_snapshot_with_outcome(
+                overlay,
                 Some(ExecutionOutcome::keep_open(
                     false,
                     "已显示大字预览 (Large Type)",
@@ -643,7 +604,8 @@ impl KernelWorker {
                 None,
             );
         } else {
-            self.shared.set_keep_open();
+            self.shared
+                .set_keep_open_for_sequence(self.published_snapshot_sequence);
         }
         done();
     }
@@ -692,7 +654,11 @@ impl KernelWorker {
                     &meta,
                     rejected,
                 ) {
-                    self.shared.sync_outcome(Some(outcome), None);
+                    self.shared.sync_outcome_for_sequence(
+                        self.published_snapshot_sequence,
+                        Some(outcome),
+                        None,
+                    );
                     done();
                     return;
                 }
@@ -721,7 +687,8 @@ impl KernelWorker {
                     };
                     self.execute_keep_open(wf, kind, "list.copy_keep_open", done);
                 } else {
-                    self.shared.set_keep_open();
+                    self.shared
+                        .set_keep_open_for_sequence(self.published_snapshot_sequence);
                     done();
                 }
                 return;
@@ -740,7 +707,8 @@ impl KernelWorker {
             }
         }
         if is_ctrl_digit_key(kl) {
-            self.shared.set_keep_open();
+            self.shared
+                .set_keep_open_for_sequence(self.published_snapshot_sequence);
             done();
             return;
         }
@@ -771,7 +739,8 @@ impl KernelWorker {
         self.largetype_restore = None;
         let trimmed = workflow_id.trim();
         if trimmed.is_empty() {
-            self.shared.sync_outcome(
+            self.shared.sync_outcome_for_sequence(
+                self.published_snapshot_sequence,
                 Some(ExecutionOutcome::keep_open(false, "无效条目 ID")),
                 None,
             );
@@ -786,7 +755,8 @@ impl KernelWorker {
         if !snapshot_contains_workflow_id(&snap, trimmed) && !is_direct_builtin_workflow_id(trimmed)
         {
             self.pending_plugin_invocation = None;
-            self.shared.sync_outcome(
+            self.shared.sync_outcome_for_sequence(
+                self.published_snapshot_sequence,
                 Some(ExecutionOutcome::keep_open(
                     false,
                     format!("条目已失效或不存在: {trimmed}"),
@@ -834,7 +804,8 @@ impl KernelWorker {
         {
             let is_bare_plugin = workflow_id == format!("plugin:{}", owning.id);
             if !is_bare_plugin && !in_current_snapshot && meta.is_none() && item.is_none() {
-                self.shared.sync_outcome(
+                self.shared.sync_outcome_for_sequence(
+                    self.published_snapshot_sequence,
                     Some(ExecutionOutcome::keep_open(
                         false,
                         format!("条目已失效或不存在: {workflow_id}"),
@@ -867,8 +838,11 @@ impl KernelWorker {
                 return;
             }
             PreparedPluginAction::Disabled(msg) | PreparedPluginAction::Denied(msg) => {
-                self.shared
-                    .sync_outcome(Some(ExecutionOutcome::keep_open(false, msg)), None);
+                self.shared.sync_outcome_for_sequence(
+                    self.published_snapshot_sequence,
+                    Some(ExecutionOutcome::keep_open(false, msg)),
+                    None,
+                );
                 done();
                 return;
             }
@@ -892,15 +866,28 @@ impl KernelWorker {
                 self.rejected_quicklooks.clear();
                 self.published_sequence = self.published_sequence.max(snapshot.sequence);
                 self.selected_index = snapshot.keyboard.selected_index;
-                self.store_snapshot(Arc::new(*snapshot));
-                self.shared.sync_outcome(self.kernel.last_outcome(), None);
+                self.store_snapshot_with_outcome(
+                    Arc::new(*snapshot),
+                    self.kernel.last_outcome(),
+                    None,
+                );
             }
             ExternalDispatchResult::Executed { outcome, auth_seq } => {
-                self.reset_from_kernel(None, auth_seq);
-                self.shared.sync_outcome(Some(outcome), None);
+                let show_error = !outcome.executed;
+                let err_msg = outcome.message.clone();
+                self.reset_from_kernel_with_outcome(None, auth_seq, Some(outcome), None);
+                if show_error {
+                    self.publish_plugin_error_notice(&err_msg);
+                }
             }
             ExternalDispatchResult::Denied(outcome) => {
-                self.shared.sync_outcome(Some(outcome), None);
+                let err_msg = outcome.message.clone();
+                self.shared.sync_outcome_for_sequence(
+                    self.published_snapshot_sequence,
+                    Some(outcome),
+                    None,
+                );
+                self.publish_plugin_error_notice(&err_msg);
             }
         }
         done();
@@ -924,7 +911,8 @@ impl KernelWorker {
                 serde_json::json!({ "workflow_id": request.workflow_id }),
             );
         }
-        self.shared.set_keep_open();
+        self.shared
+            .set_keep_open_for_sequence(self.published_snapshot_sequence);
         done();
     }
 
@@ -932,39 +920,54 @@ impl KernelWorker {
         let seq = intent.sequence;
         let dispatch_result = self.kernel.dispatch(intent);
         let snap = self.kernel.snapshot();
-        if reset_overlay
-            || self.kernel.is_smart_clipboard_active()
-            || self.plugin_items.is_empty()
-            || snap.keyboard.mode != KeyboardMode::List
-        {
-            self.reset_from_kernel(None, seq);
-        } else {
-            self.published_sequence = self.published_sequence.max(seq.max(snap.sequence));
-            let selected = self.selected_index;
-            if !self.publish_merged(&snap, selected) {
-                self.reset_from_kernel(None, seq);
-            }
-        }
-        match dispatch_result {
-            Ok(_) => {
-                let outcome = self.kernel.last_outcome();
-                let paste = self.kernel.take_pending_paste_text();
-                self.shared.sync_outcome(outcome, paste);
-            }
+        let (outcome, paste) = match dispatch_result {
+            Ok(_) => (
+                self.kernel.last_outcome(),
+                self.kernel.take_pending_paste_text(),
+            ),
             Err(err) => {
                 let _ = self.kernel.take_pending_paste_text();
-                self.shared.sync_outcome(
+                (
                     Some(ExecutionOutcome::keep_open(
                         false,
                         format!("操作未执行: {err}"),
                     )),
                     None,
-                );
+                )
+            }
+        };
+        if reset_overlay
+            || self.kernel.is_smart_clipboard_active()
+            || self.plugin_items.is_empty()
+            || snap.keyboard.mode != KeyboardMode::List
+        {
+            self.reset_from_kernel_with_outcome(None, seq, outcome, paste);
+        } else {
+            self.published_sequence = self.published_sequence.max(seq.max(snap.sequence));
+            let selected = self.selected_index;
+            if !self.publish_merged_with_outcome(&snap, selected, outcome.clone(), paste.clone()) {
+                self.reset_from_kernel_with_outcome(None, seq, outcome, paste);
             }
         }
     }
 
     fn reset_from_kernel(&mut self, active_seq: Option<u64>, seq: u64) {
+        let snap = self.reset_overlay_state(active_seq, seq);
+        self.store_snapshot(snap);
+    }
+
+    fn reset_from_kernel_with_outcome(
+        &mut self,
+        active_seq: Option<u64>,
+        seq: u64,
+        outcome: Option<ExecutionOutcome>,
+        paste: Option<String>,
+    ) {
+        let snap = self.reset_overlay_state(active_seq, seq);
+        self.store_snapshot_with_outcome(snap, outcome, paste);
+    }
+
+    fn reset_overlay_state(&mut self, active_seq: Option<u64>, seq: u64) -> Arc<UiStateSnapshot> {
         let snap = self.kernel.snapshot();
         self.active_search_sequence = active_seq;
         if active_seq.is_none() {
@@ -976,23 +979,113 @@ impl KernelWorker {
         self.plugin_items.clear();
         self.plugin_metas.clear();
         self.rejected_quicklooks.clear();
-        self.store_snapshot(snap);
+        snap
     }
 
-    fn publish_merged(&mut self, base: &UiStateSnapshot, index: usize) -> bool {
+    fn build_merged(
+        &mut self,
+        base: &UiStateSnapshot,
+        index: usize,
+    ) -> Option<Arc<UiStateSnapshot>> {
         let seq = self.published_sequence.max(base.sequence);
         let merged = if self.plugin_metas.is_empty() {
             merge_plugin_items(base, &self.plugin_items, index, seq)
         } else {
             merge_plugin_items_with_meta(base, &self.plugin_items, &self.plugin_metas, index, seq)
-        };
-        let Some(merged) = merged else {
-            return false;
-        };
+        }?;
         self.selected_index = merged.keyboard.selected_index;
         self.published_sequence = self.published_sequence.max(merged.sequence);
+        Some(merged)
+    }
+
+    fn publish_merged(&mut self, base: &UiStateSnapshot, index: usize) -> bool {
+        let Some(merged) = self.build_merged(base, index) else {
+            return false;
+        };
         self.store_snapshot(merged);
         true
+    }
+
+    fn publish_merged_with_outcome(
+        &mut self,
+        base: &UiStateSnapshot,
+        index: usize,
+        outcome: Option<ExecutionOutcome>,
+        paste: Option<String>,
+    ) -> bool {
+        let Some(merged) = self.build_merged(base, index) else {
+            return false;
+        };
+        self.store_snapshot_with_outcome(merged, outcome, paste);
+        true
+    }
+
+    fn next_snapshot_sequence(&self, snap: &UiStateSnapshot) -> u64 {
+        if snap.sequence < self.published_snapshot_sequence
+            || (self.notice_seq_bump_pending && snap.sequence == self.published_snapshot_sequence)
+        {
+            self.published_snapshot_sequence.saturating_add(1)
+        } else {
+            snap.sequence
+        }
+    }
+
+    fn store_snapshot_with_outcome(
+        &mut self,
+        snap: Arc<UiStateSnapshot>,
+        outcome: Option<ExecutionOutcome>,
+        paste: Option<String>,
+    ) {
+        let target_seq = self.next_snapshot_sequence(&snap);
+        self.shared
+            .sync_outcome_for_sequence(target_seq, outcome, paste);
+        self.store_snapshot(snap);
+    }
+
+    fn publish_plugin_error_notice(&mut self, body: &str) {
+        self.publish_warning_notice(
+            "plugin-execution-notice",
+            "插件执行提示",
+            "插件执行未完成",
+            body,
+        );
+    }
+
+    fn publish_queue_saturation_notice(&mut self) {
+        let drops = self.shared.saturated_count.load(Ordering::Acquire);
+        self.publish_warning_notice(
+            "queue-saturation-notice",
+            "操作队列状态",
+            "操作队列已满",
+            "部分快速操作因队列达到上限已被安全拒绝，请稍后重试",
+        );
+        let _ = self.kernel.audit_log().append_value(
+            "runtime.queue_saturated",
+            serde_json::json!({ "dropped_total": drops }),
+        );
+    }
+
+    fn publish_warning_notice(
+        &mut self,
+        notice_id: &str,
+        a11y_label: &str,
+        title: &str,
+        body: &str,
+    ) {
+        let current = self.shared.snapshot.load_full();
+        let next_seq = self
+            .published_snapshot_sequence
+            .max(current.sequence)
+            .saturating_add(1);
+        self.shared.set_keep_open_for_sequence(next_seq);
+        if let Some(updated) =
+            build_warning_notice_snapshot(&current, next_seq, notice_id, a11y_label, title, body)
+        {
+            self.published_snapshot_sequence =
+                self.published_snapshot_sequence.max(updated.sequence);
+            self.notice_seq_bump_pending = true;
+            self.shared.snapshot.store(updated);
+        }
     }
 
     fn store_snapshot(&mut self, snap: Arc<UiStateSnapshot>) {
@@ -1039,109 +1132,6 @@ impl KernelWorker {
     }
 }
 
-/// Extracts the best copyable payload from a non-plugin snapshot (Calculator, File, App,
-/// Web, Snippet, Demo, or general ListItem) for keep-open copy shortcuts (`⌘C`/`⇧⌘C`/`Ctrl+C`).
-pub(crate) fn resolve_non_plugin_copy_payload(
-    snapshot: &UiStateSnapshot,
-) -> Option<(String, String, &'static str)> {
-    let selected = selected_list_item(snapshot);
-    if let Some((ref id, _, _)) = selected {
-        if let Some(val) = id
-            .strip_prefix("calc:")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some((id.clone(), val.to_owned(), "计算结果"));
-        }
-        if let Some(path) = id
-            .strip_prefix("file:")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some((id.clone(), path.to_owned(), "文件路径"));
-        }
-        if let Some(path) = id
-            .strip_prefix("app:")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some((id.clone(), path.to_owned(), "应用路径"));
-        }
-        if let Some(url) = id.strip_prefix("web:").map(str::trim)
-            && (url.starts_with("https://") || url.starts_with("http://"))
-        {
-            return Some((id.clone(), url.to_owned(), "链接"));
-        }
-    }
-    let fallback_id = selected
-        .as_ref()
-        .map(|(id, _, _)| id.clone())
-        .unwrap_or_else(|| "list:copy".into());
-    if let Some(code) = find_code_block_text(&snapshot.root, Some("detail-code")) {
-        return Some((fallback_id, code, "条目内容"));
-    }
-    if let Some(metric) = find_metric_text(&snapshot.root) {
-        return Some((fallback_id, metric, "计算结果"));
-    }
-    if let Some(code) = find_code_block_text(&snapshot.root, None) {
-        return Some((fallback_id, code, "条目内容"));
-    }
-    let (id, title, subtitle) = selected?;
-    let text = subtitle
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let t = title.trim();
-            (!t.is_empty()).then_some(t)
-        })?;
-    Some((id, text.to_owned(), "搜索结果"))
-}
-
-fn selected_list_item(snapshot: &UiStateSnapshot) -> Option<(String, String, Option<String>)> {
-    let mut items = Vec::new();
-    if let Some(results) = snapshot.root.children.iter().find(|n| n.id == "results") {
-        collect_list_item_rows(results, &mut items);
-    }
-    if items.is_empty() {
-        collect_list_item_rows(&snapshot.root, &mut items);
-    }
-    items
-        .get(snapshot.keyboard.selected_index)
-        .or_else(|| items.first())
-        .cloned()
-}
-
-fn collect_list_item_rows(node: &SemanticNode, out: &mut Vec<(String, String, Option<String>)>) {
-    if let Component::ListItem(item) = &node.component {
-        out.push((node.id.clone(), item.title.clone(), item.subtitle.clone()));
-    }
-    for child in &node.children {
-        collect_list_item_rows(child, out);
-    }
-}
-
-fn find_code_block_text(node: &SemanticNode, target_id: Option<&str>) -> Option<String> {
-    if let Component::CodeBlock(cb) = &node.component
-        && target_id.is_none_or(|id| node.id == id)
-        && !cb.code.trim().is_empty()
-    {
-        return Some(cb.code.trim().to_owned());
-    }
-    node.children
-        .iter()
-        .find_map(|child| find_code_block_text(child, target_id))
-}
-
-fn find_metric_text(node: &SemanticNode) -> Option<String> {
-    if let Component::Metric(metric) = &node.component
-        && !metric.value.trim().is_empty()
-    {
-        return Some(metric.value.trim().to_owned());
-    }
-    node.children.iter().find_map(find_metric_text)
-}
-
 fn is_ctrl_digit_key(kl: &str) -> bool {
     ["ctrl+", "control+"]
         .iter()
@@ -1171,3 +1161,7 @@ enum SelectionMove {
 #[cfg(test)]
 #[path = "runtime_worker_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "runtime_round7_tests.rs"]
+mod round7_tests;

@@ -9,12 +9,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use runtime_auth::{build_auth_parameters, redacted_variable_audit};
+use runtime_auth::{
+    ExecutionAuditInput, build_auth_parameters, build_execution_audit_details,
+    enforce_grant_approval,
+};
 
 use serde_json::json;
 use sparkflow_core_kernel::{
     ActionExecutor, ActionKind, ActionRequest, ExecutionEffect, ExecutionOutcome,
-    ExternalAuthorization, SparkflowKernel, WorkflowTrustMetadata,
+    ExternalAuthorization, GrantApprovalSource, SparkflowKernel, WorkflowTrustMetadata,
 };
 use sparkflow_ui_protocol::{
     ActionCard, CodeBlock, Component, Notice, NoticeTone, PrimitiveCommon, RiskLevel, SemanticNode,
@@ -34,7 +37,8 @@ use crate::runtime::RuntimeCompletion;
 use sparkflow_core_search::SearchItem;
 
 pub(super) const PLUGIN_INVOKE_TIMEOUT: Duration = Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS);
-const MAX_SCRIPT_FILTER_INVOKE_ARG_BYTES: usize = 8 * 1024;
+pub(super) const MAX_SCRIPT_FILTER_INVOKE_ARG_BYTES: usize = 8 * 1024;
+const OVERSIZED_SCRIPT_FILTER_ARGS_MSG: &str = "插件参数超过 8 KiB 安全上限，已拒绝执行";
 const MAX_LARGETYPE_BYTES: usize = 4_096;
 pub(super) const MAX_REJECTED_QUICKLOOKS: usize = 64;
 
@@ -97,17 +101,13 @@ pub(super) fn strip_keyword_prefix(query: &str, keyword: &str) -> String {
     }
 }
 
-fn should_invoke_script_filter(inv: &PendingPluginInvocation) -> bool {
-    let total_arg_bytes: usize = inv
-        .request
-        .args
-        .iter()
-        .map(String::len)
-        .sum::<usize>()
-        .saturating_add(inv.request.arg.len());
-    if total_arg_bytes > MAX_SCRIPT_FILTER_INVOKE_ARG_BYTES {
-        return false;
-    }
+enum BridgeDispatchPlan {
+    InvokeBridge,
+    CopyOnlyFallback,
+    OversizedArgs { total_arg_bytes: usize },
+}
+
+fn script_filter_requires_invoke(inv: &PendingPluginInvocation) -> bool {
     !inv.has_explicit_item_meta
         || inv.request.args.len() > 1
         || !inv.request.variables.is_empty()
@@ -115,11 +115,26 @@ fn should_invoke_script_filter(inv: &PendingPluginInvocation) -> bool {
         || inv.request.modifier.is_some()
 }
 
-fn kind_label(kind: &PluginKind) -> &'static str {
-    match kind {
-        PluginKind::Wasm { .. } => "wasm",
-        PluginKind::Workflow { .. } => "workflow",
-        PluginKind::ScriptFilter { .. } => "script_filter",
+fn plan_bridge_dispatch(inv: &PendingPluginInvocation) -> BridgeDispatchPlan {
+    match &inv.plugin.kind {
+        PluginKind::Wasm { .. } | PluginKind::Workflow { .. } => BridgeDispatchPlan::InvokeBridge,
+        PluginKind::ScriptFilter { .. } => {
+            if !script_filter_requires_invoke(inv) {
+                return BridgeDispatchPlan::CopyOnlyFallback;
+            }
+            let total_arg_bytes: usize = inv
+                .request
+                .args
+                .iter()
+                .map(String::len)
+                .sum::<usize>()
+                .saturating_add(inv.request.arg.len());
+            if total_arg_bytes > MAX_SCRIPT_FILTER_INVOKE_ARG_BYTES {
+                BridgeDispatchPlan::OversizedArgs { total_arg_bytes }
+            } else {
+                BridgeDispatchPlan::InvokeBridge
+            }
+        }
     }
 }
 
@@ -169,21 +184,126 @@ fn resolve_copy_payload(
     }
 }
 
-fn should_run_bridge(inv: &PendingPluginInvocation) -> bool {
-    match &inv.plugin.kind {
-        PluginKind::Wasm { .. } | PluginKind::Workflow { .. } => true,
-        PluginKind::ScriptFilter { .. } => should_invoke_script_filter(inv),
+fn audit_execution_and_finalize(
+    kernel: &SparkflowKernel,
+    inv: &PendingPluginInvocation,
+    ui_outcome: ExecutionOutcome,
+    audit_message: String,
+    audit_input: &ExecutionAuditInput<'_>,
+) -> ExecutionOutcome {
+    let mut audit_outcome = ui_outcome.clone();
+    audit_outcome.message = audit_message;
+    let details = build_execution_audit_details(audit_input);
+    match kernel.record_external_execution(&inv.workflow_id, &inv.trust, audit_outcome, details) {
+        Ok(()) => ui_outcome,
+        Err(audit_err) => {
+            let msg = if ui_outcome.executed {
+                format!("插件已执行但审计记录写入失败，请核实状态: {audit_err}")
+            } else {
+                format!("{}; 且审计记录写入失败: {audit_err}", ui_outcome.message)
+            };
+            ExecutionOutcome::keep_open(false, msg)
+        }
     }
 }
 
-fn finish_authorized_plugin(
+fn deny_invalid_approval_source(
+    kernel: &SparkflowKernel,
+    inv: &PendingPluginInvocation,
+    grant_id: &str,
+    approval_source: GrantApprovalSource,
+    reason: &'static str,
+) -> ExecutionOutcome {
+    let _ = kernel.audit_log().append_value(
+        "external_workflow.denied",
+        json!({
+            "workflow_id": inv.workflow_id,
+            "plugin_id": inv.plugin.id,
+            "grant_id": grant_id,
+            "approval_source": approval_source,
+            "reason": reason,
+        }),
+    );
+    ExecutionOutcome::keep_open(
+        false,
+        format!("插件授权来源校验失败，已拒绝执行 ({reason})"),
+    )
+}
+
+fn dispatch_verified_plugin(
     kernel: &SparkflowKernel,
     executor: &dyn ActionExecutor,
     inv: &PendingPluginInvocation,
     grant_id: &str,
+    approval_source: GrantApprovalSource,
+    invoke_bridge: impl FnOnce() -> Result<PluginInvokeResult, PluginError>,
+    exec_deadline: Instant,
+) -> ExecutionOutcome {
+    if let Err(reason) = enforce_grant_approval(&inv.plugin, &inv.trust, grant_id, approval_source)
+    {
+        return deny_invalid_approval_source(kernel, inv, grant_id, approval_source, reason);
+    }
+    let invoke_result = match plan_bridge_dispatch(inv) {
+        BridgeDispatchPlan::OversizedArgs { total_arg_bytes } => {
+            let err_msg = format!(
+                "script filter invocation arguments ({total_arg_bytes} bytes) exceeded {MAX_SCRIPT_FILTER_INVOKE_ARG_BYTES}-byte limit"
+            );
+            let outcome = ExecutionOutcome::keep_open(false, OVERSIZED_SCRIPT_FILTER_ARGS_MSG);
+            return audit_execution_and_finalize(
+                kernel,
+                inv,
+                outcome,
+                OVERSIZED_SCRIPT_FILTER_ARGS_MSG.into(),
+                &ExecutionAuditInput {
+                    plugin: &inv.plugin,
+                    req: &inv.request,
+                    grant_id,
+                    approval_source,
+                    used_wasm_host: false,
+                    executed: false,
+                    output_text: "",
+                    copy_text: None,
+                    events: &[],
+                    error: Some(&err_msg),
+                    copy_error: None,
+                },
+            );
+        }
+        BridgeDispatchPlan::InvokeBridge => Some(invoke_bridge()),
+        BridgeDispatchPlan::CopyOnlyFallback => {
+            if Instant::now() >= exec_deadline {
+                Some(Err(PluginError::TimedOut {
+                    timeout_ms: MAX_SCRIPT_TIMEOUT_MS,
+                }))
+            } else {
+                None
+            }
+        }
+    };
+    finish_authorized_plugin(
+        kernel,
+        executor,
+        inv,
+        grant_id,
+        approval_source,
+        invoke_result,
+        exec_deadline,
+    )
+}
+
+pub(super) fn finish_authorized_plugin(
+    kernel: &SparkflowKernel,
+    executor: &dyn ActionExecutor,
+    inv: &PendingPluginInvocation,
+    grant_id: &str,
+    approval_source: GrantApprovalSource,
     invoke_result: Option<Result<PluginInvokeResult, PluginError>>,
     exec_deadline: Instant,
 ) -> ExecutionOutcome {
+    if let Err(reason) = enforce_grant_approval(&inv.plugin, &inv.trust, grant_id, approval_source)
+    {
+        return deny_invalid_approval_source(kernel, inv, grant_id, approval_source, reason);
+    }
     let (executed, used_wasm_host, output_text, invoke_copy, events, base_message) =
         match invoke_result {
             Some(Ok(res)) => (
@@ -195,40 +315,33 @@ fn finish_authorized_plugin(
                 res.message,
             ),
             Some(Err(err)) => {
-                let redacted = redacted_variable_audit(&inv.plugin, &inv.request);
+                let err_str = err.to_string();
                 let outcome = ExecutionOutcome::keep_open(false, format!("插件执行失败: {err}"));
-                let _ = kernel.record_external_execution(
-                    &inv.workflow_id,
-                    &inv.trust,
-                    outcome.clone(),
-                    json!({
-                        "plugin_id": inv.plugin.id,
-                        "kind": kind_label(&inv.plugin.kind),
-                        "grant_id": grant_id,
-                        "resource": redacted.resource,
-                        "used_wasm_host": matches!(inv.plugin.kind, PluginKind::Wasm { .. }),
-                        "error": err.to_string(),
-                        "arg": inv.request.arg,
-                        "args": inv.request.args,
-                        "modifier": inv.request.modifier,
-                        "variable_keys": redacted.variable_keys,
-                        "variable_count": redacted.variable_count,
-                        "variable_values_sha256": redacted.variable_values_sha256,
-                        "invocation_inputs_sha256": redacted.invocation_inputs_sha256,
-                        "variables": redacted.redacted_variables,
-                    }),
+                return audit_execution_and_finalize(
+                    kernel,
+                    inv,
+                    outcome,
+                    format!("插件执行失败 ({})", inv.plugin.id),
+                    &ExecutionAuditInput {
+                        plugin: &inv.plugin,
+                        req: &inv.request,
+                        grant_id,
+                        approval_source,
+                        used_wasm_host: matches!(inv.plugin.kind, PluginKind::Wasm { .. }),
+                        executed: false,
+                        output_text: "",
+                        copy_text: None,
+                        events: &[],
+                        error: Some(&err_str),
+                        copy_error: None,
+                    },
                 );
-                return outcome;
             }
             None => {
                 let fallback_text = non_empty_owned(Some(&inv.request.arg))
                     .or_else(|| non_empty_owned(inv.request.copy_text.as_deref()))
                     .unwrap_or_default();
-                let msg = if fallback_text.is_empty() {
-                    format!("已执行 {}", inv.plugin.name)
-                } else {
-                    fallback_text.clone()
-                };
+                let msg = format!("已执行 {}", inv.plugin.name);
                 (
                     true,
                     false,
@@ -242,31 +355,26 @@ fn finish_authorized_plugin(
 
     if executed && Instant::now() >= exec_deadline {
         let error_msg = "plugin invocation timed out before side-effect commit";
-        let redacted = redacted_variable_audit(&inv.plugin, &inv.request);
         let outcome = ExecutionOutcome::keep_open(false, format!("插件执行超时: {error_msg}"));
-        let _ = kernel.record_external_execution(
-            &inv.workflow_id,
-            &inv.trust,
-            outcome.clone(),
-            json!({
-                "plugin_id": inv.plugin.id,
-                "kind": kind_label(&inv.plugin.kind),
-                "grant_id": grant_id,
-                "resource": redacted.resource,
-                "used_wasm_host": used_wasm_host,
-                "executed": false,
-                "error": error_msg,
-                "arg": inv.request.arg,
-                "args": inv.request.args,
-                "modifier": inv.request.modifier,
-                "variable_keys": redacted.variable_keys,
-                "variable_count": redacted.variable_count,
-                "variable_values_sha256": redacted.variable_values_sha256,
-                "invocation_inputs_sha256": redacted.invocation_inputs_sha256,
-                "variables": redacted.redacted_variables,
-            }),
+        return audit_execution_and_finalize(
+            kernel,
+            inv,
+            outcome,
+            format!("插件执行超时 ({})", inv.plugin.id),
+            &ExecutionAuditInput {
+                plugin: &inv.plugin,
+                req: &inv.request,
+                grant_id,
+                approval_source,
+                used_wasm_host,
+                executed: false,
+                output_text: "",
+                copy_text: None,
+                events: &[],
+                error: Some(error_msg),
+                copy_error: None,
+            },
         );
-        return outcome;
     }
     let copy_text = resolve_copy_payload(inv, invoke_copy.as_deref(), &output_text);
     let mut copy_error: Option<String> = None;
@@ -294,94 +402,87 @@ fn finish_authorized_plugin(
             .unwrap_or(base_message);
         ExecutionOutcome::keep_open(false, msg)
     };
-
-    let redacted = redacted_variable_audit(&inv.plugin, &inv.request);
-    let details = json!({
-        "plugin_id": inv.plugin.id,
-        "kind": kind_label(&inv.plugin.kind),
-        "grant_id": grant_id,
-        "resource": redacted.resource,
-        "wasm_workflow_hash": inv.plugin.trust.wasm_workflow_hash,
-        "resolved_interpreter_path": inv
-            .plugin
-            .trust
-            .resolved_interpreter_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned()),
-        "resolved_interpreter_sha256": inv.plugin.trust.resolved_interpreter_sha256,
-        "used_wasm_host": used_wasm_host,
-        "output_text": output_text,
-        "copy_text": copy_text,
-        "events": events,
-        "arg": inv.request.arg,
-        "args": inv.request.args,
-        "modifier": inv.request.modifier,
-        "variable_keys": redacted.variable_keys,
-        "variable_count": redacted.variable_count,
-        "variable_values_sha256": redacted.variable_values_sha256,
-        "invocation_inputs_sha256": redacted.invocation_inputs_sha256,
-        "variables": redacted.redacted_variables,
-        "copy_error": copy_error,
-    });
-    let _ =
-        kernel.record_external_execution(&inv.workflow_id, &inv.trust, outcome.clone(), details);
-    outcome
+    let audit_message = if final_ok {
+        format!("已执行 {}", inv.plugin.name)
+    } else if copy_error.is_some() {
+        format!("复制插件输出失败 ({})", inv.plugin.id)
+    } else {
+        format!("插件未完成执行 ({})", inv.plugin.id)
+    };
+    audit_execution_and_finalize(
+        kernel,
+        inv,
+        outcome,
+        audit_message,
+        &ExecutionAuditInput {
+            plugin: &inv.plugin,
+            req: &inv.request,
+            grant_id,
+            approval_source,
+            used_wasm_host,
+            executed: final_ok,
+            output_text: &output_text,
+            copy_text: copy_text.as_deref(),
+            events: &events,
+            error: None,
+            copy_error: copy_error.as_deref(),
+        },
+    )
 }
 
 /// Resumes and executes a deferred `PermissionConfirm`-approved plugin invocation under a
-/// fresh `exec_deadline`, re-verifying package integrity and interpreter ONCE at resume time.
+/// fresh `exec_deadline`, enforcing `GrantApprovalSource` fail-closed and re-verifying
+/// package integrity and interpreter ONCE at resume time.
 pub(super) fn execute_authorized_plugin(
     kernel: &SparkflowKernel,
     executor: &dyn ActionExecutor,
     bridge: &WarmPluginBridge,
     inv: &PendingPluginInvocation,
     grant_id: &str,
+    approval_source: GrantApprovalSource,
     exec_deadline: Instant,
 ) -> ExecutionOutcome {
+    if let Err(reason) = enforce_grant_approval(&inv.plugin, &inv.trust, grant_id, approval_source)
+    {
+        return deny_invalid_approval_source(kernel, inv, grant_id, approval_source, reason);
+    }
     let verified = match bridge.verify_plugin_for_execution(&inv.plugin, exec_deadline) {
         Ok(v) => v,
         Err(err) => {
+            let err_str = err.to_string();
             let msg = match &err {
                 PluginError::TimedOut { .. } => format!("插件执行失败: {err}"),
                 _ => format!("插件完整性校验失败: {err}"),
             };
             let outcome = ExecutionOutcome::keep_open(false, msg);
-            let _ = kernel.record_external_execution(
-                &inv.workflow_id,
-                &inv.trust,
-                outcome.clone(),
-                json!({
-                    "plugin_id": inv.plugin.id,
-                    "kind": kind_label(&inv.plugin.kind),
-                    "grant_id": grant_id,
-                    "wasm_workflow_hash": inv.plugin.trust.wasm_workflow_hash,
-                    "used_wasm_host": matches!(inv.plugin.kind, PluginKind::Wasm { .. }),
-                    "error": err.to_string(),
-                }),
+            return audit_execution_and_finalize(
+                kernel,
+                inv,
+                outcome,
+                format!("插件完整性校验失败 ({})", inv.plugin.id),
+                &ExecutionAuditInput {
+                    plugin: &inv.plugin,
+                    req: &inv.request,
+                    grant_id,
+                    approval_source,
+                    used_wasm_host: matches!(inv.plugin.kind, PluginKind::Wasm { .. }),
+                    executed: false,
+                    output_text: "",
+                    copy_text: None,
+                    events: &[],
+                    error: Some(&err_str),
+                    copy_error: None,
+                },
             );
-            return outcome;
         }
     };
-    let invoke_result = if should_run_bridge(inv) {
-        Some(bridge.invoke_plugin_with_verified(
-            &inv.plugin,
-            &inv.request,
-            Some(grant_id),
-            verified,
-        ))
-    } else if Instant::now() >= exec_deadline {
-        Some(Err(PluginError::TimedOut {
-            timeout_ms: MAX_SCRIPT_TIMEOUT_MS,
-        }))
-    } else {
-        None
-    };
-    finish_authorized_plugin(
+    dispatch_verified_plugin(
         kernel,
         executor,
         inv,
         grant_id,
-        invoke_result,
+        approval_source,
+        || bridge.invoke_plugin_with_verified(&inv.plugin, &inv.request, Some(grant_id), verified),
         exec_deadline,
     )
 }
@@ -554,6 +655,32 @@ pub(super) fn build_largetype_snapshot(
     Some(Arc::new(next))
 }
 
+/// Builds a protocol-valid snapshot attaching a warning `Notice` node under `notice_id`.
+pub(super) fn build_warning_notice_snapshot(
+    current: &UiStateSnapshot,
+    seq: u64,
+    notice_id: &str,
+    a11y_label: &str,
+    title: &str,
+    body: &str,
+) -> Option<Arc<UiStateSnapshot>> {
+    let mut next = current.clone();
+    next.sequence = seq.max(current.sequence);
+    next.root.children.retain(|n| n.id != notice_id);
+    next.root.children.push(SemanticNode::new(
+        notice_id,
+        a11y_label,
+        Component::Notice(Notice {
+            common: PrimitiveCommon::new(notice_id, a11y_label),
+            tone: NoticeTone::Warning,
+            title: truncate_utf8(title.trim(), 256),
+            body: truncate_utf8(body.trim(), 512),
+        }),
+    ));
+    validate_snapshot(&next, &UiLimits::default()).ok()?;
+    Some(Arc::new(next))
+}
+
 /// Builds a protocol-valid snapshot surfacing an honest copy-only paste delivery status
 /// (`P1-12`) without claiming auto-paste succeeded when Accessibility or foreground focus failed.
 pub(super) fn build_paste_delivery_notice_snapshot(
@@ -562,23 +689,14 @@ pub(super) fn build_paste_delivery_notice_snapshot(
     title: &str,
     body: &str,
 ) -> Option<Arc<UiStateSnapshot>> {
-    let mut next = current.clone();
-    next.sequence = seq.max(current.sequence);
-    next.root
-        .children
-        .retain(|n| n.id != "paste-delivery-notice");
-    next.root.children.push(SemanticNode::new(
+    build_warning_notice_snapshot(
+        current,
+        seq,
         "paste-delivery-notice",
         "剪贴板粘贴状态",
-        Component::Notice(Notice {
-            common: PrimitiveCommon::new("paste-delivery-notice", "剪贴板粘贴状态"),
-            tone: NoticeTone::Warning,
-            title: truncate_utf8(title.trim(), 256),
-            body: truncate_utf8(body.trim(), 512),
-        }),
-    ));
-    validate_snapshot(&next, &UiLimits::default()).ok()?;
-    Some(Arc::new(next))
+        title,
+        body,
+    )
 }
 
 /// Returns `true` when `workflow_id` is a recognized built-in / direct action identifier
@@ -843,27 +961,25 @@ pub(super) fn authorize_and_execute_plugin(
                 snapshot: Box::new(snapshot),
             }
         }
-        Ok(ExternalAuthorization::Authorized { grant_id, .. }) => {
-            let invoke_result = if should_run_bridge(&inv) {
-                Some(bridge.invoke_plugin_with_verified(
-                    &inv.plugin,
-                    &inv.request,
-                    Some(&grant_id),
-                    verified,
-                ))
-            } else if Instant::now() >= exec_deadline {
-                Some(Err(PluginError::TimedOut {
-                    timeout_ms: MAX_SCRIPT_TIMEOUT_MS,
-                }))
-            } else {
-                None
-            };
-            let outcome = finish_authorized_plugin(
+        Ok(ExternalAuthorization::Authorized {
+            grant_id,
+            approval_source,
+            ..
+        }) => {
+            let outcome = dispatch_verified_plugin(
                 kernel,
                 executor,
                 &inv,
                 &grant_id,
-                invoke_result,
+                approval_source,
+                || {
+                    bridge.invoke_plugin_with_verified(
+                        &inv.plugin,
+                        &inv.request,
+                        Some(&grant_id),
+                        verified,
+                    )
+                },
                 exec_deadline,
             );
             ExternalDispatchResult::Executed { outcome, auth_seq }
@@ -930,258 +1046,96 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sparkflow_core_kernel::{KernelConfig, PermissionChoice, RecordingExecutor};
-    use std::fs;
-
-    #[test]
-    fn immediate_dispatch_scans_integrity_once_and_deferred_confirm_rescans_on_resume() {
-        let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        #[cfg(unix)]
-        let (interp, file, body) = ("/bin/sh", "run.sh", "#!/bin/sh\nprintf 'SINGLE_SCAN_OK'\n");
-        #[cfg(windows)]
-        let (interp, file, body) = ("python3", "run.py", "print('SINGLE_SCAN_OK')\n");
-
-        let rev_dir = plugins_dir.path().join("rev-once");
-        fs::create_dir_all(&rev_dir).unwrap();
-        fs::write(rev_dir.join(file), body).unwrap();
-        fs::write(
-            rev_dir.join("workflow.toml"),
-            format!(
-                "schema_version = 1\nid = \"rev.once\"\nname = \"RevOnce\"\nkeyword = \"ro\"\ndescription = \"Reversible\"\nscript = \"{file}\"\ninterpreter = \"{interp}\"\n"
-            ),
-        )
-        .unwrap();
-
-        let irr_dir = plugins_dir.path().join("irr-confirm");
-        fs::create_dir_all(&irr_dir).unwrap();
-        fs::write(irr_dir.join(file), body).unwrap();
-        fs::write(
-            irr_dir.join("workflow.toml"),
-            format!(
-                "schema_version = 1\nid = \"irr.confirm\"\nname = \"IrrConfirm\"\nkeyword = \"ic\"\ndescription = \"Irreversible\"\nscript = \"{file}\"\ninterpreter = \"{interp}\"\n[[nodes]]\nid = \"step\"\ntype = \"script\"\neffect = \"irreversible\"\n"
-            ),
-        )
-        .unwrap();
-
-        let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None);
-        assert_eq!(reg.len(), 2, "warnings: {:?}", reg.warnings());
-        let rev_plugin = reg
-            .plugins()
-            .iter()
-            .find(|p| p.id == "rev.once")
-            .unwrap()
-            .clone();
-        let bridge = WarmPluginBridge::with_options(reg, 2, None);
-        let kernel = SparkflowKernel::open(KernelConfig::new(data_dir.path())).unwrap();
-        let executor = RecordingExecutor::new();
-
-        // (1) Immediate execution: prepare + authorize_and_execute scans integrity EXACTLY ONCE!
-        WarmPluginBridge::reset_test_verify_call_count();
-        let PreparedPluginAction::Invoke(inv) = prepare_plugin_invocation(
-            &kernel,
-            &bridge,
-            "plugin:rev.once",
-            None,
-            None,
-            "ro go",
-            None,
-        ) else {
-            panic!("expected Invoke");
-        };
-        assert_eq!(
-            WarmPluginBridge::test_verify_call_count(),
-            0,
-            "prepare_plugin_invocation must not perform an unbudgeted scan"
-        );
-        let res = authorize_and_execute_plugin(
-            &kernel,
-            &executor,
-            &bridge,
-            1,
-            inv,
-            Instant::now() + PLUGIN_INVOKE_TIMEOUT,
-        );
-        assert!(
-            matches!(res, ExternalDispatchResult::Executed { ref outcome, .. } if outcome.should_hide_panel)
-        );
-        assert_eq!(
-            WarmPluginBridge::test_verify_call_count(),
-            1,
-            "immediate plugin execution must scan integrity+interpreter strictly ONCE"
-        );
-
-        // (2) Public WarmPluginBridge::invoke_plugin rejects ungranted non-pure scripts
-        //     fail-closed (P0-1) and scans strictly ONCE when an explicit Core grant is supplied!
-        let ungranted = bridge.invoke_plugin(
-            &rev_plugin,
-            &PluginInvokeRequest {
-                query: "go".into(),
-                ..Default::default()
-            },
-            None,
-            PLUGIN_INVOKE_TIMEOUT,
-        );
-        assert!(
-            ungranted.is_err(),
-            "ungranted non-pure script must fail closed"
-        );
-
-        WarmPluginBridge::reset_test_verify_call_count();
-        let direct = bridge
-            .invoke_plugin(
-                &rev_plugin,
-                &PluginInvokeRequest {
-                    query: "go".into(),
-                    ..Default::default()
-                },
-                Some("grant-direct-once"),
-                PLUGIN_INVOKE_TIMEOUT,
-            )
-            .expect("direct invoke with explicit grant");
-        assert!(direct.executed && direct.output_text.contains("SINGLE_SCAN_OK"));
-        assert_eq!(WarmPluginBridge::test_verify_call_count(), 1);
-
-        // (3) Expired entry deadline fails closed immediately with 0 scans!
-        WarmPluginBridge::reset_test_verify_call_count();
-        let PreparedPluginAction::Invoke(inv_exp) = prepare_plugin_invocation(
-            &kernel,
-            &bridge,
-            "plugin:rev.once",
-            None,
-            None,
-            "ro expired",
-            None,
-        ) else {
-            panic!("expected Invoke");
-        };
-        let denied = authorize_and_execute_plugin(
-            &kernel,
-            &executor,
-            &bridge,
-            2,
-            inv_exp,
-            Instant::now() - Duration::from_millis(1),
-        );
-        assert!(matches!(denied, ExternalDispatchResult::Denied(_)));
-        assert_eq!(WarmPluginBridge::test_verify_call_count(), 0);
-
-        // (4) Deferred PermissionConfirm: 1 scan before modal, 1 fresh scan on resume!
-        WarmPluginBridge::reset_test_verify_call_count();
-        let PreparedPluginAction::Invoke(inv_irr) = prepare_plugin_invocation(
-            &kernel,
-            &bridge,
-            "plugin:irr.confirm",
-            None,
-            None,
-            "ic go",
-            None,
-        ) else {
-            panic!("expected Invoke");
-        };
-        let ExternalDispatchResult::ConfirmationRequired { pending, .. } =
-            authorize_and_execute_plugin(
-                &kernel,
-                &executor,
-                &bridge,
-                3,
-                inv_irr,
-                Instant::now() + PLUGIN_INVOKE_TIMEOUT,
-            )
-        else {
-            panic!("irreversible plugin must require ConfirmationRequired");
-        };
-        assert_eq!(WarmPluginBridge::test_verify_call_count(), 1);
-
-        WarmPluginBridge::reset_test_verify_call_count();
-        kernel
-            .confirm_pending(4, PermissionChoice::AllowOnce)
-            .expect("confirm pending");
-        let approved = kernel
-            .take_approved_external_workflow()
-            .expect("approved workflow");
-        let resumed = execute_authorized_plugin(
-            &kernel,
-            &executor,
-            &bridge,
-            &pending,
-            &approved.grant_id,
-            Instant::now() + PLUGIN_INVOKE_TIMEOUT,
-        );
-        assert!(resumed.should_hide_panel, "resumed outcome: {resumed:?}");
-        assert_eq!(
-            WarmPluginBridge::test_verify_call_count(),
-            1,
-            "resuming deferred confirmation must perform strictly ONE fresh scan"
-        );
-    }
-
-    #[test]
-    fn expired_exec_deadline_in_finish_authorized_plugin_aborts_before_copy_text() {
-        let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        #[cfg(unix)]
-        let (interp, file, body) = ("/bin/sh", "run.sh", "#!/bin/sh\nprintf 'SHOULD_NOT_COPY'\n");
-        #[cfg(windows)]
-        let (interp, file, body) = ("python3", "run.py", "print('SHOULD_NOT_COPY')\n");
-
-        let dir = plugins_dir.path().join("deadline-copy");
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(file), body).unwrap();
-        let toml = format!(
-            "schema_version = 1\nid = \"deadline.copy\"\nname = \"DeadlineCopy\"\nkeyword = \"dc\"\nscript = \"{file}\"\ninterpreter = \"{interp}\"\n"
-        );
-        fs::write(dir.join("workflow.toml"), toml).unwrap();
-
-        let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None);
-        assert_eq!(reg.len(), 1, "warnings: {:?}", reg.warnings());
-        let bridge = WarmPluginBridge::with_options(reg, 1, None);
-        let kernel = SparkflowKernel::open(KernelConfig::new(data_dir.path())).unwrap();
-        let executor = RecordingExecutor::new();
-        let PreparedPluginAction::Invoke(inv) = prepare_plugin_invocation(
-            &kernel,
-            &bridge,
-            "plugin:deadline.copy",
-            None,
-            None,
-            "dc payload",
-            None,
-        ) else {
-            panic!("expected Invoke");
-        };
-
-        let mut empty_inv = inv.clone();
-        empty_inv.request.arg.clear();
-        empty_inv.request.copy_text = None;
-        let past = Instant::now() - Duration::from_millis(1);
-        for (case_inv, grant, out, copy) in [
-            (&inv, "grant-expired-copy", "NO_COPY", Some("NO_COPY")),
-            (&empty_inv, "grant-expired-empty", "", None),
-        ] {
-            let res = PluginInvokeResult {
-                executed: true,
-                used_wasm_host: false,
-                output_text: out.into(),
-                copy_text: copy.map(str::to_owned),
-                events: Vec::new(),
-                message: "ok".into(),
-            };
-            let out =
-                finish_authorized_plugin(&kernel, &executor, case_inv, grant, Some(Ok(res)), past);
-            assert!(!out.executed && !out.should_hide_panel);
+/// Extracts the best copyable payload from a non-plugin snapshot (Calculator, File, App,
+/// Web, Snippet, Demo, or general ListItem) for keep-open copy shortcuts (`⌘C`/`⇧⌘C`/`Ctrl+C`).
+pub(crate) fn resolve_non_plugin_copy_payload(
+    snapshot: &UiStateSnapshot,
+) -> Option<(String, String, &'static str)> {
+    let selected = selected_list_item(snapshot);
+    if let Some((ref id, _, _)) = selected {
+        if let Some(val) = id
+            .strip_prefix("calc:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some((id.clone(), val.to_owned(), "计算结果"));
         }
-        assert!(executor.recorded().is_empty());
-        let audit = kernel.audit_log().query(&Default::default()).unwrap();
-        let timeout_hits = audit
-            .iter()
-            .filter(|r| {
-                r.event_type == "external_workflow.executed"
-                    && r.payload["executed"] == false
-                    && r.payload["details"]["error"]
-                        == "plugin invocation timed out before side-effect commit"
-            })
-            .count();
-        assert_eq!(timeout_hits, 2, "audit: {audit:?}");
+        if let Some(path) = id
+            .strip_prefix("file:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some((id.clone(), path.to_owned(), "文件路径"));
+        }
+        if let Some(path) = id
+            .strip_prefix("app:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some((id.clone(), path.to_owned(), "应用路径"));
+        }
+        if let Some(url) = id.strip_prefix("web:").map(str::trim)
+            && (url.starts_with("https://") || url.starts_with("http://"))
+        {
+            return Some((id.clone(), url.to_owned(), "链接"));
+        }
     }
+    let fallback_id = selected
+        .as_ref()
+        .map(|(id, _, _)| id.clone())
+        .unwrap_or_else(|| "list:copy".into());
+    if let Some(code) = find_code_block_text(&snapshot.root, Some("detail-code")) {
+        return Some((fallback_id, code, "条目内容"));
+    }
+    if let Some(metric) = find_metric_text(&snapshot.root) {
+        return Some((fallback_id, metric, "计算结果"));
+    }
+    if let Some(code) = find_code_block_text(&snapshot.root, None) {
+        return Some((fallback_id, code, "条目内容"));
+    }
+    let (id, title, subtitle) = selected?;
+    let text = subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let t = title.trim();
+            (!t.is_empty()).then_some(t)
+        })?;
+    Some((id, text.to_owned(), "搜索结果"))
+}
+
+fn selected_list_item(snapshot: &UiStateSnapshot) -> Option<(String, String, Option<String>)> {
+    let mut items = Vec::new();
+    if let Some(results) = snapshot.root.children.iter().find(|n| n.id == "results") {
+        collect_list_items(results, &mut items);
+    }
+    if items.is_empty() {
+        collect_list_items(&snapshot.root, &mut items);
+    }
+    items
+        .get(snapshot.keyboard.selected_index)
+        .or_else(|| items.first())
+        .cloned()
+}
+
+fn find_code_block_text(node: &SemanticNode, target_id: Option<&str>) -> Option<String> {
+    if let Component::CodeBlock(cb) = &node.component
+        && target_id.is_none_or(|id| node.id == id)
+        && !cb.code.trim().is_empty()
+    {
+        return Some(cb.code.trim().to_owned());
+    }
+    node.children
+        .iter()
+        .find_map(|child| find_code_block_text(child, target_id))
+}
+
+fn find_metric_text(node: &SemanticNode) -> Option<String> {
+    if let Component::Metric(metric) = &node.component
+        && !metric.value.trim().is_empty()
+    {
+        return Some(metric.value.trim().to_owned());
+    }
+    node.children.iter().find_map(find_metric_text)
 }

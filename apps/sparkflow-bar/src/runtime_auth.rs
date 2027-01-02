@@ -1,99 +1,32 @@
-//! Canonical external plugin authorization binding and redacted audit metadata (`P1-8`).
+//! Canonical external plugin authorization binding, `GrantApprovalSource` enforcement
+//! (`P0-2`), and zero-plaintext SHA-256 audit metadata (`P1-8`, `P1-18`).
 //!
-//! Binds a domain-separated, length-prefixed SHA-256 digest of ALL sorted runtime
-//! variable `(key, value)` pairs, invocation inputs (`query`, `arg`, `args`, `modifier`),
-//! and the final resolved `resource` scope into `SparkflowKernel::authorize_external_workflow`.
-//! Raw variable values are NEVER persisted to audit logs.
+//! Binds domain-separated, length-prefixed SHA-256 digests of ALL sorted runtime
+//! variable `(key, value)` pairs, invocation inputs (`query`, `arg`, `args`, `modifier`,
+//! `copy_text`), and the final resolved `resource` scope into
+//! `SparkflowKernel::authorize_external_workflow`. Raw user inputs, plugin outputs,
+//! copy payloads, events, and variable values are NEVER persisted to audit logs.
 
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sparkflow_core_kernel::ExecutionEffect;
+use sparkflow_core_kernel::{
+    ExecutionEffect, GrantApprovalSource, WorkflowTrustMetadata, capability_floor_effect,
+    is_inherently_sensitive_capability,
+};
 
-use crate::plugins::{InstalledPlugin, PluginInvokeRequest};
+use crate::plugins::{InstalledPlugin, PluginInvokeRequest, PluginKind};
 
+const QUERY_DOMAIN: &[u8] = b"sparkflow:plugin-query:v1\0";
+const ARG_DOMAIN: &[u8] = b"sparkflow:plugin-arg:v1\0";
+const ARGS_DOMAIN: &[u8] = b"sparkflow:plugin-args:v1\0";
+const COPY_TEXT_DOMAIN: &[u8] = b"sparkflow:plugin-copy-text:v1\0";
+const OUTPUT_TEXT_DOMAIN: &[u8] = b"sparkflow:plugin-output-text:v1\0";
+const EVENTS_DOMAIN: &[u8] = b"sparkflow:plugin-events:v1\0";
 const VARIABLE_VALUES_DOMAIN: &[u8] = b"sparkflow:plugin-var-values:v1\0";
 const INVOCATION_INPUTS_DOMAIN: &[u8] = b"sparkflow:plugin-invoke-inputs:v1\0";
-const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
-const MAX_UNREDACTED_AUDIT_VALUE_BYTES: usize = 64;
-
-const SENSITIVE_KEY_STEMS: &[&str] = &[
-    "secret",
-    "token",
-    "key",
-    "pass",
-    "pwd",
-    "auth",
-    "cred",
-    "cookie",
-    "priv",
-    "bearer",
-    "jwt",
-    "session",
-    "cert",
-    "sig",
-    "oauth",
-    "dsn",
-    "pin",
-    "otp",
-    "seed",
-    "mnemonic",
-    "clipboard",
-    "ssn",
-    "card",
-    "cvv",
-    "iban",
-];
-
-fn is_sensitive_variable_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    SENSITIVE_KEY_STEMS.iter().any(|stem| lower.contains(stem))
-}
-
-fn looks_like_secret_value(value: &str) -> bool {
-    if value.len() > MAX_UNREDACTED_AUDIT_VALUE_BYTES {
-        return true;
-    }
-    let lower = value.to_ascii_lowercase();
-    [
-        "bearer ",
-        "basic ",
-        "sk-",
-        "sk_live_",
-        "ghp_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "aiza",
-        "akia",
-        "asia",
-        "eyj",
-        "-----begin",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
-        || (lower.contains("://") && lower.contains('@'))
-}
-
-/// Returns a redacted copy of `variables` safe for execution telemetry, replacing every
-/// secret-named, credential-shaped, or oversized value with `"[REDACTED]"`.
-#[must_use]
-pub(super) fn redact_variables_for_audit(
-    variables: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    variables
-        .iter()
-        .map(|(k, v)| {
-            let safe_val = if is_sensitive_variable_key(k) || looks_like_secret_value(v) {
-                REDACTED_PLACEHOLDER.to_owned()
-            } else {
-                v.clone()
-            };
-            (k.clone(), safe_val)
-        })
-        .collect()
-}
+const MAX_AUDIT_ERROR_BYTES: usize = 256;
 
 fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_be_bytes());
@@ -107,6 +40,100 @@ fn update_opt_str(hasher: &mut Sha256, value: Option<&str>) {
             update_len_prefixed(hasher, text.as_bytes());
         }
         None => hasher.update([0_u8]),
+    }
+}
+
+fn compute_text_sha256(domain: &[u8], text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    update_len_prefixed(&mut hasher, text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn compute_strings_sha256(domain: &[u8], items: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update((items.len() as u64).to_be_bytes());
+    for item in items {
+        update_len_prefixed(&mut hasher, item.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn bound_audit_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= MAX_AUDIT_ERROR_BYTES {
+        return trimmed.to_owned();
+    }
+    let mut end = MAX_AUDIT_ERROR_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &trimmed[..end])
+}
+
+pub(super) fn plugin_kind_label(kind: &PluginKind) -> &'static str {
+    match kind {
+        PluginKind::Wasm { .. } => "wasm",
+        PluginKind::Workflow { .. } => "workflow",
+        PluginKind::ScriptFilter { .. } => "script_filter",
+    }
+}
+
+/// Returns `true` iff invoking `plugin` requires an explicit user-approved grant
+/// (`GrantApprovalSource::UserApproved` + `user-grant-*` ID) rather than a static pure allow.
+#[must_use]
+pub(super) fn requires_user_approval(
+    plugin: &InstalledPlugin,
+    trust: &WorkflowTrustMetadata,
+) -> bool {
+    let pure_floor = capability_floor_effect("pure.compute");
+    let has_non_pure_or_sensitive_cap = plugin
+        .trust
+        .capabilities
+        .iter()
+        .chain(trust.capabilities.iter())
+        .any(|cap| {
+            let trimmed = cap.trim();
+            !trimmed.is_empty()
+                && (capability_floor_effect(trimmed) != pure_floor
+                    || is_inherently_sensitive_capability(trimmed))
+        });
+    plugin.trust.effect != ExecutionEffect::Pure
+        || plugin.trust.sensitive
+        || plugin.trust.batch
+        || plugin.trust.cross_boundary_write
+        || trust.sensitive
+        || trust.batch
+        || trust.cross_boundary_write
+        || has_non_pure_or_sensitive_cap
+}
+
+/// Enforces `P0-2` fail-closed grant provenance before any plugin execution or side effect.
+pub(super) fn enforce_grant_approval(
+    plugin: &InstalledPlugin,
+    trust: &WorkflowTrustMetadata,
+    grant_id: &str,
+    approval_source: GrantApprovalSource,
+) -> Result<(), &'static str> {
+    let trimmed = grant_id.trim();
+    if trimmed.is_empty() {
+        return Err("missing_grant_id");
+    }
+    if requires_user_approval(plugin, trust) {
+        if approval_source != GrantApprovalSource::UserApproved {
+            return Err("user_approval_source_required");
+        }
+        if !trimmed.starts_with("user-grant-") {
+            return Err("user_grant_id_prefix_required");
+        }
+        return Ok(());
+    }
+    match approval_source {
+        GrantApprovalSource::UserApproved if trimmed.starts_with("user-grant-") => Ok(()),
+        GrantApprovalSource::StaticAllowed if trimmed.starts_with("external-static:") => Ok(()),
+        GrantApprovalSource::UserApproved => Err("user_grant_id_prefix_required"),
+        GrantApprovalSource::StaticAllowed => Err("static_grant_id_prefix_required"),
     }
 }
 
@@ -147,9 +174,9 @@ pub(super) fn compute_invocation_inputs_sha256(
 }
 
 /// Builds canonical external authorization parameters binding the final resolved
-/// `resource` scope, exact invocation arguments, variable keys/count, and domain-separated
+/// `resource` scope, exact invocation digests, variable keys/count, and domain-separated
 /// SHA-256 digests of all variable values and invocation inputs — never leaking raw
-/// variable values into capability descriptors or audit logs.
+/// user text or variable values into capability descriptors or audit logs.
 #[must_use]
 pub(super) fn build_auth_parameters(
     plugin: &InstalledPlugin,
@@ -159,12 +186,26 @@ pub(super) fn build_auth_parameters(
     let var_keys: Vec<&str> = req.variables.keys().map(String::as_str).collect();
     let variable_values_sha256 = compute_variable_values_sha256(&req.variables);
     let invocation_inputs_sha256 = compute_invocation_inputs_sha256(req, &variable_values_sha256);
+    let args_bytes: usize = req.args.iter().map(String::len).sum();
 
     if let Some(obj) = params.as_object_mut() {
         obj.insert("resource".into(), json!(&resource));
-        obj.insert("query".into(), json!(req.query));
-        obj.insert("arg".into(), json!(req.arg));
-        obj.insert("args".into(), json!(req.args));
+        obj.insert("query_bytes".into(), json!(req.query.len()));
+        obj.insert(
+            "query_sha256".into(),
+            json!(compute_text_sha256(QUERY_DOMAIN, &req.query)),
+        );
+        obj.insert("arg_bytes".into(), json!(req.arg.len()));
+        obj.insert(
+            "arg_sha256".into(),
+            json!(compute_text_sha256(ARG_DOMAIN, &req.arg)),
+        );
+        obj.insert("args_count".into(), json!(req.args.len()));
+        obj.insert("args_bytes".into(), json!(args_bytes));
+        obj.insert(
+            "args_sha256".into(),
+            json!(compute_strings_sha256(ARGS_DOMAIN, &req.args)),
+        );
         obj.insert("modifier".into(), json!(req.modifier));
         obj.insert("variable_keys".into(), json!(var_keys));
         obj.insert("variable_count".into(), json!(req.variables.len()));
@@ -180,33 +221,78 @@ pub(super) fn build_auth_parameters(
     (effect, resource, params)
 }
 
-/// Redacted variable & resource metadata safe for tamper-evident audit logs.
-#[derive(Debug, Clone)]
-pub(super) struct RedactedVariableAudit {
-    pub(super) resource: String,
-    pub(super) variable_keys: Vec<String>,
-    pub(super) variable_count: usize,
-    pub(super) variable_values_sha256: String,
-    pub(super) invocation_inputs_sha256: String,
-    pub(super) redacted_variables: BTreeMap<String, String>,
+/// Strictly zero-plaintext audit details for `external_workflow.executed` (`P0-2`, `P1-18`).
+pub(super) struct ExecutionAuditInput<'a> {
+    pub(super) plugin: &'a InstalledPlugin,
+    pub(super) req: &'a PluginInvokeRequest,
+    pub(super) grant_id: &'a str,
+    pub(super) approval_source: GrantApprovalSource,
+    pub(super) used_wasm_host: bool,
+    pub(super) executed: bool,
+    pub(super) output_text: &'a str,
+    pub(super) copy_text: Option<&'a str>,
+    pub(super) events: &'a [String],
+    pub(super) error: Option<&'a str>,
+    pub(super) copy_error: Option<&'a str>,
 }
 
+/// Constructs a zero-plaintext, bounded audit payload containing structural metadata,
+/// byte lengths, counts, and domain-separated SHA-256 digests (`P1-18`).
 #[must_use]
-pub(super) fn redacted_variable_audit(
-    plugin: &InstalledPlugin,
-    req: &PluginInvokeRequest,
-) -> RedactedVariableAudit {
-    let (_, resource, _) = plugin.primary_effect_and_resource();
-    let variable_values_sha256 = compute_variable_values_sha256(&req.variables);
-    let invocation_inputs_sha256 = compute_invocation_inputs_sha256(req, &variable_values_sha256);
-    RedactedVariableAudit {
-        resource,
-        variable_keys: req.variables.keys().cloned().collect(),
-        variable_count: req.variables.len(),
-        variable_values_sha256,
-        invocation_inputs_sha256,
-        redacted_variables: redact_variables_for_audit(&req.variables),
+pub(super) fn build_execution_audit_details(input: &ExecutionAuditInput<'_>) -> Value {
+    let (_, resource, _) = input.plugin.primary_effect_and_resource();
+    let variable_keys: Vec<&str> = input.req.variables.keys().map(String::as_str).collect();
+    let variable_values_sha256 = compute_variable_values_sha256(&input.req.variables);
+    let invocation_inputs_sha256 =
+        compute_invocation_inputs_sha256(input.req, &variable_values_sha256);
+    let args_bytes: usize = input.req.args.iter().map(String::len).sum();
+    let copy_bytes = input.copy_text.map_or(0, str::len);
+    let copy_sha256 = input
+        .copy_text
+        .map(|text| compute_text_sha256(COPY_TEXT_DOMAIN, text));
+
+    let mut details = json!({
+        "plugin_id": input.plugin.id,
+        "kind": plugin_kind_label(&input.plugin.kind),
+        "grant_id": input.grant_id,
+        "approval_source": input.approval_source,
+        "resource": resource,
+        "used_wasm_host": input.used_wasm_host,
+        "wasm_workflow_hash": input.plugin.trust.wasm_workflow_hash,
+        "resolved_interpreter_path": input
+            .plugin
+            .trust
+            .resolved_interpreter_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        "resolved_interpreter_sha256": input.plugin.trust.resolved_interpreter_sha256,
+        "executed": input.executed,
+        "modifier": input.req.modifier,
+        "arg_bytes": input.req.arg.len(),
+        "arg_sha256": compute_text_sha256(ARG_DOMAIN, &input.req.arg),
+        "args_count": input.req.args.len(),
+        "args_bytes": args_bytes,
+        "args_sha256": compute_strings_sha256(ARGS_DOMAIN, &input.req.args),
+        "copy_bytes": copy_bytes,
+        "copy_sha256": copy_sha256,
+        "output_bytes": input.output_text.len(),
+        "output_sha256": compute_text_sha256(OUTPUT_TEXT_DOMAIN, input.output_text),
+        "events_count": input.events.len(),
+        "events_sha256": compute_strings_sha256(EVENTS_DOMAIN, input.events),
+        "variable_keys": variable_keys,
+        "variable_count": input.req.variables.len(),
+        "variable_values_sha256": variable_values_sha256,
+        "invocation_inputs_sha256": invocation_inputs_sha256,
+    });
+    if let Some(obj) = details.as_object_mut() {
+        if let Some(err) = input.error {
+            obj.insert("error".into(), json!(bound_audit_error(err)));
+        }
+        if let Some(copy_err) = input.copy_error {
+            obj.insert("copy_error".into(), json!(bound_audit_error(copy_err)));
+        }
     }
+    details
 }
 
 #[cfg(test)]
@@ -362,6 +448,7 @@ mod tests {
                     &bridge,
                     &pending,
                     &approved.grant_id,
+                    approved.approval_source,
                     Instant::now() + PLUGIN_INVOKE_TIMEOUT,
                 );
                 #[cfg(windows)]
@@ -373,6 +460,7 @@ mod tests {
                         &bridge,
                         &pending,
                         &approved.grant_id,
+                        approved.approval_source,
                         Instant::now() + PLUGIN_INVOKE_TIMEOUT,
                     )
                 } else {
@@ -448,8 +536,8 @@ mod tests {
         for rec in &records {
             let serialized = serde_json::to_string(rec).expect("serialize audit record");
             assert!(
-                !serialized.contains(secret),
-                "raw secret variable value MUST NEVER appear in audit log: {serialized}"
+                !serialized.contains(secret) && !serialized.contains("DEPLOY_OK"),
+                "raw secret or plugin output plaintext MUST NEVER appear in audit log: {serialized}"
             );
         }
         for rec in &executed_records {
@@ -460,16 +548,29 @@ mod tests {
             assert_eq!(digest.len(), 64);
             assert_eq!(details["variable_count"].as_u64(), Some(2));
             assert_eq!(details["variable_keys"], json!(["api_token", "target"]));
+            assert_eq!(details["approval_source"].as_str(), Some("user_approved"));
+            assert_eq!(details["executed"].as_bool(), Some(true));
             assert!(
                 details["resource"]
                     .as_str()
                     .is_some_and(|r| r.starts_with("plugin://"))
             );
-            assert_eq!(
-                details["variables"]["api_token"].as_str(),
-                Some(REDACTED_PLACEHOLDER),
-                "secret variable must be redacted in audit details"
-            );
+            for forbidden in [
+                "variables",
+                "arg",
+                "args",
+                "copy_text",
+                "output_text",
+                "events",
+            ] {
+                assert!(
+                    details.get(forbidden).is_none(),
+                    "raw field `{forbidden}` must never be persisted in audit details: {details}"
+                );
+            }
+            assert_eq!(details["arg_sha256"].as_str().map(str::len), Some(64));
+            assert_eq!(details["output_sha256"].as_str().map(str::len), Some(64));
+            assert_eq!(details["events_sha256"].as_str().map(str::len), Some(64));
         }
     }
 }
