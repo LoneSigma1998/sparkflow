@@ -10,10 +10,11 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
-    NSAppearanceNameDarkAqua, NSApplication, NSButton, NSButtonType, NSColor, NSEvent, NSFont,
-    NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString,
-    NSScreen, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField, NSVariableStatusItemLength,
-    NSView, NSWindow,
+    NSAppearanceNameDarkAqua, NSApplication, NSButton, NSButtonType, NSColor, NSEvent,
+    NSFocusRingType, NSFont, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSImage,
+    NSImageScaling, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem, NSPasteboard,
+    NSPasteboardTypeString, NSScreen, NSStatusBar, NSStatusItem, NSTextAlignment, NSTextField,
+    NSVariableStatusItemLength, NSView, NSWindow,
 };
 use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
@@ -28,7 +29,10 @@ use crate::layout::{
     PanelLayout, ScreenPoint, ScreenRect, panel_origin_for_screen, select_screen_for_cursor,
 };
 use crate::preview::{ChipBarLayout, MediaPreviewSyntax, classify_media_preview_syntax};
-use crate::smart_controls::ButtonTargetRegistry;
+use crate::smart_controls::{
+    ButtonTargetRegistry, RISK_BADGE_HORIZONTAL_PADDING, RISK_BADGE_MAX_WIDTH,
+    RISK_BADGE_MIN_WIDTH, compute_badge_width, format_auxiliary_entry,
+};
 use crate::smart_controls_macos::render_auxiliary_action_button;
 use crate::theme::{
     PlainSurfaceTheme, RgbColor, ThemeMode, detect_system_dark_mode, resolve_theme_with_system,
@@ -355,72 +359,70 @@ pub(crate) fn render_auxiliary_components(
 ) {
     let mut entries = Vec::new();
     for component in components {
-        let text = match component {
-            Component::ActionCard(card) if card.common.id != "sc-calendar" => {
-                Some(format!("{} · {}", card.title, card.summary))
-            }
-            Component::Notice(notice) => Some(format!("{} · {}", notice.title, notice.body)),
-            Component::Form(form) => Some(format!("{} · {}", form.title, form.submit_label)),
-            Component::Field(field) => Some(format!("{}: {}", field.label, field.value)),
-            Component::Progress(progress) => Some(format!(
-                "{} · {:.0}%",
-                progress.label,
-                progress.value * 100.0
-            )),
-            Component::Stream(stream) => {
-                Some(format!("{} · {}", stream.label, stream.lines.join(" · ")))
-            }
-            Component::Metric(metric) if !show_metric_primary => {
-                Some(format!("{} · {}", metric.label, metric.value))
-            }
-            _ => None,
-        };
-        if let Some(text) = text {
-            entries.push(text);
+        if let Some(entry) = format_auxiliary_entry(component, show_metric_primary) {
+            entries.push(entry);
         }
     }
-    let mut next_y = top;
-    for (index, text) in entries.iter().enumerate() {
+    let mut last_row_y: Option<f64> = None;
+    for (index, (text, is_path)) in entries.iter().enumerate() {
         let column = index % 2;
         let row = index / 2;
         let x = 24.0 + 215.0 * column as f64;
-        let y = top - 20.0 * row as f64;
+        let y = top - 22.0 * row as f64;
         if y < min_y {
             break;
         }
-        container.addSubview(&label(
-            text,
-            NSRect::new(NSPoint::new(x, y), NSSize::new(205.0, 18.0)),
-            11.0,
-            theme.text_muted,
-            "语义组件",
-            mtm,
-        ));
-        next_y = y - 24.0;
+        let field = if *is_path {
+            path_label(
+                text,
+                NSRect::new(NSPoint::new(x, y), NSSize::new(205.0, 18.0)),
+                11.0,
+                theme.text_muted,
+                "语义路径组件",
+                mtm,
+            )
+        } else {
+            label(
+                text,
+                NSRect::new(NSPoint::new(x, y), NSSize::new(205.0, 18.0)),
+                11.0,
+                theme.text_muted,
+                "语义组件",
+                mtm,
+            )
+        };
+        container.addSubview(&field);
+        last_row_y = Some(y);
     }
 
-    if !auxiliary_buttons.is_empty() && next_y >= min_y {
+    if !auxiliary_buttons.is_empty() {
         let btn_h = 24.0;
         let btn_w = 100.0;
         let gap = 8.0;
         let max_cols = 4usize;
-        for (index, button) in auxiliary_buttons.iter().enumerate() {
-            let col = index % max_cols;
-            let row = index / max_cols;
-            let x = 24.0 + (col as f64) * (btn_w + gap);
-            let y = next_y - (row as f64) * (btn_h + 6.0);
-            if y < min_y {
-                break;
+        let first_btn_y = match last_row_y {
+            Some(row_y) => row_y - 14.0 - btn_h,
+            None => top - btn_h,
+        };
+        if first_btn_y >= min_y {
+            for (index, button) in auxiliary_buttons.iter().enumerate() {
+                let col = index % max_cols;
+                let row = index / max_cols;
+                let x = 24.0 + (col as f64) * (btn_w + gap);
+                let y = first_btn_y - (row as f64) * (btn_h + 8.0);
+                if y < min_y {
+                    break;
+                }
+                render_auxiliary_action_button(
+                    container,
+                    button,
+                    NSRect::new(NSPoint::new(x, y), NSSize::new(btn_w, btn_h)),
+                    theme,
+                    registry,
+                    target,
+                    mtm,
+                );
             }
-            render_auxiliary_action_button(
-                container,
-                button,
-                NSRect::new(NSPoint::new(x, y), NSSize::new(btn_w, btn_h)),
-                theme,
-                registry,
-                target,
-                mtm,
-            );
         }
     }
 }
@@ -431,15 +433,32 @@ pub(crate) fn render_footer(
     theme: PlainSurfaceTheme,
     mtm: MainThreadMarker,
 ) {
+    let width = PanelLayout::plain_surface().width;
+    let footer_bg = if theme.is_dark() {
+        RgbColor::rgba(255, 255, 255, 0x07)
+    } else {
+        RgbColor::rgba(15, 23, 42, 0x05)
+    };
+    let bg_view = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 34.0)),
+    );
+    style_view(&bg_view, footer_bg, footer_bg, 0.0, false);
+    container.addSubview(&bg_view);
+
+    let hairline = if theme.is_dark() {
+        RgbColor::rgba(255, 255, 255, 0x20)
+    } else {
+        theme.divider
+    };
     let line = NSView::initWithFrame(
         NSView::alloc(mtm),
-        NSRect::new(
-            NSPoint::new(0.0, 0.0),
-            NSSize::new(PanelLayout::plain_surface().width, 1.0),
-        ),
+        NSRect::new(NSPoint::new(0.0, 34.0), NSSize::new(width, 1.0)),
     );
-    style_view(&line, theme.divider, theme.divider, 0.0, false);
+    style_view(&line, hairline, hairline, 0.0, false);
+    line.setAccessibilityLabel(Some(&NSString::from_str("底栏分隔线")));
     container.addSubview(&line);
+
     let hint = snapshot
         .keyboard
         .hint
@@ -448,50 +467,78 @@ pub(crate) fn render_footer(
         .map(|entry| format!("{} {}", entry.key, entry.label))
         .collect::<Vec<_>>()
         .join(" · ");
+    let hint_color = if theme.is_dark() {
+        RgbColor::rgb(0xB8, 0xC1, 0xCE)
+    } else {
+        RgbColor::rgb(71, 85, 105)
+    };
     container.addSubview(&label(
         &hint,
-        NSRect::new(
-            NSPoint::new(20.0, 14.0),
-            NSSize::new(PanelLayout::plain_surface().width - 40.0, 16.0),
-        ),
+        NSRect::new(NSPoint::new(20.0, 9.0), NSSize::new(width - 40.0, 17.0)),
         11.0,
-        theme.text_muted,
+        hint_color,
         "键盘操作提示",
         mtm,
     ));
 }
 
+/// Measures the exact AppKit capsule width for a 11pt Medium `RiskBadge` label,
+/// clamped to `[56pt, 140pt]` so labels such as `"纯计算 · 可直接复制"` never clip.
+pub(crate) fn measure_badge_width(text: &str, mtm: MainThreadMarker) -> f64 {
+    let field = NSTextField::labelWithString(&NSString::from_str(text.trim()), mtm);
+    // SAFETY: `NSFontWeightMedium` is a static AppKit font weight constant.
+    let weight = unsafe { NSFontWeightMedium };
+    field.setFont(Some(&NSFont::systemFontOfSize_weight(11.0, weight)));
+    let fit = field.sizeThatFits(NSSize::new(400.0, 20.0));
+    let measured = fit.width.ceil() + RISK_BADGE_HORIZONTAL_PADDING;
+    measured
+        .max(compute_badge_width(text))
+        .clamp(RISK_BADGE_MIN_WIDTH, RISK_BADGE_MAX_WIDTH)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_badge(
     container: &NSView,
     text: &str,
     level: RiskLevel,
     x: f64,
     y: f64,
+    badge_width: f64,
     theme: PlainSurfaceTheme,
     mtm: MainThreadMarker,
 ) {
-    let fill = if matches!(level, RiskLevel::High | RiskLevel::Critical) {
-        theme.risk_surface
+    let is_elevated = matches!(level, RiskLevel::High | RiskLevel::Critical);
+    let (fill, border, text_color) = if is_elevated {
+        let border = RgbColor::rgba(
+            theme.risk.red,
+            theme.risk.green,
+            theme.risk.blue,
+            if theme.is_dark() { 0x52 } else { 0x38 },
+        );
+        (theme.risk_surface, border, theme.risk)
     } else {
-        theme.selected
+        (theme.selected, theme.border, theme.text_muted)
     };
     let badge = NSView::initWithFrame(
         NSView::alloc(mtm),
-        NSRect::new(NSPoint::new(x, y), NSSize::new(70.0, 23.0)),
+        NSRect::new(NSPoint::new(x, y), NSSize::new(badge_width, 23.0)),
     );
-    style_view(&badge, fill, fill, 9.0, false);
+    style_view(&badge, fill, border, 9.0, false);
     badge.setAccessibilityLabel(Some(&NSString::from_str("动作风险标签")));
     container.addSubview(&badge);
-    let label_view = label(
+    // SAFETY: `NSFontWeightMedium` is a static AppKit font weight constant.
+    let weight = unsafe { NSFontWeightMedium };
+    let label_view = label_styled(
         text,
-        NSRect::new(NSPoint::new(x, y + 2.0), NSSize::new(70.0, 18.0)),
+        NSRect::new(
+            NSPoint::new(x + 8.0, y + 3.0),
+            NSSize::new((badge_width - 16.0).max(24.0), 17.0),
+        ),
         11.0,
-        if matches!(level, RiskLevel::High | RiskLevel::Critical) {
-            theme.risk
-        } else {
-            theme.text_muted
-        },
+        weight,
+        text_color,
         "风险语义色胶囊",
+        NSLineBreakMode::ByTruncatingTail,
         mtm,
     );
     label_view.setAlignment(NSTextAlignment::Center);
@@ -533,7 +580,7 @@ pub(crate) fn render_resource(
     } else {
         format!("{} · {}", resource.scope, resource.name)
     };
-    let value = label(
+    let value = path_label(
         &path,
         NSRect::new(NSPoint::new(x + 22.0, y), NSSize::new(width - 22.0, 18.0)),
         11.5,
@@ -580,6 +627,29 @@ pub(crate) type SearchChrome = (
     Retained<NSView>,
 );
 
+/// Styles the rounded search slot background, applying a restrained 1.5pt
+/// accent border when focused and reverting to a 1pt hairline border when blurred.
+pub(crate) fn style_search_bg(view: &NSView, theme: PlainSurfaceTheme, focused: bool) {
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        layer.setBackgroundColor(Some(&color(theme.surface_subtle).CGColor()));
+        layer.setCornerRadius(10.0);
+        if focused {
+            let accent_border = RgbColor::rgba(
+                theme.accent.red,
+                theme.accent.green,
+                theme.accent.blue,
+                if theme.is_dark() { 0xB8 } else { 0x8C },
+            );
+            layer.setBorderWidth(1.5);
+            layer.setBorderColor(Some(&color(accent_border).CGColor()));
+        } else {
+            layer.setBorderWidth(1.0);
+            layer.setBorderColor(Some(&color(theme.border).CGColor()));
+        }
+    }
+}
+
 pub(crate) fn render_search_static(
     content: &NSView,
     snapshot: &UiStateSnapshot,
@@ -594,7 +664,7 @@ pub(crate) fn render_search_static(
             NSSize::new(layout.left_width - 32.0, 38.0),
         ),
     );
-    style_view(&background, theme.surface_subtle, theme.border, 10.0, false);
+    style_search_bg(&background, theme, false);
     background.setAccessibilityLabel(Some(&NSString::from_str("搜索框背景")));
     content.addSubview(&background);
     let search = NSTextField::initWithFrame(
@@ -608,8 +678,11 @@ pub(crate) fn render_search_static(
         find_search_placeholder(&snapshot.root).unwrap_or("搜索应用、文件、命令或工作流");
     search.setPlaceholderString(Some(&NSString::from_str(placeholder)));
     search.setStringValue(&NSString::from_str(search_query(snapshot)));
-    search.setFont(Some(&NSFont::systemFontOfSize(13.5)));
+    // SAFETY: `NSFontWeightRegular` is a static AppKit font weight constant.
+    let search_weight = unsafe { NSFontWeightRegular };
+    search.setFont(Some(&NSFont::systemFontOfSize_weight(14.0, search_weight)));
     search.setTextColor(Some(&color(theme.text)));
+    search.setFocusRingType(NSFocusRingType::None);
     search.setDrawsBackground(false);
     search.setBezeled(false);
     search.setBordered(false);
@@ -934,10 +1007,77 @@ pub(crate) fn label(
     accessibility: &str,
     mtm: MainThreadMarker,
 ) -> Retained<NSTextField> {
+    label_with_line_break(
+        text,
+        frame,
+        size,
+        text_color,
+        accessibility,
+        NSLineBreakMode::ByTruncatingTail,
+        mtm,
+    )
+}
+
+pub(crate) fn path_label(
+    text: &str,
+    frame: NSRect,
+    size: f64,
+    text_color: RgbColor,
+    accessibility: &str,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
+    label_with_line_break(
+        text,
+        frame,
+        size,
+        text_color,
+        accessibility,
+        NSLineBreakMode::ByTruncatingMiddle,
+        mtm,
+    )
+}
+
+pub(crate) fn label_with_line_break(
+    text: &str,
+    frame: NSRect,
+    size: f64,
+    text_color: RgbColor,
+    accessibility: &str,
+    line_break: NSLineBreakMode,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
+    // SAFETY: `NSFontWeightRegular` is a static AppKit font weight constant.
+    let weight = unsafe { NSFontWeightRegular };
+    label_styled(
+        text,
+        frame,
+        size,
+        weight,
+        text_color,
+        accessibility,
+        line_break,
+        mtm,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn label_styled(
+    text: &str,
+    frame: NSRect,
+    size: f64,
+    weight: NSFontWeight,
+    text_color: RgbColor,
+    accessibility: &str,
+    line_break: NSLineBreakMode,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
     let view = NSTextField::labelWithString(&NSString::from_str(text), mtm);
     view.setFrame(frame);
-    view.setFont(Some(&NSFont::systemFontOfSize(size)));
+    view.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
     view.setTextColor(Some(&color(text_color)));
+    view.setUsesSingleLineMode(true);
+    view.setMaximumNumberOfLines(1);
+    view.setLineBreakMode(line_break);
     view.setAccessibilityLabel(Some(&NSString::from_str(accessibility)));
     view
 }

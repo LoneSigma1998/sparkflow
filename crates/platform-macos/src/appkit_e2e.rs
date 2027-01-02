@@ -15,13 +15,14 @@ use std::sync::{Arc, Mutex};
 
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSControlTextEditingDelegate, NSTextField,
-    NSTextView,
+    NSApplication, NSApplicationActivationPolicy, NSControlTextEditingDelegate, NSFocusRingType,
+    NSTextField, NSTextView,
 };
 use objc2_foundation::{NSNotification, NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
-    Chip, ChipTone, Component, KeyboardMode, KeyboardState, List, ListItem, PrimitiveCommon,
-    SemanticNode, ThemeTokens, UiCapabilities, UiIntent, UiIntentKind, UiStateSnapshot,
+    Chip, ChipTone, CodeBlock, Component, KeyboardMode, KeyboardState, List, ListItem, Metric,
+    PrimitiveCommon, RiskBadge, RiskLevel, SemanticNode, ThemeTokens, UiCapabilities, UiIntent,
+    UiIntentKind, UiStateSnapshot,
 };
 
 use crate::appkit::{
@@ -129,6 +130,8 @@ pub fn verify_native_resident_session_e2e() -> Result<(), String> {
     verify_monotonic_sequence_and_canonical_clipboard_hotkey(mtm);
     verify_asset_redraw_does_not_consume_pending_hide(mtm);
     verify_filter_bar_suppresses_cmd_1_to_5_row_badges(mtm);
+    verify_continuous_refresh_caching_and_stale_search_guard(mtm);
+    verify_native_polish_focus_ring_dynamic_badge_and_metric_dedup(mtm);
     Ok(())
 }
 
@@ -181,6 +184,7 @@ fn verify_monotonic_sequence_and_canonical_clipboard_hotkey(mtm: MainThreadMarke
     let secondary_action = make_secondary_clipboard_action(
         Rc::clone(&show_panel),
         session.state.sequence.clone(),
+        Rc::clone(&session.state.search_sync),
         Arc::clone(&sink),
         Arc::new(|| {}),
     );
@@ -450,6 +454,186 @@ fn verify_filter_bar_suppresses_cmd_1_to_5_row_badges(mtm: MainThreadMarker) {
             "expected row badge '{expected}' when filter bar is hidden: {badges_without_filter:?}"
         );
     }
+
+    let weak_state = Rc::downgrade(&session.state);
+    drop(session);
+    assert!(weak_state.upgrade().is_none());
+}
+
+fn verify_continuous_refresh_caching_and_stale_search_guard(mtm: MainThreadMarker) {
+    let initial = Arc::new(list_snapshot(1, 5, false));
+    let current_snap = Arc::new(Mutex::new(Arc::clone(&initial)));
+    let snap_for_src = Arc::clone(&current_snap);
+    let source: SnapshotSource = Arc::new(move || Arc::clone(&snap_for_src.lock().expect("lock")));
+    let sink: IntentSink = Arc::new(|_, _| {});
+
+    let session =
+        build_interactive_session_with_hide_for_e2e(&initial, source, sink, None, None, mtm)
+            .expect("build session for refresh perf & stale guard check");
+
+    // 1. Stale async snapshot must NOT overwrite fresh user typing.
+    session
+        .state
+        .search
+        .setStringValue(&NSString::from_str("sparkflow"));
+    session.state.search_sync.record_user_edit(10);
+    let mut stale = list_snapshot(9, 5, false);
+    stale.keyboard.search_query = "spa".into();
+    refresh_session(&session.state, &stale, RenderMode::List, mtm);
+    assert_eq!(
+        session.state.search.stringValue().to_string(),
+        "sparkflow",
+        "stale async snapshot (seq 9 < edit seq 10) must not clobber search input"
+    );
+
+    // 2. Explicit programmatic replacement (Tab completion at seq 11) updates search cleanly.
+    session.state.search_sync.mark_programmatic_replace(11);
+    let mut completed = list_snapshot(11, 5, false);
+    completed.keyboard.search_query = "~/Documents/".into();
+    refresh_session(&session.state, &completed, RenderMode::List, mtm);
+    assert_eq!(
+        session.state.search.stringValue().to_string(),
+        "~/Documents/",
+        "Tab programmatic completion must sync search field"
+    );
+
+    // 3. Continuous refresh benchmark: 30 consecutive refreshes with cached theme/appearance/frame.
+    let started = std::time::Instant::now();
+    for step in 12..42u64 {
+        let mut snap = list_snapshot(step, 5, false);
+        snap.keyboard.selected_index = (step as usize) % 5;
+        snap.keyboard.search_query = "~/Documents/".into();
+        refresh_session(&session.state, &snap, RenderMode::List, mtm);
+    }
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        elapsed_ms < 2_500.0,
+        "30 continuous refresh_session calls unexpectedly slow: {elapsed_ms:.2}ms"
+    );
+    assert!(session.state.applied_theme.get().is_some());
+    assert!(session.state.applied_appearance_dark.get().is_some());
+
+    // 4. Native Large Type show + dismiss leaves zero retain cycle.
+    session
+        .state
+        .large_type
+        .show("3,072 bytes", None, None, mtm);
+    assert!(session.state.large_type.is_visible());
+    session.state.large_type.dismiss();
+    assert!(!session.state.large_type.is_visible());
+
+    let weak_state = Rc::downgrade(&session.state);
+    drop(session);
+    assert!(weak_state.upgrade().is_none());
+}
+
+fn verify_native_polish_focus_ring_dynamic_badge_and_metric_dedup(mtm: MainThreadMarker) {
+    let mut snap = list_snapshot(1, 2, false);
+    // Add long calculator subtitle in left rail, long RiskBadge, Metric("3072"),
+    // and duplicate CodeBlock("3072") that must be deduplicated in right pane.
+    if let Some(results) = snap.root.children.first_mut()
+        && let Some(first_item) = results.children.first_mut()
+        && let Component::ListItem(item) = &mut first_item.component
+    {
+        item.subtitle = Some("按 Enter 复制结果 · 表达式 128*24 = 3072".into());
+    }
+    snap.root.children.extend([
+        SemanticNode::new(
+            "calc-badge",
+            "纯计算 · 可直接复制",
+            Component::RiskBadge(RiskBadge {
+                common: PrimitiveCommon::new("calc-badge", "纯计算 · 可直接复制"),
+                level: RiskLevel::None,
+                text: "纯计算 · 可直接复制".into(),
+            }),
+        ),
+        SemanticNode::new(
+            "calc-metric",
+            "计算结果",
+            Component::Metric(Metric {
+                common: PrimitiveCommon::new("calc-metric", "计算结果"),
+                label: "计算器".into(),
+                value: "3072".into(),
+                unit: None,
+                trend: None,
+            }),
+        ),
+        SemanticNode::new(
+            "dup-code",
+            "重复计算结果",
+            Component::CodeBlock(CodeBlock {
+                common: PrimitiveCommon::new("dup-code", "重复计算结果"),
+                language: "text".into(),
+                code: "3072".into(),
+                line_numbers: false,
+            }),
+        ),
+    ]);
+
+    let snap = Arc::new(snap);
+    let source: SnapshotSource = Arc::new({
+        let s = Arc::clone(&snap);
+        move || Arc::clone(&s)
+    });
+    let sink: IntentSink = Arc::new(|_, _| {});
+    let session = build_interactive_session_with_hide_for_e2e(&snap, source, sink, None, None, mtm)
+        .expect("build session for native polish checks");
+
+    // 1. Search field has NO macOS default blue focus ring and no internal chrome.
+    assert_eq!(session.state.search.focusRingType(), NSFocusRingType::None);
+    assert!(!session.state.search.drawsBackground());
+    assert!(!session.state.search.isBezeled());
+    assert!(!session.state.search.isBordered());
+
+    // 2. Dynamic RiskBadge width fits "纯计算 · 可直接复制" (> 70pt, <= 140pt) without clipping.
+    let mut found_badge_label = false;
+    let mut metric_count = 0usize;
+    for subview in session.state.right.subviews() {
+        if let Ok(field) = subview.downcast::<NSTextField>() {
+            let text = field.stringValue().to_string();
+            if text == "纯计算 · 可直接复制" {
+                let w = field.frame().size.width;
+                assert!(
+                    w > 70.0 && w <= 140.0,
+                    "dynamic badge label width must exceed legacy 70pt cap, got {w}"
+                );
+                found_badge_label = true;
+            }
+            if text == "3072" {
+                metric_count += 1;
+            }
+        }
+    }
+    assert!(
+        found_badge_label,
+        "expected dynamic RiskBadge label in right pane"
+    );
+    assert_eq!(
+        metric_count, 1,
+        "identical CodeBlock('3072') must be deduplicated when Metric('3072') is displayed"
+    );
+
+    // 3. Left-rail text fields enforce single-line mode and reserve >= 36pt right clearance.
+    let left_width = crate::layout::PanelLayout::plain_surface().left_width;
+    let mut saw_subtitle = false;
+    for subview in session.state.left.subviews() {
+        if let Ok(field) = subview.downcast::<NSTextField>() {
+            let text = field.stringValue().to_string();
+            if text.starts_with("Entry") || text.starts_with("按 Enter") {
+                assert!(field.usesSingleLineMode());
+                assert_eq!(field.maximumNumberOfLines(), 1);
+                let right_edge = field.frame().origin.x + field.frame().size.width;
+                assert!(
+                    left_width - right_edge >= 36.0,
+                    "left-rail text '{text}' must leave >= 36pt right safety margin (right={right_edge}, left_width={left_width})"
+                );
+                if text.starts_with("按 Enter") {
+                    saw_subtitle = true;
+                }
+            }
+        }
+    }
+    assert!(saw_subtitle, "expected selected row subtitle in left rail");
 
     let weak_state = Rc::downgrade(&session.state);
     drop(session);

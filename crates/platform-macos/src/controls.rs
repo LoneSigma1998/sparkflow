@@ -21,7 +21,7 @@ use sparkflow_ui_protocol::KeyboardMode;
 
 use crate::appkit::PanelAction;
 use crate::events::{IntentSink, RefreshCallback, search_intent, should_ignore_search_text};
-use crate::session_state::SharedSequence;
+use crate::session_state::{SearchSyncGuard, SharedSequence};
 use crate::shortcuts::{KeyAction, classify_escape};
 
 pub(crate) const DECISION_TAG_BASE: isize = 50_000;
@@ -116,7 +116,9 @@ pub struct SearchDelegateIvars {
     pub search: Retained<NSTextField>,
     pub sink: IntentSink,
     pub sequence: SharedSequence,
+    pub search_sync: Rc<SearchSyncGuard>,
     pub hint_visibility: Rc<dyn Fn(bool)>,
+    pub on_focus_change: Rc<dyn Fn(bool)>,
     pub completion: RefreshCallback,
     pub focused: Rc<Cell<bool>>,
     pub current_key_context: Rc<dyn Fn() -> (KeyboardMode, bool)>,
@@ -135,12 +137,14 @@ define_class!(
         #[unsafe(method(controlTextDidBeginEditing:))]
         fn control_text_did_begin_editing(&self, _notification: &NSNotification) {
             self.ivars().focused.set(true);
+            (self.ivars().on_focus_change)(true);
             (self.ivars().hint_visibility)(true);
         }
 
         #[unsafe(method(controlTextDidEndEditing:))]
         fn control_text_did_end_editing(&self, _notification: &NSNotification) {
             self.ivars().focused.set(false);
+            (self.ivars().on_focus_change)(false);
             let empty = self.ivars().search.stringValue().is_empty();
             (self.ivars().hint_visibility)(!empty);
         }
@@ -161,6 +165,7 @@ define_class!(
                 return;
             }
             let sequence = self.ivars().sequence.next_sequence();
+            self.ivars().search_sync.record_user_edit(sequence);
             (self.ivars().sink)(
                 search_intent(sequence, query),
                 Arc::clone(&self.ivars().completion),
@@ -259,7 +264,9 @@ impl SearchDelegate {
         search: Retained<NSTextField>,
         sink: IntentSink,
         sequence: SharedSequence,
+        search_sync: Rc<SearchSyncGuard>,
         hint_visibility: Rc<dyn Fn(bool)>,
+        on_focus_change: Rc<dyn Fn(bool)>,
         completion: RefreshCallback,
         focused: Rc<Cell<bool>>,
         current_key_context: Rc<dyn Fn() -> (KeyboardMode, bool)>,
@@ -269,7 +276,9 @@ impl SearchDelegate {
             search,
             sink,
             sequence,
+            search_sync,
             hint_visibility,
+            on_focus_change,
             completion,
             focused,
             current_key_context,

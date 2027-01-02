@@ -7,13 +7,14 @@ use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use objc2::MainThreadMarker;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
-    NSImage, NSImageView, NSStatusItem, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSImage, NSImageView, NSStatusItem, NSTextField, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{KeyboardMode, UiIntent, UiIntentKind, UiStateSnapshot};
@@ -24,15 +25,18 @@ use crate::clipboard_monitor::{ClipboardMonitor, DEFAULT_CLIPBOARD_POLL_INTERVAL
 use crate::controls::{PanelWindowDelegate, SearchDelegate, SparkflowPanel, StatusMenuTarget};
 use crate::events::{
     EventMonitor, FocusTracker, RefreshSink, dismiss_intent, install_keyboard_monitor,
-    make_coalesced_redraw, make_main_refresh, open_studio_intent, search_intent,
+    make_coalesced_redraw, make_main_refresh, open_studio_intent, read_cursor_state, search_intent,
 };
 use crate::hotkey::GlobalHotKey;
 use crate::icons::{BoundedIconCache, native::NativeIconResolver};
+use crate::large_type::{extract_large_type_text, native::LargeTypeSlot};
 use crate::layout::{PanelLayout, ViewportWindow};
 use crate::metrics::RenderMetrics;
+use crate::paste_delivery::is_accessibility_trusted;
 use crate::render_helpers::*;
 use crate::session_state::{
-    SharedSequence, arm_pending_hide, clear_pending_hide, open_smart_clipboard_intent,
+    SearchSyncGuard, SharedSequence, arm_pending_hide, clear_pending_hide,
+    format_verbose_startup_line, is_verbose_enabled, open_smart_clipboard_intent,
     should_consume_pending_hide,
 };
 use crate::shortcuts::{
@@ -44,7 +48,7 @@ use crate::smart_controls::{
     dispatch_button_target, layout_search_row, snapshot_has_dismissible_overlay,
 };
 use crate::smart_controls_macos::{render_right, render_search_row_controls};
-use crate::theme::ThemeMode;
+use crate::theme::{PlainSurfaceTheme, RgbColor, ThemeMode};
 pub use crate::types::{
     ClipboardEventSink, DecisionSink, IntentSink, OpenStudioCallback, PanelRefreshHandle,
     RefreshCallback, RenderMode, ResidentOptions, ScreenshotResult, ShouldHideHook, SnapshotSource,
@@ -60,6 +64,7 @@ pub enum PanelAction {
 
 pub(crate) struct RenderState {
     pub(crate) content: Retained<NSView>,
+    pub(crate) surface_backdrop: Option<Retained<NSView>>,
     pub(crate) search_controls: Retained<NSView>,
     pub(crate) left: Retained<NSView>,
     pub(crate) right: Retained<NSView>,
@@ -74,12 +79,20 @@ pub(crate) struct RenderState {
     pub(crate) viewport: RefCell<ViewportWindow>,
     pub(crate) rendered_sequence: Cell<u64>,
     pub(crate) sequence: SharedSequence,
+    pub(crate) search_sync: Rc<SearchSyncGuard>,
+    pub(crate) large_type: LargeTypeSlot,
     pub(crate) pending_hide_sequence: Rc<Cell<Option<u64>>>,
     pub(crate) icons: RefCell<NativeIconResolver>,
     pub(crate) asset_loader: Arc<MacAssetLoader>,
     pub(crate) preview_images: RefCell<BoundedIconCache<Retained<NSImage>>>,
     pub(crate) asset_redraw: RefCell<Option<RedrawCallback>>,
     pub(crate) button_targets: Rc<RefCell<ButtonTargetRegistry>>,
+    pub(crate) applied_theme: Cell<Option<PlainSurfaceTheme>>,
+    pub(crate) applied_appearance_dark: Cell<Option<bool>>,
+    pub(crate) applied_search_focused: Cell<Option<bool>>,
+    pub(crate) applied_placeholder: RefCell<String>,
+    pub(crate) applied_search_frame: Cell<Option<(f64, f64, f64, f64)>>,
+    pub(crate) last_refresh_us: Cell<u64>,
 }
 
 pub(crate) struct PanelSession {
@@ -93,6 +106,7 @@ pub(crate) struct PanelSession {
 
 impl Drop for PanelSession {
     fn drop(&mut self) {
+        self.state.large_type.dismiss();
         self.monitor.take();
         self.panel.setDelegate(None);
         unsafe {
@@ -125,6 +139,7 @@ pub fn measure_panel(
         SharedSequence::new(snapshot.sequence),
         Rc::new(Cell::new(None)),
         true,
+        false,
     )?;
     session.panel.center();
     session.panel.makeKeyAndOrderFront(None);
@@ -208,6 +223,7 @@ fn run_panel_inner(
             SharedSequence::new(snapshot.sequence),
             Rc::new(Cell::new(None)),
             true,
+            false,
         )?;
         session.panel.center();
         session.panel.makeKeyAndOrderFront(None);
@@ -241,6 +257,10 @@ fn run_panel_inner(
             .makeFirstResponder(Some(&session.state.search));
         session.state.search_focused.set(true);
         session.state.hint.setHidden(true);
+        if let Some(theme) = session.state.applied_theme.get() {
+            style_search_bg(&session.state.search_bg, theme, true);
+            session.state.applied_search_focused.set(Some(true));
+        }
     }
     session.panel.displayIfNeeded();
     app.run();
@@ -293,6 +313,10 @@ pub fn run_resident_panel(
         panel_for_toggle.makeFirstResponder(Some(&state_for_toggle.search));
         state_for_toggle.search_focused.set(true);
         state_for_toggle.hint.setHidden(true);
+        if let Some(theme) = state_for_toggle.applied_theme.get() {
+            style_search_bg(&state_for_toggle.search_bg, theme, true);
+            state_for_toggle.applied_search_focused.set(Some(true));
+        }
         panel_for_toggle.displayIfNeeded();
     });
 
@@ -302,8 +326,13 @@ pub fn run_resident_panel(
     let show_for_toggle = Rc::clone(&show_panel);
     let toggle_panel: Rc<dyn Fn()> = Rc::new(move || {
         if panel_for_hide.isVisible() {
+            state_for_hide.large_type.dismiss();
             panel_for_hide.orderOut(None);
             state_for_hide.search_focused.set(false);
+            if let Some(theme) = state_for_hide.applied_theme.get() {
+                style_search_bg(&state_for_hide.search_bg, theme, false);
+                state_for_hide.applied_search_focused.set(Some(false));
+            }
             focus_for_hide.restore_previous();
         } else {
             show_for_toggle();
@@ -338,11 +367,14 @@ pub fn run_resident_panel(
     let _status_item: Retained<NSStatusItem> =
         build_status_bar_item(mtm, &hotkey_display, &status_target);
 
-    let _hotkey_guard: Option<GlobalHotKey> = if options.enable_hotkey {
+    let (hotkey_guard, hotkey_status): (Option<GlobalHotKey>, &'static str) = if options
+        .enable_hotkey
+    {
         let toggle_for_hotkey = Rc::clone(&toggle_panel);
         let secondary = options.secondary_hotkey.as_deref().map(|spec| {
             let show_for_secondary = Rc::clone(&show_panel);
             let state_for_secondary = Rc::clone(&session.state);
+            let sync_for_secondary = Rc::clone(&session.state.search_sync);
             let source_for_secondary = Arc::clone(&source);
             let sink_for_secondary = Arc::clone(&sink);
             let seq_for_secondary = session.state.sequence.clone();
@@ -355,6 +387,7 @@ pub fn run_resident_panel(
             let cb = make_secondary_clipboard_action(
                 show_for_secondary,
                 seq_for_secondary,
+                sync_for_secondary,
                 sink_for_secondary,
                 refresh_cb,
             );
@@ -365,29 +398,34 @@ pub fn run_resident_panel(
             Box::new(move || toggle_for_hotkey()),
             secondary,
         ) {
-            Ok(guard) => Some(guard),
+            Ok(guard) => (Some(guard), "ok"),
             Err(error) => {
                 eprintln!(
                     "sparkflow-platform-macos: global hotkey '{}' unavailable ({error}); continuing with menu bar icon",
                     options.hotkey
                 );
-                None
+                (None, "unavailable")
             }
         }
     } else {
-        None
+        (None, "disabled")
     };
 
-    let _clipboard_monitor: Option<ClipboardMonitor> =
-        options.on_clipboard_event.clone().and_then(|sink| {
-            match ClipboardMonitor::start(DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS, sink, mtm) {
-                Ok(monitor) => Some(monitor),
-                Err(error) => {
-                    eprintln!("sparkflow-platform-macos: clipboard monitor unavailable ({error})");
-                    None
+    let (clipboard_monitor, clipboard_status): (Option<ClipboardMonitor>, &'static str) =
+        match options.on_clipboard_event.clone() {
+            Some(sink) => {
+                match ClipboardMonitor::start(DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS, sink, mtm) {
+                    Ok(monitor) => (Some(monitor), "running"),
+                    Err(error) => {
+                        eprintln!(
+                            "sparkflow-platform-macos: clipboard monitor unavailable ({error})"
+                        );
+                        (None, "unavailable")
+                    }
                 }
             }
-        });
+            None => (None, "disabled"),
+        };
 
     let bound_refresh_handle = options.refresh_handle.clone();
     if let Some(handle) = &bound_refresh_handle {
@@ -423,12 +461,25 @@ pub fn run_resident_panel(
 
     // Show the panel immediately on initial resident launch positioned on the active cursor screen.
     toggle_panel();
+    if is_verbose_enabled() {
+        let refresh_ms = session.state.last_refresh_us.get() as f64 / 1000.0;
+        eprintln!(
+            "{}",
+            format_verbose_startup_line(
+                &hotkey_display,
+                hotkey_status,
+                is_accessibility_trusted(),
+                clipboard_status,
+                refresh_ms,
+            )
+        );
+    }
     app.run();
     if let Some(handle) = &bound_refresh_handle {
         handle.unbind();
     }
-    drop(_clipboard_monitor);
-    drop(_hotkey_guard);
+    drop(clipboard_monitor);
+    drop(hotkey_guard);
     drop(_status_item);
     drop(status_target);
     drop(session);
@@ -537,6 +588,7 @@ fn build_interactive_session(
         event_sequence.clone(),
         Rc::clone(&pending_hide_sequence),
         false,
+        true,
     )?;
 
     let state_weak_for_resign: Weak<RenderState> = Rc::downgrade(&session.state);
@@ -544,6 +596,7 @@ fn build_interactive_session(
         mtm,
         Rc::new(move || {
             if let Some(state) = state_weak_for_resign.upgrade()
+                && !state.large_type.is_visible()
                 && let Some(window) = state.content.window()
                 && window.isVisible()
             {
@@ -681,6 +734,11 @@ fn build_interactive_session(
                         return;
                     }
                     let seq = next();
+                    if matches!(key, "tab" | "enter" | "right" | "cmd+backspace")
+                        || key.ends_with("+enter")
+                    {
+                        state.search_sync.mark_programmatic_replace(seq);
+                    }
                     if is_executable_key_action(key_action) {
                         arm_pending_hide(&pending_for_keys, seq);
                     }
@@ -701,10 +759,23 @@ fn build_interactive_session(
                         let _ = write_string_to_pasteboard(&text);
                     }
                 }
+                KeyAction::LargeType => {
+                    let latest = source_for_keys();
+                    seq_for_keys.sync_from_snapshot(latest.sequence);
+                    if let Some(text) = extract_large_type_text(&latest) {
+                        let restore_window = state.content.window();
+                        let restore_search = Some(state.search.clone());
+                        state
+                            .large_type
+                            .show(&text, restore_window, restore_search, mtm);
+                    }
+                }
                 KeyAction::ExitModalMode => {
+                    let seq = next();
+                    state.search_sync.mark_programmatic_replace(seq);
                     sink_for_keys(
                         UiIntent::new(
-                            next(),
+                            seq,
                             UiIntentKind::KeyPress {
                                 key: "escape".into(),
                             },
@@ -713,14 +784,17 @@ fn build_interactive_session(
                     );
                 }
                 KeyAction::ClearSearch => {
+                    let seq = next();
+                    state.search_sync.mark_programmatic_replace(seq);
                     state.search.setStringValue(&NSString::from_str(""));
                     state.hint.setHidden(state.search_focused.get());
                     sink_for_keys(
-                        search_intent(next(), String::new()),
+                        search_intent(seq, String::new()),
                         Arc::clone(&completion_for_keys),
                     );
                 }
                 KeyAction::HidePanel => {
+                    state.large_type.dismiss();
                     clear_pending_hide(&pending_for_keys);
                     if let Some(window) = state.content.window() {
                         window.orderOut(None);
@@ -734,12 +808,23 @@ fn build_interactive_session(
 
         let hint = session.state.hint.clone();
         let hint_visibility: Rc<dyn Fn(bool)> = Rc::new(move |hidden| hint.setHidden(hidden));
+        let state_weak_for_focus = Rc::downgrade(&session.state);
+        let on_focus_change: Rc<dyn Fn(bool)> = Rc::new(move |focused| {
+            if let Some(state) = state_weak_for_focus.upgrade()
+                && let Some(theme) = state.applied_theme.get()
+            {
+                style_search_bg(&state.search_bg, theme, focused);
+                state.applied_search_focused.set(Some(focused));
+            }
+        });
         let delegate = SearchDelegate::new(
             mtm,
             session.state.search.clone(),
             Arc::clone(&sink),
             event_sequence,
+            Rc::clone(&session.state.search_sync),
             hint_visibility,
+            on_focus_change,
             Arc::clone(&completion),
             Rc::clone(&session.state.search_focused),
             Rc::clone(&current_key_context),
@@ -781,6 +866,7 @@ fn make_session(
     sequence: SharedSequence,
     pending_hide_sequence: Rc<Cell<Option<u64>>>,
     initial_refresh: bool,
+    use_vibrancy: bool,
 ) -> Result<PanelSession, String> {
     let layout = PanelLayout::plain_surface();
     let panel = SparkflowPanel::new(
@@ -808,7 +894,37 @@ fn make_session(
     let content = panel
         .contentView()
         .ok_or_else(|| "AppKit did not provide a content view".to_owned())?;
-    style_view(&content, theme.surface, theme.border, 16.0, true);
+    let surface_backdrop = if use_vibrancy {
+        let effect = NSVisualEffectView::initWithFrame(
+            NSVisualEffectView::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(layout.width, layout.height),
+            ),
+        );
+        effect.setMaterial(NSVisualEffectMaterial::Popover);
+        effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        effect.setState(NSVisualEffectState::Active);
+        effect.setWantsLayer(true);
+        if let Some(layer) = effect.layer() {
+            layer.setCornerRadius(16.0);
+            layer.setMasksToBounds(true);
+        }
+        content.addSubview(&effect);
+
+        let backdrop = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(layout.width, layout.height),
+            ),
+        );
+        content.addSubview(&backdrop);
+        Some(backdrop)
+    } else {
+        None
+    };
+    style_panel_surface(&content, surface_backdrop.as_deref(), theme);
     content.setAccessibilityLabel(Some(&NSString::from_str("Sparkflow 主面板")));
     let (search_bg, search, hint, search_icon, divider) =
         render_search_static(&content, snapshot, theme, layout, mtm);
@@ -843,8 +959,13 @@ fn make_session(
         mtm,
         "键盘提示容器",
     );
+    let initial_placeholder = find_search_placeholder(&snapshot.root)
+        .unwrap_or("搜索应用、文件、命令或工作流")
+        .to_owned();
+    let initial_search_frame = search.frame();
     let state = Rc::new(RenderState {
         content: content.clone(),
+        surface_backdrop,
         search_controls,
         left,
         right,
@@ -859,12 +980,25 @@ fn make_session(
         viewport: RefCell::new(ViewportWindow::default_plain_surface()),
         rendered_sequence: Cell::new(snapshot.sequence),
         sequence,
+        search_sync: Rc::new(SearchSyncGuard::new()),
+        large_type: LargeTypeSlot::new(),
         pending_hide_sequence,
         icons: RefCell::new(NativeIconResolver::new()),
         asset_loader: Arc::new(MacAssetLoader::new()),
         preview_images: RefCell::new(BoundedIconCache::new(MAX_CACHED_PREVIEWS)),
         asset_redraw: RefCell::new(None),
         button_targets,
+        applied_theme: Cell::new(Some(theme)),
+        applied_appearance_dark: Cell::new(Some(theme.is_dark())),
+        applied_search_focused: Cell::new(Some(false)),
+        applied_placeholder: RefCell::new(initial_placeholder),
+        applied_search_frame: Cell::new(Some((
+            initial_search_frame.origin.x,
+            initial_search_frame.origin.y,
+            initial_search_frame.size.width,
+            initial_search_frame.size.height,
+        ))),
+        last_refresh_us: Cell::new(0),
     });
     if initial_refresh {
         refresh_session(&state, snapshot, mode, mtm);
@@ -882,48 +1016,93 @@ fn make_session(
 pub(crate) fn refresh_session(
     state: &RenderState,
     snapshot: &UiStateSnapshot,
+    mode: RenderMode,
+    mtm: MainThreadMarker,
+) {
+    autoreleasepool(|_| refresh_session_inner(state, snapshot, mode, mtm));
+}
+
+fn refresh_session_inner(
+    state: &RenderState,
+    snapshot: &UiStateSnapshot,
     _mode: RenderMode,
     mtm: MainThreadMarker,
 ) {
+    let started = std::time::Instant::now();
     state.sequence.sync_from_snapshot(snapshot.sequence);
     let layout = PanelLayout::plain_surface();
     let row_layout = layout_search_row(&snapshot.root, layout);
     let next_query = search_query(snapshot);
-    if state.search.stringValue().to_string() != next_query {
+    let cursor = read_cursor_state(&state.search, state.search_focused.get());
+    let is_editing = state.search.currentEditor().is_some();
+    let current_text = state.search.stringValue().to_string();
+    let synced_query = state.search_sync.should_sync_search_field(
+        &current_text,
+        next_query,
+        snapshot.sequence,
+        cursor.has_marked_text,
+        is_editing,
+    );
+    if synced_query {
         state.search.setStringValue(&NSString::from_str(next_query));
     }
+    let query_is_empty = if synced_query {
+        next_query.is_empty()
+    } else {
+        current_text.is_empty()
+    };
     let placeholder =
         find_search_placeholder(&snapshot.root).unwrap_or("搜索应用、文件、命令或工作流");
-    state
-        .search
-        .setPlaceholderString(Some(&NSString::from_str(placeholder)));
-    state.search.setFrame(NSRect::new(
-        NSPoint::new(row_layout.search_x, row_layout.search_y),
-        NSSize::new(row_layout.search_width, row_layout.search_height),
-    ));
-    state.hint.setHidden(
-        row_layout.hide_shortcut_hint || state.search_focused.get() || !next_query.is_empty(),
+    if state.applied_placeholder.borrow().as_str() != placeholder {
+        state
+            .search
+            .setPlaceholderString(Some(&NSString::from_str(placeholder)));
+        let mut cached = state.applied_placeholder.borrow_mut();
+        cached.clear();
+        cached.push_str(placeholder);
+    }
+    let next_search_frame = (
+        row_layout.search_x,
+        row_layout.search_y,
+        row_layout.search_width,
+        row_layout.search_height,
     );
+    if state.applied_search_frame.get() != Some(next_search_frame) {
+        state.search.setFrame(NSRect::new(
+            NSPoint::new(row_layout.search_x, row_layout.search_y),
+            NSSize::new(row_layout.search_width, row_layout.search_height),
+        ));
+        state.applied_search_frame.set(Some(next_search_frame));
+    }
+    state
+        .hint
+        .setHidden(row_layout.hide_shortcut_hint || state.search_focused.get() || !query_is_empty);
     let theme = resolve_panel_theme(state.theme_mode, &snapshot.capabilities.theme, mtm);
     let window = state.content.window();
-    if let Some(window_ref) = &window {
+    if let Some(window_ref) = &window
+        && state.applied_appearance_dark.get() != Some(theme.is_dark())
+    {
         apply_panel_appearance(window_ref, theme);
+        state.applied_appearance_dark.set(Some(theme.is_dark()));
     }
     let target_obj: Option<&AnyObject> = window.as_deref().map(AsRef::as_ref);
-    style_view(&state.content, theme.surface, theme.border, 16.0, true);
-    style_view(
-        &state.search_bg,
-        theme.surface_subtle,
-        theme.border,
-        10.0,
-        false,
-    );
-    state.search.setTextColor(Some(&color(theme.text)));
-    state.hint.setTextColor(Some(&color(theme.text_muted)));
-    if let Some(icon) = &state.search_icon {
-        icon.setContentTintColor(Some(&color(theme.text_muted)));
+    let focused = state.search_focused.get();
+    let theme_changed = state.applied_theme.get() != Some(theme);
+    if theme_changed {
+        style_panel_surface(&state.content, state.surface_backdrop.as_deref(), theme);
+        style_search_bg(&state.search_bg, theme, focused);
+        state.search.setTextColor(Some(&color(theme.text)));
+        state.hint.setTextColor(Some(&color(theme.text_muted)));
+        if let Some(icon) = &state.search_icon {
+            icon.setContentTintColor(Some(&color(theme.text_muted)));
+        }
+        style_view(&state.divider, theme.divider, theme.divider, 0.0, false);
+        state.applied_theme.set(Some(theme));
+        state.applied_search_focused.set(Some(focused));
+    } else if state.applied_search_focused.get() != Some(focused) {
+        style_search_bg(&state.search_bg, theme, focused);
+        state.applied_search_focused.set(Some(focused));
     }
-    style_view(&state.divider, theme.divider, theme.divider, 0.0, false);
 
     clear_container(&state.search_controls);
     clear_container(&state.left);
@@ -962,6 +1141,7 @@ pub(crate) fn refresh_session(
     render_footer(&state.footer, snapshot, theme, mtm);
     drop(registry);
     if snapshot.keyboard.mode == KeyboardMode::List
+        && !state.large_type.is_visible()
         && let Some(panel) = window.as_deref()
         && panel.isKeyWindow()
         && state.search.currentEditor().is_none()
@@ -969,8 +1149,51 @@ pub(crate) fn refresh_session(
     {
         state.search_focused.set(true);
         state.hint.setHidden(true);
+        if state.applied_search_focused.get() != Some(true) {
+            style_search_bg(&state.search_bg, theme, true);
+            state.applied_search_focused.set(Some(true));
+        }
     }
     state.content.displayIfNeeded();
+    state
+        .last_refresh_us
+        .set(started.elapsed().as_micros().min(u64::MAX as u128) as u64);
+}
+
+/// Applies the main panel surface background: translucent theme tint layered
+/// above live `NSVisualEffectView` vibrancy in interactive mode, or opaque
+/// surface for offscreen `--screenshot` PNG exports so screenshots never appear
+/// dark or transparent.
+fn style_panel_surface(
+    content: &NSView,
+    surface_backdrop: Option<&NSView>,
+    theme: PlainSurfaceTheme,
+) {
+    if let Some(backdrop) = surface_backdrop {
+        let alpha = if theme.is_dark() { 0xCC } else { 0xDC };
+        let tint = RgbColor::rgba(
+            theme.surface.red,
+            theme.surface.green,
+            theme.surface.blue,
+            alpha,
+        );
+        style_view(
+            content,
+            RgbColor::rgba(0, 0, 0, 0),
+            theme.border,
+            16.0,
+            true,
+        );
+        style_view(backdrop, tint, theme.border, 16.0, false);
+        if let Some(layer) = backdrop.layer() {
+            layer.setMasksToBounds(true);
+        }
+    } else {
+        style_view(content, theme.surface, theme.border, 16.0, true);
+    }
+    if let Some(layer) = content.layer() {
+        layer.setMasksToBounds(true);
+    }
 }
 
 fn dispatch_target_with_hide(
@@ -1017,15 +1240,15 @@ fn dispatch_target_with_hide(
 pub(crate) fn make_secondary_clipboard_action(
     show_panel: Rc<dyn Fn()>,
     sequence: SharedSequence,
+    search_sync: Rc<SearchSyncGuard>,
     sink: IntentSink,
     refresh_cb: RefreshCallback,
 ) -> Box<dyn Fn()> {
     Box::new(move || {
         show_panel();
-        sink(
-            open_smart_clipboard_intent(&sequence),
-            Arc::clone(&refresh_cb),
-        );
+        let intent = open_smart_clipboard_intent(&sequence);
+        search_sync.mark_programmatic_replace(intent.sequence);
+        sink(intent, Arc::clone(&refresh_cb));
     })
 }
 

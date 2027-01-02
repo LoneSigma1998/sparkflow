@@ -11,13 +11,12 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::path::{Component as PathComponent, Path};
+use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::icons::BoundedIconCache;
 use crate::preview::{
     MediaPreviewTarget, has_disallowed_symlink, is_blocked_special_path,
     validate_local_image_source_with_limit,
@@ -35,6 +34,12 @@ pub const MAX_PENDING_ASSETS: usize = 64;
 pub const MAX_CALLBACKS_PER_KEY: usize = 4;
 /// Bounded LRU cache capacity for decoded native file/app icons.
 pub const MAX_CACHED_ICONS: usize = 256;
+/// Hard per-icon encoded PNG ceiling (64 KiB) preventing multi-rep `.icns`/TIFF bloat.
+pub const MAX_FILE_ICON_BYTES: usize = 64 * 1024;
+/// Hard total byte budget across all cached native file/app icons (4 MiB).
+pub const MAX_CACHED_ICON_BYTES: usize = 4 * 1024 * 1024;
+/// Single-resolution raster target for native file/app icons (64×64 px = 32pt @2x Retina).
+pub const FILE_ICON_RASTER_PX: usize = 64;
 /// Bounded LRU cache capacity for decoded local media previews.
 pub const MAX_CACHED_PREVIEWS: usize = 32;
 /// Hard file-size ceiling for background-loaded media preview images (10 MiB).
@@ -84,15 +89,20 @@ pub enum AssetLookup {
 }
 
 struct AssetCacheState {
-    icons: BoundedIconCache<LoadedAsset>,
+    icons: ByteBoundedPreviewCache,
     previews: ByteBoundedPreviewCache,
     in_flight: HashMap<AssetKey, Vec<RedrawCallback>>,
 }
 
 impl AssetCacheState {
-    fn new(icon_cap: usize, preview_cap: usize, preview_byte_cap: usize) -> Self {
+    fn new(
+        icon_cap: usize,
+        icon_byte_cap: usize,
+        preview_cap: usize,
+        preview_byte_cap: usize,
+    ) -> Self {
         Self {
-            icons: BoundedIconCache::new(icon_cap),
+            icons: ByteBoundedPreviewCache::new(icon_cap, icon_byte_cap),
             previews: ByteBoundedPreviewCache::new(preview_cap, preview_byte_cap),
             in_flight: HashMap::with_capacity(MAX_PENDING_ASSETS.min(64)),
         }
@@ -109,7 +119,14 @@ impl AssetCacheState {
     fn insert(&mut self, key: &AssetKey, value: LoadedAsset) {
         let k = key.cache_key();
         match key {
-            AssetKey::FileIcon(_) => self.icons.insert(k, value),
+            AssetKey::FileIcon(_) => {
+                if let LoadedAsset::Bytes(bytes) = &value
+                    && bytes.len() > MAX_FILE_ICON_BYTES
+                {
+                    return;
+                }
+                self.icons.insert(k, value);
+            }
             AssetKey::MediaPreview { .. } => self.previews.insert(k, value),
         }
     }
@@ -176,8 +193,33 @@ impl MacAssetLoader {
     where
         F: Fn(&AssetKey) -> LoadedAsset + Send + Sync + 'static,
     {
+        Self::with_loader_and_budgets(
+            icon_capacity,
+            MAX_CACHED_ICON_BYTES,
+            preview_capacity,
+            preview_byte_budget,
+            queue_capacity,
+            loader,
+        )
+    }
+
+    /// Spawns a loader with explicit icon and preview byte budgets in addition
+    /// to entry-count capacities and queue bound.
+    #[must_use]
+    pub fn with_loader_and_budgets<F>(
+        icon_capacity: usize,
+        icon_byte_budget: usize,
+        preview_capacity: usize,
+        preview_byte_budget: usize,
+        queue_capacity: usize,
+        loader: Arc<F>,
+    ) -> Self
+    where
+        F: Fn(&AssetKey) -> LoadedAsset + Send + Sync + 'static,
+    {
         let cache = Arc::new(Mutex::new(AssetCacheState::new(
             icon_capacity.max(1),
+            icon_byte_budget.max(1),
             preview_capacity.max(1),
             preview_byte_budget.max(1),
         )));
@@ -296,6 +338,16 @@ impl MacAssetLoader {
             .len()
     }
 
+    /// Returns total bytes currently held in the native file icon cache.
+    #[cfg(test)]
+    pub(crate) fn cached_icon_bytes(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .icons
+            .total_bytes()
+    }
+
     /// Returns the number of cached media preview entries (for diagnostics and tests).
     #[cfg(test)]
     pub(crate) fn cached_preview_count(&self) -> usize {
@@ -345,10 +397,41 @@ fn set_low_priority_qos() {
     }
 }
 
+/// Returns `true` when `path` is a top-level `.app` bundle inside one of the
+/// standard macOS application directories (`/Applications`, `/System/Applications`,
+/// or `~/Applications`). On macOS 13–26, system apps such as
+/// `/Applications/Safari.app` are symlinks into
+/// `/System/Volumes/Preboot/Cryptexes/App/System/Applications/*.app`.
+fn is_trusted_app_symlink_location(path: &Path) -> bool {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("app") {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent == Path::new("/Applications") || parent == Path::new("/System/Applications") {
+        return true;
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && !home.contains('\0')
+    {
+        let user_apps = PathBuf::from(home).join("Applications");
+        if parent == user_apps {
+            return true;
+        }
+    }
+    false
+}
+
 /// Validates a candidate icon path on the background thread (absolute, no `..`,
-/// no null bytes, not under `/net`/`/Network`/`/dev`, non-symlink/non-reparse,
-/// and regular file or directory on disk).
-fn validate_icon_path_off_thread(raw_path: &str) -> Option<&Path> {
+/// no null bytes, not under `/net`/`/Network`/`/dev`, regular file/directory on
+/// disk, and non-symlink — except top-level `.app` bundle symlinks in
+/// `/Applications`, `/System/Applications`, or `~/Applications` such as
+/// macOS 13–26 Cryptexes `/Applications/Safari.app`, which are resolved via
+/// `fs::canonicalize` and validated to point to an existing `.app` directory
+/// outside blocked paths).
+fn validate_icon_path_off_thread(raw_path: &str) -> Option<PathBuf> {
     if raw_path.is_empty() || raw_path.contains('\0') {
         return None;
     }
@@ -365,15 +448,32 @@ fn validate_icon_path_off_thread(raw_path: &str) -> Option<&Path> {
     if is_blocked_special_path(path) {
         return None;
     }
+    let meta = fs::symlink_metadata(path).ok()?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        if !is_trusted_app_symlink_location(path) {
+            return None;
+        }
+        let target = fs::canonicalize(path).ok()?;
+        if is_blocked_special_path(&target) {
+            return None;
+        }
+        if target.extension().and_then(|ext| ext.to_str()) != Some("app") {
+            return None;
+        }
+        let target_meta = fs::metadata(&target).ok()?;
+        if !target_meta.is_dir() {
+            return None;
+        }
+        return Some(target);
+    }
     if has_disallowed_symlink(path) {
         return None;
     }
-    let meta = fs::symlink_metadata(path).ok()?;
-    let file_type = meta.file_type();
-    if file_type.is_symlink() || !(file_type.is_file() || file_type.is_dir()) {
+    if !(file_type.is_file() || file_type.is_dir()) {
         return None;
     }
-    Some(path)
+    Some(path.to_path_buf())
 }
 
 #[cfg(unix)]
@@ -469,9 +569,11 @@ fn load_media_preview_background(source: &str, mime_type: &str) -> LoadedAsset {
 
 #[cfg(target_os = "macos")]
 fn load_file_icon_background(path_str: &str) -> LoadedAsset {
+    use std::ffi::c_void;
+
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSWorkspace;
-    use objc2_foundation::{NSSize, NSString};
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
     let Some(valid_path) = validate_icon_path_off_thread(path_str) else {
         return LoadedAsset::Unavailable;
@@ -483,16 +585,33 @@ fn load_file_icon_background(path_str: &str) -> LoadedAsset {
     autoreleasepool(|_| {
         let workspace = NSWorkspace::sharedWorkspace();
         let image = workspace.iconForFile(&NSString::from_str(path_utf8));
-        // Request crisp 2x Retina 36x36px representation for 18pt icon slots.
-        image.setSize(NSSize::new(36.0, 36.0));
-        let Some(tiff_data) = image.TIFFRepresentation() else {
+        // NEVER call `image.TIFFRepresentation()` — on macOS `.icns` icons it
+        // dumps every multi-resolution bitmap (1024×1024, 512×512, 256×256...)
+        // as uncompressed multi-page TIFF (10–30 MiB per app icon!).
+        // Instead, resolve a single CGImage for 64×64px, rasterize into an
+        // exact 64×64 RGBA CGBitmapContext, and encode as compact PNG <= 64 KiB.
+        let mut proposed = NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(FILE_ICON_RASTER_PX as f64, FILE_ICON_RASTER_PX as f64),
+        );
+        // SAFETY: `proposed` is a valid mutable stack NSRect for the duration of the call.
+        let Some(cg_image) =
+            (unsafe { image.CGImageForProposedRect_context_hints(&mut proposed, None, None) })
+        else {
             return LoadedAsset::Unavailable;
         };
-        let bytes = tiff_data.to_vec();
-        if bytes.is_empty() || (bytes.len() as u64) > MAX_ASSET_IMAGE_BYTES {
+        let cg_ptr = std::ptr::from_ref(&*cg_image).cast::<c_void>();
+        let Some(png_bytes) = crate::preview_decode::rasterize_cgimage_to_png(
+            cg_ptr,
+            FILE_ICON_RASTER_PX,
+            MAX_FILE_ICON_BYTES,
+        ) else {
+            return LoadedAsset::Unavailable;
+        };
+        if png_bytes.is_empty() || png_bytes.len() > MAX_FILE_ICON_BYTES {
             return LoadedAsset::Unavailable;
         }
-        LoadedAsset::Bytes(Arc::from(bytes))
+        LoadedAsset::Bytes(png_bytes)
     })
 }
 
@@ -945,5 +1064,136 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_cache_enforces_4mib_total_budget_and_64kib_per_icon_cap() {
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let done_signal = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let done_cb_count = Arc::clone(&done_count);
+        let done_cb_sig = Arc::clone(&done_signal);
+        let on_ready: RedrawCallback = Arc::new(move || {
+            let n = done_cb_count.fetch_add(1, Ordering::AcqRel) + 1;
+            let (lock, cvar) = &*done_cb_sig;
+            *lock.lock().expect("lock") = n;
+            cvar.notify_all();
+        });
+
+        let icon_byte_budget = 20 * 1024; // 20 KiB total budget
+        let loader = MacAssetLoader::with_loader_and_budgets(
+            MAX_CACHED_ICONS,
+            icon_byte_budget,
+            MAX_CACHED_PREVIEWS,
+            MAX_CACHED_PREVIEW_BYTES,
+            MAX_PENDING_ASSETS,
+            Arc::new(|key: &AssetKey| match key {
+                AssetKey::FileIcon(path) if path.contains("Oversized") => {
+                    // > 64 KiB single icon payload must be rejected by cache guard.
+                    LoadedAsset::Bytes(Arc::from(vec![0xFFu8; MAX_FILE_ICON_BYTES + 1]))
+                }
+                _ => LoadedAsset::Bytes(Arc::from(vec![0x42u8; 8 * 1024])),
+            }),
+        );
+
+        for i in 0..5 {
+            let _ = loader.lookup_or_enqueue(
+                &AssetKey::FileIcon(format!("/Applications/BudgetApp{i}.app")),
+                Arc::clone(&on_ready),
+            );
+        }
+        let _ = loader.lookup_or_enqueue(
+            &AssetKey::FileIcon("/Applications/Oversized.app".to_owned()),
+            Arc::clone(&on_ready),
+        );
+
+        let (lock, cvar) = &*done_signal;
+        let guard = lock.lock().expect("lock");
+        let (guard, timeout) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(2), |n| *n < 6)
+            .expect("wait");
+        assert!(!timeout.timed_out() && *guard >= 6);
+        assert!(
+            loader.cached_icon_bytes() <= icon_byte_budget,
+            "icon cache bytes {} exceeded budget {icon_byte_budget}",
+            loader.cached_icon_bytes()
+        );
+        assert!(loader.cached_icon_count() <= 2);
+        const {
+            assert!(MAX_CACHED_ICON_BYTES == 4 * 1024 * 1024);
+            assert!(MAX_FILE_ICON_BYTES == 64 * 1024);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_macos_app_icon_rasterizes_to_compact_64x64_png_under_64kib() {
+        let candidates = [
+            "/System/Applications/Calculator.app",
+            "/System/Applications/TextEdit.app",
+            "/System/Applications/Notes.app",
+            "/Applications/Safari.app",
+            "/Applications",
+        ];
+        let target = candidates
+            .into_iter()
+            .find(|path| Path::new(path).exists())
+            .expect("expected at least one standard macOS application path");
+
+        let LoadedAsset::Bytes(bytes) = load_file_icon_background(target) else {
+            panic!("expected compact PNG icon bytes for '{target}'");
+        };
+        assert!(
+            bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "app icon must be encoded as PNG, never uncompressed multi-rep TIFF"
+        );
+        let (w, h) = parse_png_dimensions(&bytes).expect("valid PNG IHDR dimensions");
+        assert!(
+            w > 0 && h > 0 && w <= FILE_ICON_RASTER_PX as u32 && h <= FILE_ICON_RASTER_PX as u32,
+            "rasterized icon dimensions {w}x{h} must be <= {FILE_ICON_RASTER_PX}x{FILE_ICON_RASTER_PX}"
+        );
+        assert!(
+            bytes.len() <= MAX_FILE_ICON_BYTES,
+            "single app icon PNG ({} bytes) exceeded {MAX_FILE_ICON_BYTES}-byte ceiling",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn trusted_app_symlink_policy_allows_standard_app_dirs_and_rejects_arbitrary_symlinks() {
+        assert!(is_trusted_app_symlink_location(Path::new(
+            "/Applications/Safari.app"
+        )));
+        assert!(is_trusted_app_symlink_location(Path::new(
+            "/System/Applications/Safari.app"
+        )));
+        assert!(!is_trusted_app_symlink_location(Path::new(
+            "/Applications/not-an-app.txt"
+        )));
+        assert!(!is_trusted_app_symlink_location(Path::new(
+            "/Applications/Nested/Safari.app"
+        )));
+        assert!(!is_trusted_app_symlink_location(Path::new(
+            "/tmp/Safari.app"
+        )));
+
+        #[cfg(target_os = "macos")]
+        {
+            let safari = "/Applications/Safari.app";
+            if Path::new(safari).exists() {
+                let resolved = validate_icon_path_off_thread(safari)
+                    .expect("/Applications/Safari.app Cryptexes symlink must be allowed");
+                assert_eq!(resolved.extension().and_then(|e| e.to_str()), Some("app"));
+                let LoadedAsset::Bytes(bytes) = load_file_icon_background(safari) else {
+                    panic!("Safari.app must load compact 64x64 PNG icon");
+                };
+                assert!(bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+                let (w, h) = parse_png_dimensions(&bytes).expect("valid PNG IHDR");
+                assert!(
+                    w <= FILE_ICON_RASTER_PX as u32 && h <= FILE_ICON_RASTER_PX as u32,
+                    "Safari icon {w}x{h} must be <= {FILE_ICON_RASTER_PX}px"
+                );
+                assert!(bytes.len() <= MAX_FILE_ICON_BYTES);
+            }
+        }
     }
 }

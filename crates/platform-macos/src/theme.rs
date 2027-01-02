@@ -276,6 +276,27 @@ pub fn resolve_theme_with_system(
         base.border
     };
 
+    let risk = if surface_matches_polarity {
+        custom_or(
+            &tokens.colors.risk.value,
+            &default_tokens.colors.risk.value,
+            base.risk,
+        )
+    } else {
+        base.risk
+    };
+
+    let risk_surface = if risk == base.risk {
+        base.risk_surface
+    } else {
+        RgbColor::rgba(
+            risk.red,
+            risk.green,
+            risk.blue,
+            if use_dark { 0x24 } else { 0x1A },
+        )
+    };
+
     PlainSurfaceTheme {
         surface,
         surface_subtle,
@@ -286,11 +307,7 @@ pub fn resolve_theme_with_system(
             &default_tokens.colors.accent.value,
             base.accent,
         ),
-        risk: custom_or(
-            &tokens.colors.risk.value,
-            &default_tokens.colors.risk.value,
-            base.risk,
-        ),
+        risk,
         success: custom_or(
             &tokens.colors.success.value,
             &default_tokens.colors.success.value,
@@ -299,7 +316,7 @@ pub fn resolve_theme_with_system(
         border,
         divider: base.divider,
         selected: base.selected,
-        risk_surface: base.risk_surface,
+        risk_surface,
     }
 }
 
@@ -406,6 +423,32 @@ mod tests {
         assert_eq!(
             PlainSurfaceTheme::from_tokens(&tokens).accent,
             RgbColor::rgb(18, 52, 86)
+        );
+    }
+
+    #[test]
+    fn dark_risk_badge_keeps_consistent_surface_and_ignores_light_polarity_bleed() {
+        // Light-surface tokens carrying light red `#DC2626` must not clash with
+        // Obsidian Dark's amber risk surface when forced into Dark mode.
+        let mut light_tokens = ThemeTokens::default();
+        light_tokens.colors.surface.value = "#FAFBFC".into();
+        light_tokens.colors.risk.value = "#DC2626".into();
+        let resolved_dark = resolve_theme_with_system(ThemeMode::Dark, &light_tokens, false);
+        assert_eq!(resolved_dark.risk, PlainSurfaceTheme::obsidian_dark().risk);
+        assert_eq!(
+            resolved_dark.risk_surface,
+            PlainSurfaceTheme::obsidian_dark().risk_surface
+        );
+
+        // Dark-surface tokens with a custom risk hue derive a matching risk_surface.
+        let mut dark_custom = ThemeTokens::default();
+        dark_custom.colors.surface.value = "#15171D".into();
+        dark_custom.colors.risk.value = "#F87171".into();
+        let custom_resolved = resolve_theme_with_system(ThemeMode::Dark, &dark_custom, true);
+        assert_eq!(custom_resolved.risk, RgbColor::rgb(0xF8, 0x71, 0x71));
+        assert_eq!(
+            custom_resolved.risk_surface,
+            RgbColor::rgba(0xF8, 0x71, 0x71, 0x24)
         );
     }
 }

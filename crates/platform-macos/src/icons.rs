@@ -257,7 +257,7 @@ pub(crate) mod native {
     use objc2::AnyThread;
     use objc2::rc::Retained;
     use objc2_app_kit::NSImage;
-    use objc2_foundation::{NSData, NSString};
+    use objc2_foundation::{NSData, NSSize, NSString};
 
     use super::{BoundedIconCache, ICON_CACHE_CAPACITY, extract_candidate_path, fallback_symbol};
     use crate::asset_loader::{AssetKey, AssetLookup, MacAssetLoader, RedrawCallback};
@@ -312,6 +312,7 @@ pub(crate) mod native {
                 ) {
                     let data = NSData::with_bytes(&bytes);
                     if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+                        image.setSize(NSSize::new(24.0, 24.0));
                         self.file_cache.insert(path, image.clone());
                         return Some(ResolvedIcon {
                             image,

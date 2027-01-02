@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use block2::RcBlock;
 use objc2::MainThreadMarker;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSEvent, NSEventMask, NSEventModifierFlags,
@@ -67,7 +67,9 @@ pub(crate) fn make_main_refresh(refresh: RefreshSink, mtm: MainThreadMarker) -> 
         let bound = Arc::clone(&bound);
         dispatch2::DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main queue must run on the main thread");
-            (bound.get(mtm))();
+            autoreleasepool(|_| {
+                (bound.get(mtm))();
+            });
         });
     })
 }
