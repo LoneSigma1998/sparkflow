@@ -1,48 +1,43 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  assertCond, assertHomeUnchanged, assertIsolatedWorkDir, buildWindowsWasmHostPipePath,
+  connectFramedIpcWithRetry, copyDirNoSymlinks, copyStarterPlugins, createFramedIpcClient,
+  createPrivateSocketEndpoint, decodeProtoFields, formatBytesMiB, formatMs, isPlainObject,
+  isProcessAlive, parseAndValidateAlfredV2, pbBytes, pbVarint, resolveBinary, resolvePosixShell,
+  resolvePythonInterpreter, runCommand, sleep, snapshotHomeState, toMiB,
+  validateInstalledPluginsDir, validateWasmMagic, validateWasmQuota, waitUpTo,
+} from './dogfood-helpers.mjs';
+
+export {
+  assertHomeUnchanged, assertIsolatedWorkDir, buildWindowsWasmHostPipePath,
+  connectFramedIpcWithRetry, copyStarterPlugins, parseAndValidateAlfredV2, resolveBinary,
+  resolvePosixShell, resolvePythonInterpreter, snapshotHomeState, validateInstalledPluginsDir,
+  validateWasmMagic, validateWasmQuota,
+};
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(SCRIPT_DIR, '../..');
-const WASM_HEADER_V1 = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]); // \0asm\x01\0\0\0
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const REQUIRED_WASM_QUOTA_KEYS = [
-  'max-concurrent-requests', 'max-duration-ms', 'max-fuel', 'max-memory-bytes', 'max-output-bytes',
-];
-const ALFRED_TOP_KEYS = new Set(['items', 'rerun', 'variables', 'skipknowledge', 'cache']);
-const ALFRED_ITEM_KEYS = new Set([
-  'uid', 'title', 'subtitle', 'arg', 'autocomplete', 'valid',
-  'match', 'type', 'icon', 'mods', 'text', 'quicklookurl', 'variables',
-]);
-const ALFRED_TEXT_KEYS = new Set(['copy', 'largetype']);
-const ALFRED_MOD_KEYS = new Set(['cmd', 'alt', 'ctrl', 'shift', 'fn']);
-const ALFRED_MOD_FIELDS = new Set(['subtitle', 'arg', 'valid', 'variables']);
-const SPARKFLOW_HOME_REL_PATHS = [
-  '.sparkflow', path.join('.local', 'share', 'sparkflow'), path.join('.config', 'sparkflow'),
-  path.join('Library', 'Application Support', 'Sparkflow'), path.join('Library', 'Application Support', 'sparkflow'),
-  path.join('Library', 'Caches', 'Sparkflow'), path.join('AppData', 'Roaming', 'Sparkflow'), path.join('AppData', 'Local', 'Sparkflow'),
-];
 const REQUIRED_BENCHMARK_METRICS = [
   '5k_hot_index_cold_query', '50k_mixed_cjk_emoji_cold_query',
   'selection_move_and_ui_snapshot_rebuild', 'plugin_fanout_100_summary',
 ];
-const DEPENDENCY_LOCK_FILES = ['dependency.lock', 'dependency-lock.json', 'Cargo.lock', 'package-lock.json'];
-const REQUIRED_MANIFEST_KEYS = [
-  'id', 'name', 'version', 'publisher_id', 'canonical_workflow_hash',
-  'dependency_lock_hash', 'artifact_sha256', 'capabilities', 'entitlement_product', 'min_core_version',
-];
-const REQUIRED_SCRIPT_PLUGIN_KEYS = ['id', 'name', 'keyword', 'script', 'interpreter', 'timeout_ms'];
-const WINDOWS_WASM_PIPE_RE = /^\\\\\.\\pipe\\sparkflow-[a-z0-9-]+$/;
-const RETRYABLE_IPC_CONNECT_CODES = new Set(['ENOENT', 'EPIPE', 'ECONNREFUSED', 'EBUSY', 'EAGAIN', 'ETIMEDOUT']);
+const BENCHMARK_P95_BUDGETS_MS = {
+  '5k_hot_index_cold_query': 5.0,
+  '50k_mixed_cjk_emoji_cold_query': 15.0,
+  'selection_move_and_ui_snapshot_rebuild': 8.0,
+};
 
-const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-const assertCond = (cond, msg) => { if (!cond) throw new Error(msg); };
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+export const MAX_BAR_STEADY_RSS_BYTES = 70 * 1024 * 1024; // 70 MiB per AGENTS.md 40-70 MB budget
+export const WARM_PLUGIN_TARGET_MS = 50;
+export const WARM_PLUGIN_HARD_CAP_MS = 120;
 
 export function usage() {
   return [
@@ -97,44 +92,6 @@ export function parseArgs(argv, env = process.env) {
   return options;
 }
 
-export function assertIsolatedWorkDir(workDir, env = process.env, platform = process.platform) {
-  const norm = (value) => (platform === 'win32' ? value.toLowerCase() : value);
-  const resolved = norm(path.resolve(workDir));
-  const forbidden = [env.HOME, env.USERPROFILE, os.homedir()]
-    .filter((entry) => typeof entry === 'string' && entry.trim().length > 0)
-    .map((entry) => norm(path.resolve(entry)));
-  for (const home of forbidden) {
-    if (resolved === home) throw new Error(`--work-dir must not point directly to user home directory: ${home}`);
-  }
-}
-
-export function resolveBinary(binDir, name, platform = process.platform) {
-  const candidates = platform === 'win32' ? [`${name}.exe`, name] : [name];
-  for (const candidate of candidates) {
-    const fullPath = path.join(binDir, candidate);
-    try {
-      if (fs.statSync(fullPath).isFile()) return fullPath;
-    } catch { /* try next */ }
-  }
-  throw new Error(`missing required binary '${name}' in ${binDir} (checked: ${candidates.join(', ')})`);
-}
-
-function runCommand(command, args, { cwd, env, label, timeoutMs = 120_000 } = {}) {
-  const result = spawnSync(command, args, { cwd, env, encoding: 'utf8', timeout: timeoutMs, windowsHide: true });
-  if (result.error) throw new Error(`${label ?? command} failed to execute: ${result.error.message}`);
-  if (result.status !== 0) {
-    const stderr = (result.stderr ?? '').trim();
-    const stdout = (result.stdout ?? '').trim();
-    const details = [
-      `exit code ${result.status ?? `signal:${String(result.signal)}`}`,
-      stderr ? `stderr:\n${stderr}` : '',
-      stdout ? `stdout:\n${stdout.slice(0, 1000)}` : '',
-    ].filter(Boolean).join('\n');
-    throw new Error(`${label ?? command} failed (${details})`);
-  }
-  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
-}
-
 export function parseAndVerifyBenchmarkReport(rawStdout) {
   let report;
   try { report = JSON.parse(rawStdout); }
@@ -149,6 +106,10 @@ export function parseAndVerifyBenchmarkReport(rawStdout) {
     const p = metric.percentile;
     assertCond(p && Number.isFinite(p.p50_ms) && Number.isFinite(p.p95_ms) && Number.isFinite(p.p99_ms), `benchmark metric '${metric.name}' has invalid percentiles`);
     assertCond(metric.passed === true, `benchmark metric '${metric.name}' failed (p95=${p.p95_ms}ms, budget=${metric.budget_ms ?? 'n/a'})`);
+    if (Object.prototype.hasOwnProperty.call(BENCHMARK_P95_BUDGETS_MS, metric.name)) {
+      const cap = BENCHMARK_P95_BUDGETS_MS[metric.name];
+      assertCond(p.p95_ms <= cap, `benchmark metric '${metric.name}' p95 (${p.p95_ms}ms) exceeds budget (${cap}ms)`);
+    }
     byName.set(metric.name, metric);
   }
   for (const required of REQUIRED_BENCHMARK_METRICS) assertCond(byName.has(required), `benchmark report missing required metric '${required}'`);
@@ -156,6 +117,7 @@ export function parseAndVerifyBenchmarkReport(rawStdout) {
   const intFields = ['plugins', 'batches', 'timeout_ms', 'accepted', 'timed_out', 'failed', 'stale_dropped'];
   assertCond(isPlainObject(fanout) && intFields.every((k) => Number.isInteger(fanout[k])), 'benchmark report missing valid plugin_fanout summary');
   assertCond(fanout.plugins >= 100 && fanout.accepted > 0 && fanout.stale_dropped >= fanout.batches, `plugin_fanout summary out of bounds: ${JSON.stringify(fanout)}`);
+  const mem = report.memory ?? {};
   return {
     passed: true, releaseProfile: Boolean(report.release_profile), metrics: report.metrics,
     highlights: {
@@ -163,9 +125,18 @@ export function parseAndVerifyBenchmarkReport(rawStdout) {
       full50kP95Ms: byName.get('50k_mixed_cjk_emoji_cold_query').percentile.p95_ms,
       selectionP95Ms: byName.get('selection_move_and_ui_snapshot_rebuild').percentile.p95_ms,
       keyboardP95Ms: byName.get('keyboard_three_state_and_permission_transition')?.percentile.p95_ms ?? null,
+      steadyMultiturnP95Ms: byName.get('steady_state_multiturn_clipboard_256')?.percentile.p95_ms ?? null,
       fanoutP95Ms: byName.get('plugin_fanout_100_summary').percentile.p95_ms,
     },
-    fanout, memory: report.memory ?? { rss_bytes: null, source: 'unavailable' }, fuzzy: report.fuzzy_queries_exercised ?? null,
+    fanout,
+    memory: {
+      rss_bytes: Number.isFinite(mem.rss_bytes) ? mem.rss_bytes : null,
+      phys_footprint_bytes: Number.isFinite(mem.phys_footprint_bytes) ? mem.phys_footprint_bytes : null,
+      working_set_bytes: Number.isFinite(mem.working_set_bytes) ? mem.working_set_bytes : null,
+      source: typeof mem.source === 'string' ? mem.source : 'unavailable',
+    },
+    steadyState: report.steady_state ?? null,
+    fuzzy: report.fuzzy_queries_exercised ?? null,
   };
 }
 
@@ -174,46 +145,84 @@ export function runBenchmarkStep({ binDir, env, platform = process.platform }) {
   return parseAndVerifyBenchmarkReport(runCommand(runnerBin, ['--suite', 'all', '--json', '--enforce'], { env, label: 'sparkflow-benchmark-runner' }).stdout);
 }
 
-function createPrivateSocketEndpoint(workDir, shortDir, sockFile, platform = process.platform) {
-  if (platform === 'win32') {
-    const pipePath = `\\\\.\\pipe\\sparkflow-dogfood-${shortDir}-${crypto.randomBytes(16).toString('hex')}`;
-    assertCond(pipePath.length <= 256 && WINDOWS_WASM_PIPE_RE.test(pipePath), `invalid Windows Named Pipe path: ${pipePath}`);
-    return { socketDir: null, endpointPath: pipePath };
-  }
-  const cand = path.join(fs.realpathSync(workDir), shortDir);
-  const socketDir = path.join(cand, sockFile).length > 88
-    ? fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), `sf-${shortDir}-`))
-    : (fs.rmSync(cand, { recursive: true, force: true }), fs.mkdirSync(cand, { recursive: true, mode: 0o700 }), cand);
-  fs.chmodSync(socketDir, 0o700);
-  return { socketDir, endpointPath: path.join(socketDir, sockFile) };
-}
-
 export function parseBarRssOutput(rawStdout, platform = process.platform) {
   const text = String(rawStdout ?? '').trim();
   const readNum = (k, re) => { const m = text.match(new RegExp(`\\b${k}=(${re})\\b`)); return m ? Number(m[1]) : null; };
-  const physFootprintBytes = readNum('phys_footprint', '\\d+');
-  const residentSizeBytes = readNum('resident_size', '\\d+');
-  const rssKb = readNum('rss_kb', '\\d+');
-  const workingSetBytes = readNum('working_set_bytes', '\\d+');
+  const rawPhysFootprint = readNum('phys_footprint', '-?\\d+');
+  const rawResidentSize = readNum('resident_size', '-?\\d+');
+  const rawRssKb = readNum('rss_kb', '-?\\d+');
+  const rawWorkingSet = readNum('working_set_bytes', '-?\\d+');
   const renderMs = readNum('render_ms', '[0-9]+(?:\\.[0-9]+)?');
-  const rssBytes = physFootprintBytes ?? residentSizeBytes ?? (rssKb !== null ? rssKb * 1024 : null) ?? workingSetBytes;
-  if (rssBytes !== null && Number.isFinite(rssBytes) && rssBytes > 0) {
+
+  for (const [label, raw] of [
+    ['phys_footprint', rawPhysFootprint],
+    ['resident_size', rawResidentSize],
+    ['rss_kb', rawRssKb],
+    ['working_set_bytes', rawWorkingSet],
+  ]) {
+    if (raw !== null && (!Number.isFinite(raw) || raw <= 0)) {
+      throw new Error(`sparkflow-bar --measure-rss --steady emitted unparseable RSS output (non-positive ${label}=${raw}): ${text}`);
+    }
+  }
+
+  // Keep distinct OS memory metrics strictly separate: never conflate phys_footprint or working_set_bytes as rssBytes.
+  const physFootprintBytes = rawPhysFootprint;
+  const residentSizeBytes = rawResidentSize;
+  const workingSetBytes = rawWorkingSet;
+  const rssBytes = rawRssKb !== null ? rawRssKb * 1024 : residentSizeBytes;
+
+  const hasPositiveMetric = [rssBytes, physFootprintBytes, workingSetBytes].some((v) => v !== null && Number.isFinite(v) && v > 0);
+  if (hasPositiveMetric) {
     return {
-      rssBytes, rssMiB: Number((rssBytes / (1024 * 1024)).toFixed(2)),
-      physFootprintBytes, residentSizeBytes, workingSetBytes, renderMs,
-      source: `sparkflow-bar:--measure-rss --steady (${platform})`, needsHostWrapper: false,
+      rssBytes,
+      rssMiB: toMiB(rssBytes),
+      physFootprintBytes,
+      physFootprintMiB: toMiB(physFootprintBytes),
+      residentSizeBytes,
+      workingSetBytes,
+      workingSetMiB: toMiB(workingSetBytes),
+      renderMs,
+      source: `sparkflow-bar:--measure-rss --steady (${platform})`,
+      needsHostWrapper: false,
     };
   }
   if (platform === 'linux' && text.includes('sparkflow-bar RSS measurement requested')) {
     return {
-      rssBytes: null, rssMiB: null, physFootprintBytes: null, residentSizeBytes: null,
-      workingSetBytes: null, renderMs: null, source: 'sparkflow-bar:--measure-rss --steady (linux-rusage)', needsHostWrapper: true,
+      rssBytes: null, rssMiB: null, physFootprintBytes: null, physFootprintMiB: null,
+      residentSizeBytes: null, workingSetBytes: null, workingSetMiB: null, renderMs: null,
+      source: 'sparkflow-bar:--measure-rss --steady (linux-rusage)', needsHostWrapper: true,
     };
   }
   throw new Error(`sparkflow-bar --measure-rss --steady emitted unparseable RSS output: ${text || '<empty>'}`);
 }
 
-export function runBarRssStep({ binDir, workDir, pluginsDir, env, platform = process.platform }) {
+export function assertBarMemoryWithinBudget(sample, maxBytes = MAX_BAR_STEADY_RSS_BYTES, platform = process.platform) {
+  assertCond(isPlainObject(sample), 'bar memory sample must be an object');
+  assertCond(Number.isFinite(maxBytes) && maxBytes > 0, `invalid maxBytes budget: ${maxBytes}`);
+  const metrics = [
+    ['rssBytes', sample.rssBytes ?? null],
+    ['physFootprintBytes', sample.physFootprintBytes ?? null],
+    ['workingSetBytes', sample.workingSetBytes ?? null],
+    ['residentSizeBytes', sample.residentSizeBytes ?? null],
+  ];
+  const primaryCount = metrics.slice(0, 3).filter(([, val]) => val !== null).length;
+  assertCond(primaryCount > 0, 'sparkflow-bar steady memory report has no measured rssBytes, physFootprintBytes, or workingSetBytes');
+  if (platform === 'win32') assertCond(sample.workingSetBytes !== null, 'Windows sparkflow-bar steady memory report missing workingSetBytes');
+  if (platform === 'linux') assertCond(sample.rssBytes !== null, 'Linux sparkflow-bar steady memory report missing rssBytes');
+  if (platform === 'darwin') assertCond(sample.physFootprintBytes !== null || sample.rssBytes !== null, 'macOS sparkflow-bar steady memory report missing physFootprintBytes and rssBytes');
+
+  const budgetMiB = toMiB(maxBytes);
+  for (const [name, value] of metrics) {
+    if (value === null) continue;
+    assertCond(Number.isFinite(value) && value > 0, `sparkflow-bar steady ${name} must be positive, got ${value}`);
+    assertCond(
+      value <= maxBytes,
+      `sparkflow-bar steady ${name} (${toMiB(value).toFixed(2)} MiB / ${value} bytes) exceeds ${budgetMiB.toFixed(2)} MiB budget (${maxBytes} bytes)`,
+    );
+  }
+}
+
+export function runBarRssStep({ binDir, workDir, pluginsDir, env, platform = process.platform, maxRssBytes = MAX_BAR_STEADY_RSS_BYTES }) {
   const barBin = resolveBinary(binDir, 'sparkflow-bar', platform);
   const dataDir = path.join(workDir, 'bar-rss-data');
   fs.rmSync(dataDir, { recursive: true, force: true });
@@ -228,38 +237,25 @@ export function runBarRssStep({ binDir, workDir, pluginsDir, env, platform = pro
     const info = JSON.parse(wrap.stdout);
     assertCond(info.rc === 0 && Number.isFinite(info.kb) && info.kb > 0, `linux bar RSS wrapper failed: ${wrap.stdout}`);
     parsed.rssBytes = Math.trunc(info.kb * 1024);
-    parsed.rssMiB = Number((parsed.rssBytes / (1024 * 1024)).toFixed(2));
+    parsed.rssMiB = toMiB(parsed.rssBytes);
   }
-  assertCond(Number.isFinite(parsed.rssBytes) && parsed.rssBytes > 0, `sparkflow-bar RSS must be positive, got ${parsed.rssBytes}`);
+  assertBarMemoryWithinBudget(parsed, maxRssBytes, platform);
   return {
-    binary: 'sparkflow-bar', steady: true, rssBytes: parsed.rssBytes, rssMiB: parsed.rssMiB,
-    physFootprintBytes: parsed.physFootprintBytes, residentSizeBytes: parsed.residentSizeBytes,
-    workingSetBytes: parsed.workingSetBytes, renderMs: parsed.renderMs, source: parsed.source,
+    binary: 'sparkflow-bar',
+    steady: true,
+    rssBytes: parsed.rssBytes,
+    rssMiB: parsed.rssMiB,
+    physFootprintBytes: parsed.physFootprintBytes,
+    physFootprintMiB: parsed.physFootprintMiB,
+    residentSizeBytes: parsed.residentSizeBytes,
+    workingSetBytes: parsed.workingSetBytes,
+    workingSetMiB: parsed.workingSetMiB,
+    budgetBytes: maxRssBytes,
+    budgetMiB: toMiB(maxRssBytes),
+    withinBudget: true,
+    renderMs: parsed.renderMs,
+    source: parsed.source,
   };
-}
-
-function encodeVarint(val) {
-  let v = BigInt(val), out = [];
-  do { let b = Number(v & 0x7fn); v >>= 7n; if (v > 0n) b |= 0x80; out.push(b); } while (v > 0n);
-  return Buffer.from(out);
-}
-const pbBytes = (n, buf) => { const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, 'utf8'); return Buffer.concat([encodeVarint((n << 3) | 2), encodeVarint(b.length), b]); };
-const pbVarint = (n, v) => Buffer.concat([encodeVarint(n << 3), encodeVarint(v)]);
-
-function decodeProtoFields(buf) {
-  const fields = new Map(); let off = 0;
-  const rd = () => {
-    let val = 0n, sh = 0n;
-    while (off < buf.length) { const b = buf[off++]; val |= BigInt(b & 0x7f) << sh; if (!(b & 0x80)) return val; sh += 7n; }
-    throw new Error('truncated protobuf varint');
-  };
-  while (off < buf.length) {
-    const tag = Number(rd()), fn = tag >> 3, wire = tag & 7;
-    if (wire === 0) fields.set(fn, rd());
-    else if (wire === 2) { const len = Number(rd()); assertCond(off + len <= buf.length, 'truncated protobuf bytes'); fields.set(fn, buf.subarray(off, off + len)); off += len; }
-    else if (wire === 5) off += 4; else if (wire === 1) off += 8; else throw new Error(`unsupported protobuf wire ${wire}`);
-  }
-  return fields;
 }
 
 export async function runStudioExitStep({ binDir, workDir, env, platform = process.platform }) {
@@ -311,7 +307,7 @@ export async function runStudioExitStep({ binDir, workDir, env, platform = proce
     child.once('exit', (code, signal) => { exited = true; exitCode = code; exitSignal = signal; res(); });
   });
   try {
-    await Promise.race([exitPromise, sleep(10_000).then(() => { if (!exited) throw new Error('sparkflow-studio --headless-smoke timed out after 10s'); })]);
+    await waitUpTo(exitPromise, 10_000, 'sparkflow-studio --headless-smoke timed out after 10s');
     if (serverError) throw serverError;
     assertCond(exitCode === 0, `sparkflow-studio exited with code=${exitCode}, signal=${exitSignal}: ${stderrBuf.trim()}`);
     assertCond(authenticated, 'sparkflow-studio did not complete authenticated Protobuf Hello handshake');
@@ -319,7 +315,7 @@ export async function runStudioExitStep({ binDir, workDir, env, platform = proce
       assertCond(methodsCalled.includes(m), `sparkflow-studio did not execute '${m}' (called: ${methodsCalled.join(', ')})`);
     }
   } finally {
-    if (!exited && child.pid) { try { child.kill(); } catch {} await Promise.race([exitPromise, sleep(2000)]); }
+    if (!exited && child.pid) { try { child.kill(); } catch {} await waitUpTo(exitPromise, 2000); }
     await new Promise((res) => server.close(() => res()));
     if (!isWin) { try { fs.unlinkSync(endpointPath); } catch {} if (socketDir) fs.rmSync(socketDir, { recursive: true, force: true }); }
   }
@@ -328,6 +324,129 @@ export async function runStudioExitStep({ binDir, workDir, env, platform = proce
   assertCond(!(child.pid && isProcessAlive(child.pid, platform)), `sparkflow-studio left orphaned process (pid ${child.pid})`);
   assertCond(isWin || !fs.existsSync(endpointPath), `sparkflow-studio left IPC endpoint behind: ${endpointPath}`);
   return { binary: 'sparkflow-studio', mode: isWin ? 'studio-named-pipe' : 'studio-uds', authenticated: true, methodsCalled, exitedCleanly: true, processGone: true, ipcCleaned: true };
+}
+
+export async function runScriptHostSmokeStep({ binDir, workDir, env, platform = process.platform }) {
+  const hostBin = resolveBinary(binDir, 'sparkflow-script-host', platform);
+  const isWin = platform === 'win32';
+  const { socketDir } = isWin
+    ? { socketDir: path.join(workDir, 'sh-win') }
+    : createPrivateSocketEndpoint(workDir, 'sh', 'host.sock', platform);
+  if (isWin) fs.mkdirSync(socketDir, { recursive: true });
+
+  let stdoutBuf = '', stderrBuf = '', exited = false, exitCode = null, exitSignal = null, spawnErr = null;
+  let lineResolver = null;
+  const firstLinePromise = new Promise((resolve) => { lineResolver = resolve; });
+  const child = spawn(hostBin, [], {
+    cwd: workDir,
+    env: { ...env, SPARKFLOW_SCRIPT_HOST_DIR: socketDir },
+    detached: !isWin,
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  child.stdout.on('data', (chunk) => {
+    if (stdoutBuf.length < 16_384) stdoutBuf += chunk.toString('utf8');
+    const nl = stdoutBuf.indexOf('\n');
+    if (nl !== -1 && lineResolver) { const r = lineResolver; lineResolver = null; r(stdoutBuf.slice(0, nl).trim()); }
+  });
+  child.stderr.on('data', (chunk) => { if (stderrBuf.length < 4096) stderrBuf += chunk.toString('utf8'); });
+  const exitPromise = new Promise((resolve) => {
+    child.once('error', (error) => { exited = true; spawnErr = error; if (lineResolver) { const r = lineResolver; lineResolver = null; r(null); } resolve(); });
+    child.once('exit', (code, signal) => { exited = true; exitCode = code; exitSignal = signal; if (lineResolver) { const r = lineResolver; lineResolver = null; r(null); } resolve(); });
+  });
+
+  let client = null, endpointPath = null;
+  try {
+    const firstLine = await waitUpTo(firstLinePromise, 5000, `sparkflow-script-host did not emit endpoint within 5s (stderr=${stderrBuf.trim()})`);
+    if (spawnErr) throw new Error(`sparkflow-script-host failed to execute: ${spawnErr.message}`);
+
+    if (firstLine === null) {
+      await exitPromise;
+      if (isWin && exitCode === 1 && /host is supported only on Unix/i.test(stderrBuf)) {
+        const dl = Date.now() + 1500;
+        while (child.pid && isProcessAlive(child.pid, platform) && Date.now() < dl) await sleep(25);
+        assertCond(!(child.pid && isProcessAlive(child.pid, platform)), `sparkflow-script-host left orphaned process (pid ${child.pid})`);
+        return {
+          binary: 'sparkflow-script-host', mode: 'script-host-win32-unsupported-platform',
+          binaryVerified: true, badTokenRejected: false, authenticated: false,
+          pingVerified: false, unauthorizedExecDenied: false, exitedCleanly: true, processGone: true, ipcCleaned: true,
+        };
+      }
+      throw new Error(`sparkflow-script-host exited without binding endpoint (code=${exitCode}, signal=${exitSignal}, stderr=${stderrBuf.trim()})`);
+    }
+
+    let endpoint;
+    try { endpoint = JSON.parse(firstLine); }
+    catch (error) { throw new Error(`sparkflow-script-host emitted invalid endpoint JSON '${firstLine}': ${error.message}`); }
+    assertCond(
+      isPlainObject(endpoint) && typeof endpoint.socket === 'string' && endpoint.socket.length > 0 &&
+        typeof endpoint.token === 'string' && /^[0-9a-f]{64}$/i.test(endpoint.token),
+      `sparkflow-script-host emitted malformed endpoint descriptor: ${firstLine}`,
+    );
+    endpointPath = endpoint.socket;
+    if (!isWin) {
+      assertCond(fs.existsSync(endpointPath), `sparkflow-script-host socket does not exist: ${endpointPath}`);
+      const mode = fs.statSync(endpointPath).mode & 0o777;
+      assertCond(mode === 0o600, `sparkflow-script-host socket must have 0600 permissions, got 0${mode.toString(8)}`);
+    }
+
+    // Verify invalid one-time token is rejected without consuming the real token.
+    const badToken = endpoint.token === '0'.repeat(64) ? '1'.repeat(64) : '0'.repeat(64);
+    const badProbe = await createFramedIpcClient(endpointPath, 2000, 'sparkflow-script-host');
+    try {
+      const badReply = await badProbe.request({ Handshake: { token: badToken } }, 2000);
+      assertCond(badReply?.Handshake?.accepted !== true, `sparkflow-script-host accepted invalid handshake token: ${JSON.stringify(badReply)}`);
+    } catch (error) {
+      assertCond(!/accepted invalid handshake token/i.test(error.message), error.message);
+    } finally { badProbe.close(); }
+
+    // Authenticate with real one-time token, check Ping -> Pong, and verify ungranted RunOneshot fails closed.
+    client = await connectFramedIpcWithRetry({
+      endpointPath, isNamedPipe: isWin, isChildExited: () => exited,
+      getExitDetail: () => `code=${exitCode}, signal=${exitSignal}: ${stderrBuf.trim()}`,
+      timeoutMs: 3000, hostName: 'sparkflow-script-host',
+    });
+    const hs = await client.request({ Handshake: { token: endpoint.token } }, 3000);
+    assertCond(hs?.Handshake?.accepted === true, `sparkflow-script-host rejected valid handshake: ${JSON.stringify(hs)}`);
+    assertCond((await client.request('Ping', 3000)) === 'Pong', 'sparkflow-script-host Ping failed');
+    const deny = await client.request({
+      RunOneshot: {
+        request_id: 'dogfood-script-deny-1',
+        spec: { program: isWin ? 'cmd.exe' : '/bin/sh', args: isWin ? ['/c', 'echo', 'denied'] : ['-c', 'echo denied'] },
+      },
+    }, 3000);
+    assertCond(
+      isPlainObject(deny?.Error) && deny.Error.denied === true,
+      `sparkflow-script-host failed to deny ungranted RunOneshot: ${JSON.stringify(deny)}`,
+    );
+
+    client.close();
+    client = null;
+    if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+    await waitUpTo(exitPromise, 2500);
+    assertCond(exited && exitCode === 0, `sparkflow-script-host did not exit cleanly on stdin EOF (exited=${exited}, code=${exitCode}, signal=${exitSignal}, stderr=${stderrBuf.trim()})`);
+  } finally {
+    if (client) client.close();
+    if (child.stdin && !child.stdin.destroyed) { try { child.stdin.end(); } catch {} }
+    if (!exited && child.pid) {
+      if (isWin) { try { child.kill(); } catch {} await waitUpTo(exitPromise, 2000); }
+      else {
+        try { process.kill(-child.pid, 'SIGTERM'); } catch {}
+        await waitUpTo(exitPromise, 2000);
+        if (!exited) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} await waitUpTo(exitPromise, 1500); }
+      }
+    }
+    const dl = Date.now() + 1500;
+    while (child.pid && isProcessAlive(child.pid, platform) && Date.now() < dl) await sleep(25);
+    const leftover = Boolean(child.pid && isProcessAlive(child.pid, platform));
+    if (socketDir) fs.rmSync(socketDir, { recursive: true, force: true });
+    if (leftover) throw new Error(`sparkflow-script-host left orphaned process(es) (pid ${child.pid})`);
+  }
+  return {
+    binary: 'sparkflow-script-host', mode: isWin ? 'script-host-named-pipe' : 'script-host-uds',
+    binaryVerified: true, badTokenRejected: true, authenticated: true,
+    pingVerified: true, unauthorizedExecDenied: true, exitedCleanly: true, processGone: true, ipcCleaned: true,
+  };
 }
 
 export function runCliSanityStep({ binDir, env, platform = process.platform }) {
@@ -345,93 +464,6 @@ export function runCliSanityStep({ binDir, env, platform = process.platform }) {
   });
 }
 
-function copyDirNoSymlinks(srcDir, dstDir) {
-  fs.mkdirSync(dstDir, { recursive: true });
-  for (const e of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    if (e.name === '.DS_Store') continue;
-    const s = path.join(srcDir, e.name), d = path.join(dstDir, e.name), st = fs.lstatSync(s);
-    if (st.isSymbolicLink()) throw new Error(`symlinks are not allowed in plugin package: ${s}`);
-    if (st.isDirectory()) copyDirNoSymlinks(s, d); else if (st.isFile()) fs.copyFileSync(s, d);
-  }
-}
-
-export function copyStarterPlugins(sourceDir, targetDir) {
-  assertCond(fs.existsSync(sourceDir) && fs.statSync(sourceDir).isDirectory(), `starter plugins source directory not found: ${sourceDir}`);
-  fs.rmSync(targetDir, { recursive: true, force: true }); fs.mkdirSync(targetDir, { recursive: true });
-  const copied = [];
-  for (const e of fs.readdirSync(sourceDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-    if (e.name === '.DS_Store') continue;
-    const s = path.join(sourceDir, e.name), st = fs.lstatSync(s);
-    if (st.isSymbolicLink()) throw new Error(`symlinks are not allowed in starter plugins directory: ${s}`);
-    if (st.isDirectory()) { copyDirNoSymlinks(s, path.join(targetDir, e.name)); copied.push(e.name); }
-  }
-  assertCond(copied.length > 0, `no starter plugin directories found in ${sourceDir}`);
-  return copied;
-}
-
-export function validateWasmMagic(filePath) {
-  const bytes = fs.readFileSync(filePath);
-  assertCond(bytes.length >= 8 && bytes.subarray(0, 8).equals(WASM_HEADER_V1), `invalid WebAssembly magic header in ${filePath} (expected \\0asm\\x01\\0\\0\\0 and >= 8 bytes)`);
-}
-
-export function validateWasmQuota(quota, label) {
-  assertCond(isPlainObject(quota), `${label}: quota must be a JSON object`);
-  const actual = Object.keys(quota).sort();
-  assertCond(actual.length === REQUIRED_WASM_QUOTA_KEYS.length && !actual.some((k, i) => k !== REQUIRED_WASM_QUOTA_KEYS[i]),
-    `${label}: quota must declare exact kebab-case keys (${REQUIRED_WASM_QUOTA_KEYS.join(', ')}), got (${actual.join(', ')})`);
-  for (const [k, min, max] of [['max-memory-bytes', 1, 64 * 1024 * 1024], ['max-fuel', 1, 50_000_000], ['max-output-bytes', 1, 262_144], ['max-duration-ms', 1, 120], ['max-concurrent-requests', 1, 32]]) {
-    assertCond(Number.isInteger(quota[k]) && quota[k] >= min && quota[k] <= max, `${label}: quota.${k} must be an integer in ${min}..=${max}, got ${quota[k]}`);
-  }
-}
-
-function collectFilesNoSymlinks(dir, out = []) {
-  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (e.name === '.DS_Store') continue;
-    const full = path.join(dir, e.name), st = fs.lstatSync(full);
-    if (st.isSymbolicLink()) throw new Error(`symlink is not allowed inside installed plugin: ${full}`);
-    if (st.isDirectory()) collectFilesNoSymlinks(full, out); else if (st.isFile()) out.push(full);
-  }
-  return out;
-}
-
-export function validateInstalledPluginsDir(pluginsDir) {
-  assertCond(fs.existsSync(pluginsDir) && fs.statSync(pluginsDir).isDirectory(), `installed plugins directory not found: ${pluginsDir}`);
-  const entries = fs.readdirSync(pluginsDir, { withFileTypes: true }).filter((e) => e.name !== '.DS_Store').sort((a, b) => a.name.localeCompare(b.name));
-  const validated = [];
-  for (const entry of entries) {
-    const dir = path.join(pluginsDir, entry.name), stat = fs.lstatSync(dir);
-    if (stat.isSymbolicLink()) throw new Error(`symlink plugin directory is not allowed: ${dir}`);
-    if (!stat.isDirectory()) continue;
-    const files = collectFilesNoSymlinks(dir);
-    const pluginJsonPath = path.join(dir, 'plugin.json'), manifestJsonPath = path.join(dir, 'manifest.json'), workflowTomlPath = path.join(dir, 'workflow.toml');
-    let id = null, kind = null;
-    if (fs.existsSync(pluginJsonPath)) {
-      let meta; try { meta = JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8')); } catch (err) { throw new Error(`invalid JSON in ${pluginJsonPath}: ${err.message}`); }
-      for (const k of REQUIRED_SCRIPT_PLUGIN_KEYS) assertCond(Object.prototype.hasOwnProperty.call(meta, k), `${pluginJsonPath} missing required key '${k}'`);
-      assertCond(typeof meta.id === 'string' && meta.id.trim() && typeof meta.script === 'string' && meta.script.trim() && Number.isInteger(meta.timeout_ms) && meta.timeout_ms >= 1 && meta.timeout_ms <= 120, `${pluginJsonPath} has invalid script plugin metadata`);
-      const sp = path.resolve(dir, meta.script);
-      assertCond(sp.startsWith(`${path.resolve(dir)}${path.sep}`) && fs.existsSync(sp) && fs.statSync(sp).isFile(), `${pluginJsonPath} references missing or escaping script '${meta.script}'`);
-      id = meta.id; kind = 'script-filter';
-    }
-    if (fs.existsSync(manifestJsonPath)) {
-      let m; try { m = JSON.parse(fs.readFileSync(manifestJsonPath, 'utf8')); } catch (err) { throw new Error(`invalid JSON in ${manifestJsonPath}: ${err.message}`); }
-      const isWasm = Object.prototype.hasOwnProperty.call(m, 'quota') && Object.prototype.hasOwnProperty.call(m, 'signer');
-      for (const k of isWasm ? ['id', 'version', 'signer', 'capabilities', 'quota'] : REQUIRED_MANIFEST_KEYS) assertCond(Object.prototype.hasOwnProperty.call(m, k), `${manifestJsonPath} missing required key '${k}'`);
-      assertCond(typeof m.id === 'string' && m.id.trim() && Array.isArray(m.capabilities), `${manifestJsonPath} has invalid manifest fields`);
-      if (isWasm) validateWasmQuota(m.quota, manifestJsonPath);
-      assertCond(fs.existsSync(workflowTomlPath) && fs.readFileSync(workflowTomlPath, 'utf8').trim(), `${dir} missing non-empty workflow.toml alongside manifest.json`);
-      assertCond(DEPENDENCY_LOCK_FILES.some((f) => fs.existsSync(path.join(dir, f))), `${dir} missing dependency lock file alongside manifest.json`);
-      id = id ?? m.id; const mk = isWasm ? 'wasm-plugin' : 'declarative-workflow'; kind = kind ? `${kind}+${mk}` : mk;
-    }
-    assertCond(Boolean(kind), `plugin directory '${entry.name}' must contain plugin.json or manifest.json + workflow.toml`);
-    let wasmCount = 0;
-    for (const file of files) { if (file.toLowerCase().endsWith('.wasm')) { validateWasmMagic(file); wasmCount += 1; } }
-    validated.push({ dirName: entry.name, id, kind, fileCount: files.length, wasmFilesChecked: wasmCount });
-  }
-  assertCond(validated.length > 0, `no installed plugins found in ${pluginsDir}`);
-  return validated;
-}
-
 export function runPluginInstallStep({ repoRoot, workDir, env, platform = process.platform }) {
   const pluginsDir = path.join(workDir, 'plugins');
   fs.rmSync(pluginsDir, { recursive: true, force: true }); fs.mkdirSync(pluginsDir, { recursive: true });
@@ -445,69 +477,6 @@ export function runPluginInstallStep({ repoRoot, workDir, env, platform = proces
   }
   const plugins = validateInstalledPluginsDir(pluginsDir);
   return { method, pluginsDir, plugins, wasmFilesChecked: plugins.reduce((s, i) => s + i.wasmFilesChecked, 0) };
-}
-
-const validateAlfredArg = (arg, label) => assertCond(typeof arg === 'string' || (Array.isArray(arg) && arg.every((x) => typeof x === 'string')), `${label}: arg must be string or string[]`);
-
-export function parseAndValidateAlfredV2(rawStdout, label, { minItems = 1 } = {}) {
-  let data; try { data = JSON.parse(rawStdout); } catch (err) { throw new Error(`${label}: invalid Alfred v2 JSON: ${err.message}`); }
-  assertCond(isPlainObject(data), `${label}: top-level Alfred JSON must be an object`);
-  for (const k of Object.keys(data)) assertCond(ALFRED_TOP_KEYS.has(k), `${label}: unknown top-level Alfred key '${k}'`);
-  assertCond(data.variables == null || isPlainObject(data.variables), `${label}: top-level variables must be an object`);
-  assertCond(Array.isArray(data.items) && data.items.length >= minItems, `${label}: expected at least ${minItems} items`);
-  data.items.forEach((item, idx) => {
-    const tag = `${label}: item[${idx}]`;
-    assertCond(isPlainObject(item), `${tag} must be an object`);
-    for (const k of Object.keys(item)) assertCond(ALFRED_ITEM_KEYS.has(k), `${tag} has unknown Alfred key '${k}'`);
-    assertCond(typeof item.title === 'string' && item.title.length > 0, `${tag} missing non-empty string title`);
-    for (const k of ['subtitle', 'autocomplete', 'quicklookurl']) assertCond(item[k] == null || typeof item[k] === 'string', `${tag}.${k} must be a string`);
-    assertCond(item.valid == null || typeof item.valid === 'boolean', `${tag}.valid must be a boolean`);
-    if (item.arg != null) validateAlfredArg(item.arg, tag);
-    assertCond(item.variables == null || isPlainObject(item.variables), `${tag}.variables must be an object`);
-    if (item.text != null) {
-      assertCond(isPlainObject(item.text), `${tag}.text must be an object`);
-      for (const [tk, tv] of Object.entries(item.text)) assertCond(ALFRED_TEXT_KEYS.has(tk) && (tv === null || typeof tv === 'string'), `${tag}.text.${tk} is invalid`);
-    }
-    if (item.mods != null) {
-      assertCond(isPlainObject(item.mods), `${tag}.mods must be an object`);
-      for (const [mk, mv] of Object.entries(item.mods)) {
-        assertCond(ALFRED_MOD_KEYS.has(mk) && isPlainObject(mv), `${tag}.mods.${mk} is invalid`);
-        for (const [fk, fv] of Object.entries(mv)) {
-          assertCond(ALFRED_MOD_FIELDS.has(fk), `${tag}.mods.${mk}.${fk} is unknown`);
-          if (fk === 'arg' && fv !== null) validateAlfredArg(fv, `${tag}.mods.${mk}`);
-          if (fk === 'subtitle' && fv !== null) assertCond(typeof fv === 'string', `${tag}.mods.${mk}.subtitle must be string`);
-          if (fk === 'valid' && fv !== null) assertCond(typeof fv === 'boolean', `${tag}.mods.${mk}.valid must be boolean`);
-          if (fk === 'variables' && fv !== null) assertCond(isPlainObject(fv), `${tag}.mods.${mk}.variables must be object`);
-        }
-      }
-    }
-  });
-  return data;
-}
-
-export function resolvePythonInterpreter(env = process.env, platform = process.platform) {
-  const candidates = platform === 'win32'
-    ? [{ command: 'python', prefixArgs: [] }, { command: 'python3', prefixArgs: [] }, { command: 'py', prefixArgs: ['-3'] }]
-    : [{ command: 'python3', prefixArgs: [] }, { command: 'python', prefixArgs: [] }];
-  for (const c of candidates) {
-    const probe = spawnSync(c.command, [...c.prefixArgs, '-c', 'import sys; print(sys.version_info[0])'], {
-      env, encoding: 'utf8', timeout: 10_000, windowsHide: true,
-    });
-    if (!probe.error && probe.status === 0 && (probe.stdout ?? '').trim() === '3') return c;
-  }
-  throw new Error('python3 interpreter not found on PATH');
-}
-
-export function resolvePosixShell(preferred = '/bin/sh', env = process.env, platform = process.platform) {
-  const candidates = platform === 'win32'
-    ? ['sh', 'bash', 'C:\\Program Files\\Git\\bin\\sh.exe', 'C:\\Program Files\\Git\\usr\\bin\\sh.exe']
-    : [preferred, '/bin/sh', 'sh'];
-  for (const c of candidates) {
-    if (!c) continue;
-    const probe = spawnSync(c, ['-c', 'echo ok'], { env, encoding: 'utf8', timeout: 10_000, windowsHide: true });
-    if (!probe.error && probe.status === 0 && (probe.stdout ?? '').trim() === 'ok') return c;
-  }
-  throw new Error(`POSIX shell interpreter not found (preferred: ${preferred})`);
 }
 
 export function verifyGitQuickStatusPlugin({ pluginDir, workDir, env, platform = process.platform }) {
@@ -648,96 +617,6 @@ export function verifyUuidGeneratorPlugin({
   return { id: 'starter.uuid-generator', invocations: 2, distinctUuids: true, lockHashVerified: true, lockSha256 };
 }
 
-export function buildWindowsWasmHostPipePath({ pid = process.pid, now = Date.now(), nonce = crypto.randomInt(0, 1_000_000) } = {}) {
-  const pipePath = `\\\\.\\pipe\\sparkflow-dogfood-wasm-${pid}-${now}-${nonce}`;
-  assertCond(pipePath.length <= 256 && WINDOWS_WASM_PIPE_RE.test(pipePath), `invalid Windows Named Pipe path: ${pipePath}`);
-  return pipePath;
-}
-
-function isProcessAlive(pid, platform = process.platform) {
-  for (const target of platform === 'win32' ? [pid] : [-pid, pid]) {
-    try { process.kill(target, 0); return true; }
-    catch (error) { if (error && error.code === 'EPERM') return true; }
-  }
-  return false;
-}
-
-function createFramedIpcClient(endpointPath, timeoutMs = 5000) {
-  return new Promise((resolve, reject) => {
-    const socket = net.connect(endpointPath);
-    let settled = false, buffer = Buffer.alloc(0), pending = null, closedError = null;
-    const failPending = (err) => {
-      closedError = err;
-      if (pending) { const p = pending; pending = null; clearTimeout(p.timer); p.reject(err); }
-    };
-    const rejectConnect = (err) => {
-      if (settled) return;
-      settled = true; clearTimeout(connectTimer); socket.destroy(); reject(err);
-    };
-    const tryDeliver = () => {
-      if (!pending || buffer.length < 4) return;
-      const frameLen = buffer.readUInt32BE(0);
-      if (buffer.length < 4 + frameLen) return;
-      const payload = buffer.subarray(4, 4 + frameLen);
-      buffer = buffer.subarray(4 + frameLen);
-      const p = pending; pending = null; clearTimeout(p.timer);
-      try { p.resolve(JSON.parse(payload.toString('utf8'))); }
-      catch (error) { p.reject(new Error(`wasm-host emitted invalid JSON frame: ${error.message}`)); }
-    };
-    const connectTimer = setTimeout(() => {
-      rejectConnect(Object.assign(new Error(`timed out connecting to wasm-host endpoint: ${endpointPath}`), { code: 'ETIMEDOUT' }));
-    }, timeoutMs);
-    socket.once('connect', () => {
-      if (settled) return;
-      settled = true; clearTimeout(connectTimer);
-      resolve({
-        request(value, reqTimeoutMs = 5000) {
-          if (closedError) return Promise.reject(closedError);
-          if (pending) return Promise.reject(new Error('concurrent wasm-host request not supported'));
-          const body = Buffer.from(JSON.stringify(value), 'utf8');
-          const header = Buffer.alloc(4);
-          header.writeUInt32BE(body.length, 0);
-          return new Promise((res, rej) => {
-            const timer = setTimeout(() => { pending = null; rej(new Error(`wasm-host request timed out after ${reqTimeoutMs}ms`)); }, reqTimeoutMs);
-            pending = { resolve: res, reject: rej, timer };
-            socket.write(Buffer.concat([header, body]));
-            tryDeliver();
-          });
-        },
-        close() { socket.destroy(); },
-      });
-    });
-    socket.on('data', (chunk) => { buffer = Buffer.concat([buffer, chunk]); tryDeliver(); });
-    socket.on('error', (error) => { failPending(error); rejectConnect(error); });
-    socket.on('close', () => { const err = new Error('wasm-host socket closed unexpectedly'); failPending(err); rejectConnect(err); });
-  });
-}
-
-export async function connectFramedIpcWithRetry({
-  endpointPath, isNamedPipe = false, isChildExited = () => false, getExitDetail = () => '',
-  timeoutMs = 5000, pollIntervalMs = 30, connectFn = createFramedIpcClient,
-}) {
-  const deadline = Date.now() + timeoutMs;
-  if (!isNamedPipe) {
-    while (!fs.existsSync(endpointPath)) {
-      if (isChildExited()) throw new Error(`sparkflow-wasm-host exited before binding socket (${getExitDetail()})`);
-      if (Date.now() > deadline) throw new Error(`sparkflow-wasm-host did not bind socket within ${timeoutMs}ms (${getExitDetail()})`);
-      await sleep(20);
-    }
-  }
-  let lastErr = null;
-  while (true) {
-    if (isChildExited()) throw new Error(`sparkflow-wasm-host exited before accepting connections (${getExitDetail()})`);
-    try { return await connectFn(endpointPath, Math.min(2000, Math.max(250, deadline - Date.now()))); }
-    catch (error) {
-      lastErr = error;
-      if (isChildExited() || (error?.code && !RETRYABLE_IPC_CONNECT_CODES.has(error.code)) || Date.now() >= deadline) break;
-      await sleep(pollIntervalMs);
-    }
-  }
-  throw new Error(`failed to connect to sparkflow-wasm-host (${endpointPath}): ${lastErr?.message ?? 'unknown error'} (${getExitDetail()})`);
-}
-
 function assertWasmQueryOutputs(kmItems, tempItems, helpItems, label) {
   assertCond(
     Array.isArray(kmItems) && kmItems.length >= 3 &&
@@ -784,7 +663,7 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
     : createPrivateSocketEndpoint(workDir, 'wh', 'h.sock', platform);
   const tokenBytes = crypto.randomBytes(32);
 
-  let stderrBuf = '', exited = false, exitInfo = '';
+  let stderrBuf = '', exited = false, exitInfo = '', firstBatchMs = null, maxQueryMs = null;
   let child;
   try {
     child = spawn(hostBin, [], {
@@ -833,15 +712,25 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
       'wasm-host Register failed',
     );
     const runHostQuery = async (sequence, text) => {
+      const startedNs = process.hrtime.bigint();
       const reply = await client.request({ Query: { plugin_id: manifest.id, request: { sequence, text, limit: 8 } } });
+      const elapsedMs = Number(process.hrtime.bigint() - startedNs) / 1e6;
       assertCond(isPlainObject(reply?.Query), `wasm-host Query(${text}) failed: ${JSON.stringify(reply)}`);
-      return reply.Query;
+      return { ...reply.Query, elapsedMs };
     };
     const kmRes = await runHostQuery(1, '100 km');
     const tempRes = await runHostQuery(2, '37 c');
     const helpRes = await runHostQuery(3, '');
     assertCond(!kmRes.stale && !tempRes.stale && !helpRes.stale, 'wasm-host marked fresh query stale');
     assertWasmQueryOutputs(kmRes.items, tempRes.items, helpRes.items, 'sparkflow-wasm-host');
+
+    firstBatchMs = Number(kmRes.elapsedMs.toFixed(3));
+    maxQueryMs = Number(Math.max(kmRes.elapsedMs, tempRes.elapsedMs, helpRes.elapsedMs).toFixed(3));
+    assertCond(
+      Number.isFinite(firstBatchMs) && firstBatchMs >= 0 && firstBatchMs <= WARM_PLUGIN_HARD_CAP_MS,
+      `warm sparkflow-wasm-host first-batch latency (${firstBatchMs.toFixed(3)}ms) exceeded hard cap (${WARM_PLUGIN_HARD_CAP_MS}ms)`,
+    );
+
     const staleRes = await runHostQuery(2, '100 km');
     assertCond(staleRes.stale === true && Array.isArray(staleRes.items) && staleRes.items.length === 0, `wasm-host failed to drop stale query: ${JSON.stringify(staleRes)}`);
 
@@ -876,11 +765,11 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
     if (!exited && child.pid) {
       if (isWin) {
         try { child.kill(); } catch { /* gone */ }
-        await Promise.race([exitPromise, sleep(2500)]);
+        await waitUpTo(exitPromise, 2500);
       } else {
         try { process.kill(-child.pid, 'SIGTERM'); } catch { /* gone */ }
-        await Promise.race([exitPromise, sleep(2500)]);
-        if (!exited) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } await Promise.race([exitPromise, sleep(2000)]); }
+        await waitUpTo(exitPromise, 2500);
+        if (!exited) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } await waitUpTo(exitPromise, 2000); }
       }
     }
     const cleanupDeadline = Date.now() + 1500;
@@ -891,7 +780,9 @@ export async function verifyWasmUnitConverterPlugin({ pluginDir, binDir, workDir
   }
   return {
     id: 'starter.wasm-unit-converter', mode: isWin ? 'wasm-host-named-pipe' : 'wasm-host-uds',
-    queriesChecked: 4, staleDropVerified: true, invokeVerified: true, workflowHashVerified: true,
+    queriesChecked: 4, firstBatchMs, firstBatchTargetMs: WARM_PLUGIN_TARGET_MS,
+    firstBatchHardCapMs: WARM_PLUGIN_HARD_CAP_MS, firstBatchWithinTarget: firstBatchMs <= WARM_PLUGIN_TARGET_MS,
+    maxQueryMs, staleDropVerified: true, invokeVerified: true, workflowHashVerified: true,
     tamperedWorkflowHashRejected: true, tamperedLockRejected: true, childCleanupVerified: true, wasmBytes: wasmBytes.length,
   };
 }
@@ -908,80 +799,11 @@ export async function runStarterPluginsE2EStep({ pluginsDir, binDir, workDir, en
     wasmConverter.mode === expectedMode && wasmConverter.staleDropVerified === true &&
       wasmConverter.invokeVerified === true && wasmConverter.workflowHashVerified === true &&
       wasmConverter.tamperedWorkflowHashRejected === true && wasmConverter.tamperedLockRejected === true &&
-      wasmConverter.childCleanupVerified === true,
+      wasmConverter.childCleanupVerified === true && Number.isFinite(wasmConverter.firstBatchMs) &&
+      wasmConverter.firstBatchMs <= WARM_PLUGIN_HARD_CAP_MS,
     `wasm-unit-converter must verify live host on ${platform}: ${JSON.stringify(wasmConverter)}`,
   );
   return { executedCount: 5, gitStatus, timestamp, devTools, uuidGenerator, wasmConverter };
-}
-
-function walkTreeFingerprint(dirPath, baseDir = dirPath, out = []) {
-  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-    const full = path.join(dirPath, entry.name);
-    const rel = path.relative(baseDir, full);
-    const st = fs.lstatSync(full);
-    if (st.isSymbolicLink()) out.push(`${rel}:symlink`);
-    else if (st.isDirectory()) { out.push(`${rel}:dir`); walkTreeFingerprint(full, baseDir, out); }
-    else if (st.isFile()) out.push(`${rel}:file:${st.size}:${Math.trunc(st.mtimeMs)}`);
-    else out.push(`${rel}:other`);
-  }
-  return out;
-}
-
-export function snapshotHomeState(env = process.env, platform = process.platform) {
-  const norm = (v) => (platform === 'win32' ? v.toLowerCase() : v);
-  const rawRoots = [env.HOME, env.USERPROFILE].filter((e) => typeof e === 'string' && e.trim().length > 0);
-  if (rawRoots.length === 0) rawRoots.push(os.homedir());
-  const seen = new Set();
-  const roots = [];
-  for (const raw of rawRoots) {
-    const resolved = path.resolve(raw);
-    const key = norm(resolved);
-    if (seen.has(key) || !fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) continue;
-    seen.add(key);
-    const topLevel = {};
-    for (const entry of fs.readdirSync(resolved, { withFileTypes: true })) {
-      try {
-        const st = fs.lstatSync(path.join(resolved, entry.name));
-        if (st.isSymbolicLink()) topLevel[entry.name] = 'symlink';
-        else if (st.isDirectory()) topLevel[entry.name] = 'dir';
-        else if (st.isFile()) topLevel[entry.name] = `file:${st.size}:${Math.trunc(st.mtimeMs)}`;
-        else topLevel[entry.name] = 'other';
-      } catch { /* ignore transient */ }
-    }
-    const sparkflowPaths = {};
-    for (const rel of SPARKFLOW_HOME_REL_PATHS) {
-      const target = path.join(resolved, rel);
-      if (!fs.existsSync(target)) sparkflowPaths[rel] = 'absent';
-      else {
-        const st = fs.lstatSync(target);
-        sparkflowPaths[rel] = st.isDirectory() ? walkTreeFingerprint(target).join('|') : `file:${st.size}:${Math.trunc(st.mtimeMs)}`;
-      }
-    }
-    roots.push({ root: resolved, topLevel, sparkflowPaths });
-  }
-  return { roots };
-}
-
-export function assertHomeUnchanged(before, env = process.env, platform = process.platform) {
-  const after = snapshotHomeState(env, platform);
-  const afterByRoot = new Map(after.roots.map((entry) => [entry.root, entry]));
-  const diffs = [];
-  for (const prev of before.roots) {
-    const curr = afterByRoot.get(prev.root);
-    if (!curr) { diffs.push(`home directory vanished: ${prev.root}`); continue; }
-    for (const name of [...new Set([...Object.keys(prev.topLevel), ...Object.keys(curr.topLevel)])].sort()) {
-      if (prev.topLevel[name] !== curr.topLevel[name]) {
-        diffs.push(`${path.join(prev.root, name)} changed (${prev.topLevel[name] ?? 'absent'} -> ${curr.topLevel[name] ?? 'absent'})`);
-      }
-    }
-    for (const rel of SPARKFLOW_HOME_REL_PATHS) {
-      if (prev.sparkflowPaths[rel] !== curr.sparkflowPaths[rel]) diffs.push(`${path.join(prev.root, rel)} mutated`);
-    }
-  }
-  if (diffs.length > 0) {
-    throw new Error(`HOME/USERPROFILE mutation detected (zero-pollution invariant violated): ${diffs.join('; ')}`);
-  }
-  return { checkedRoots: before.roots.length, clean: true };
 }
 
 export function runSigningStep({ binDir, repoRoot, workDir, env, platform = process.platform }) {
@@ -1027,10 +849,8 @@ export function runSigningStep({ binDir, repoRoot, workDir, env, platform = proc
   return { keyId, privateKeyMode, verifiedVersions: ['1.0.0', '1.1.0'], escalated: diff.escalated, addedCapabilities: diff.added_capabilities, indexPackages: index.packages.length };
 }
 
-const formatMs = (value) => (Number.isFinite(value) ? `${value.toFixed(3)} ms` : 'n/a');
-
 export function formatMarkdownSummary(result) {
-  const { benchmark, cli, barRss, studioExit, plugins, pluginE2E, signing, homeIsolation, platform, arch, nodeVersion, workDir } = result;
+  const { benchmark, cli, barRss, studioExit, scriptHost, plugins, pluginE2E, signing, homeIsolation, platform, arch, nodeVersion, workDir } = result;
   const lines = [
     `## Sparkflow Release Dogfood E2E Summary (${platform}/${arch})`, '',
     `- **Status**: PASS`, `- **Runtime**: Node ${nodeVersion}`, `- **Isolated work dir**: \`${workDir}\``, '',
@@ -1038,11 +858,23 @@ export function formatMarkdownSummary(result) {
     `- **5k hot index cold query p95**: ${formatMs(benchmark.highlights.hot5kP95Ms)}`,
     `- **50k mixed CJK/emoji cold query p95**: ${formatMs(benchmark.highlights.full50kP95Ms)}`,
     `- **Selection move + UI snapshot p95**: ${formatMs(benchmark.highlights.selectionP95Ms)}`,
+    ...(Number.isFinite(benchmark.highlights.steadyMultiturnP95Ms) ? [`- **Steady-state multi-turn (256 Smart Clipboard) p95**: ${formatMs(benchmark.highlights.steadyMultiturnP95Ms)}`] : []),
     `- **100-plugin fanout**: ${benchmark.fanout.plugins} plugins x ${benchmark.fanout.batches} batches (p95 ${formatMs(benchmark.highlights.fanoutP95Ms)}, accepted=${benchmark.fanout.accepted}, timed_out=${benchmark.fanout.timed_out}, failed=${benchmark.fanout.failed}, stale_dropped=${benchmark.fanout.stale_dropped}, timeout=${benchmark.fanout.timeout_ms}ms)`,
   ];
-  if (Number.isFinite(benchmark.memory?.rss_bytes)) lines.push(`- **Benchmark runner RSS**: ${(benchmark.memory.rss_bytes / (1024 * 1024)).toFixed(2)} MiB (${benchmark.memory.source})`);
-  if (barRss) lines.push(`- **Direct \`sparkflow-bar\` steady RSS**: ${barRss.rssMiB.toFixed(2)} MiB (${barRss.rssBytes} bytes, render=${formatMs(barRss.renderMs)}, source=${barRss.source})`);
+  const bm = benchmark.memory ?? {};
+  if ([bm.rss_bytes, bm.phys_footprint_bytes, bm.working_set_bytes].some((v) => Number.isFinite(v))) {
+    lines.push(`- **Benchmark runner memory**: rss=${formatBytesMiB(bm.rss_bytes ?? null)}, phys_footprint=${formatBytesMiB(bm.phys_footprint_bytes ?? null)}, working_set=${formatBytesMiB(bm.working_set_bytes ?? null)} (${bm.source})`);
+  }
+  if (barRss) {
+    const budgetText = Number.isFinite(barRss.budgetMiB) ? `${barRss.budgetMiB.toFixed(2)} MiB` : `${toMiB(MAX_BAR_STEADY_RSS_BYTES).toFixed(2)} MiB`;
+    lines.push(`- **Direct \`sparkflow-bar\` steady memory** (budget <= ${budgetText}): rssBytes=${formatBytesMiB(barRss.rssBytes)}, physFootprintBytes=${formatBytesMiB(barRss.physFootprintBytes)}, workingSetBytes=${formatBytesMiB(barRss.workingSetBytes)}, render=${formatMs(barRss.renderMs)}, source=${barRss.source}`);
+  }
+  if (pluginE2E?.wasmConverter && Number.isFinite(pluginE2E.wasmConverter.firstBatchMs)) {
+    const wc = pluginE2E.wasmConverter;
+    lines.push(`- **Warm \`sparkflow-wasm-host\` first-batch latency**: ${formatMs(wc.firstBatchMs)} (target <= ${wc.firstBatchTargetMs ?? WARM_PLUGIN_TARGET_MS}ms, hard cap <= ${wc.firstBatchHardCapMs ?? WARM_PLUGIN_HARD_CAP_MS}ms)`);
+  }
   if (studioExit) lines.push(`- **\`sparkflow-studio\` cold-path exit**: mode=\`${studioExit.mode}\`, authenticated=${studioExit.authenticated}, methods=${studioExit.methodsCalled.join(',')}, exitedCleanly=${studioExit.exitedCleanly}, processGone=${studioExit.processGone}, ipcCleaned=${studioExit.ipcCleaned}`);
+  if (scriptHost) lines.push(`- **\`sparkflow-script-host\` smoke**: mode=\`${scriptHost.mode}\`, binaryVerified=${scriptHost.binaryVerified}, badTokenRejected=${scriptHost.badTokenRejected}, authenticated=${scriptHost.authenticated}, pingVerified=${scriptHost.pingVerified}, unauthorizedExecDenied=${scriptHost.unauthorizedExecDenied}, exitedCleanly=${scriptHost.exitedCleanly}, processGone=${scriptHost.processGone}`);
   lines.push('', '| Metric | p50 (ms) | p95 (ms) | p99 (ms) | Budget (ms) | Status |', '|---|---:|---:|---:|---:|---|');
   for (const m of benchmark.metrics) {
     lines.push(`| ${m.name} | ${m.percentile.p50_ms.toFixed(3)} | ${m.percentile.p95_ms.toFixed(3)} | ${m.percentile.p99_ms.toFixed(3)} | ${Number.isFinite(m.budget_ms) ? m.budget_ms.toFixed(3) : 'n/a'} | ${m.passed ? 'PASS' : 'FAIL'} |`);
@@ -1064,7 +896,7 @@ export function formatMarkdownSummary(result) {
       `- \`starter.timestamp\`: ${pluginE2E.timestamp.queriesChecked} queries verified (1700000000 -> \`${pluginE2E.timestamp.isoUtc}\`)`,
       `- \`starter.dev-tools\`: ${pluginE2E.devTools.queriesChecked} queries verified (menu, b64, url, color + mods/autocomplete/text.copy/quicklookurl/variables)`,
       `- \`starter.uuid-generator\`: ${pluginE2E.uuidGenerator.invocations} runs verified (RFC-4122 UUIDv4, distinct=${pluginE2E.uuidGenerator.distinctUuids})`,
-      `- \`starter.wasm-unit-converter\`: mode=\`${wc.mode}\` (${wc.queriesChecked} queries, staleDrop=${wc.staleDropVerified}, invoke=${wc.invokeVerified}, workflowHash=${wc.workflowHashVerified}, tamperedWorkflowHashRejected=${wc.tamperedWorkflowHashRejected}, tamperedLockRejected=${wc.tamperedLockRejected}, childCleanup=${wc.childCleanupVerified}, ${wc.wasmBytes}B)`,
+      `- \`starter.wasm-unit-converter\`: mode=\`${wc.mode}\` (${wc.queriesChecked} queries, firstBatchMs=${formatMs(wc.firstBatchMs)}, staleDrop=${wc.staleDropVerified}, invoke=${wc.invokeVerified}, workflowHash=${wc.workflowHashVerified}, tamperedWorkflowHashRejected=${wc.tamperedWorkflowHashRejected}, tamperedLockRejected=${wc.tamperedLockRejected}, childCleanup=${wc.childCleanupVerified}, ${wc.wasmBytes}B)`,
     );
   }
   lines.push(
@@ -1098,11 +930,12 @@ export async function runDogfoodE2E(rawOptions = {}, { platform = process.platfo
   const plugins = runPluginInstallStep({ repoRoot, workDir, env: isolatedEnv, platform });
   const barRss = runBarRssStep({ binDir, workDir, pluginsDir: plugins.pluginsDir, env: isolatedEnv, platform });
   const studioExit = await runStudioExitStep({ binDir, workDir, env: isolatedEnv, platform });
+  const scriptHost = await runScriptHostSmokeStep({ binDir, workDir, env: isolatedEnv, platform });
   const pluginE2E = await runStarterPluginsE2EStep({ pluginsDir: plugins.pluginsDir, binDir, workDir, env: isolatedEnv, platform });
   const signing = runSigningStep({ binDir, repoRoot, workDir, env: isolatedEnv, platform });
   const homeIsolation = assertHomeUnchanged(homeBefore, env, platform);
 
-  const result = { platform, arch: process.arch, nodeVersion: process.version, workDir, benchmark, cli, barRss, studioExit, plugins, pluginE2E, signing, homeIsolation };
+  const result = { platform, arch: process.arch, nodeVersion: process.version, workDir, benchmark, cli, barRss, studioExit, scriptHost, plugins, pluginE2E, signing, homeIsolation };
   const summary = formatMarkdownSummary(result);
   const reportPath = path.join(workDir, 'dogfood-summary.md');
   const jsonReportPath = path.join(workDir, 'dogfood-summary.json');

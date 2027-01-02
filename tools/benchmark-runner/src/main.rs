@@ -22,6 +22,9 @@ const SEARCH_BUDGET_MS: f64 = 5.0;
 const FULL_SEARCH_BUDGET_MS: f64 = 15.0;
 const SELECTION_BUDGET_MS: f64 = 8.0;
 const KEYBOARD_BUDGET_MS: f64 = 20.0;
+const STEADY_CLIPBOARD_ENTRIES: usize = 256;
+const STEADY_TURNS: usize = 64;
+const STEADY_TURN_BUDGET_MS: f64 = 15.0;
 const PLUGIN_COUNT: usize = 100;
 const PLUGIN_BATCHES: usize = 4;
 const PLUGIN_TIMEOUT: Duration = Duration::from_millis(120);
@@ -43,10 +46,22 @@ struct BenchmarkMetric {
     detail: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 struct MemoryBaseline {
     rss_bytes: Option<u64>,
+    phys_footprint_bytes: Option<u64>,
+    working_set_bytes: Option<u64>,
     source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SteadyStateSummary {
+    clipboard_entries: usize,
+    turns: usize,
+    queries_executed: usize,
+    selection_moves: usize,
+    snapshots_validated: usize,
+    memory: MemoryBaseline,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -58,6 +73,7 @@ struct BenchmarkReport {
     enforce: bool,
     metrics: Vec<BenchmarkMetric>,
     memory: MemoryBaseline,
+    steady_state: SteadyStateSummary,
     fuzzy_queries_exercised: FuzzyCoverage,
     plugin_fanout: PluginFanoutSummary,
     passed: bool,
@@ -282,13 +298,15 @@ fn run_benchmarks(enforce: bool) -> BenchmarkReport {
     );
     let selection_metric = measure_selection_latency(&fixtures);
     let keyboard_metric = measure_keyboard_latency();
+    let (steady_metric, steady_state) = measure_steady_state_multiturn(&fixtures[..5_000]);
     let (plugin_metric, plugin_fanout) = measure_plugin_fanout();
-    let memory = memory_baseline();
+    let memory = steady_state.memory.clone();
     let metrics = vec![
         hot_metric,
         full_metric,
         selection_metric,
         keyboard_metric,
+        steady_metric,
         plugin_metric,
     ];
     let fuzzy_queries_exercised = FuzzyCoverage {
@@ -308,6 +326,7 @@ fn run_benchmarks(enforce: bool) -> BenchmarkReport {
         enforce,
         metrics,
         memory,
+        steady_state,
         fuzzy_queries_exercised,
         plugin_fanout,
         passed,
@@ -542,6 +561,183 @@ fn measure_keyboard_latency() -> BenchmarkMetric {
     }
 }
 
+fn build_smart_clipboard_entries(count: usize) -> Vec<SearchItem> {
+    (0..count)
+        .map(|idx| {
+            let (title, body) = match idx % 4 {
+                0 => (
+                    format!("Clipboard URL #{idx}: https://sparkflow.dev/docs/v1/{idx}"),
+                    format!(
+                        "clipboard url link https://sparkflow.dev/docs/v1/{idx}?tab=runtime&seq={idx} smart-clipboard"
+                    ),
+                ),
+                1 => (
+                    format!("Clipboard JSON #{idx}: workflow-manifest-{idx}"),
+                    format!(
+                        "{{\"id\":\"clip-{idx}\",\"kind\":\"snippet\",\"policy\":\"v1\",\"note\":\"smart-clipboard-json-{idx}\"}}"
+                    ),
+                ),
+                2 => (
+                    format!("剪贴板会议纪要 #{idx} 🚀"),
+                    format!(
+                        "会议纪要 剪贴板 Smart Clipboard 项目进度 发布检查清单 #{idx} ワークフロー"
+                    ),
+                ),
+                _ => (
+                    format!("Clipboard Snippet #{idx}: cargo test --release"),
+                    format!(
+                        "cargo test -p sparkflow-bar --release -- --test-threads=2 # clip-{idx} smart-clipboard"
+                    ),
+                ),
+            };
+            let mut item = SearchItem::new(format!("clipboard-{idx}"), title, body);
+            item.source = "clipboard".to_owned();
+            item.use_count = (idx as u32) % 9;
+            item.last_used_unix_ms = 1_700_000_500_000_u64.saturating_sub(idx as u64 * 1_000);
+            item
+        })
+        .collect()
+}
+
+fn build_results_snapshot(
+    state: &KeyboardState,
+    results: &[SearchResult],
+    sequence: u64,
+) -> UiStateSnapshot {
+    let items: Vec<String> = results
+        .iter()
+        .take(24)
+        .map(|entry| entry.item.title.clone())
+        .collect();
+    let selected = state.selected_index.min(items.len().saturating_sub(1));
+    let (selected_title, selected_source) = results
+        .get(selected)
+        .map(|entry| (entry.item.title.clone(), entry.item.source.clone()))
+        .unwrap_or_else(|| ("No results".to_owned(), "core".to_owned()));
+    let list = List {
+        common: PrimitiveCommon::new("steady-list", "Steady state results"),
+        items,
+        selected_index: selected,
+        empty_label: "No results".to_owned(),
+    };
+    let root = SemanticNode::new("root", "Sparkflow steady launcher", Component::List(list))
+        .with_children(vec![SemanticNode::new(
+            "selected-item",
+            selected_title.clone(),
+            Component::ListItem(ListItem {
+                common: PrimitiveCommon::new("selected-item", selected_title.clone()),
+                title: selected_title,
+                subtitle: Some(selected_source),
+                status: None,
+            }),
+        )]);
+    UiStateSnapshot {
+        protocol_version: 1,
+        sequence,
+        keyboard: state.clone(),
+        capabilities: UiCapabilities::default(),
+        root,
+        execution: None,
+    }
+}
+
+fn measure_steady_state_multiturn(
+    hot_fixtures: &[Candidate],
+) -> (BenchmarkMetric, SteadyStateSummary) {
+    let clipboard_items = build_smart_clipboard_entries(STEADY_CLIPBOARD_ENTRIES);
+    let retained_clipboard_payloads: Vec<String> = clipboard_items
+        .iter()
+        .map(|item| format!("{}\n{}", item.title, item.content))
+        .collect();
+    let mut combined_items = Vec::with_capacity(hot_fixtures.len() + clipboard_items.len());
+    combined_items.extend(hot_fixtures.iter().map(to_search_item));
+    combined_items.extend(clipboard_items);
+
+    let engine = SearchEngine::new(combined_items, 64);
+    let hot_queries = ["workflow", "文件 整理", "build rls", "🚀"];
+    let clipboard_queries = [
+        "https://sparkflow.dev/docs",
+        "smart-clipboard-json",
+        "会议纪要",
+        "cargo test -p sparkflow-bar",
+    ];
+
+    let mut samples = Vec::with_capacity(STEADY_TURNS);
+    let mut queries_executed = 0usize;
+    let mut selection_moves = 0usize;
+    let mut snapshots_validated = 0usize;
+    let mut clipboard_hits = 0usize;
+
+    for turn in 0..STEADY_TURNS {
+        let hot_q = hot_queries[turn % hot_queries.len()];
+        let clip_q = clipboard_queries[turn % clipboard_queries.len()];
+        let started = Instant::now();
+
+        let hot_resp = engine.query(hot_q, QUERY_LIMIT);
+        assert!(
+            !hot_resp.results.is_empty(),
+            "steady-state hot query {hot_q:?} returned no results"
+        );
+        queries_executed += 1;
+
+        let clip_resp = engine.query(clip_q, QUERY_LIMIT);
+        assert!(
+            !clip_resp.results.is_empty(),
+            "steady-state clipboard query {clip_q:?} returned no results"
+        );
+        if clip_resp
+            .results
+            .iter()
+            .any(|res| res.item.source == "clipboard")
+        {
+            clipboard_hits += 1;
+        }
+        queries_executed += 1;
+
+        let count = clip_resp.results.len().max(1);
+        let mut reducer = KeyboardReducer::new(KeyboardState::new(KeyboardMode::List, count, 0));
+        for key in [Key::Down, Key::Down, Key::Up] {
+            black_box(reducer.dispatch(key));
+            selection_moves += 1;
+        }
+        let snapshot = build_results_snapshot(reducer.state(), &clip_resp.results, turn as u64 + 1);
+        if validate_snapshot(&snapshot, &snapshot_limits()).is_ok() {
+            snapshots_validated += 1;
+        }
+        black_box(hot_resp.results.len() + clip_resp.results.len());
+        samples.push(started.elapsed());
+    }
+
+    black_box(&retained_clipboard_payloads);
+    let memory = memory_baseline();
+    let percentile = summarize(&samples);
+    let passed = snapshots_validated == STEADY_TURNS
+        && clipboard_hits == STEADY_TURNS
+        && percentile.p95_ms <= STEADY_TURN_BUDGET_MS;
+    let detail = format!(
+        "{STEADY_TURNS} turns ({STEADY_CLIPBOARD_ENTRIES} Smart Clipboard entries + {} hot items, {queries_executed} queries, {selection_moves} selection moves, {snapshots_validated}/{STEADY_TURNS} snapshots)",
+        hot_fixtures.len()
+    );
+    let summary = SteadyStateSummary {
+        clipboard_entries: STEADY_CLIPBOARD_ENTRIES,
+        turns: STEADY_TURNS,
+        queries_executed,
+        selection_moves,
+        snapshots_validated,
+        memory,
+    };
+    (
+        BenchmarkMetric {
+            name: "steady_state_multiturn_clipboard_256".to_owned(),
+            percentile,
+            budget_ms: Some(STEADY_TURN_BUDGET_MS),
+            passed,
+            detail,
+        },
+        summary,
+    )
+}
+
 fn measure_plugin_fanout() -> (BenchmarkMetric, PluginFanoutSummary) {
     let mut samples = Vec::with_capacity(PLUGIN_BATCHES);
     let mut summary = PluginFanoutSummary {
@@ -651,17 +847,41 @@ fn duration_ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_vm_rss_bytes(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return (kib > 0).then(|| kib.saturating_mul(1024));
+        }
+    }
+    None
+}
+
 fn memory_baseline() -> MemoryBaseline {
     #[cfg(target_os = "linux")]
     {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+            && let Some(bytes) = parse_linux_vm_rss_bytes(&status)
+        {
+            return MemoryBaseline {
+                rss_bytes: Some(bytes),
+                phys_footprint_bytes: None,
+                working_set_bytes: None,
+                source: "linux:/proc/self/status VmRSS".to_owned(),
+            };
+        }
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
             && let Some(pages) = statm
                 .split_whitespace()
                 .nth(1)
                 .and_then(|value| value.parse::<u64>().ok())
+                .filter(|pages| *pages > 0)
         {
             return MemoryBaseline {
                 rss_bytes: Some(pages.saturating_mul(4096)),
+                phys_footprint_bytes: None,
+                working_set_bytes: None,
                 source: "linux:/proc/self/statm rss".to_owned(),
             };
         }
@@ -678,26 +898,39 @@ fn memory_baseline() -> MemoryBaseline {
         && output.status.success()
         && let Ok(text) = String::from_utf8(output.stdout)
         && let Ok(bytes) = text.trim().parse::<u64>()
+        && bytes > 0
     {
         return MemoryBaseline {
-            rss_bytes: Some(bytes),
+            rss_bytes: None,
+            phys_footprint_bytes: None,
+            working_set_bytes: Some(bytes),
             source: "powershell:WorkingSet64".to_owned(),
         };
     }
+    #[cfg(not(windows))]
     if let Ok(output) = Command::new("ps").args(["-o", "rss=", "-p", &pid]).output()
         && output.status.success()
         && let Ok(text) = String::from_utf8(output.stdout)
         && let Ok(kib) = text.trim().parse::<u64>()
+        && kib > 0
     {
         return MemoryBaseline {
             rss_bytes: Some(kib.saturating_mul(1024)),
+            phys_footprint_bytes: None,
+            working_set_bytes: None,
             source: "ps:rss".to_owned(),
         };
     }
     MemoryBaseline {
         rss_bytes: None,
+        phys_footprint_bytes: None,
+        working_set_bytes: None,
         source: "unavailable".to_owned(),
     }
+}
+
+fn format_opt_bytes(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "n/a".to_owned(), |value| format!("{value} bytes"))
 }
 
 fn print_markdown(report: &BenchmarkReport) {
@@ -718,17 +951,27 @@ fn print_markdown(report: &BenchmarkReport) {
             status
         );
     }
-    let memory = report.memory.rss_bytes.map_or_else(
-        || "unavailable".to_owned(),
-        |bytes| format!("{bytes} bytes"),
-    );
     println!(
         "Fuzzy queries exercised: total={} CJK={} ASCII={}",
         report.fuzzy_queries_exercised.total,
         report.fuzzy_queries_exercised.cjk,
         report.fuzzy_queries_exercised.ascii
     );
-    println!("\nMemory baseline: {memory} ({})", report.memory.source);
+    println!(
+        "Steady-state multi-turn: clipboard_entries={} turns={} queries={} selection_moves={} snapshots={}",
+        report.steady_state.clipboard_entries,
+        report.steady_state.turns,
+        report.steady_state.queries_executed,
+        report.steady_state.selection_moves,
+        report.steady_state.snapshots_validated
+    );
+    println!(
+        "\nMemory baseline: rss={} phys_footprint={} working_set={} ({})",
+        format_opt_bytes(report.memory.rss_bytes),
+        format_opt_bytes(report.memory.phys_footprint_bytes),
+        format_opt_bytes(report.memory.working_set_bytes),
+        report.memory.source
+    );
     println!("Overall: {}", if report.passed { "PASS" } else { "FAIL" });
 }
 
@@ -817,5 +1060,37 @@ mod tests {
         let state = KeyboardState::new(KeyboardMode::List, fixtures.len(), 0);
         let snapshot = build_snapshot(&state, &fixtures, 1);
         assert!(validate_snapshot(&snapshot, &snapshot_limits()).is_ok());
+    }
+
+    #[test]
+    fn steady_state_multiturn_exercises_256_clipboard_entries_and_distinct_memory() {
+        let fixtures = generate_fixtures();
+        let (metric, summary) = measure_steady_state_multiturn(&fixtures[..5_000]);
+        assert_eq!(metric.name, "steady_state_multiturn_clipboard_256");
+        assert_eq!(summary.clipboard_entries, 256);
+        assert_eq!(summary.turns, STEADY_TURNS);
+        assert_eq!(summary.queries_executed, STEADY_TURNS * 2);
+        assert_eq!(summary.selection_moves, STEADY_TURNS * 3);
+        assert_eq!(summary.snapshots_validated, STEADY_TURNS);
+        assert!(metric.percentile.samples == STEADY_TURNS);
+        #[cfg(windows)]
+        {
+            assert!(summary.memory.working_set_bytes.unwrap_or(0) > 0);
+            assert_eq!(summary.memory.rss_bytes, None);
+            assert_eq!(summary.memory.phys_footprint_bytes, None);
+        }
+        #[cfg(unix)]
+        {
+            assert!(summary.memory.rss_bytes.unwrap_or(0) > 0);
+            assert_eq!(summary.memory.working_set_bytes, None);
+        }
+    }
+
+    #[test]
+    fn parse_linux_vm_rss_bytes_parses_kib_and_rejects_zero() {
+        let sample = "Name:\tsparkflow\nVmPeak:\t100000 kB\nVmRSS:\t42000 kB\n";
+        assert_eq!(parse_linux_vm_rss_bytes(sample), Some(42_000 * 1024));
+        assert_eq!(parse_linux_vm_rss_bytes("VmRSS:\t0 kB\n"), None);
+        assert_eq!(parse_linux_vm_rss_bytes("Name:\tempty\n"), None);
     }
 }

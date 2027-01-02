@@ -32,13 +32,13 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked \
-            -p sparkflow-bar \
-            -p sparkflow-helper \
-            -p sparkflow-wasm-host \
-            -p sparkflow-script-host \
-            -p sparkflow-studio \
-            -p sparkflow-package-signer \
-            -p sparkflow-benchmark-runner
+            --bin sparkflow-bar \
+            --bin sparkflow-helper \
+            --bin sparkflow-wasm-host \
+            --bin sparkflow-script-host \
+            --bin sparkflow-studio \
+            --bin sparkflow-package-signer \
+            --bin sparkflow-benchmark-runner
       - name: Run dogfood E2E harness unit tests
         shell: bash
         run: |
