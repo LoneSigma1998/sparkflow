@@ -885,4 +885,6 @@ mod tests;
 #[cfg(test)]
 mod tests_deadline;
 #[cfg(test)]
+mod tests_effect_floor;
+#[cfg(test)]
 mod tests_grant_token;

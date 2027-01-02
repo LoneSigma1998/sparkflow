@@ -764,7 +764,7 @@ fn static_allowed_token_is_rejected_for_fs_delete_irreversible_reversible_and_ri
 
     let now = unix_now_ms();
 
-    // 1. `fs.delete` (manifest sensitive: false, request sensitive: false, effect: Reversible):
+    // 1. `fs.delete` (manifest sensitive: false, request sensitive: false, effect: Irreversible):
     //    - `static_allowed` token (even with sensitive: true) MUST be rejected fail-closed.
     //    - `user_approved` token with sensitive: false MUST be rejected (host enforces sensitive=true).
     //    - `user_approved` token with sensitive: true succeeds ONCE, replay rejected.
@@ -793,7 +793,7 @@ fn static_allowed_token_is_rejected_for_fs_delete_irreversible_reversible_and_ri
         capability: "fs.delete".to_owned(),
         canonical_params_digest: del_digest,
         resource_scope: del_resource.clone(),
-        effect: "reversible".to_owned(),
+        effect: "irreversible".to_owned(),
         sensitive: true,
         batch: false,
         cross_boundary_write: false,
@@ -808,7 +808,7 @@ fn static_allowed_token_is_rejected_for_fs_delete_irreversible_reversible_and_ri
             del_req("del-static"),
             CapabilityAuthorization {
                 grant_id: Some("g-del".to_owned()),
-                effect: CoreEffectClass::Reversible,
+                effect: CoreEffectClass::Irreversible,
                 sensitive: false,
                 resource: Some(del_resource.clone()),
                 approved_grants: vec![del_base.sign(&host.session_token)],
@@ -828,7 +828,7 @@ fn static_allowed_token_is_rejected_for_fs_delete_irreversible_reversible_and_ri
             del_req("del-sens-false"),
             CapabilityAuthorization {
                 grant_id: Some("g-del".to_owned()),
-                effect: CoreEffectClass::Reversible,
+                effect: CoreEffectClass::Irreversible,
                 sensitive: false,
                 resource: Some(del_resource.clone()),
                 approved_grants: vec![del_spoof_sens.sign(&host.session_token)],
@@ -847,7 +847,7 @@ fn static_allowed_token_is_rejected_for_fs_delete_irreversible_reversible_and_ri
             del_req("del-ok"),
             CapabilityAuthorization {
                 grant_id: Some("g-del".to_owned()),
-                effect: CoreEffectClass::Reversible,
+                effect: CoreEffectClass::Irreversible,
                 sensitive: false,
                 resource: Some(del_resource.clone()),
                 approved_grants: vec![del_tok.clone()],
@@ -862,7 +862,7 @@ fn static_allowed_token_is_rejected_for_fs_delete_irreversible_reversible_and_ri
                 del_req("del-replay"),
                 CapabilityAuthorization {
                     grant_id: Some("g-del".to_owned()),
-                    effect: CoreEffectClass::Reversible,
+                    effect: CoreEffectClass::Irreversible,
                     sensitive: false,
                     resource: Some(del_resource),
                     approved_grants: vec![del_tok],
