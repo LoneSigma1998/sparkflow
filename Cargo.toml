@@ -69,3 +69,17 @@ opt-level = 2
 
 [profile.dev.package.wasmtime-internal-cranelift]
 opt-level = 2
+
+# Keep SHA-256 hardware-accelerated/optimized in dev builds so single-handle
+# interpreter & package verification stays sub-millisecond inside the 120ms cap.
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.digest]
+opt-level = 2
+
+[profile.dev.package.block-buffer]
+opt-level = 2
+
+[profile.dev.package.cpufeatures]
+opt-level = 2

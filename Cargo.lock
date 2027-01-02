@@ -1788,6 +1788,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "sparkflow-core-control-plane",
  "sparkflow-core-kernel",
  "sparkflow-core-protocol",

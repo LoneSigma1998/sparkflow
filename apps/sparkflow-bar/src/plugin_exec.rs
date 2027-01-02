@@ -52,6 +52,7 @@ pub(super) const MAX_ACTIVE_CHILDREN: usize = 128;
 
 type SessionSlot<S> = Arc<Mutex<Option<S>>>;
 type SessionMap<K, S> = Mutex<BTreeMap<K, SessionSlot<S>>>;
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 type ScriptSessionSlot = SessionSlot<ScriptHostSession>;
 type WasmSessionSlot = SessionSlot<WasmHostSession>;
 

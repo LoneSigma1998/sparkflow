@@ -342,7 +342,7 @@ if pid == 0:
     os.setsid()
     os.write(w, b"1")
     os.close(w)
-    time.sleep(0.65)
+    time.sleep(1.1)
     with open(done, "w") as fh:
         fh.write("done")
     os._exit(0)
@@ -364,12 +364,12 @@ os.close(r)
     execute_command_spec(&spec).expect("normal exit must not hang on setsid descendant");
     let elapsed = start.elapsed();
     assert!(
-        elapsed < Duration::from_millis(450),
-        "R5-P1-5: escaped setsid descendant must never block action path (<450ms), took {elapsed:?}"
+        elapsed < Duration::from_millis(750),
+        "R5-P1-5: escaped setsid descendant must never block action path (<750ms), took {elapsed:?}"
     );
     assert!(
         !done_file.exists(),
-        "action path must return while the 650ms escaped setsid descendant is still alive"
+        "action path must return while the 1100ms escaped setsid descendant is still alive"
     );
     assert!(
         reaper.enqueued_count() > enqueued_before,

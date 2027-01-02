@@ -10,6 +10,7 @@ description = "Sparkflow hot-path desktop launcher binary linking core-kernel an
 arc-swap = "1.7"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sparkflow-core-control-plane = { version = "0.1.0", path = "../../crates/core-control-plane" }
 sparkflow-core-kernel = { version = "0.1.0", path = "../../crates/core-kernel" }
 sparkflow-core-protocol = { version = "0.1.0", path = "../../crates/core-protocol" }
