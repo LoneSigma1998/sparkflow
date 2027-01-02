@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use sparkflow_core_kernel::{ExecutionEffect, GrantApprovalSource};
 
 use crate::plugins::plugin_integrity::plugin_interpreter::{FrozenScriptFile, ResolvedInterpreter};
 use crate::plugins::plugin_integrity::sha256_hex;
@@ -17,6 +18,7 @@ use crate::plugins::plugin_invoke::effect_to_wire_str;
 use crate::plugins::{InstalledPlugin, PluginError};
 
 const MAC_KEY_DOMAIN: &[u8] = b"sparkflow.script-host.grant-mac.v1\0";
+const GRANT_CLAIMS_MAC_DOMAIN: &[u8] = b"sparkflow.script-host.core-grant-claims.v2\0";
 const WORKFLOW_SCHEMA: &str = "sparkflow.script-host.workflow.v2";
 const QUERY_ENV_KEY: &str = "SPARKFLOW_QUERY";
 pub(crate) const SCRIPT_HOST_POLICY_VERSION: &str = "sparkflow.script-host.policy.v1";
@@ -34,6 +36,7 @@ pub(crate) enum HostFileIdentity {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct CoreGrantClaims {
     pub grant_id: String,
+    pub approval_source: GrantApprovalSource,
     pub workflow_hash: String,
     pub dependency_lock_hash: String,
     pub program_digest: String,
@@ -173,6 +176,83 @@ fn frozen_script_identity(frozen_script: &FrozenScriptFile) -> HostFileIdentity 
     }
 }
 
+/// Derives [`GrantApprovalSource`] strictly from `grant_id` (`P1-9`):
+/// - `user-grant-<id>` -> `GrantApprovalSource::UserApproved`
+/// - `external-static:<id>` -> `GrantApprovalSource::StaticAllowed`
+/// - anything else -> fail-closed error.
+pub(crate) fn approval_source_for_grant_id(
+    grant_id: &str,
+) -> Result<GrantApprovalSource, PluginError> {
+    let trimmed = grant_id.trim();
+    if trimmed.is_empty() || trimmed != grant_id || trimmed.chars().any(char::is_control) {
+        return Err(PluginError::Execution(
+            "invalid script-host grant_id".into(),
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("user-grant-")
+        && !rest.is_empty()
+    {
+        return Ok(GrantApprovalSource::UserApproved);
+    }
+    if let Some(rest) = trimmed.strip_prefix("external-static:")
+        && !rest.is_empty()
+    {
+        return Ok(GrantApprovalSource::StaticAllowed);
+    }
+    Err(PluginError::Execution(format!(
+        "unrecognized grant_id provenance prefix `{trimmed}`"
+    )))
+}
+
+/// Validates that `raw` is a local path (rejecting Windows UNC shares and
+/// Win32/NT device paths fail-closed) and strips `\\?\` strictly for local
+/// drive paths matching `\\?\[A-Za-z]:\` (`P1-9`).
+pub(crate) fn validate_and_strip_local_path(raw: &str) -> Result<&str, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("invalid script path");
+    }
+    if trimmed.starts_with(r"\??\") || trimmed.starts_with("/??/") {
+        return Err("Windows UNC and Win32 device paths are forbidden");
+    }
+    if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return Ok(rest);
+        }
+        return Err("Windows UNC and Win32 device paths are forbidden");
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\\' | b'/') && matches!(bytes[1], b'\\' | b'/') {
+        return Err("Windows UNC and Win32 device paths are forbidden");
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn script_resource_uri(raw: &str) -> Result<String, PluginError> {
+    let stripped =
+        validate_and_strip_local_path(raw).map_err(|msg| PluginError::Execution(msg.into()))?;
+    let normalized = stripped.replace('\\', "/");
+    let body = normalized.trim_start_matches('/');
+    if body.is_empty() {
+        return Err(PluginError::Execution("invalid script path".into()));
+    }
+    Ok(format!("script://{body}"))
+}
+
+fn canonical_claims_mac_preimage(claims: &CoreGrantClaims) -> Result<Vec<u8>, PluginError> {
+    let canonical =
+        serde_json::to_vec(claims).map_err(|e| PluginError::Execution(e.to_string()))?;
+    let mut preimage = Vec::with_capacity(GRANT_CLAIMS_MAC_DOMAIN.len() + canonical.len());
+    preimage.extend_from_slice(GRANT_CLAIMS_MAC_DOMAIN);
+    preimage.extend_from_slice(&canonical);
+    Ok(preimage)
+}
+
 /// Mints and HMAC-SHA256 signs a short-lived single-use [`CoreGrantToken`] bound
 /// to every security dimension verified by `sparkflow-script-host`.
 #[allow(clippy::too_many_arguments)]
@@ -186,11 +266,23 @@ pub(crate) fn mint_core_grant_token(
     query: Option<&str>,
     env: &BTreeMap<String, String>,
 ) -> Result<CoreGrantToken, PluginError> {
+    let approval_source = approval_source_for_grant_id(grant_id)?;
+    let requires_user_approval = plugin.trust.effect != ExecutionEffect::Pure
+        || plugin.trust.sensitive
+        || plugin.trust.batch
+        || plugin.trust.cross_boundary_write;
+    if requires_user_approval && approval_source != GrantApprovalSource::UserApproved {
+        return Err(PluginError::Execution(
+            "non-pure or risk-flagged script plugin requires user-approved grant".into(),
+        ));
+    }
+
     let program_canon = std::fs::canonicalize(&resolved_interp.canonical_path)
         .unwrap_or_else(|_| resolved_interp.canonical_path.clone());
     let program_str = program_canon.to_str().ok_or_else(|| {
         PluginError::Execution("resolved interpreter path must be valid UTF-8".into())
     })?;
+    validate_and_strip_local_path(program_str).map_err(|msg| PluginError::Execution(msg.into()))?;
     let program_digest = resolved_interp
         .sha256
         .strip_prefix("sha256:")
@@ -201,6 +293,7 @@ pub(crate) fn mint_core_grant_token(
     let script_canon =
         std::fs::canonicalize(frozen_script.path()).unwrap_or_else(|_| frozen_script.path().into());
     let script_path_str = script_canon.to_string_lossy().into_owned();
+    let resource = script_resource_uri(&script_path_str)?;
     let script_identity = Some(frozen_script_identity(frozen_script));
     let script_sha256 = frozen_script.sha256_hex();
 
@@ -241,23 +334,9 @@ pub(crate) fn mint_core_grant_token(
         &serde_json::to_vec(&workflow_doc).map_err(|e| PluginError::Execution(e.to_string()))?,
     );
     let dependency_lock_hash = normalized_lock_hex(plugin)?;
-    let trimmed_script = script_path_str.trim();
-    let without_verbatim = trimmed_script
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| trimmed_script.strip_prefix(r"\\?\unc\"))
-        .map(|rest| format!("unc/{rest}"))
-        .unwrap_or_else(|| {
-            trimmed_script
-                .strip_prefix(r"\\?\")
-                .unwrap_or(trimmed_script)
-                .to_owned()
-        });
-    let resource = format!(
-        "script://{}",
-        without_verbatim.replace('\\', "/").trim_start_matches('/')
-    );
     let claims = CoreGrantClaims {
         grant_id: grant_id.to_owned(),
+        approval_source,
         workflow_hash,
         dependency_lock_hash,
         program_digest,
@@ -274,11 +353,113 @@ pub(crate) fn mint_core_grant_token(
         expires_at_unix_ms: now_unix_ms().saturating_add(CORE_GRANT_TTL_MS),
         nonce: generate_nonce_hex()?,
     };
-    let canonical =
-        serde_json::to_vec(&claims).map_err(|e| PluginError::Execution(e.to_string()))?;
-    let mac = hmac_sha256(grant_mac_key, &canonical);
+    let preimage = canonical_claims_mac_preimage(&claims)?;
+    let mac = hmac_sha256(grant_mac_key, &preimage);
     Ok(CoreGrantToken {
         claims,
         mac_hex: hex::encode(mac),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_source_derives_strictly_from_grant_id_and_fails_closed() {
+        assert_eq!(
+            approval_source_for_grant_id("user-grant-1").expect("user grant"),
+            GrantApprovalSource::UserApproved
+        );
+        assert_eq!(
+            approval_source_for_grant_id("external-static:1:plugin://demo/pure")
+                .expect("static grant"),
+            GrantApprovalSource::StaticAllowed
+        );
+        for bad in [
+            "",
+            "   ",
+            "user-grant-",
+            "external-static:",
+            "grant-1",
+            "forged-grant-42",
+            "user-grant-1\n",
+            " user-grant-1",
+        ] {
+            assert!(
+                approval_source_for_grant_id(bad).is_err(),
+                "expected grant_id `{bad:?}` to fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn script_resource_uri_accepts_local_verbatim_and_rejects_unc_and_device_paths() {
+        assert_eq!(
+            script_resource_uri(r"\\?\C:\Users\dev\run.py").expect("local verbatim"),
+            "script://C:/Users/dev/run.py"
+        );
+        assert_eq!(
+            script_resource_uri("/tmp/sf/run.py").expect("unix"),
+            "script://tmp/sf/run.py"
+        );
+        for forbidden in [
+            r"\\?\UNC\srv\share\run.py",
+            r"\\?\unc\srv\share\run.py",
+            r"\\srv\share\run.py",
+            "//srv/share/run.py",
+            r"\\.\PhysicalDrive0",
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\run.py",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\run.py",
+            r"\\?\Pipe\sparkflow-test",
+            r"\??\C:\Users\dev\run.py",
+        ] {
+            assert!(
+                script_resource_uri(forbidden).is_err(),
+                "expected UNC/device path `{forbidden}` to fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn claims_mac_preimage_is_domain_separated_and_binds_approval_source() {
+        let key = [0x42_u8; 32];
+        #[cfg(unix)]
+        let id = HostFileIdentity::Unix { dev: 1, ino: 2 };
+        #[cfg(windows)]
+        let id = HostFileIdentity::Windows {
+            volume_serial: 1,
+            file_index: 2,
+        };
+        let mut claims = CoreGrantClaims {
+            grant_id: "user-grant-9".into(),
+            approval_source: GrantApprovalSource::UserApproved,
+            workflow_hash: "a".repeat(64),
+            dependency_lock_hash: "b".repeat(64),
+            program_digest: "c".repeat(64),
+            program_identity: id,
+            script_identity: Some(id),
+            args_env_digest: "d".repeat(64),
+            effect: "reversible",
+            sensitive: false,
+            batch: false,
+            cross_boundary_write: false,
+            signer: "sparkflow.test".into(),
+            policy_version: SCRIPT_HOST_POLICY_VERSION.into(),
+            resource: "script://tmp/run.py".into(),
+            expires_at_unix_ms: 1_900_000_000_000,
+            nonce: "0".repeat(32),
+        };
+        let pre_user = canonical_claims_mac_preimage(&claims).expect("preimage user");
+        assert!(pre_user.starts_with(GRANT_CLAIMS_MAC_DOMAIN));
+        let mac_user = hmac_sha256(&key, &pre_user);
+
+        claims.approval_source = GrantApprovalSource::StaticAllowed;
+        let pre_static = canonical_claims_mac_preimage(&claims).expect("preimage static");
+        let mac_static = hmac_sha256(&key, &pre_static);
+        assert_ne!(
+            mac_user, mac_static,
+            "mutating approval_source must change HMAC-SHA256 digest"
+        );
+    }
 }

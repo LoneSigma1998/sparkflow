@@ -9,7 +9,7 @@
 //! Any mutation to any field of the trust tuple invalidates grant reuse
 //! fail-closed.
 
-use super::helpers::script_resource;
+use super::helpers::{script_resource, validate_and_strip_local_path};
 use super::sha256::sha256_hex;
 use super::{HostError, ScriptSpec};
 use serde::Serialize;
@@ -135,7 +135,7 @@ pub(crate) fn build_authorized_execution_spec_for_effect(
         })?
         .to_owned();
     let verified_program = open_verified_program(&resolved_program)?;
-    let script_path = discover_script_file(&spec.args);
+    let script_path = discover_script_file(&spec.args)?;
     let script_target = verify_script_target(script_path.as_deref(), &spec.args)?;
     let script_path_str = script_target.path_str;
     let script_digest = script_target.digest;
@@ -308,10 +308,31 @@ fn is_forbidden_sentinel(value: &str) -> bool {
         || value.eq_ignore_ascii_case("sparkflow-script-host")
 }
 
+/// Returns `true` if `program` is `cmd` / `cmd.exe` or a Windows batch file
+/// (`.bat` / `.cmd`), which are unconditionally forbidden fail-closed (`P2-13`).
+pub(crate) fn is_forbidden_windows_shell_or_batch_program(program: &str) -> bool {
+    let trimmed = program.trim();
+    let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    if file_name.eq_ignore_ascii_case("cmd") || file_name.eq_ignore_ascii_case("cmd.exe") {
+        return true;
+    }
+    Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+}
+
+/// Returns `true` if `path` uses a forbidden Windows batch extension (`.bat` / `.cmd`).
+pub(crate) fn is_forbidden_batch_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+}
+
 /// Resolves `program` once against `controlled_path` (never the ambient process
 /// `PATH` or untrusted request `env["PATH"]`), canonicalizes it, and verifies
-/// it is an existing regular executable file. Relative paths and unresolved
-/// binaries fail closed.
+/// it is an existing regular executable file. Relative paths, UNC/device paths,
+/// Windows batch/cmd interpreters, and unresolved binaries fail closed.
 pub fn resolve_controlled_program(
     program: &str,
     controlled_path: &str,
@@ -323,6 +344,12 @@ pub fn resolve_controlled_program(
     {
         return Err(denied("invalid script program"));
     }
+    if is_forbidden_windows_shell_or_batch_program(program) {
+        return Err(denied(format!(
+            "Windows cmd.exe and batch interpreters/scripts (`{program}`) are forbidden"
+        )));
+    }
+    validate_and_strip_local_path(program).map_err(denied)?;
     #[cfg(target_os = "macos")]
     if matches!(program, "sh" | "/bin/sh" | "bash" | "/bin/bash") {
         return resolve_macos_sip_shell(program);
@@ -360,7 +387,7 @@ pub fn resolve_controlled_program(
         }
         #[cfg(windows)]
         if Path::new(program).extension().is_none() {
-            for ext in ["exe", "cmd", "bat", "com"] {
+            for ext in ["exe", "com"] {
                 if let Some(canonical) =
                     try_resolve_candidate(&dir.join(format!("{program}.{ext}")))?
                 {
@@ -435,8 +462,14 @@ fn validate_canonical_executable(path: &Path) -> Result<(), HostError> {
             path.display()
         )));
     }
-    if path.to_str().is_none() {
+    let Some(path_str) = path.to_str() else {
         return Err(denied("resolved script program path must be valid UTF-8"));
+    };
+    validate_and_strip_local_path(path_str).map_err(denied)?;
+    if is_forbidden_windows_shell_or_batch_program(path_str) {
+        return Err(denied(format!(
+            "resolved Windows cmd.exe or batch executable `{path_str}` is forbidden"
+        )));
     }
     let meta = fs::metadata(path).map_err(|e| {
         denied(format!(
@@ -489,7 +522,7 @@ fn is_inline_code_flag(arg: &str) -> bool {
         || arg.eq_ignore_ascii_case("-encodedcommand")
 }
 
-fn discover_script_file(args: &[String]) -> Option<PathBuf> {
+fn discover_script_file(args: &[String]) -> Result<Option<PathBuf>, HostError> {
     let mut index = 0;
     let mut after_double_dash = false;
     while index < args.len() {
@@ -509,17 +542,26 @@ fn discover_script_file(args: &[String]) -> Option<PathBuf> {
                 continue;
             }
         }
-        if !arg.is_empty()
-            && !arg.contains('\0')
-            && let Ok(meta) = fs::metadata(arg)
-            && meta.is_file()
-            && let Ok(canonical) = fs::canonicalize(arg)
-        {
-            return Some(canonical);
+        if !arg.is_empty() && !arg.contains('\0') {
+            if is_forbidden_batch_script(Path::new(arg)) {
+                return Err(denied(format!("Windows batch script `{arg}` is forbidden")));
+            }
+            if (arg.starts_with(r"\\") || arg.starts_with(r"\??\"))
+                && validate_and_strip_local_path(arg).is_err()
+            {
+                return Err(denied("Windows UNC and Win32 device paths are forbidden"));
+            }
+            if validate_and_strip_local_path(arg).is_ok()
+                && let Ok(meta) = fs::metadata(arg)
+                && meta.is_file()
+                && let Ok(canonical) = fs::canonicalize(arg)
+            {
+                return Ok(Some(canonical));
+            }
         }
         index += 1;
     }
-    None
+    Ok(None)
 }
 
 struct VerifiedScriptTarget {
@@ -544,6 +586,12 @@ fn verify_script_target(
         });
     };
     let path_str = path.to_string_lossy().into_owned();
+    validate_and_strip_local_path(&path_str).map_err(denied)?;
+    if is_forbidden_batch_script(path) {
+        return Err(denied(format!(
+            "Windows batch script `{path_str}` is forbidden"
+        )));
+    }
     match open_verified_file(path, false, MAX_SCRIPT_FILE_BYTES) {
         Ok(verified) => {
             let digest = verified.sha256.clone();

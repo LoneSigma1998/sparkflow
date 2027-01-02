@@ -6,7 +6,10 @@
 //!   owner-only DACL, and bounded overlapped I/O timeouts.
 
 use crate::HostError;
+#[cfg(unix)]
 use crate::helpers::unique_suffix;
+#[cfg(windows)]
+use crate::helpers::windows_pipe_endpoint;
 #[cfg(unix)]
 use std::fs;
 use std::io::{self, Read, Write};
@@ -18,11 +21,11 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 #[cfg(windows)]
-use sparkflow_script_runtime::windows_pipe::{
-    NamedPipeStream, WindowsPipeListener, resolve_script_host_pipe_path,
-};
+use sparkflow_script_runtime::windows_pipe::{NamedPipeStream, WindowsPipeListener};
 
 pub(crate) struct HostListener {
     #[cfg(unix)]
@@ -55,11 +58,9 @@ impl HostListener {
     #[cfg(windows)]
     pub(crate) fn bind(
         parent_dir: Option<&Path>,
-        counter: u64,
+        _counter: u64,
     ) -> Result<(Self, PathBuf), HostError> {
-        let unique_id = (unique_suffix() as u64).wrapping_add(counter);
-        let pipe_path = resolve_script_host_pipe_path(parent_dir, std::process::id(), unique_id)
-            .map_err(|err| HostError::Protocol(err.to_string()))?;
+        let pipe_path = windows_pipe_endpoint(parent_dir)?;
         let listener = WindowsPipeListener::bind(&pipe_path).map_err(|err| {
             if err.kind() == io::ErrorKind::PermissionDenied {
                 HostError::Protocol(err.to_string())
@@ -170,6 +171,81 @@ impl HostStream {
     pub(crate) fn set_write_timeout(&mut self, timeout: Option<Duration>) -> Result<(), HostError> {
         self.inner.set_write_timeout(timeout);
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn read_interruptible_until(
+        &self,
+        buf: &mut [u8],
+        poll_slice: Duration,
+        deadline: Option<Instant>,
+        should_stop: impl Fn() -> bool,
+    ) -> io::Result<usize> {
+        self.inner
+            .read_interruptible_until(buf, poll_slice, deadline, should_stop)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn server_pid(&self) -> io::Result<u32> {
+        self.inner.server_pid()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn server_pid(&self) -> io::Result<u32> {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: `pid` is a valid stack buffer of size `len` for `getsockopt(LOCAL_PEERPID)`.
+        let res = unsafe {
+            libc::getsockopt(
+                self.inner.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut len,
+            )
+        };
+        if res != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        u32::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| io::Error::other("kernel reported invalid Unix peer PID"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn server_pid(&self) -> io::Result<u32> {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `cred` is a valid stack buffer of size `len` for `getsockopt(SO_PEERCRED)`.
+        let res = unsafe {
+            libc::getsockopt(
+                self.inner.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if res != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        u32::try_from(cred.pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| io::Error::other("kernel reported invalid Unix peer PID"))
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+    pub(crate) fn server_pid(&self) -> io::Result<u32> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "peer PID verification unsupported on this Unix target",
+        ))
     }
 }
 

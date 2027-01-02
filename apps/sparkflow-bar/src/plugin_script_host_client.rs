@@ -153,6 +153,24 @@ fn reap_script_child_async(
     });
 }
 
+fn verify_echoed_request_id(resp: &Value, expected_req_id: &str) -> Result<(), &'static str> {
+    if let Some(res) = resp.get("Result") {
+        return if res.get("request_id").and_then(Value::as_str) == Some(expected_req_id) {
+            Ok(())
+        } else {
+            Err("script-host Result reply request_id mismatch")
+        };
+    }
+    if let Some(err) = resp.get("Error") {
+        return if err.get("request_id").and_then(Value::as_str) == Some(expected_req_id) {
+            Ok(())
+        } else {
+            Err("script-host Error reply request_id mismatch")
+        };
+    }
+    Err("unexpected script-host reply")
+}
+
 fn classify_host_error_response<T>(resp: &Value) -> Option<ScriptHostOutcome<T>> {
     let err = resp.get("Error")?;
     let code = err.get("code").and_then(Value::as_str);
@@ -226,7 +244,7 @@ pub(super) fn invoke_via_script_host(
             env,
         ) {
             Ok(tok) => Some(tok),
-            Err(err) => return ScriptHostOutcome::ProtocolError(err.to_string()),
+            Err(err) => return ScriptHostOutcome::Rejected(err.to_string()),
         }
     } else {
         None
@@ -300,6 +318,10 @@ pub(super) fn invoke_via_script_host(
     if Instant::now() >= deadline {
         evict_script_session_async(&mut guard, Some(req_id));
         return ScriptHostOutcome::TimedOut;
+    }
+    if let Err(reason) = verify_echoed_request_id(&resp, &req_id) {
+        evict_script_session_async(&mut guard, Some(req_id));
+        return ScriptHostOutcome::ProtocolError(reason.into());
     }
     if let Some(err_outcome) = classify_host_error_response(&resp) {
         return err_outcome;
@@ -464,6 +486,10 @@ pub(crate) fn try_script_host(
     };
     if Instant::now() >= deadline || core.is_stale(task.2) || core.is_shutting_down() {
         return ScriptHostOutcome::TimedOut;
+    }
+    if let Err(reason) = verify_echoed_request_id(&resp, &req_id) {
+        evict_script_session_async(&mut guard, Some(req_id));
+        return ScriptHostOutcome::ProtocolError(reason.into());
     }
     if let Some(err_outcome) = classify_host_error_response(&resp) {
         return err_outcome;
@@ -689,5 +715,32 @@ fn connect_script_host<T>(
             reap_script_child_async(child, pid_guard, false);
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_echoed_request_id;
+    use serde_json::json;
+
+    #[test]
+    fn echoed_request_id_check_accepts_exact_match_and_rejects_mismatch() {
+        let ok_res = json!({ "Result": { "request_id": "bar-invoke-7", "output": {} } });
+        assert!(verify_echoed_request_id(&ok_res, "bar-invoke-7").is_ok());
+
+        let stale_res = json!({ "Result": { "request_id": "bar-invoke-6", "output": {} } });
+        assert!(verify_echoed_request_id(&stale_res, "bar-invoke-7").is_err());
+
+        let missing_res = json!({ "Result": { "output": {} } });
+        assert!(verify_echoed_request_id(&missing_res, "bar-invoke-7").is_err());
+
+        let ok_err = json!({ "Error": { "request_id": "bar-3", "message": "denied" } });
+        assert!(verify_echoed_request_id(&ok_err, "bar-3").is_ok());
+
+        let stale_err = json!({ "Error": { "request_id": "bar-2", "message": "denied" } });
+        assert!(verify_echoed_request_id(&stale_err, "bar-3").is_err());
+
+        let missing_err = json!({ "Error": { "request_id": null, "message": "denied" } });
+        assert!(verify_echoed_request_id(&missing_err, "bar-3").is_err());
     }
 }

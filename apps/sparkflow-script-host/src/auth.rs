@@ -7,8 +7,8 @@ use super::{
     trust_binding_from_request, verify_core_grant_token,
 };
 use sparkflow_core_capability::{
-    AuthorizationDecision, AuthorizationRequest, CapabilityBroker, EffectClass, GrantBinding,
-    TrustBinding,
+    AuthorizationDecision, AuthorizationRequest, CapabilityBroker, EffectClass,
+    GrantApprovalSource, GrantBinding, TrustBinding,
 };
 use std::time::Duration;
 
@@ -146,18 +146,32 @@ impl ScriptHostServer {
         let request = &authorized.request;
         Self::require_active_policy(&request.policy_version)?;
 
-        if endpoint == EndpointKind::AlfredQuery
-            && (request.effect != EffectClass::Pure
-                || request.sensitive
-                || request.batch
-                || request.cross_boundary_write)
-        {
+        let is_non_pure_or_risk_flagged = request.effect != EffectClass::Pure
+            || request.sensitive
+            || request.batch
+            || request.cross_boundary_write;
+
+        if endpoint == EndpointKind::AlfredQuery && is_non_pure_or_risk_flagged {
             return Err(HostError::CapabilityDenied(
                 "QueryAlfredFilter only permits pure read-only queries".into(),
             ));
         }
 
+        if spec.request_mode == Some(RequestMode::Query) && is_non_pure_or_risk_flagged {
+            return Err(HostError::CapabilityDenied(
+                "RequestMode::Query forbids non-pure or risk-flagged script execution".into(),
+            ));
+        }
+
         if let Some(grant_token) = spec.grant_token.as_ref() {
+            if is_non_pure_or_risk_flagged
+                && grant_token.claims.approval_source != GrantApprovalSource::UserApproved
+            {
+                return Err(HostError::CapabilityDenied(
+                    "static_allowed grant token is forbidden for non-pure or risk-flagged execution"
+                        .into(),
+                ));
+            }
             if let Some(raw_grant_id) = spec.grant_id.as_deref() {
                 let grant_id = Self::validate_grant_id(raw_grant_id.to_owned())?;
                 if grant_id != grant_token.claims.grant_id {
