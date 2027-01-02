@@ -49,6 +49,7 @@ const MAX_HOST_LINE_BYTES: u64 = 8 * 1024;
 /// direct execution for authorized/pure requests) from host rejection, timeout,
 /// or protocol/transport failure (which MUST terminate immediately with zero
 /// direct fallback, `P0-1`).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) enum ScriptHostOutcome<T> {
     Completed(T),
     HostBinaryUnavailable,

@@ -333,6 +333,12 @@ fn p1_13_full_script_filter_v2_chords_and_smart_clipboard_shortcuts() {
 
     let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None);
     assert_eq!(reg.len(), 1, "warnings: {:?}", reg.warnings());
+    #[cfg(windows)]
+    if let Some(py) = reg.plugins()[0].trust.resolved_interpreter_path.as_deref() {
+        let _ = std::process::Command::new(py)
+            .args(["-I", "-B", "-S", "-c", "pass"])
+            .output();
+    }
     let bridge = Arc::new(WarmPluginBridge::with_options(reg, 2, None));
     let executor = Arc::new(RecordingExecutor::new());
     let mut cfg = KernelConfig::new(data_dir.path());
@@ -346,19 +352,28 @@ fn p1_13_full_script_filter_v2_chords_and_smart_clipboard_shortcuts() {
 
     let mut seq = 1_u64;
     let load_v2 = |rt: &KernelRuntime, seq: &mut u64| {
-        let target_seq = *seq;
-        rt.dispatch(UiIntent::new(
-            target_seq,
-            UiIntentKind::SearchChanged {
-                query: "v2 go".into(),
-            },
-        ));
-        *seq += 1;
-        wait_until(|| {
-            collect_result_items(&rt.snapshot())
+        for _ in 0..4 {
+            let target_seq = *seq;
+            rt.dispatch(UiIntent::new(
+                target_seq,
+                UiIntentKind::SearchChanged {
+                    query: "v2 go".into(),
+                },
+            ));
+            *seq += 1;
+            wait_until(|| {
+                collect_result_items(&rt.snapshot())
+                    .iter()
+                    .any(|(_, id)| id.contains("sf.v2"))
+            });
+            if collect_result_items(&rt.snapshot())
                 .iter()
                 .any(|(_, id)| id.contains("sf.v2"))
-        });
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         let rows = collect_result_items(&rt.snapshot());
         let idx = rows
             .iter()

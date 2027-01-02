@@ -933,6 +933,7 @@ pub(crate) fn sanitize_script_filename(script_path: &Path) -> Result<String, Plu
 pub(crate) struct FrozenScriptFile {
     dir: PathBuf,
     script_path: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
     sha256_hex: String,
     #[cfg(unix)]
     unix_dev_ino: (u64, u64),

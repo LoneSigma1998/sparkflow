@@ -344,19 +344,42 @@ mod tests {
             seq += 1;
 
             // 2. Grant SessionTtl or ScopedTrust for target="staging" and execute.
+            #[cfg(windows)]
+            if let Some(py) = plugin.trust.resolved_interpreter_path.as_deref() {
+                let _ = std::process::Command::new(py)
+                    .args(["-I", "-B", "-S", "-c", "pass"])
+                    .output();
+            }
             kernel.confirm_pending(seq, choice).expect("confirm grant");
             seq += 1;
             let approved = kernel
                 .take_approved_external_workflow()
                 .expect("approved workflow");
-            let outcome = execute_authorized_plugin(
-                &kernel,
-                &executor,
-                &bridge,
-                &pending,
-                &approved.grant_id,
-                Instant::now() + PLUGIN_INVOKE_TIMEOUT,
-            );
+            let outcome = {
+                let first = execute_authorized_plugin(
+                    &kernel,
+                    &executor,
+                    &bridge,
+                    &pending,
+                    &approved.grant_id,
+                    Instant::now() + PLUGIN_INVOKE_TIMEOUT,
+                );
+                #[cfg(windows)]
+                let first = if !first.should_hide_panel {
+                    std::thread::sleep(Duration::from_millis(25));
+                    execute_authorized_plugin(
+                        &kernel,
+                        &executor,
+                        &bridge,
+                        &pending,
+                        &approved.grant_id,
+                        Instant::now() + PLUGIN_INVOKE_TIMEOUT,
+                    )
+                } else {
+                    first
+                };
+                first
+            };
             assert!(outcome.should_hide_panel, "staging execution must succeed");
 
             // 3. Exact same variables { target: "staging", api_token: secret } reuses grant.

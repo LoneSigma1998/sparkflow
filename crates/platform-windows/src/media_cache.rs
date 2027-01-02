@@ -595,6 +595,10 @@ mod tests {
         assert!(
             matches!(settled, MediaLookup::Ready(ref bmp) if bmp.width == 2 && bmp.height == 2)
         );
+        let cb_deadline = Instant::now() + Duration::from_secs(1);
+        while ready_hits.load(Ordering::Acquire) == 0 && Instant::now() < cb_deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert!(ready_hits.load(Ordering::Acquire) >= 1);
     }
 

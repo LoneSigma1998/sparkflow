@@ -388,6 +388,7 @@ pub(super) struct BridgeCore {
     pub(super) registry: Arc<PluginRegistry>,
     pub(super) latest_sequence: Arc<AtomicU64>,
     pub(super) shutting_down: Arc<AtomicBool>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) script_host_binary: Option<PathBuf>,
     script_host_sessions: Arc<SessionMap<String, ScriptHostSession>>,
     wasm_host_sessions: Arc<SessionMap<(PathBuf, String), WasmHostSession>>,
