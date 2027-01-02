@@ -253,7 +253,7 @@ mod tests {
         #[cfg(unix)]
         let (interp, file, body) = ("/bin/sh", "run.sh", "#!/bin/sh\nprintf 'DEPLOY_OK'\n");
         #[cfg(windows)]
-        let (interp, file, body) = ("cmd", "run.cmd", "@echo off\r\necho DEPLOY_OK\r\n");
+        let (interp, file, body) = ("python3", "run.py", "print('DEPLOY_OK')\n");
 
         let dir = root.join(dir_name);
         fs::create_dir_all(&dir).expect("create plugin dir");

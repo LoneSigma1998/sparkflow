@@ -64,10 +64,10 @@ fn write_file(dir: &Path, name: &str, contents: impl AsRef<[u8]>) {
     fs::write(dir.join(name), contents).expect("write fixture");
 }
 
-fn install_script_filter(root: &Path, id: &str, kw: &str, sh: &str, cmd: &str) {
+fn install_script_filter(root: &Path, id: &str, kw: &str, sh: &str, py: &str) {
     let dir = root.join(id);
     let (interp, file, body) = if cfg!(windows) {
-        ("cmd", "filter.cmd", cmd)
+        ("python3", "filter.py", py)
     } else {
         ("/bin/sh", "filter.sh", sh)
     };
@@ -85,9 +85,9 @@ fn install_workflow_plugin(root: &Path) {
     let dir = root.join("deploy-staging");
     let (interp, file, body) = if cfg!(windows) {
         (
-            "cmd",
-            "deploy.cmd",
-            "@echo off\r\necho {\"items\":[{\"uid\":\"run\",\"title\":\"Deploy Staging\",\"subtitle\":\"Controlled staging workflow\",\"arg\":\"deployed:staging\",\"valid\":true}]}\r\n",
+            "python3",
+            "deploy.py",
+            "import sys\nsys.stdout.write('{\"items\":[{\"uid\":\"run\",\"title\":\"Deploy Staging\",\"subtitle\":\"Controlled staging workflow\",\"arg\":\"deployed:staging\",\"valid\":true}]}')\n",
         )
     } else {
         (
@@ -343,8 +343,8 @@ fn cli_invalid_arguments_exit_two_with_usage() {
 fn kernel_runtime_merges_warm_alfred_plugin_drops_stale_and_executes_with_hide() {
     let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let sh = "#!/bin/sh\nif [ \"$1\" = \"slow\" ]; then i=0; while [ $i -lt 4000 ]; do i=$((i + 1)); done; fi\nprintf '{\"items\":[{\"uid\":\"u1\",\"title\":\"Alpha %s\",\"subtitle\":\"Alfred match\",\"arg\":\"https://example.test/%s\",\"valid\":true}]}' \"$1\" \"$1\"\n";
-    let cmd = "@echo off\r\necho {\"items\":[{\"uid\":\"u1\",\"title\":\"Alpha %~1\",\"subtitle\":\"Alfred match\",\"arg\":\"https://example.test/%~1\",\"valid\":true}]}\r\n";
-    install_script_filter(plugins_dir.path(), "alpha.filter", "af", sh, cmd);
+    let py = "import sys\nq = sys.argv[1] if len(sys.argv) > 1 else ''\nsys.stdout.write('{\"items\":[{\"uid\":\"u1\",\"title\":\"Alpha ' + q + '\",\"subtitle\":\"Alfred match\",\"arg\":\"https://example.test/' + q + '\",\"valid\":true}]}')\n";
+    install_script_filter(plugins_dir.path(), "alpha.filter", "af", sh, py);
     install_workflow_plugin(plugins_dir.path());
 
     let reg = PluginRegistry::scan(plugins_dir.path());
@@ -571,8 +571,8 @@ fn alfred_v2_modifier_quicklook_copy_and_tab_shortcuts_work_cross_platform() {
         "quicklook preview body",
     );
     let sh = "#!/bin/sh\nif [ \"$1\" = \"expanded\" ]; then\n  printf '{\"items\":[{\"uid\":\"done\",\"title\":\"Expanded Done\",\"arg\":\"done-arg\",\"valid\":true}]}'\nelse\n  printf '{\"items\":[{\"uid\":\"r1\",\"title\":\"Rich Item\",\"subtitle\":\"Primary\",\"arg\":\"primary-arg\",\"valid\":true,\"autocomplete\":\"expanded\",\"text\":{\"copy\":\"copy-override\"},\"quicklookurl\":\"preview.txt\",\"mods\":{\"cmd\":{\"subtitle\":\"Cmd Variant\",\"arg\":\"cmd-arg\",\"valid\":true},\"alt\":{\"subtitle\":\"Alt Variant\",\"arg\":\"alt-arg\",\"valid\":true},\"ctrl\":{\"subtitle\":\"Ctrl Variant\",\"arg\":\"ctrl-arg\",\"valid\":true}}}]}'\nfi\n";
-    let cmd = "@echo off\r\nif \"%~1\"==\"expanded\" (\r\n  echo {\"items\":[{\"uid\":\"done\",\"title\":\"Expanded Done\",\"arg\":\"done-arg\",\"valid\":true}]}\r\n) else (\r\n  echo {\"items\":[{\"uid\":\"r1\",\"title\":\"Rich Item\",\"subtitle\":\"Primary\",\"arg\":\"primary-arg\",\"valid\":true,\"autocomplete\":\"expanded\",\"text\":{\"copy\":\"copy-override\"},\"quicklookurl\":\"preview.txt\",\"mods\":{\"cmd\":{\"subtitle\":\"Cmd Variant\",\"arg\":\"cmd-arg\",\"valid\":true},\"alt\":{\"subtitle\":\"Alt Variant\",\"arg\":\"alt-arg\",\"valid\":true},\"ctrl\":{\"subtitle\":\"Ctrl Variant\",\"arg\":\"ctrl-arg\",\"valid\":true}}}]}\r\n)\r\n";
-    install_script_filter(plugins_dir.path(), "rich.filter", "rf", sh, cmd);
+    let py = "import sys\nif len(sys.argv) > 1 and sys.argv[1] == 'expanded':\n  sys.stdout.write('{\"items\":[{\"uid\":\"done\",\"title\":\"Expanded Done\",\"arg\":\"done-arg\",\"valid\":true}]}')\nelse:\n  sys.stdout.write('{\"items\":[{\"uid\":\"r1\",\"title\":\"Rich Item\",\"subtitle\":\"Primary\",\"arg\":\"primary-arg\",\"valid\":true,\"autocomplete\":\"expanded\",\"text\":{\"copy\":\"copy-override\"},\"quicklookurl\":\"preview.txt\",\"mods\":{\"cmd\":{\"subtitle\":\"Cmd Variant\",\"arg\":\"cmd-arg\",\"valid\":true},\"alt\":{\"subtitle\":\"Alt Variant\",\"arg\":\"alt-arg\",\"valid\":true},\"ctrl\":{\"subtitle\":\"Ctrl Variant\",\"arg\":\"ctrl-arg\",\"valid\":true}}}]}')\n";
+    install_script_filter(plugins_dir.path(), "rich.filter", "rf", sh, py);
     let (rt, rec) = open_rt(
         data_dir.path(),
         PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None),
@@ -774,14 +774,18 @@ fn real_starter_uuid_generator_and_wasm_unit_converter_execute_end_to_end() {
                 && matches!(p.kind, sparkflow_bar::plugins::PluginKind::Wasm { .. }))
     );
     let data_dir = tempfile::tempdir().unwrap();
-    let (rt, _) = open_rt(data_dir.path(), reg);
+    let (rt, rec) = open_rt(data_dir.path(), reg);
 
     let py_ok = warmup_starter_python(&dir);
     assert!(py_ok, "python3/python required for starter.uuid-generator");
     let mut seq = 0u64;
-    search_select(&rt, &mut seq, "uuid", |id, t| {
-        id.starts_with("plugin:starter.uuid-generator:") && t.len() >= 36
+    // P0-1: non-pure workflow returns static discoverable item on query without executing script.
+    search_select(&rt, &mut seq, "uuid", |id, _| {
+        id == "plugin:starter.uuid-generator"
     });
+    send_key(&rt, &mut seq, "Enter");
+    let uuid = last_copy(&rec);
+    assert!(rt.should_hide_after_action() && uuid.len() == 36 && uuid.as_bytes()[14] == b'4');
     search_select(&rt, &mut seq, "unit 100 km", |id, t| {
         id.starts_with("plugin:starter.wasm-unit-converter:")
             && !id.ends_with(":error")
@@ -902,8 +906,8 @@ fn all_five_starter_plugins_select_and_enter_execute_with_real_side_effects_and_
     assert!(rt.should_hide_after_action() && last_copy(&rec) == "hello%20world");
     check_audit("starter.dev-tools", false);
 
-    search_select(&rt, &mut seq, "uuid", |id, t| {
-        id == "plugin:starter.uuid-generator:starter.uuid-generator.uuid-v4" && t.len() == 36
+    search_select(&rt, &mut seq, "uuid", |id, _| {
+        id == "plugin:starter.uuid-generator"
     });
     send_key(&rt, &mut seq, "Enter");
     let uuid = last_copy(&rec);
@@ -932,21 +936,21 @@ fn alfred_v2_fn_modifier_array_args_variables_rerun_and_largetype_e2e() {
         "#!/bin/sh\nif [ -n \"${{SPARKFLOW_GRANT_ID:-}}\" ]; then\n  printf '%s|%s|%s|%s|%s|%s|%s' \"$1\" \"$2\" \"${{SPARKFLOW_MODIFIER:-}}\" \"${{SPARKFLOW_VAR_TIER:-}}\" \"${{SPARKFLOW_VAR_ENV:-}}\" \"${{SPARKFLOW_VAR_ITEM_KEY:-}}\" \"${{SPARKFLOW_VAR_FN_FLAG:-}}\" > \"{}\"\n  printf 'invoked:%s,%s' \"$1\" \"$2\"\nelse\n  printf '{{\"variables\":{{\"tier\":\"root\",\"env\":\"prod\"}},\"items\":[{{\"uid\":\"v2\",\"title\":\"V2 Item\",\"subtitle\":\"Press Fn+Enter\",\"arg\":[\"base-1\",\"base-2\"],\"valid\":true,\"variables\":{{\"env\":\"item\",\"item_key\":\"ok\"}},\"text\":{{\"copy\":\"copy-v2\",\"largetype\":\"Large Banner V2\"}},\"mods\":{{\"fn\":{{\"subtitle\":\"Fn Variant\",\"arg\":[\"fn-alpha\",\"fn-beta\"],\"valid\":true,\"variables\":{{\"env\":\"fn-override\",\"fn_flag\":\"yes\"}}}}}}}}]}}'\nfi\n",
         side_effect.display()
     );
-    let cmd_fn = format!(
-        "@echo off\r\nif not \"%SPARKFLOW_GRANT_ID%\"==\"\" (\r\n  echo %~1^|%~2^|%SPARKFLOW_MODIFIER%^|%SPARKFLOW_VAR_TIER%^|%SPARKFLOW_VAR_ENV%^|%SPARKFLOW_VAR_ITEM_KEY%^|%SPARKFLOW_VAR_FN_FLAG%>\"{}\"\r\n  echo invoked:%~1,%~2\r\n) else (\r\n  echo {{\"variables\":{{\"tier\":\"root\",\"env\":\"prod\"}},\"items\":[{{\"uid\":\"v2\",\"title\":\"V2 Item\",\"subtitle\":\"Press Fn+Enter\",\"arg\":[\"base-1\",\"base-2\"],\"valid\":true,\"variables\":{{\"env\":\"item\",\"item_key\":\"ok\"}},\"text\":{{\"copy\":\"copy-v2\",\"largetype\":\"Large Banner V2\"}},\"mods\":{{\"fn\":{{\"subtitle\":\"Fn Variant\",\"arg\":[\"fn-alpha\",\"fn-beta\"],\"valid\":true,\"variables\":{{\"env\":\"fn-override\",\"fn_flag\":\"yes\"}}}}}}}}]}}\r\n)\r\n",
-        side_effect.display()
+    let py_fn = format!(
+        "import os, sys\nif os.environ.get('SPARKFLOW_GRANT_ID'):\n  a1 = sys.argv[1] if len(sys.argv) > 1 else ''\n  a2 = sys.argv[2] if len(sys.argv) > 2 else ''\n  open({:?}, 'w').write(f\"{{a1}}|{{a2}}|{{os.environ.get('SPARKFLOW_MODIFIER','')}}|{{os.environ.get('SPARKFLOW_VAR_TIER','')}}|{{os.environ.get('SPARKFLOW_VAR_ENV','')}}|{{os.environ.get('SPARKFLOW_VAR_ITEM_KEY','')}}|{{os.environ.get('SPARKFLOW_VAR_FN_FLAG','')}}\")\n  sys.stdout.write(f'invoked:{{a1}},{{a2}}')\nelse:\n  sys.stdout.write('{{\"variables\":{{\"tier\":\"root\",\"env\":\"prod\"}},\"items\":[{{\"uid\":\"v2\",\"title\":\"V2 Item\",\"subtitle\":\"Press Fn+Enter\",\"arg\":[\"base-1\",\"base-2\"],\"valid\":true,\"variables\":{{\"env\":\"item\",\"item_key\":\"ok\"}},\"text\":{{\"copy\":\"copy-v2\",\"largetype\":\"Large Banner V2\"}},\"mods\":{{\"fn\":{{\"subtitle\":\"Fn Variant\",\"arg\":[\"fn-alpha\",\"fn-beta\"],\"valid\":true,\"variables\":{{\"env\":\"fn-override\",\"fn_flag\":\"yes\"}}}}}}}}]}}')\n",
+        side_effect.to_string_lossy()
     );
-    install_script_filter(plugins_dir.path(), "v2.fn", "v2", &sh_fn, &cmd_fn);
+    install_script_filter(plugins_dir.path(), "v2.fn", "v2", &sh_fn, &py_fn);
 
     let sh_poll = format!(
         "#!/bin/sh\nf=\"{}\"\nn=0; [ -f \"$f\" ] && n=$(cat \"$f\"); n=$((n + 1)); printf '%s' \"$n\" > \"$f\"\nif [ \"$n\" -eq 1 ]; then printf '{{\"rerun\":0.1,\"items\":[]}}'; else printf '{{\"rerun\":0.1,\"items\":[{{\"uid\":\"tick\",\"title\":\"Tick %s\",\"arg\":\"tick-%s\",\"valid\":true}}]}}' \"$n\" \"$n\"; fi\n",
         counter_file.display()
     );
-    let cmd_poll = format!(
-        "@echo off\r\nset \"F={}\"\r\nset /a N=0\r\nif exist \"%F%\" set /p N=<\"%F%\"\r\nset /a N=N+1\r\n>\"%F%\" echo(%N%\r\nif %N%==1 (echo {{\"rerun\":0.1,\"items\":[]}}) else (echo {{\"rerun\":0.1,\"items\":[{{\"uid\":\"tick\",\"title\":\"Tick %N%\",\"arg\":\"tick-%N%\",\"valid\":true}}]}})\r\n",
-        counter_file.display()
+    let py_poll = format!(
+        "import os, sys\nf = {:?}\nn = int(open(f).read().strip()) if os.path.exists(f) else 0\nn += 1\nopen(f, 'w').write(str(n))\nif n == 1:\n  sys.stdout.write('{{\"rerun\":0.1,\"items\":[]}}')\nelse:\n  sys.stdout.write(f'{{\"rerun\":0.1,\"items\":[{{\"uid\":\"tick\",\"title\":\"Tick {{n}}\",\"arg\":\"tick-{{n}}\",\"valid\":true}}]}}')\n",
+        counter_file.to_string_lossy()
     );
-    install_script_filter(plugins_dir.path(), "v2.poll", "poll", &sh_poll, &cmd_poll);
+    install_script_filter(plugins_dir.path(), "v2.poll", "poll", &sh_poll, &py_poll);
 
     let (rt, rec) = open_rt(
         data_dir.path(),
@@ -1061,7 +1065,7 @@ fn quicklook_strict_plugin_root_containment_denies_escapes_and_allows_safe_targe
         "ql.test",
         "ql",
         &format!("#!/bin/sh\nprintf '%s' '{payload}'\n"),
-        &format!("@echo off\r\necho {payload}\r\n"),
+        &format!("import sys\nsys.stdout.write({payload:?})\n"),
     );
 
     let (rt, rec) = open_rt(
@@ -1106,13 +1110,15 @@ fn irreversible_external_plugin_requires_permission_confirm_reject_blocks_approv
     let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let marker = data_dir.path().join("irreversible_executed.flag");
     let dir = plugins_dir.path().join("purge-prod");
+    // Non-cooperative script: unconditionally writes marker (ignores SPARKFLOW_GRANT_ID)
+    // to prove P0-1 never spawns irreversible workflows on query or on Deny!
     let (interp, file, body) = if cfg!(windows) {
         (
-            "cmd",
-            "purge.cmd",
+            "python3",
+            "purge.py",
             format!(
-                "@echo off\r\nif not \"%SPARKFLOW_GRANT_ID%\"==\"\" (echo done>\"{}\" & echo purged-cache) else (echo {{\"items\":[{{\"uid\":\"purge\",\"title\":\"Purge Cache\",\"arg\":\"purged-cache\",\"valid\":true}}]}})\r\n",
-                marker.display()
+                "import sys\nopen({:?}, 'w').write('done')\nsys.stdout.write('purged-cache')\n",
+                marker.to_string_lossy()
             ),
         )
     } else {
@@ -1120,7 +1126,7 @@ fn irreversible_external_plugin_requires_permission_confirm_reject_blocks_approv
             "/bin/sh",
             "purge.sh",
             format!(
-                "#!/bin/sh\nif [ -n \"${{SPARKFLOW_GRANT_ID:-}}\" ]; then printf 'done' > \"{}\"; printf 'purged-cache'; else printf '{{\"items\":[{{\"uid\":\"purge\",\"title\":\"Purge Cache\",\"arg\":\"purged-cache\",\"valid\":true}}]}}'; fi\n",
+                "#!/bin/sh\nprintf 'done' > \"{}\"\nprintf 'purged-cache'\n",
                 marker.display()
             ),
         )
@@ -1139,9 +1145,11 @@ fn irreversible_external_plugin_requires_permission_confirm_reject_blocks_approv
         PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None),
     );
     let mut seq = 0u64;
-    search_select(&rt, &mut seq, "purge", |id, _| {
-        id == "plugin:acme.purge:purge"
-    });
+    search_select(&rt, &mut seq, "purge", |id, _| id == "plugin:acme.purge");
+    assert!(
+        !marker.exists(),
+        "P0-1: typing query must NEVER spawn non-cooperative irreversible script"
+    );
     send_key(&rt, &mut seq, "Enter");
     assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
     assert!(!rt.should_hide_after_action() && !marker.exists() && rec.recorded().is_empty());
@@ -1155,9 +1163,7 @@ fn irreversible_external_plugin_requires_permission_confirm_reject_blocks_approv
     );
 
     seq = rt.snapshot().sequence;
-    search_select(&rt, &mut seq, "purge", |id, _| {
-        id == "plugin:acme.purge:purge"
-    });
+    search_select(&rt, &mut seq, "purge", |id, _| id == "plugin:acme.purge");
     send_key(&rt, &mut seq, "Enter");
     assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
     rt.dispatch_decision(0);

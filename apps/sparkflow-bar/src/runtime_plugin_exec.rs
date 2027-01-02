@@ -900,7 +900,7 @@ mod tests {
         #[cfg(unix)]
         let (interp, file, body) = ("/bin/sh", "run.sh", "#!/bin/sh\nprintf 'SINGLE_SCAN_OK'\n");
         #[cfg(windows)]
-        let (interp, file, body) = ("cmd", "run.cmd", "@echo off\r\necho SINGLE_SCAN_OK\r\n");
+        let (interp, file, body) = ("python3", "run.py", "print('SINGLE_SCAN_OK')\n");
 
         let rev_dir = plugins_dir.path().join("rev-once");
         fs::create_dir_all(&rev_dir).unwrap();
@@ -971,7 +971,22 @@ mod tests {
             "immediate plugin execution must scan integrity+interpreter strictly ONCE"
         );
 
-        // (2) Public WarmPluginBridge::invoke_plugin also scans strictly ONCE!
+        // (2) Public WarmPluginBridge::invoke_plugin rejects ungranted non-pure scripts
+        //     fail-closed (P0-1) and scans strictly ONCE when an explicit Core grant is supplied!
+        let ungranted = bridge.invoke_plugin(
+            &rev_plugin,
+            &PluginInvokeRequest {
+                query: "go".into(),
+                ..Default::default()
+            },
+            None,
+            PLUGIN_INVOKE_TIMEOUT,
+        );
+        assert!(
+            ungranted.is_err(),
+            "ungranted non-pure script must fail closed"
+        );
+
         WarmPluginBridge::reset_test_verify_call_count();
         let direct = bridge
             .invoke_plugin(
@@ -980,10 +995,10 @@ mod tests {
                     query: "go".into(),
                     ..Default::default()
                 },
-                None,
+                Some("grant-direct-once"),
                 PLUGIN_INVOKE_TIMEOUT,
             )
-            .expect("direct invoke");
+            .expect("direct invoke with explicit grant");
         assert!(direct.executed && direct.output_text.contains("SINGLE_SCAN_OK"));
         assert_eq!(WarmPluginBridge::test_verify_call_count(), 1);
 

@@ -223,14 +223,11 @@ fn p1_10_scrolled_stable_item_id_execution_and_stale_id_rejection() {
         format!("#!/bin/sh\nprintf '%s' '{payload}'\n"),
     );
     #[cfg(windows)]
-    let (interp, file, body) = {
-        let escaped = payload.replace('"', r#"\""#);
-        (
-            "cmd",
-            "filter.cmd",
-            format!("@echo off\r\necho {escaped}\r\n"),
-        )
-    };
+    let (interp, file, body) = (
+        "python3",
+        "filter.py",
+        format!("import sys\nsys.stdout.write({payload:?})\n"),
+    );
 
     let dir = plugins_dir.path().join("sf-scroll");
     fs::create_dir_all(&dir).unwrap();
@@ -317,10 +314,11 @@ fn p1_13_full_script_filter_v2_chords_and_smart_clipboard_shortcuts() {
         format!("#!/bin/sh\nprintf '%s' '{sf_json}'\n"),
     );
     #[cfg(windows)]
-    let (interp, file, body) = {
-        let escaped = sf_json.replace('"', r#"\""#);
-        ("cmd", "v2.cmd", format!("@echo off\r\necho {escaped}\r\n"))
-    };
+    let (interp, file, body) = (
+        "python3",
+        "v2.py",
+        format!("import sys\nsys.stdout.write({sf_json:?})\n"),
+    );
 
     let dir = plugins_dir.path().join("sf-v2");
     fs::create_dir_all(&dir).unwrap();

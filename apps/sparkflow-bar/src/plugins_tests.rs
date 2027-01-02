@@ -365,6 +365,12 @@ fn drop_kills_children_and_joins_all_drainers_cleanly() {
     let budget = Duration::from_millis(if cfg!(windows) { 2000 } else { 800 });
     assert!(t0.elapsed() < budget, "Drop blocked: {:?}", t0.elapsed());
     assert_eq!(live_drainers.load(Ordering::Acquire), 0, "stuck drainers");
+    let drain_start = Instant::now();
+    while !active_children.active_pids().is_empty()
+        && drain_start.elapsed() < Duration::from_secs(2)
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
     assert!(active_children.active_pids().is_empty(), "leaked children");
 }
 

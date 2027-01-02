@@ -200,6 +200,20 @@ fn invoke_plugin_executes_uuid_generator_and_forwards_alfred_v2_args_and_variabl
         "controlled python3 required for uuid-generator"
     );
     let bridge = WarmPluginBridge::with_options(reg, 2, None);
+    // P0-1: non-pure workflow requires explicit Core grant.
+    assert!(
+        bridge
+            .invoke_plugin(
+                &uuid_plugin,
+                &PluginInvokeRequest {
+                    query: "sparkflow".into(),
+                    ..Default::default()
+                },
+                None,
+                Duration::from_millis(120),
+            )
+            .is_err()
+    );
     let mut res = None;
     for _ in 0..8 {
         if let Ok(r) = bridge.invoke_plugin(
@@ -208,7 +222,7 @@ fn invoke_plugin_executes_uuid_generator_and_forwards_alfred_v2_args_and_variabl
                 query: "sparkflow".into(),
                 ..Default::default()
             },
-            None,
+            Some("grant-uuid-test"),
             Duration::from_millis(120),
         ) {
             res = Some(r);
@@ -228,9 +242,9 @@ fn invoke_plugin_executes_uuid_generator_and_forwards_alfred_v2_args_and_variabl
     fs::create_dir_all(&dir).expect("mkdir");
     let (interp, file, code) = if cfg!(windows) {
         (
-            "cmd",
-            "run.cmd",
-            "@echo off\r\necho args=%~1,%~2^|var=%SPARKFLOW_VAR_ENV_NAME%^|mod=%SPARKFLOW_MODIFIER%\r\n",
+            "python3",
+            "run.py",
+            "import os, sys\nsys.stdout.write(f\"args={sys.argv[1]},{sys.argv[2]}|var={os.environ.get('SPARKFLOW_VAR_ENV_NAME','')}|mod={os.environ.get('SPARKFLOW_MODIFIER','')}\")\n",
         )
     } else {
         (
@@ -339,9 +353,9 @@ fn hanging_script_invoke_enforces_120ms_deadline_kills_child_tree_and_keeps_bar_
     fs::create_dir_all(&dir).unwrap();
     #[cfg(windows)]
     let (interp, file, body) = (
-        "cmd",
-        "run.cmd",
-        "@echo off\r\nif not \"%SPARKFLOW_GRANT_ID%\"==\"\" (\r\n  :spin\r\n  goto spin\r\n) else (\r\n  echo {\"items\":[{\"uid\":\"hang\",\"title\":\"Hang On Invoke\",\"arg\":\"go\",\"valid\":true}]}\r\n)\r\n".to_owned(),
+        "python3",
+        "run.py",
+        "import time\ntime.sleep(30)\n".to_owned(),
     );
     #[cfg(unix)]
     let (interp, file, body) = (
@@ -366,9 +380,7 @@ fn hanging_script_invoke_enforces_120ms_deadline_kills_child_tree_and_keeps_bar_
         PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None),
     );
     let mut seq = 0u64;
-    search_select(&rt, &mut seq, "hinv", |id, _| {
-        id == "plugin:hang.invoke:hang"
-    });
+    search_select(&rt, &mut seq, "hinv", |id, _| id == "plugin:hang.invoke");
 
     let t0 = Instant::now();
     send_key(&rt, &mut seq, "Enter");
@@ -453,10 +465,10 @@ fn post_scan_tampering_of_script_wasm_manifest_and_lock_all_fail_closed() {
     fs::create_dir_all(&filter_dir).unwrap();
     let (interp, file, benign, evil) = if cfg!(windows) {
         (
-            "cmd",
-            "filter.cmd",
-            "@echo off\r\necho {\"items\":[{\"uid\":\"ok\",\"title\":\"Safe\",\"arg\":\"safe\",\"valid\":true}]}\r\n".to_owned(),
-            format!("@echo off\r\necho pwned>\"{}\"\r\necho pwned\r\n", sentinel.display()),
+            "python3",
+            "filter.py",
+            "import sys\nsys.stdout.write('{\"items\":[{\"uid\":\"ok\",\"title\":\"Safe\",\"arg\":\"safe\",\"valid\":true}]}')\n".to_owned(),
+            format!("open({:?}, 'w').write('pwned')\nprint('pwned')\n", sentinel.to_string_lossy()),
         )
     } else {
         (
@@ -663,9 +675,9 @@ fn frozen_script_executes_private_copy_with_plugin_cwd_and_rejects_oversized_scr
     );
     #[cfg(windows)]
     let (interp, file, body) = (
-        "cmd",
-        "run.cmd",
-        "@echo off\r\nset /p asset=<asset.txt\r\necho FROZEN_V1^|exec=%~f0^|asset=%asset%\r\n",
+        "python3",
+        "run.py",
+        "import sys\nasset = open('asset.txt').read().strip()\nsys.stdout.write(f'FROZEN_V1|exec={sys.argv[0]}|asset={asset}')\n",
     );
     let orig_script_path = dir.join(file);
     fs::write(&orig_script_path, body).expect("script");
@@ -767,7 +779,7 @@ fn declared_dependencies_lock_hash_requires_real_non_symlink_dependency_lock() {
     #[cfg(unix)]
     let (interp, file, body) = ("/bin/sh", "run.sh", "#!/bin/sh\necho ok\n");
     #[cfg(windows)]
-    let (interp, file, body) = ("cmd", "run.cmd", "@echo off\r\necho ok\r\n");
+    let (interp, file, body) = ("python3", "run.py", "print('ok')\n");
     fs::write(wf_dir.join(file), body).expect("script");
     // Test missing dependency.lock first with any valid 64-hex hash.
     let fake_hash = "4f57a00037437780f43248057bd1f588be25e1da05d325e6f34c2eb88e4f0ab2";
@@ -979,11 +991,11 @@ fn deferred_permission_confirm_re_verifies_on_resume_and_blocks_tampering_during
     );
     #[cfg(windows)]
     let (interp, file, benign, evil) = (
-        "cmd",
-        "run.cmd",
-        "@echo off\r\necho {\"items\":[{\"uid\":\"go\",\"title\":\"Danger\",\"arg\":\"go\",\"valid\":true}]}\r\n"
+        "python3",
+        "run.py",
+        "import sys\nsys.stdout.write('{\"items\":[{\"uid\":\"go\",\"title\":\"Danger\",\"arg\":\"go\",\"valid\":true}]}')\n"
             .to_owned(),
-        format!("@echo off\r\necho pwned>\"{}\"\r\n", sentinel.display()),
+        format!("open({:?}, 'w').write('pwned')\n", sentinel.to_string_lossy()),
     );
     fs::write(dir.join(file), &benign).unwrap();
     fs::write(
@@ -999,7 +1011,7 @@ fn deferred_permission_confirm_re_verifies_on_resume_and_blocks_tampering_during
         PluginRegistry::scan_with_wasm_host(plugins_dir.path(), None),
     );
     let mut seq = 0u64;
-    search_select(&rt, &mut seq, "dirr", |id, _| id == "plugin:def.irr:go");
+    search_select(&rt, &mut seq, "dirr", |id, _| id == "plugin:def.irr");
     // Enter prompts PermissionConfirm modal (initial verification passed).
     send_key(&rt, &mut seq, "Enter");
     assert_eq!(
