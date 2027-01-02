@@ -400,6 +400,8 @@ fn measure_search(
     )
 }
 
+const COLD_QUERY_SAMPLE_TARGET: usize = 40;
+
 fn query_set(candidates: &[Candidate]) -> Vec<QueryCase> {
     let mut queries = vec![
         QueryCase {
@@ -439,19 +441,28 @@ fn query_set(candidates: &[Candidate]) -> Vec<QueryCase> {
             kind: QueryKind::Exact,
         },
     ];
-    for candidate in candidates
-        .iter()
-        .step_by((candidates.len() / 4).max(1))
-        .take(4)
-    {
-        let token = candidate
+    // Sample distinct multi-language queries across the fixture space so p95
+    // reflects a true 95th percentile (>= 40 unique cold queries) rather than
+    // collapsing to a single-sample maximum (which happens when N < 20).
+    let needed = COLD_QUERY_SAMPLE_TARGET.saturating_sub(queries.len());
+    let stride = (candidates.len() / needed.max(1)).max(1);
+    for candidate in candidates.iter().step_by(stride) {
+        if queries.len() >= COLD_QUERY_SAMPLE_TARGET {
+            break;
+        }
+        let first_token = candidate
             .title
             .split_whitespace()
             .next()
             .unwrap_or("candidate");
-        if !queries.iter().any(|query| query.text == token) {
+        let query_text = if !queries.iter().any(|query| query.text == first_token) {
+            first_token.to_owned()
+        } else {
+            candidate.title.clone()
+        };
+        if !queries.iter().any(|query| query.text == query_text) {
             queries.push(QueryCase {
-                text: token.to_owned(),
+                text: query_text,
                 kind: QueryKind::Exact,
             });
         }
@@ -1092,5 +1103,15 @@ mod tests {
         assert_eq!(parse_linux_vm_rss_bytes(sample), Some(42_000 * 1024));
         assert_eq!(parse_linux_vm_rss_bytes("VmRSS:\t0 kB\n"), None);
         assert_eq!(parse_linux_vm_rss_bytes("Name:\tempty\n"), None);
+    }
+
+    #[test]
+    fn query_set_yields_at_least_40_unique_cold_queries() {
+        let fixtures = generate_fixtures();
+        let queries = query_set(&fixtures[..5_000]);
+        assert_eq!(queries.len(), COLD_QUERY_SAMPLE_TARGET);
+        let unique: std::collections::BTreeSet<&str> =
+            queries.iter().map(|q| q.text.as_str()).collect();
+        assert_eq!(unique.len(), COLD_QUERY_SAMPLE_TARGET);
     }
 }
