@@ -18,13 +18,16 @@ use crate::{
     apps_and_system::{
         AppScanner, SystemCommand, app_search_items, default_app_roots, system_search_items,
     },
+    bookmarks::BookmarkIndex,
     calculator::Calculator,
     clipboard::ClipboardVault,
     dictionary::DictionaryLookupFn,
     file_buffer::{FileBuffer as StagedFileBuffer, parse_file_buffer_hotkey},
     files::{FileBuffer, FileManager},
+    query_history::{HistoryNavigation, QueryHistory},
     snippets::{Snippet, SnippetStore},
     spotlight::{NoopSpotlightProvider, OsSpotlightProvider, SpotlightEngine, SpotlightProvider},
+    system_settings::system_settings_search_items,
     universal_actions::ActionCatalog,
     web_search::WebSearch,
 };
@@ -72,6 +75,9 @@ pub struct KernelConfig {
     pub dictionary_lookup: Option<DictionaryLookupFn>,
     /// Optional pluggable Spotlight / OS file search provider for `'<query>`, `open `, `find `.
     pub spotlight_provider: Option<Arc<dyn SpotlightProvider>>,
+    /// Optional explicit Chromium-family JSON `Bookmarks` files for `bm` / `bm <query>`.
+    /// When `None`, interactive non-test launches auto-detect common browser bookmark files.
+    pub bookmark_sources: Option<Vec<PathBuf>>,
 }
 
 impl std::fmt::Debug for KernelConfig {
@@ -84,6 +90,7 @@ impl std::fmt::Debug for KernelConfig {
             .field("execute_os_actions", &self.execute_os_actions)
             .field("has_dictionary_lookup", &self.dictionary_lookup.is_some())
             .field("has_spotlight_provider", &self.spotlight_provider.is_some())
+            .field("bookmark_sources", &self.bookmark_sources)
             .finish_non_exhaustive()
     }
 }
@@ -114,6 +121,11 @@ impl KernelConfig {
         self.spotlight_provider = Some(provider);
         self
     }
+
+    pub fn with_bookmark_sources(mut self, sources: Vec<PathBuf>) -> Self {
+        self.bookmark_sources = Some(sources);
+        self
+    }
 }
 
 impl Default for KernelConfig {
@@ -139,6 +151,7 @@ impl Default for KernelConfig {
             execute_os_actions: false,
             dictionary_lookup: None,
             spotlight_provider: None,
+            bookmark_sources: None,
         }
     }
 }
@@ -207,6 +220,7 @@ pub(crate) struct MutableState {
     pub(crate) popover: Option<PopoverSession>,
     pub(crate) file_buffer: StagedFileBuffer,
     pub(crate) smart_clipboard: crate::smart_clipboard::SmartClipboardSession,
+    pub(crate) query_history: QueryHistory,
     pub(crate) current_items: Vec<SearchItem>,
     pub(crate) active_grants: HashMap<String, String>,
     pub(crate) active_external_grants: crate::external_workflow::BoundedExternalGrants,
@@ -233,6 +247,7 @@ pub struct SparkflowKernel {
     pub(crate) web_search: Mutex<WebSearch>,
     pub(crate) actions: Mutex<ActionCatalog>,
     spotlight: SpotlightEngine,
+    bookmarks: BookmarkIndex,
     dictionary_lookup: Option<DictionaryLookupFn>,
     calculator: Calculator,
     pub(crate) theme: ThemeTokens,
@@ -275,6 +290,7 @@ impl SparkflowKernel {
         )?);
         let frecency = FrecencyTable::load(&database);
         let mut initial_items = system_search_items();
+        initial_items.extend(system_settings_search_items());
         initial_items.push(studio_search_item());
         frecency.apply_to_items(&mut initial_items);
         let search = Arc::new(SearchEngine::new(initial_items.clone(), 256));
@@ -320,6 +336,14 @@ impl SparkflowKernel {
             } else {
                 Arc::new(NoopSpotlightProvider)
             };
+        let bookmark_sources = match config.bookmark_sources.clone() {
+            Some(sources) => sources,
+            None if config.execute_os_actions && !cfg!(test) => {
+                crate::bookmarks::default_bookmark_sources()
+            }
+            None => Vec::new(),
+        };
+        let bookmarks = BookmarkIndex::new(bookmark_sources);
         let dictionary_lookup = config.dictionary_lookup.clone();
         let kernel = Self {
             config: config.clone(),
@@ -331,6 +355,7 @@ impl SparkflowKernel {
                 popover: None,
                 file_buffer: StagedFileBuffer::new(),
                 smart_clipboard: crate::smart_clipboard::SmartClipboardSession::default(),
+                query_history: QueryHistory::new(),
                 current_items: initial_items,
                 active_grants: HashMap::new(),
                 active_external_grants: crate::external_workflow::BoundedExternalGrants::default(),
@@ -352,6 +377,7 @@ impl SparkflowKernel {
             web_search: Mutex::new(WebSearch::default()),
             actions: Mutex::new(crate::universal_actions::built_in_actions()),
             spotlight: SpotlightEngine::new(spotlight_provider),
+            bookmarks,
             dictionary_lookup,
             calculator: Calculator,
             theme,
@@ -369,6 +395,7 @@ impl SparkflowKernel {
             .name("sparkflow-app-discovery".into())
             .spawn(move || {
                 let mut items = system_search_items();
+                items.extend(system_settings_search_items());
                 items.push(studio_search_item());
                 items.extend(app_search_items(&scanner.scan()));
                 if let Ok(mut mutable) = mutable_for_scan.lock() {
@@ -558,6 +585,7 @@ impl SparkflowKernel {
                 {
                     self.apply_popover_filter_locked(&mut mutable, query)
                 } else {
+                    mutable.query_history.reset_cursor();
                     self.apply_search_locked(&mut mutable, query)?;
                     "search_changed".to_owned()
                 }
@@ -592,6 +620,7 @@ impl SparkflowKernel {
                 mutable.popover = None;
                 mutable.approved_external = None;
                 mutable.smart_clipboard.exit();
+                mutable.query_history.reset_cursor();
                 mutable.reducer = KeyboardReducer::new(KeyboardState::new(
                     KeyboardMode::List,
                     mutable.current_items.len().max(1),
@@ -663,6 +692,7 @@ impl SparkflowKernel {
                 self.calculator,
                 &self.spotlight,
                 self.dictionary_lookup.as_ref(),
+                &self.bookmarks,
             );
         }
         mutable.reducer = KeyboardReducer::new(
@@ -715,9 +745,31 @@ impl SparkflowKernel {
             return Ok(action);
         }
 
-        // In List mode, handle Tab (directory path completion vs Universal Actions popover)
-        // and Right (Universal Actions popover) before delegating to the pure reducer.
+        // In List mode, handle Alfred Query History (`↑` on empty box / while browsing,
+        // `↓` forward until empty), Tab (directory completion vs Universal Actions), and Right.
         if current_mode == KeyboardMode::List {
+            if parsed == sparkflow_ui_protocol::Key::Up
+                && (mutable.query_history.is_browsing()
+                    || (mutable.reducer.state().search_query.trim().is_empty()
+                        && mutable.reducer.state().selected_index == 0))
+                && let Some(recalled) = mutable.query_history.navigate_up()
+            {
+                self.apply_search_locked(mutable, &recalled)?;
+                return Ok(format!("history_up:{recalled}"));
+            }
+            if parsed == sparkflow_ui_protocol::Key::Down && mutable.query_history.is_browsing() {
+                match mutable.query_history.navigate_down() {
+                    HistoryNavigation::Recalled(recalled) => {
+                        self.apply_search_locked(mutable, &recalled)?;
+                        return Ok(format!("history_down:{recalled}"));
+                    }
+                    HistoryNavigation::Cleared => {
+                        self.apply_search_locked(mutable, "")?;
+                        return Ok("history_cleared".into());
+                    }
+                    HistoryNavigation::Inactive => {}
+                }
+            }
             if parsed == sparkflow_ui_protocol::Key::Tab {
                 if self.try_complete_directory_locked(mutable)? {
                     return Ok("complete_path".into());
@@ -761,6 +813,7 @@ impl SparkflowKernel {
                 }
             }
             KeyboardAction::ClearSearch => {
+                mutable.query_history.reset_cursor();
                 self.apply_search_locked(mutable, "")?;
                 mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, "已清空搜索词"));
                 Ok("clear_search".into())
@@ -787,6 +840,7 @@ impl SparkflowKernel {
             return Ok("execute:empty".into());
         };
         let query = mutable.reducer.state().search_query.clone();
+        mutable.query_history.record(&query);
         if is_path_navigation_query(&query)
             && let Some(path) = item.id.strip_prefix("file:")
             && (item.source == "directory" || Path::new(path).is_dir())
@@ -830,6 +884,7 @@ impl SparkflowKernel {
     }
 
     pub(crate) fn open_popover_locked(&self, mutable: &mut MutableState) -> String {
+        mutable.query_history.reset_cursor();
         let selected_index = mutable.reducer.state().selected_index;
         let Some(target) = mutable.current_items.get(selected_index).cloned() else {
             return "open_popover_empty".into();
@@ -876,6 +931,7 @@ impl SparkflowKernel {
             .field_index
             .min(session.filtered_actions.len().saturating_sub(1));
         let chosen = session.filtered_actions[action_index].clone();
+        mutable.query_history.record(&session.return_query);
         mutable.reducer = KeyboardReducer::new(
             KeyboardState::new(
                 KeyboardMode::List,
@@ -934,6 +990,15 @@ impl SparkflowKernel {
     ) -> Result<String, KernelError> {
         if let Some(action) = self.try_handle_smart_clipboard_action_locked(mutable, workflow_id)? {
             return Ok(action);
+        }
+        let current_query = mutable.reducer.state().search_query.clone();
+        mutable.query_history.record(&current_query);
+        if workflow_id == "terminal:invalid" {
+            mutable.last_outcome = Some(ExecutionOutcome::keep_open(
+                false,
+                "终端命令未通过安全校验，已拒绝执行",
+            ));
+            return Ok("noop:terminal:invalid".into());
         }
         if workflow_id.starts_with("file_buffer:") {
             return self.execute_file_buffer_action_locked(

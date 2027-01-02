@@ -2,9 +2,11 @@
 //! web shortcuts, studio) and catalog-persisted Frecency learning.
 
 use crate::{
+    bookmarks::BookmarkIndex,
     calculator::Calculator,
     clipboard::ClipboardVault,
     dictionary::{DictionaryLookupFn, dictionary_mode_items, parse_dictionary_query},
+    executor_validation::validate_terminal_command,
     files::{
         MAX_DIR_BROWSE_ITEMS, browse_directory_query, directory_search_items,
         is_path_navigation_query,
@@ -146,8 +148,14 @@ pub(crate) fn evaluate_search(
     calculator: Calculator,
     spotlight: &SpotlightEngine,
     dictionary_lookup: Option<&DictionaryLookupFn>,
+    bookmarks: &BookmarkIndex,
 ) -> Vec<SearchItem> {
     let trimmed = query.trim();
+
+    // 0. Alfred terminal quick-run mode (`> <command>`, always Irreversible + PermissionConfirm)
+    if let Some(items) = terminal_quick_run_items(query) {
+        return items;
+    }
 
     // 1. Live filesystem navigation (`/` or `~`)
     if is_path_navigation_query(trimmed) {
@@ -166,12 +174,17 @@ pub(crate) fn evaluate_search(
         return dictionary_mode_items(word, dictionary_lookup);
     }
 
-    // 4. Clipboard history mode (`cb` or `cb <keyword>`)
+    // 4. Local read-only browser bookmarks (`bm` or `bm <query>`) — strictly prefix-gated
+    if let Some(keyword) = strip_mode_prefix(trimmed, "bm") {
+        return bookmarks.search_items(keyword);
+    }
+
+    // 5. Clipboard history mode (`cb` or `cb <keyword>`)
     if let Some(keyword) = strip_mode_prefix(trimmed, "cb") {
         return clipboard_mode_items(clipboard, keyword);
     }
 
-    // 5. Snippets mode (`sn` or `sn <keyword>`)
+    // 6. Snippets mode (`sn` or `sn <keyword>`)
     if let Some(keyword) = strip_mode_prefix(trimmed, "sn") {
         return snippets_mode_items(snippets, clipboard, keyword);
     }
@@ -200,12 +213,15 @@ pub(crate) fn evaluate_search(
         }
     }
 
-    // 5. Explicit Web shortcut prefixes (`gh `, `g `, `wiki `, `mdn `, `npm `, `crates `) pinned on top
+    // 7. Explicit Web shortcut prefixes (`gh `, `g `, `wiki `, `mdn `, `npm `, `crates `)
     let web_shortcuts = web_search.match_shortcut(trimmed);
-    for web_item in web_search_items(&web_shortcuts) {
-        if seen.insert(web_item.id.clone()) && items.len() < MAX_SEARCH_RESULTS {
-            items.push(web_item);
+    if !web_shortcuts.is_empty() {
+        for web_item in web_search_items(&web_shortcuts) {
+            if seen.insert(web_item.id.clone()) && items.len() < MAX_SEARCH_RESULTS {
+                items.push(web_item);
+            }
         }
+        return items;
     }
 
     // 6. Studio direct match (`studio`, `设置`, `工作流编辑器`)
@@ -216,9 +232,19 @@ pub(crate) fn evaluate_search(
         }
     }
 
-    // 7. Core search engine (apps, system commands, studio, frecency-ranked)
-    let core_results = search.query(query, MAX_SEARCH_RESULTS).results;
+    // 7. Core search engine (apps, system commands, settings panes, studio, frecency-ranked)
+    // On empty queries, skip unused System Settings panes so they never crowd out
+    // real applications or built-in system commands.
+    let core_limit = if trimmed.is_empty() {
+        MAX_SEARCH_RESULTS.saturating_add(32)
+    } else {
+        MAX_SEARCH_RESULTS
+    };
+    let core_results = search.query(query, core_limit).results;
     for row in core_results {
+        if trimmed.is_empty() && row.item.source == "settings" && row.item.use_count == 0 {
+            continue;
+        }
         if seen.insert(row.item.id.clone()) && items.len() < MAX_SEARCH_RESULTS {
             items.push(row.item);
         }
@@ -247,6 +273,36 @@ pub(crate) fn evaluate_search(
     }
 
     items
+}
+
+fn terminal_quick_run_items(query: &str) -> Option<Vec<SearchItem>> {
+    let raw_cmd = query.trim_start().strip_prefix("> ")?;
+    let trimmed_cmd = raw_cmd.trim();
+    if trimmed_cmd.is_empty() {
+        return None;
+    }
+    match validate_terminal_command(trimmed_cmd) {
+        Ok(clean_cmd) => {
+            let mut item = SearchItem::new(
+                format!("terminal:run:{clean_cmd}"),
+                format!("终端执行 · {clean_cmd}"),
+                format!("高风险终端命令（需确认）· {clean_cmd}"),
+            );
+            item.source = "terminal".into();
+            item.last_used_unix_ms = 0;
+            Some(vec![item])
+        }
+        Err(error) => {
+            let mut item = SearchItem::new(
+                "terminal:invalid",
+                "终端命令无效（已拒绝）",
+                format!("仅支持不超过 512 字节且不含 NUL/控制字符的命令：{error}"),
+            );
+            item.source = "terminal".into();
+            item.last_used_unix_ms = 0;
+            Some(vec![item])
+        }
+    }
 }
 
 fn strip_mode_prefix<'a>(trimmed: &'a str, prefix: &str) -> Option<&'a str> {

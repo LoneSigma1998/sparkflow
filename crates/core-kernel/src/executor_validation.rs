@@ -8,10 +8,41 @@ use std::{
 
 const MAX_PATH_BYTES: usize = 4_096;
 const MAX_URL_BYTES: usize = 4_096;
+const MAX_SYSTEM_SETTINGS_SUFFIX_BYTES: usize = 128;
+pub const MAX_TERMINAL_COMMAND_BYTES: usize = 512;
 
 /// Validates that a URL uses strict `https://` and does not target loopback,
 /// private networks, link-local metadata endpoints, or credential-bearing authorities.
 pub fn validate_https_url(raw: &str) -> Result<String, ActionError> {
+    let Some(rest) = raw.strip_prefix("https://") else {
+        return Err(ActionError::InvalidUrl(
+            "only https:// URLs are permitted".into(),
+        ));
+    };
+    validate_http_url_common(raw, rest)
+}
+
+/// Validates a local browser bookmark URL (`http://` or `https://` only),
+/// rejecting dangerous schemes (`javascript:`, `file:`, `data:`, etc.),
+/// control/shell characters, embedded credentials, and loopback/private hosts.
+pub fn validate_bookmark_url(raw: &str) -> Result<String, ActionError> {
+    let rest = if raw.len() >= 8
+        && raw.is_char_boundary(8)
+        && raw[..8].eq_ignore_ascii_case("https://")
+    {
+        &raw[8..]
+    } else if raw.len() >= 7 && raw.is_char_boundary(7) && raw[..7].eq_ignore_ascii_case("http://")
+    {
+        &raw[7..]
+    } else {
+        return Err(ActionError::InvalidUrl(
+            "only http:// or https:// bookmark URLs are permitted".into(),
+        ));
+    };
+    validate_http_url_common(raw, rest)
+}
+
+fn validate_http_url_common(raw: &str, rest: &str) -> Result<String, ActionError> {
     if raw.is_empty() || raw.len() > MAX_URL_BYTES {
         return Err(ActionError::InvalidUrl("URL length out of bounds".into()));
     }
@@ -25,11 +56,6 @@ pub fn validate_https_url(raw: &str) -> Result<String, ActionError> {
             "URL contains forbidden control or shell characters".into(),
         ));
     }
-    let Some(rest) = raw.strip_prefix("https://") else {
-        return Err(ActionError::InvalidUrl(
-            "only https:// URLs are permitted".into(),
-        ));
-    };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.is_empty() || authority.contains('@') {
         return Err(ActionError::InvalidUrl(
@@ -43,6 +69,56 @@ pub fn validate_https_url(raw: &str) -> Result<String, ActionError> {
         )));
     }
     Ok(raw.to_owned())
+}
+
+/// Validates a macOS System Settings deep-link URL against a strict Apple prefix
+/// (`x-apple.systempreferences:com.apple.`) and safe character whitelist (`[A-Za-z0-9._-]`).
+pub fn validate_system_settings_url(raw: &str) -> Result<String, ActionError> {
+    const PREFIX: &str = "x-apple.systempreferences:com.apple.";
+    let Some(suffix) = raw.strip_prefix(PREFIX) else {
+        return Err(ActionError::InvalidUrl(
+            "system settings URL must start with x-apple.systempreferences:com.apple.".into(),
+        ));
+    };
+    if suffix.is_empty() || suffix.len() > MAX_SYSTEM_SETTINGS_SUFFIX_BYTES {
+        return Err(ActionError::InvalidUrl(
+            "system settings URL suffix length out of bounds".into(),
+        ));
+    }
+    if suffix.starts_with('.')
+        || suffix.ends_with('.')
+        || suffix.contains("..")
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ActionError::InvalidUrl(
+            "system settings URL contains forbidden characters".into(),
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+/// Validates an Alfred terminal quick-run command (`> <command>`): non-empty,
+/// at most 512 bytes, and strictly free of NUL or control characters.
+pub fn validate_terminal_command(raw: &str) -> Result<String, ActionError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ActionError::UnsupportedCommand(
+            "terminal command must not be empty".into(),
+        ));
+    }
+    if trimmed.len() > MAX_TERMINAL_COMMAND_BYTES {
+        return Err(ActionError::UnsupportedCommand(format!(
+            "terminal command exceeds {MAX_TERMINAL_COMMAND_BYTES} byte limit"
+        )));
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(ActionError::UnsupportedCommand(
+            "terminal command contains forbidden NUL or control characters".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn extract_host(authority: &str) -> Result<&str, ActionError> {

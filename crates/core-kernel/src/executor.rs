@@ -22,7 +22,10 @@ pub(crate) use crate::executor_reaper::{
 };
 #[cfg(test)]
 pub(crate) use crate::executor_reaper::{finish_stderr_drainer, finish_stdin_writer};
-pub use crate::executor_validation::{validate_https_url, validate_path};
+pub use crate::executor_validation::{
+    MAX_TERMINAL_COMMAND_BYTES, validate_bookmark_url, validate_https_url, validate_path,
+    validate_system_settings_url, validate_terminal_command,
+};
 #[cfg(any(windows, test))]
 pub(crate) use crate::executor_win_root::is_under_windows_system_root;
 pub use crate::executor_win_root::{
@@ -138,6 +141,9 @@ pub enum ActionKind {
     TrashFile { path: String },
     CopyText { text: String, label: String },
     OpenUrl { url: String },
+    OpenBookmarkUrl { url: String },
+    OpenSystemSettings { url: String },
+    RunTerminalCommand { command: String },
     SystemCommand { command: String },
     DeleteClipboardRecord { record_id: String },
     OpenStudio,
@@ -486,6 +492,73 @@ pub fn build_command_spec_for_platform(
                     vec![clean],
                 ),
                 TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
+            };
+            Ok(Some(spec))
+        }
+        ActionKind::OpenBookmarkUrl { url } => {
+            let clean = validate_bookmark_url(url)?;
+            let spec = match platform {
+                TargetPlatform::MacOs => CommandSpec::detached("open", vec![clean]),
+                TargetPlatform::Windows => CommandSpec::detached(
+                    resolve_windows_system_exe_for_platform(WINDOWS_EXPLORER_SUBPATH)?,
+                    vec![clean],
+                ),
+                TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
+            };
+            Ok(Some(spec))
+        }
+        ActionKind::OpenSystemSettings { url } => {
+            let clean = validate_system_settings_url(url)?;
+            let spec = match platform {
+                TargetPlatform::MacOs => CommandSpec::detached("/usr/bin/open", vec![clean]),
+                TargetPlatform::Windows => CommandSpec::detached(
+                    resolve_windows_system_exe_for_platform(WINDOWS_EXPLORER_SUBPATH)?,
+                    vec!["ms-settings:".into()],
+                ),
+                TargetPlatform::Linux => CommandSpec::detached("xdg-open", vec![clean]),
+            };
+            Ok(Some(spec))
+        }
+        ActionKind::RunTerminalCommand { command } => {
+            let clean = validate_terminal_command(command)?;
+            let spec = match platform {
+                TargetPlatform::MacOs => CommandSpec::detached(
+                    "/usr/bin/osascript",
+                    vec![
+                        "-e".into(),
+                        "on run argv".into(),
+                        "-e".into(),
+                        "tell application \"Terminal\"".into(),
+                        "-e".into(),
+                        "activate".into(),
+                        "-e".into(),
+                        "do script (item 1 of argv)".into(),
+                        "-e".into(),
+                        "end tell".into(),
+                        "-e".into(),
+                        "end run".into(),
+                        "--".into(),
+                        clean,
+                    ],
+                ),
+                TargetPlatform::Windows => CommandSpec {
+                    program: resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
+                    args: vec![
+                        "-NoLogo".into(),
+                        "-NoExit".into(),
+                        "-NoProfile".into(),
+                        "-Command".into(),
+                        "& { Invoke-Expression $env:SPARKFLOW_TERMINAL_CMD }".into(),
+                    ],
+                    stdin: None,
+                    env: vec![("SPARKFLOW_TERMINAL_CMD".into(), clean)],
+                    current_dir: None,
+                    launch_mode: LaunchMode::Detached,
+                },
+                TargetPlatform::Linux => CommandSpec::detached(
+                    "x-terminal-emulator",
+                    vec!["-e".into(), "sh".into(), "-c".into(), clean],
+                ),
             };
             Ok(Some(spec))
         }
@@ -1038,6 +1111,16 @@ pub fn default_outcome(request: &ActionRequest) -> ExecutionOutcome {
         ActionKind::OpenUrl { url } => {
             let safe_url = url.split(['?', '#']).next().unwrap_or(url);
             ExecutionOutcome::hidden(format!("已在浏览器打开 {safe_url}"))
+        }
+        ActionKind::OpenBookmarkUrl { url } => {
+            let safe_url = url.split(['?', '#']).next().unwrap_or(url);
+            ExecutionOutcome::hidden(format!("已在浏览器打开书签 {safe_url}"))
+        }
+        ActionKind::OpenSystemSettings { url } => {
+            ExecutionOutcome::hidden(format!("已打开系统设置 {url}"))
+        }
+        ActionKind::RunTerminalCommand { command } => {
+            ExecutionOutcome::hidden(format!("已在终端执行命令 {command}"))
         }
         ActionKind::SystemCommand { command } => {
             ExecutionOutcome::hidden(format!("已执行系统命令 {command}"))

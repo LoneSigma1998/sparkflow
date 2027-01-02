@@ -451,6 +451,72 @@ fn detail_nodes_for_item(
                 "text".to_owned(),
                 item.content.clone(),
             )
+        } else if let Some(ext_id) = item.id.strip_prefix("settings:") {
+            let deep_link = format!("x-apple.systempreferences:{ext_id}");
+            (
+                item.title.clone(),
+                "Enter 打开系统设置面板 · → 通用动作".to_owned(),
+                RiskLevel::None,
+                "系统设置".to_owned(),
+                vec![Resource {
+                    name: ext_id.to_owned(),
+                    kind: "system_settings".into(),
+                    scope: "设置面板".into(),
+                    sensitive: false,
+                }],
+                "url".to_owned(),
+                deep_link,
+            )
+        } else if let Some(url) = item.id.strip_prefix("bookmark:") {
+            let browser = item
+                .source
+                .strip_prefix("bookmark:")
+                .filter(|label| !label.is_empty())
+                .unwrap_or("浏览器书签");
+            (
+                item.title.clone(),
+                "Enter 在默认浏览器打开 · → 打开或复制链接".to_owned(),
+                RiskLevel::Low,
+                "浏览器书签".to_owned(),
+                vec![Resource {
+                    name: url_host_label(url),
+                    kind: "bookmark".into(),
+                    scope: browser.to_owned(),
+                    sensitive: false,
+                }],
+                "url".to_owned(),
+                url.to_owned(),
+            )
+        } else if let Some(cmd) = item.id.strip_prefix("terminal:run:") {
+            (
+                "终端快执命令".to_owned(),
+                "高风险终端命令，按 Enter 后需四按钮确认".to_owned(),
+                RiskLevel::Critical,
+                "需确认".to_owned(),
+                vec![Resource {
+                    name: "需四按钮授权后参数化交由系统终端执行".into(),
+                    kind: "terminal_command".into(),
+                    scope: "安全策略".into(),
+                    sensitive: true,
+                }],
+                "shell".to_owned(),
+                cmd.to_owned(),
+            )
+        } else if item.id == "terminal:invalid" {
+            (
+                item.title.clone(),
+                "安全校验未通过，禁止执行".to_owned(),
+                RiskLevel::High,
+                "已拒绝".to_owned(),
+                vec![Resource {
+                    name: "上限 512 字节且禁止 NUL/控制字符".into(),
+                    kind: "terminal_command".into(),
+                    scope: "安全策略".into(),
+                    sensitive: true,
+                }],
+                "text".to_owned(),
+                item.content.clone(),
+            )
         } else if let Some(url) = item.id.strip_prefix("web:") {
             let resolved = if url.starts_with("https://") || url.starts_with("http://") {
                 url
@@ -772,6 +838,15 @@ fn clean_target_preview(target: &SearchItem) -> String {
     {
         return path.to_owned();
     }
+    if let Some(url) = target.id.strip_prefix("bookmark:") {
+        return url.to_owned();
+    }
+    if let Some(ext_id) = target.id.strip_prefix("settings:") {
+        return format!("x-apple.systempreferences:{ext_id}");
+    }
+    if let Some(cmd) = target.id.strip_prefix("terminal:run:") {
+        return cmd.to_owned();
+    }
     if let Some(url) = target.id.strip_prefix("web:") {
         if url.starts_with("https://") || url.starts_with("http://") {
             return url.to_owned();
@@ -844,6 +919,7 @@ pub(crate) fn confirmation_snapshot(
             "clipboard.destroy" => "clipboard_record",
             "file.trash" => "file",
             "system.command" => "system_command",
+            "terminal.run" => "terminal_command",
             _ => "workflow",
         })
         .unwrap_or("workflow");
