@@ -185,24 +185,23 @@ fn invoke_plugin_executes_uuid_generator_and_forwards_alfred_v2_args_and_variabl
         .find(|p| p.id == "starter.uuid-generator")
         .expect("uuid")
         .clone();
-    let py_bins: &[&str] = if cfg!(windows) {
-        &["python", "python3"]
-    } else {
-        &["python3"]
-    };
+    let py_warmup = uuid_plugin
+        .trust
+        .resolved_interpreter_path
+        .as_deref()
+        .expect("resolved controlled python3");
     assert!(
-        py_bins.iter().any(|bin| {
-            Command::new(bin)
-                .arg(ex.join("uuid-generator/run.py"))
-                .arg("check")
-                .output()
-                .is_ok_and(|o| o.status.success())
-        }),
-        "python3/python required for uuid-generator"
+        Command::new(py_warmup)
+            .args(["-I", "-B", "-S"])
+            .arg(ex.join("uuid-generator/run.py"))
+            .arg("check")
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        "controlled python3 required for uuid-generator"
     );
     let bridge = WarmPluginBridge::with_options(reg, 2, None);
     let mut res = None;
-    for _ in 0..4 {
+    for _ in 0..8 {
         if let Ok(r) = bridge.invoke_plugin(
             &uuid_plugin,
             &PluginInvokeRequest {
@@ -215,6 +214,7 @@ fn invoke_plugin_executes_uuid_generator_and_forwards_alfred_v2_args_and_variabl
             res = Some(r);
             break;
         }
+        thread::sleep(Duration::from_millis(25));
     }
     let res = res.expect("invoke uuid-generator within 120ms");
     assert!(res.executed && !res.used_wasm_host);

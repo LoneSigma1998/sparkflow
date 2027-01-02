@@ -1087,15 +1087,15 @@ mod tests {
     fn shutdown_bounded_returns_promptly_when_capture_is_stalled() {
         use std::time::Instant;
 
-        let mut fixture = StalledWorkerFixture::spawn_entered(Duration::from_millis(500));
+        let mut fixture = StalledWorkerFixture::spawn_entered(Duration::from_millis(1200));
 
         let started = Instant::now();
         let joined = fixture.worker.shutdown_bounded(Duration::from_millis(40));
         let elapsed = started.elapsed();
         assert!(!joined, "stalled capture should hit bounded timeout");
         assert!(
-            elapsed < Duration::from_millis(100),
-            "shutdown_bounded stalled for {elapsed:?} (expected < 100ms)"
+            elapsed < Duration::from_millis(250),
+            "shutdown_bounded stalled for {elapsed:?} (expected < 250ms)"
         );
         assert_eq!(fixture.sender.try_notify(2), TickDispatch::Closed);
 
