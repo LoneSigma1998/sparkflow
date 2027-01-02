@@ -362,16 +362,6 @@ export async function runScriptHostSmokeStep({ binDir, workDir, env, platform = 
 
     if (firstLine === null) {
       await exitPromise;
-      if (isWin && exitCode === 1 && /host is supported only on Unix/i.test(stderrBuf)) {
-        const dl = Date.now() + 1500;
-        while (child.pid && isProcessAlive(child.pid, platform) && Date.now() < dl) await sleep(25);
-        assertCond(!(child.pid && isProcessAlive(child.pid, platform)), `sparkflow-script-host left orphaned process (pid ${child.pid})`);
-        return {
-          binary: 'sparkflow-script-host', mode: 'script-host-win32-unsupported-platform',
-          binaryVerified: true, badTokenRejected: false, authenticated: false,
-          pingVerified: false, unauthorizedExecDenied: false, exitedCleanly: true, processGone: true, ipcCleaned: true,
-        };
-      }
       throw new Error(`sparkflow-script-host exited without binding endpoint (code=${exitCode}, signal=${exitSignal}, stderr=${stderrBuf.trim()})`);
     }
 
@@ -392,7 +382,11 @@ export async function runScriptHostSmokeStep({ binDir, workDir, env, platform = 
 
     // Verify invalid one-time token is rejected without consuming the real token.
     const badToken = endpoint.token === '0'.repeat(64) ? '1'.repeat(64) : '0'.repeat(64);
-    const badProbe = await createFramedIpcClient(endpointPath, 2000, 'sparkflow-script-host');
+    const badProbe = await connectFramedIpcWithRetry({
+      endpointPath, isNamedPipe: isWin, isChildExited: () => exited,
+      getExitDetail: () => `code=${exitCode}, signal=${exitSignal}: ${stderrBuf.trim()}`,
+      timeoutMs: 3000, hostName: 'sparkflow-script-host',
+    });
     try {
       const badReply = await badProbe.request({ Handshake: { token: badToken } }, 2000);
       assertCond(badReply?.Handshake?.accepted !== true, `sparkflow-script-host accepted invalid handshake token: ${JSON.stringify(badReply)}`);

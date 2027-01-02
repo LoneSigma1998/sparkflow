@@ -128,29 +128,10 @@ pub fn canonical_dependency_lock_hash(manifest: &PluginManifest, wasm: &[u8]) ->
 }
 
 /// Classifies capability names that are inherently privileged/sensitive
-/// regardless of a plugin manifest's self-reported `sensitive` flag.
+/// regardless of a plugin manifest's self-reported `sensitive` flag,
+/// delegating directly to the canonical `sparkflow-core-capability` table.
 pub(crate) fn is_inherently_sensitive_capability(name: &str) -> bool {
-    let normalized = name.trim().to_ascii_lowercase();
-    matches!(
-        normalized.as_str(),
-        "fs.write"
-            | "fs.delete"
-            | "net.http"
-            | "net.socket"
-            | "process.exec"
-            | "shell.exec"
-            | "clipboard.write"
-            | "keychain"
-            | "system"
-    ) || normalized.starts_with("fs.write.")
-        || normalized.starts_with("fs.delete.")
-        || normalized.starts_with("net.http.")
-        || normalized.starts_with("net.socket.")
-        || normalized.starts_with("process.exec.")
-        || normalized.starts_with("shell.exec.")
-        || normalized.starts_with("clipboard.write.")
-        || normalized.starts_with("keychain.")
-        || normalized.starts_with("system.")
+    sparkflow_core_capability::is_inherently_sensitive_capability(name)
 }
 
 /// Clamps any query execution deadline to the hard warm-path ceiling (120ms).
