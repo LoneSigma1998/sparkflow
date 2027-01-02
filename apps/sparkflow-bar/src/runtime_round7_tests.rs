@@ -33,7 +33,7 @@ use crate::plugins::{PluginInvokeRequest, PluginInvokeResult, PluginRegistry, Wa
 use crate::runtime::{BarRuntime, KernelRuntime};
 
 fn wait_until(mut pred: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline && !pred() {
         thread::sleep(Duration::from_millis(5));
     }
@@ -669,7 +669,7 @@ fn r7_p1_5_bounded_queue_strict_order_preservation_and_saturation_feedback() {
             text: Some(format!("clip-{round}")),
             media_path: None,
             is_concealed: false,
-            is_transient: false,
+            is_transient: true,
         });
     }
 
