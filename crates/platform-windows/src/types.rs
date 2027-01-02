@@ -483,31 +483,37 @@ fn parse_win32_vk(token: &str) -> Option<u32> {
 }
 
 /// Extracts the most useful text to copy on `Ctrl+C` / `Ctrl+Shift+C`:
-/// 1. Primary metric / calculator value (when not in `PermissionConfirm` mode)
+/// 1. Primary metric / calculator value (when not in `PermissionConfirm` mode; skips `detail-metric`)
 /// 2. Selected list item's subtitle (when path-like) or title
 /// 3. First non-empty `CodeBlock`
 #[must_use]
 pub fn extract_copy_text(snapshot: &UiStateSnapshot) -> Option<String> {
-    let mut components = Vec::new();
-    collect_components(&snapshot.root, &mut components);
+    let mut nodes = Vec::new();
+    collect_nodes(&snapshot.root, &mut nodes);
 
     if snapshot.keyboard.mode != KeyboardMode::PermissionConfirm
-        && let Some(metric) = components.iter().find_map(|component| match component {
-            Component::Metric(metric) if !metric.value.trim().is_empty() => Some(metric),
+        && let Some(metric) = nodes.iter().find_map(|node| match &node.component {
+            Component::Metric(metric)
+                if node.id != "detail-metric"
+                    && metric.common.id != "detail-metric"
+                    && !metric.value.trim().is_empty() =>
+            {
+                Some(metric)
+            }
             _ => None,
         })
     {
         return Some(metric.value.trim().to_owned());
     }
 
-    let list_items: Vec<&ListItem> = components
+    let list_items: Vec<&ListItem> = nodes
         .iter()
-        .filter_map(|component| match component {
+        .filter_map(|node| match &node.component {
             Component::ListItem(item) => Some(item),
             _ => None,
         })
         .collect();
-    let list = components.iter().find_map(|component| match component {
+    let list = nodes.iter().find_map(|node| match &node.component {
         Component::List(list) if list.common.id != "buttons" => Some(list),
         _ => None,
     });
@@ -536,7 +542,7 @@ pub fn extract_copy_text(snapshot: &UiStateSnapshot) -> Option<String> {
         }
     }
 
-    components.iter().find_map(|component| match component {
+    nodes.iter().find_map(|node| match &node.component {
         Component::CodeBlock(code) if !code.code.trim().is_empty() => {
             Some(code.code.trim().to_owned())
         }
@@ -544,10 +550,10 @@ pub fn extract_copy_text(snapshot: &UiStateSnapshot) -> Option<String> {
     })
 }
 
-fn collect_components<'a>(node: &'a SemanticNode, out: &mut Vec<&'a Component>) {
-    out.push(&node.component);
+fn collect_nodes<'a>(node: &'a SemanticNode, out: &mut Vec<&'a SemanticNode>) {
+    out.push(node);
     for child in &node.children {
-        collect_components(child, out);
+        collect_nodes(child, out);
     }
 }
 
@@ -904,5 +910,121 @@ mod tests {
         assert_eq!(dark.resolved_theme, ResolvedTheme::Dark);
         assert_eq!(dark.surface_tokens.surface, crate::OBSIDIAN_DARK_SURFACE);
         assert!(dark.surface_tokens.all_checks_passed());
+    }
+
+    #[test]
+    fn extract_copy_text_skips_detail_metric_but_keeps_calc_metric_and_selected_item() {
+        let smart_clip_snapshot = UiStateSnapshot {
+            protocol_version: 1,
+            sequence: 10,
+            keyboard: KeyboardState::new(KeyboardMode::List, 2, 1),
+            capabilities: UiCapabilities::default(),
+            root: SemanticNode::new(
+                "root",
+                "Smart Clipboard",
+                Component::SearchField(SearchField {
+                    common: PrimitiveCommon::new("query", "Search"),
+                    placeholder: "Search clipboard...".into(),
+                    query: String::new(),
+                    shortcut: None,
+                }),
+            )
+            .with_children(vec![
+                SemanticNode::new(
+                    "detail-metric",
+                    "字符与行数统计",
+                    Component::Metric(Metric {
+                        common: PrimitiveCommon::new("detail-metric", "字符与行数统计"),
+                        label: "统计".into(),
+                        value: "42 字符 · 3 行".into(),
+                        unit: None,
+                        trend: None,
+                    }),
+                ),
+                SemanticNode::new(
+                    "results",
+                    "Clipboard",
+                    Component::List(List {
+                        common: PrimitiveCommon::new("results", "Clipboard"),
+                        items: vec!["First entry".into(), "https://sparkflow.dev/docs".into()],
+                        selected_index: 1,
+                        empty_label: "Empty".into(),
+                    }),
+                )
+                .with_children(vec![SemanticNode::new(
+                    "clip-1",
+                    "https://sparkflow.dev/docs",
+                    Component::ListItem(ListItem {
+                        common: PrimitiveCommon::new("clip-1", "Link"),
+                        title: "https://sparkflow.dev/docs".into(),
+                        subtitle: Some("https://sparkflow.dev/docs".into()),
+                        status: None,
+                    }),
+                )]),
+            ]),
+            execution: None,
+        };
+        assert_eq!(
+            extract_copy_text(&smart_clip_snapshot).as_deref(),
+            Some("https://sparkflow.dev/docs"),
+            "detail-metric metadata badge must not shadow selected item copy text"
+        );
+
+        let calc_snapshot = UiStateSnapshot {
+            protocol_version: 1,
+            sequence: 11,
+            keyboard: KeyboardState::new(KeyboardMode::List, 1, 0),
+            capabilities: UiCapabilities::default(),
+            root: SemanticNode::new(
+                "root",
+                "Calculator",
+                Component::SearchField(SearchField {
+                    common: PrimitiveCommon::new("query", "Search"),
+                    placeholder: "Search...".into(),
+                    query: "6*7".into(),
+                    shortcut: None,
+                }),
+            )
+            .with_children(vec![
+                SemanticNode::new(
+                    "detail-metric",
+                    "Stats",
+                    Component::Metric(Metric {
+                        common: PrimitiveCommon::new("other-id", "Stats"),
+                        label: "统计".into(),
+                        value: "3 字符 · 1 行".into(),
+                        unit: None,
+                        trend: None,
+                    }),
+                ),
+                SemanticNode::new(
+                    "calc-result",
+                    "Result",
+                    Component::Metric(Metric {
+                        common: PrimitiveCommon::new("calc-result", "Result"),
+                        label: "计算器".into(),
+                        value: "42".into(),
+                        unit: None,
+                        trend: None,
+                    }),
+                ),
+                SemanticNode::new(
+                    "results",
+                    "Results",
+                    Component::List(List {
+                        common: PrimitiveCommon::new("results", "Results"),
+                        items: vec!["6*7 = 42".into()],
+                        selected_index: 0,
+                        empty_label: "Empty".into(),
+                    }),
+                ),
+            ]),
+            execution: None,
+        };
+        assert_eq!(
+            extract_copy_text(&calc_snapshot).as_deref(),
+            Some("42"),
+            "non-detail calculator metrics must still be preferred for copy"
+        );
     }
 }
