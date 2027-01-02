@@ -7,7 +7,7 @@ use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSAccessibility, NSButton, NSButtonType, NSCellImagePosition, NSFont, NSFontWeightLight,
-    NSFontWeightSemibold, NSImage, NSLineBreakMode, NSTextAlignment, NSView,
+    NSFontWeightRegular, NSFontWeightSemibold, NSImage, NSLineBreakMode, NSTextAlignment, NSView,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
@@ -19,10 +19,11 @@ use crate::controls::BUTTON_TARGET_TAG_BASE;
 use crate::icons::BoundedIconCache;
 use crate::layout::PanelLayout;
 use crate::modifier_preview::is_clipboard_or_snippets_snapshot;
-use crate::preview::{HexColorSwatch, parse_hex_color_swatch};
+use crate::preview::{HexColorSwatch, layout_detail_code_box, parse_hex_color_swatch};
 use crate::render_helpers::{
-    all_components, color, label, label_styled, measure_badge_width, native_button,
-    render_auxiliary_components, render_badge, render_media_preview, render_resource, style_view,
+    all_components, color, label, label_styled, measure_badge_width, multiline_label,
+    native_button, render_auxiliary_components, render_badge, render_media_preview,
+    render_resource, style_view,
 };
 use crate::smart_controls::{
     ButtonTarget, ButtonTargetRegistry, CalendarButtonPlacement, PermissionDecisionTarget,
@@ -509,32 +510,87 @@ pub(crate) fn render_right(
                 );
             }
         } else {
-            let code_height = 48.0;
-            let code_y = next_y - code_height;
-            if code_y >= min_y {
-                let box_view = NSView::initWithFrame(
-                    NSView::alloc(mtm),
-                    NSRect::new(NSPoint::new(x, code_y), NSSize::new(width, code_height)),
-                );
-                style_view(&box_view, theme.surface_subtle, theme.border, 8.0, false);
-                box_view.setAccessibilityLabel(Some(&NSString::from_str(
-                    &code.common.accessibility_label,
-                )));
-                container.addSubview(&box_view);
-                let text = label(
-                    &code.code,
+            let resource_reserve = resource_list
+                .map(|r| (r.resources.len().min(3) as f64) * 22.0 + 16.0)
+                .unwrap_or(0.0);
+            let aux_reserve = if is_confirm { 12.0 } else { 44.0 };
+            let available_h = (next_y - min_y - resource_reserve - aux_reserve).max(48.0);
+            let box_layout = layout_detail_code_box(&code.code, &code.language, available_h, width);
+
+            if box_layout.is_multiline {
+                let inner_w = (width - 24.0).max(120.0);
+                let font = if box_layout.use_prose_font {
+                    // SAFETY: `NSFontWeightRegular` is a static AppKit font weight constant.
+                    let regular = unsafe { NSFontWeightRegular };
+                    NSFont::systemFontOfSize_weight(box_layout.font_size, regular)
+                } else {
+                    NSFont::monospacedSystemFontOfSize_weight(box_layout.font_size, 0.0)
+                };
+                let max_text_h = (available_h - 20.0).max(44.0);
+                let text = multiline_label(
+                    code.code.trim(),
                     NSRect::new(
-                        NSPoint::new(x + 12.0, code_y + 15.0),
-                        NSSize::new(width - 24.0, 20.0),
+                        NSPoint::new(x + 12.0, 0.0),
+                        NSSize::new(inner_w, max_text_h),
                     ),
-                    12.0,
+                    &font,
                     theme.text,
-                    "将执行的命令",
+                    &code.common.accessibility_label,
+                    box_layout.max_lines,
                     mtm,
                 );
-                text.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
-                container.addSubview(&text);
-                next_y = code_y - 12.0;
+                let fit = text.sizeThatFits(NSSize::new(inner_w, max_text_h));
+                let measured_text_h = fit.height.ceil().clamp(36.0, max_text_h);
+                let code_height = (measured_text_h + 20.0)
+                    .max(box_layout.box_height.min(available_h))
+                    .clamp(64.0, available_h);
+                let code_y = next_y - code_height;
+                if code_y >= min_y {
+                    let box_view = NSView::initWithFrame(
+                        NSView::alloc(mtm),
+                        NSRect::new(NSPoint::new(x, code_y), NSSize::new(width, code_height)),
+                    );
+                    style_view(&box_view, theme.surface_subtle, theme.border, 8.0, false);
+                    box_view.setAccessibilityLabel(Some(&NSString::from_str(
+                        &code.common.accessibility_label,
+                    )));
+                    container.addSubview(&box_view);
+                    let text_h = (code_height - 20.0).max(36.0);
+                    text.setFrame(NSRect::new(
+                        NSPoint::new(x + 12.0, code_y + 10.0),
+                        NSSize::new(inner_w, text_h),
+                    ));
+                    container.addSubview(&text);
+                    next_y = code_y - 12.0;
+                }
+            } else {
+                let code_height = box_layout.box_height;
+                let code_y = next_y - code_height;
+                if code_y >= min_y {
+                    let box_view = NSView::initWithFrame(
+                        NSView::alloc(mtm),
+                        NSRect::new(NSPoint::new(x, code_y), NSSize::new(width, code_height)),
+                    );
+                    style_view(&box_view, theme.surface_subtle, theme.border, 8.0, false);
+                    box_view.setAccessibilityLabel(Some(&NSString::from_str(
+                        &code.common.accessibility_label,
+                    )));
+                    container.addSubview(&box_view);
+                    let text = label(
+                        &code.code,
+                        NSRect::new(
+                            NSPoint::new(x + 12.0, code_y + 15.0),
+                            NSSize::new(width - 24.0, 20.0),
+                        ),
+                        12.0,
+                        theme.text,
+                        "将执行的命令",
+                        mtm,
+                    );
+                    text.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(12.0, 0.0)));
+                    container.addSubview(&text);
+                    next_y = code_y - 12.0;
+                }
             }
         }
     }

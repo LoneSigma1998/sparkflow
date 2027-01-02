@@ -514,14 +514,82 @@ fn verify_continuous_refresh_caching_and_stale_search_guard(mtm: MainThreadMarke
     assert!(session.state.applied_theme.get().is_some());
     assert!(session.state.applied_appearance_dark.get().is_some());
 
-    // 4. Native Large Type show + dismiss leaves zero retain cycle.
+    // 4. Native Large Type show + Esc dismisses overlay ONLY (does not hide panel),
+    //    ⌘C copies + dismisses + invokes hide callback, and drop leaves zero retain cycle.
+    let hide_hits = std::cell::Cell::new(0usize);
     session
         .state
         .large_type
-        .show("3,072 bytes", None, None, Rc::new(|| {}), mtm);
+        .show("3,072 · HEX 0xC00 · BIN 0b1100", None, None, mtm);
     assert!(session.state.large_type.is_visible());
-    session.state.large_type.dismiss();
+    session.state.large_type.handle_key_event(
+        crate::shortcuts::KEY_CODE_ESCAPE,
+        crate::shortcuts::KeyModifiers::none(),
+        &|| hide_hits.set(hide_hits.get() + 1),
+        mtm,
+    );
     assert!(!session.state.large_type.is_visible());
+    assert_eq!(
+        hide_hits.get(),
+        0,
+        "Esc in Large Type must NOT hide the main panel"
+    );
+
+    session
+        .state
+        .large_type
+        .show("3,072 bytes", None, None, mtm);
+    assert!(session.state.large_type.is_visible());
+    session.state.large_type.handle_key_event(
+        crate::shortcuts::KEY_CODE_C,
+        crate::shortcuts::KeyModifiers::command(),
+        &|| hide_hits.set(hide_hits.get() + 1),
+        mtm,
+    );
+    assert!(!session.state.large_type.is_visible());
+    assert_eq!(
+        hide_hits.get(),
+        1,
+        "⌘C in Large Type must hide the main panel"
+    );
+
+    // 5. DualPane dictionary multi-line CodeBlock expands naturally & search box uses calm 1pt border.
+    let mut dict_snap = list_snapshot(100, 1, false);
+    dict_snap.keyboard.search_query = "define apple".into();
+    dict_snap.root.children.push(SemanticNode::new(
+        "dict-code",
+        "词典释义",
+        Component::CodeBlock(CodeBlock {
+            common: PrimitiveCommon::new("dict-code", "词典释义"),
+            language: "text".into(),
+            code: "apple | ˈæpəl |\nnoun\n1. the round fruit of a tree of the rose family, with thin red or green skin and crisp flesh.\n2. 苹果；苹果树。".into(),
+            line_numbers: false,
+        }),
+    ));
+    refresh_session(&session.state, &dict_snap, RenderMode::List, mtm);
+    crate::compact_list::restyle_search_focus(&session.state, true);
+    if let Some(layer) = session.state.search_bg.layer() {
+        assert!(
+            (layer.borderWidth() - 1.0).abs() < 1e-6,
+            "DualPane focused search_bg must use calm 1.0pt neutral border, got {}",
+            layer.borderWidth()
+        );
+    }
+    let saw_multiline_dict = session.state.right.subviews().iter().any(|subview| {
+        if let Ok(field) = subview.clone().downcast::<NSTextField>() {
+            let text = field.stringValue().to_string();
+            text.contains("apple | ˈæpəl |")
+                && !field.usesSingleLineMode()
+                && field.maximumNumberOfLines() > 1
+                && field.frame().size.height > 60.0
+        } else {
+            false
+        }
+    });
+    assert!(
+        saw_multiline_dict,
+        "dictionary definition CodeBlock must render as an expanded multi-line wrapping NSTextField"
+    );
 
     let weak_state = Rc::downgrade(&session.state);
     drop(session);

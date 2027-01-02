@@ -39,13 +39,16 @@ use crate::events::{
 };
 use crate::hotkey::GlobalHotKey;
 use crate::icons::{BoundedIconCache, native::NativeIconResolver};
+use crate::ime_guard::native::{
+    WorkspaceActivationObserver, handle_window_did_resign_key, install_quicklook_exit_focus_restore,
+};
 use crate::large_type::native::LargeTypeSlot;
 use crate::layout::{PanelLayout, ScreenRect, ViewportWindow};
 use crate::metrics::RenderMetrics;
 use crate::modifier_preview::ModifierPreviewState;
 use crate::presentation::{
     PANEL_WINDOW_LEVEL, PanelPresentationMode, classify_presentation_mode, dimensions_for_mode,
-    should_exempt_resign_key, snapshot_result_count,
+    snapshot_result_count,
 };
 use crate::quicklook::native::QuickLookSlot;
 use crate::render_helpers::*;
@@ -118,6 +121,7 @@ pub(crate) struct RenderState {
     pub(crate) applied_search_focused: Cell<Option<bool>>,
     pub(crate) applied_placeholder: RefCell<String>,
     pub(crate) applied_search_frame: Cell<Option<(f64, f64, f64, f64)>>,
+    pub(crate) resign_recheck_gen: Cell<u64>,
     pub(crate) last_refresh_us: Cell<u64>,
 }
 
@@ -126,6 +130,7 @@ pub(crate) struct PanelSession {
     pub(crate) state: Rc<RenderState>,
     pub(crate) delegate: Option<Retained<SearchDelegate>>,
     pub(crate) window_delegate: Option<Retained<PanelWindowDelegate>>,
+    pub(crate) workspace_observer: Option<WorkspaceActivationObserver>,
     pub(crate) monitor: Option<EventMonitor>,
     pub(crate) refresh_slot: Rc<RefCell<Option<RefreshCallback>>>,
 }
@@ -133,8 +138,10 @@ pub(crate) struct PanelSession {
 impl Drop for PanelSession {
     fn drop(&mut self) {
         self.state.large_type.dismiss();
+        self.state.quicklook.set_on_external_exit(None);
         self.state.quicklook.close();
         self.state.held_modifiers.borrow_mut().reset();
+        self.workspace_observer.take();
         self.monitor.take();
         self.panel.setDelegate(None);
         unsafe {
@@ -373,6 +380,9 @@ pub fn run_resident_panel(
     let source_for_toggle = Arc::clone(&source);
     let focus_for_toggle = Rc::clone(&focus);
     let show_panel: Rc<dyn Fn()> = Rc::new(move || {
+        state_for_toggle
+            .resign_recheck_gen
+            .set(state_for_toggle.resign_recheck_gen.get().wrapping_add(1));
         focus_for_toggle.capture_frontmost();
         let snap = source_for_toggle();
         let (pres_mode, dims, top_y) =
@@ -393,6 +403,9 @@ pub fn run_resident_panel(
     let show_for_toggle = Rc::clone(&show_panel);
     let toggle_panel: Rc<dyn Fn()> = Rc::new(move || {
         if panel_for_hide.isVisible() {
+            state_for_hide
+                .resign_recheck_gen
+                .set(state_for_hide.resign_recheck_gen.get().wrapping_add(1));
             state_for_hide.large_type.dismiss();
             state_for_hide.quicklook.close();
             state_for_hide.held_modifiers.borrow_mut().reset();
@@ -684,21 +697,17 @@ fn build_interactive_session(
     )?;
 
     let state_weak_for_resign: Weak<RenderState> = Rc::downgrade(&session.state);
+    let focus_for_resign = Rc::clone(&focus);
     let window_delegate = PanelWindowDelegate::new(
         mtm,
         Rc::new(move || {
-            if let Some(state) = state_weak_for_resign.upgrade()
-                && !should_exempt_resign_key(
-                    state.large_type.is_visible(),
-                    state.quicklook.is_visible(),
-                )
-                && let Some(window) = state.content.window()
-                && window.isVisible()
-            {
-                state.held_modifiers.borrow_mut().reset();
-                window.orderOut(None);
-                state.search_focused.set(false);
-                diag_trace::panel_hide(active_mode_str(&state));
+            if let Some(state) = state_weak_for_resign.upgrade() {
+                handle_window_did_resign_key(
+                    &state,
+                    &state_weak_for_resign,
+                    &focus_for_resign,
+                    mtm,
+                );
             }
         }),
     );
@@ -706,6 +715,13 @@ fn build_interactive_session(
         .panel
         .setDelegate(Some(ProtocolObject::from_ref(&*window_delegate)));
     session.window_delegate = Some(window_delegate);
+
+    install_quicklook_exit_focus_restore(&session.state, &focus, mtm);
+    session.workspace_observer = Some(WorkspaceActivationObserver::install(
+        Rc::downgrade(&session.state),
+        Rc::downgrade(&focus),
+        mtm,
+    ));
 
     if let (Some(source), Some(sink)) = (source, sink) {
         let state_weak: Weak<RenderState> = Rc::downgrade(&session.state);
@@ -770,7 +786,7 @@ fn build_interactive_session(
             )
         });
 
-        let (on_key_action, on_flags_changed, on_any_key_down) = build_session_input_handlers(
+        let handlers = build_session_input_handlers(
             Rc::downgrade(&session.state),
             Arc::clone(&source),
             Arc::clone(&sink),
@@ -801,7 +817,7 @@ fn build_interactive_session(
             Arc::clone(&completion),
             Rc::clone(&session.state.search_focused),
             Rc::clone(&current_key_context),
-            Rc::clone(&on_key_action),
+            Rc::clone(&handlers.on_key_action),
         );
         unsafe {
             session
@@ -817,10 +833,12 @@ fn build_interactive_session(
             window_ref,
             session.state.search.clone(),
             Rc::clone(&session.state.search_focused),
+            handlers.is_large_type_visible,
+            handlers.on_large_type_key,
             current_key_context,
-            on_key_action,
-            on_flags_changed,
-            on_any_key_down,
+            handlers.on_key_action,
+            handlers.on_flags_changed,
+            handlers.on_any_key_down,
         );
     } else {
         refresh_session(&session.state, snapshot, mode, mtm);
@@ -1015,6 +1033,7 @@ fn make_session(
         applied_search_focused: Cell::new(None),
         applied_placeholder: RefCell::new(initial_placeholder),
         applied_search_frame: Cell::new(None),
+        resign_recheck_gen: Cell::new(0),
         last_refresh_us: Cell::new(0),
     });
     if initial_refresh {
@@ -1025,6 +1044,7 @@ fn make_session(
         state,
         delegate: None,
         window_delegate: None,
+        workspace_observer: None,
         monitor: None,
         refresh_slot,
     })

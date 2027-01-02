@@ -109,20 +109,28 @@ impl ByteBoundedPreviewCache {
         Some(&entry.value)
     }
 
-    pub fn insert(&mut self, key: String, value: LoadedAsset) {
+    /// Inserts `value` into the cache and returns `true` if `LoadedAsset::Bytes`
+    /// was actually cached, or `false` if `value` was `Unavailable` or exceeded
+    /// `max_bytes` (in which case `LoadedAsset::Unavailable` is stored to prevent
+    /// infinite re-fetch/redraw loops).
+    pub fn insert(&mut self, key: String, value: LoadedAsset) -> bool {
         self.tick = self.tick.saturating_add(1);
         if let Some(previous) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(previous.byte_len);
         }
 
-        let incoming_bytes = match &value {
-            LoadedAsset::Bytes(bytes) => bytes.len(),
-            LoadedAsset::Unavailable => 0,
+        let (stored_value, incoming_bytes, stored_ready) = match value {
+            LoadedAsset::Bytes(bytes) if bytes.len() > self.max_bytes => {
+                // Never violate the global byte cap with a single oversized payload,
+                // and cache `Unavailable` so callers do not enter an infinite redraw loop.
+                (LoadedAsset::Unavailable, 0, false)
+            }
+            LoadedAsset::Bytes(bytes) => {
+                let len = bytes.len();
+                (LoadedAsset::Bytes(bytes), len, true)
+            }
+            LoadedAsset::Unavailable => (LoadedAsset::Unavailable, 0, false),
         };
-        if incoming_bytes > self.max_bytes {
-            // Never violate the global byte cap with a single oversized payload.
-            return;
-        }
 
         while self.entries.len() >= self.max_entries
             || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes
@@ -144,11 +152,12 @@ impl ByteBoundedPreviewCache {
         self.entries.insert(
             key,
             PreviewCacheEntry {
-                value,
+                value: stored_value,
                 byte_len: incoming_bytes,
                 last_used: self.tick,
             },
         );
+        stored_ready
     }
 }
 
@@ -689,10 +698,12 @@ mod tests {
         assert!(cache.get("b").is_none());
         assert!(cache.get("c").is_some());
 
-        // Single entry exceeding entire max_bytes budget is rejected without
-        // violating total_bytes <= max_bytes.
-        cache.insert("huge".into(), LoadedAsset::Bytes(Arc::from(vec![9u8; 101])));
-        assert!(cache.get("huge").is_none());
+        // Single entry exceeding entire max_bytes budget is stored as Unavailable
+        // (returning `false`) so callers never enter an infinite redraw loop,
+        // without violating total_bytes <= max_bytes.
+        let stored = cache.insert("huge".into(), LoadedAsset::Bytes(Arc::from(vec![9u8; 101])));
+        assert!(!stored);
+        assert_eq!(cache.get("huge"), Some(&LoadedAsset::Unavailable));
         assert!(cache.total_bytes() <= 100);
     }
 

@@ -29,17 +29,23 @@ pub enum QuickLookPathError {
     NotFoundOrUnsupportedType,
 }
 
-/// Validates a candidate local file or directory path before launching macOS
-/// Quick Look (`qlmanage -p`).
-///
-/// Security invariants:
-/// - Rejects empty paths, NUL bytes, control characters, and remote URL schemes.
-/// - Strips optional `file://` prefix and expands leading `~/`.
-/// - Requires an absolute path with zero `..` traversal components.
-/// - Rejects `/net`, `/Network`, and `/dev` special roots.
-/// - Rejects symlinks (other than macOS system roots `/var`, `/tmp`, `/etc`).
-/// - Allows only existing regular files or directories (never FIFOs/sockets/devices).
-pub fn validate_quicklook_path(raw: &str) -> Result<PathBuf, QuickLookPathError> {
+/// Strips an optional `file://` URL prefix, also normalizing Windows-style
+/// `file:///C:/...` into `C:/...`.
+fn strip_file_url_prefix(raw: &str) -> &str {
+    let Some(rest) = raw.strip_prefix("file://") else {
+        return raw;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        &rest[1..]
+    } else {
+        rest
+    }
+}
+
+/// Pure syntactic validation of a Quick Look candidate path (ZERO disk I/O;
+/// safe to call on the Hot Path UI thread).
+pub fn validate_quicklook_path_syntax(raw: &str) -> Result<PathBuf, QuickLookPathError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(QuickLookPathError::Empty);
@@ -59,7 +65,7 @@ pub fn validate_quicklook_path(raw: &str) -> Result<PathBuf, QuickLookPathError>
         return Err(QuickLookPathError::RemoteScheme);
     }
 
-    let normalized = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let normalized = strip_file_url_prefix(trimmed);
     let expanded = if let Some(rest) = normalized.strip_prefix("~/") {
         let home = std::env::var("HOME").map_err(|_| QuickLookPathError::NotAbsolute)?;
         if home.is_empty() || home.chars().any(|ch| ch == '\0' || ch.is_control()) {
@@ -77,9 +83,8 @@ pub fn validate_quicklook_path(raw: &str) -> Result<PathBuf, QuickLookPathError>
     };
 
     let path = Path::new(&expanded);
-    if !path.is_absolute() {
-        return Err(QuickLookPathError::NotAbsolute);
-    }
+    // Check traversal (`..`) and blocked special roots (`/net`, `/Network`, `/dev`)
+    // BEFORE `is_absolute()` so security checks stay consistent across Unix and Windows.
     if path
         .components()
         .any(|component| matches!(component, PathComponent::ParentDir))
@@ -89,10 +94,31 @@ pub fn validate_quicklook_path(raw: &str) -> Result<PathBuf, QuickLookPathError>
     if is_blocked_special_path(path) {
         return Err(QuickLookPathError::BlockedSpecialPath);
     }
+    if !path.is_absolute() {
+        return Err(QuickLookPathError::NotAbsolute);
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Validates a candidate local file or directory path before launching macOS
+/// Quick Look (`qlmanage -p`).
+///
+/// MUST be invoked off the AppKit UI thread (performs `symlink_metadata` and
+/// `canonicalize`).
+///
+/// Security invariants:
+/// - Rejects empty paths, NUL bytes, control characters, and remote URL schemes.
+/// - Strips optional `file://` prefix (including Windows `file:///C:/...`) and expands leading `~/`.
+/// - Rejects `..` traversal components and `/net`, `/Network`, and `/dev` special roots.
+/// - Requires an absolute path.
+/// - Rejects symlinks (other than macOS system roots `/var`, `/tmp`, `/etc`).
+/// - Allows only existing regular files or directories (never FIFOs/sockets/devices).
+pub fn validate_quicklook_path(raw: &str) -> Result<PathBuf, QuickLookPathError> {
+    let path = validate_quicklook_path_syntax(raw)?;
     let meta =
-        fs::symlink_metadata(path).map_err(|_| QuickLookPathError::NotFoundOrUnsupportedType)?;
+        fs::symlink_metadata(&path).map_err(|_| QuickLookPathError::NotFoundOrUnsupportedType)?;
     let ft = meta.file_type();
-    if ft.is_symlink() || has_disallowed_symlink(path) {
+    if ft.is_symlink() || has_disallowed_symlink(&path) {
         return Err(QuickLookPathError::DisallowedSymlink);
     }
     if !ft.is_file() && !ft.is_dir() {
@@ -100,7 +126,7 @@ pub fn validate_quicklook_path(raw: &str) -> Result<PathBuf, QuickLookPathError>
     }
 
     let canonical =
-        fs::canonicalize(path).map_err(|_| QuickLookPathError::NotFoundOrUnsupportedType)?;
+        fs::canonicalize(&path).map_err(|_| QuickLookPathError::NotFoundOrUnsupportedType)?;
     if is_blocked_special_path(&canonical) {
         return Err(QuickLookPathError::BlockedSpecialPath);
     }
@@ -290,35 +316,67 @@ pub(crate) mod native {
     use std::cell::RefCell;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
 
-    use super::{QuickLookStateMachine, QuickLookTransition, validate_quicklook_path};
+    use super::{
+        QuickLookStateMachine, QuickLookTransition, validate_quicklook_path,
+        validate_quicklook_path_syntax,
+    };
 
     const QLMANAGE_BIN: &str = "/usr/bin/qlmanage";
+    const QUICKLOOK_QUEUE_CAPACITY: usize = 16;
+    const QUICKLOOK_REAP_POLL_INTERVAL: Duration = Duration::from_millis(60);
 
-    struct QuickLookInner {
-        machine: QuickLookStateMachine,
-        child: Option<Child>,
+    pub(crate) type ExternalExitCallback = Arc<dyn Fn() + Send + Sync>;
+
+    enum QuickLookCommand {
+        Toggle(String),
+        Close,
     }
 
-    impl QuickLookInner {
-        fn poll_liveness(&mut self) {
+    struct WorkerState {
+        machine: QuickLookStateMachine,
+        child: Option<Child>,
+        visible: Arc<AtomicBool>,
+        ql_pid: Arc<AtomicI32>,
+        on_external_exit: Arc<Mutex<Option<ExternalExitCallback>>>,
+    }
+
+    impl WorkerState {
+        fn terminate_child(&mut self) {
+            self.ql_pid.store(0, Ordering::Release);
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+
+        fn sync_child_exit(&mut self, notify_external: bool) {
             if let Some(child) = self.child.as_mut() {
                 match child.try_wait() {
                     Ok(Some(_)) | Err(_) => {
                         self.child = None;
+                        self.ql_pid.store(0, Ordering::Release);
+                        let was_visible = self.machine.is_visible();
                         self.machine.mark_exited_externally();
+                        self.visible.store(false, Ordering::Release);
+                        if notify_external && was_visible {
+                            let cb = self
+                                .on_external_exit
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .clone();
+                            if let Some(callback) = cb {
+                                callback();
+                            }
+                        }
                     }
                     Ok(None) => {}
                 }
-            } else if self.machine.is_visible() {
-                self.machine.mark_exited_externally();
-            }
-        }
-
-        fn terminate_child(&mut self) {
-            if let Some(mut child) = self.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
             }
         }
 
@@ -333,30 +391,77 @@ pub(crate) mod native {
                 .spawn()
             {
                 Ok(child) => {
+                    let pid = i32::try_from(child.id()).unwrap_or(0);
+                    self.ql_pid.store(pid, Ordering::Release);
+                    self.visible.store(true, Ordering::Release);
                     self.child = Some(child);
                     true
                 }
                 Err(_) => {
+                    self.ql_pid.store(0, Ordering::Release);
+                    self.visible.store(false, Ordering::Release);
                     self.machine.mark_exited_externally();
                     false
                 }
             }
         }
-    }
 
-    impl Drop for QuickLookInner {
-        fn drop(&mut self) {
-            self.terminate_child();
-            self.machine.close();
+        fn handle_command(&mut self, command: QuickLookCommand) {
+            self.sync_child_exit(false);
+            match command {
+                QuickLookCommand::Close => {
+                    let _ = self.machine.close();
+                    self.terminate_child();
+                    self.visible.store(false, Ordering::Release);
+                }
+                QuickLookCommand::Toggle(raw_path) => {
+                    let Ok(canonical) = validate_quicklook_path(&raw_path) else {
+                        if self.child.is_none() {
+                            self.visible.store(false, Ordering::Release);
+                        }
+                        return;
+                    };
+                    match self.machine.toggle(canonical) {
+                        QuickLookTransition::Open(path) | QuickLookTransition::Replace(path) => {
+                            let _ = self.spawn_preview(&path);
+                        }
+                        QuickLookTransition::Close => {
+                            self.terminate_child();
+                            self.visible.store(false, Ordering::Release);
+                        }
+                        QuickLookTransition::Noop => {
+                            if self.child.is_none() {
+                                self.visible.store(false, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
-    /// Managed macOS Quick Look controller owned by `RenderState`.
+    impl Drop for WorkerState {
+        fn drop(&mut self) {
+            self.terminate_child();
+            self.machine.close();
+            self.visible.store(false, Ordering::Release);
+        }
+    }
+
+    /// Non-blocking, zero-IO-on-UI-thread macOS Quick Look controller owned by
+    /// `RenderState`.
     ///
-    /// Guarantees zero leaked `qlmanage` child processes on toggle, `Esc`,
-    /// panel hide, or session teardown (`Drop`).
+    /// All path `stat`/`canonicalize`, `qlmanage -p` process spawning, and
+    /// `kill`+`wait` reaping run strictly on a dedicated bounded background
+    /// worker/reaper thread. The AppKit UI thread performs only syntactic
+    /// validation, atomic state updates, and non-blocking `try_send`.
     pub(crate) struct QuickLookSlot {
-        inner: RefCell<QuickLookInner>,
+        visible: Arc<AtomicBool>,
+        ql_pid: Arc<AtomicI32>,
+        stop: Arc<AtomicBool>,
+        sender: Mutex<Option<SyncSender<QuickLookCommand>>>,
+        on_external_exit: Arc<Mutex<Option<ExternalExitCallback>>>,
+        last_requested_raw: RefCell<Option<String>>,
     }
 
     impl Default for QuickLookSlot {
@@ -368,53 +473,168 @@ pub(crate) mod native {
     impl QuickLookSlot {
         #[must_use]
         pub(crate) fn new() -> Self {
+            let visible = Arc::new(AtomicBool::new(false));
+            let ql_pid = Arc::new(AtomicI32::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let on_external_exit: Arc<Mutex<Option<ExternalExitCallback>>> =
+                Arc::new(Mutex::new(None));
+            let (tx, rx) = mpsc::sync_channel::<QuickLookCommand>(QUICKLOOK_QUEUE_CAPACITY);
+
+            let worker_visible = Arc::clone(&visible);
+            let worker_pid = Arc::clone(&ql_pid);
+            let worker_stop = Arc::clone(&stop);
+            let worker_exit_cb = Arc::clone(&on_external_exit);
+
+            let spawned = thread::Builder::new()
+                .name("sparkflow-quicklook-worker".to_owned())
+                .spawn(move || {
+                    let mut state = WorkerState {
+                        machine: QuickLookStateMachine::new(),
+                        child: None,
+                        visible: worker_visible,
+                        ql_pid: worker_pid,
+                        on_external_exit: worker_exit_cb,
+                    };
+                    loop {
+                        if worker_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if state.child.is_some() {
+                            match rx.recv_timeout(QUICKLOOK_REAP_POLL_INTERVAL) {
+                                Ok(cmd) => {
+                                    if worker_stop.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    state.handle_command(cmd);
+                                }
+                                Err(RecvTimeoutError::Timeout) => {
+                                    state.sync_child_exit(true);
+                                }
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        } else {
+                            match rx.recv() {
+                                Ok(cmd) => {
+                                    if worker_stop.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    state.handle_command(cmd);
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                });
+
+            let sender = match spawned {
+                Ok(_handle) => Some(tx),
+                Err(error) => {
+                    eprintln!(
+                        "sparkflow-platform-macos: failed to spawn quicklook worker: {error}"
+                    );
+                    None
+                }
+            };
+
             Self {
-                inner: RefCell::new(QuickLookInner {
-                    machine: QuickLookStateMachine::new(),
-                    child: None,
-                }),
+                visible,
+                ql_pid,
+                stop,
+                sender: Mutex::new(sender),
+                on_external_exit,
+                last_requested_raw: RefCell::new(None),
             }
         }
 
-        /// Returns `true` while a managed Quick Look preview process is alive.
-        /// Used by `PanelWindowDelegate::windowDidResignKey` to exempt the main
-        /// launcher panel from auto-hiding while Quick Look is open.
-        pub(crate) fn is_visible(&self) -> bool {
-            let mut inner = self.inner.borrow_mut();
-            inner.poll_liveness();
-            inner.machine.is_visible()
+        /// Registers a callback fired when `qlmanage` exits on its own (e.g.
+        /// user closed the preview window), used to restore launcher focus.
+        pub(crate) fn set_on_external_exit(&self, callback: Option<ExternalExitCallback>) {
+            *self
+                .on_external_exit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = callback;
         }
 
-        /// Closes any active Quick Look preview cleanly. Returns `true` if a
-        /// preview was actually open and closed.
+        /// Returns `true` while a managed Quick Look preview is active or opening.
+        /// Pure atomic read: zero syscalls, zero blocking.
+        pub(crate) fn is_visible(&self) -> bool {
+            let visible = self.visible.load(Ordering::Acquire);
+            if !visible {
+                self.last_requested_raw.borrow_mut().take();
+            }
+            visible
+        }
+
+        /// Returns the active `qlmanage` child PID if currently running.
+        pub(crate) fn active_pid(&self) -> Option<i32> {
+            let pid = self.ql_pid.load(Ordering::Acquire);
+            (pid > 0).then_some(pid)
+        }
+
+        /// Non-blocking close request to the background reaper thread.
+        /// Returns `true` if a preview was visible when called.
         pub(crate) fn close(&self) -> bool {
-            let mut inner = self.inner.borrow_mut();
-            inner.poll_liveness();
-            let was_open = matches!(inner.machine.close(), QuickLookTransition::Close);
-            inner.terminate_child();
+            let was_open = self.visible.swap(false, Ordering::AcqRel);
+            self.last_requested_raw.borrow_mut().take();
+            self.try_send(QuickLookCommand::Close);
             was_open
         }
 
-        /// Validates `raw_path` and toggles Quick Look preview for it.
-        /// Returns `true` when Quick Look handled the request (opened, replaced,
-        /// or toggled closed); returns `false` if `raw_path` is not a valid
-        /// local file/directory (allowing callers to fall back to Core `cmd+y`).
+        /// Validates `raw_path` syntactically on the UI thread (zero disk I/O)
+        /// and sends a non-blocking toggle request to the background worker.
+        /// Returns `true` when Quick Look accepted the request; returns `false`
+        /// if `raw_path` is syntactically ineligible (allowing Core fallback).
         pub(crate) fn toggle_path(&self, raw_path: &str) -> bool {
-            let mut inner = self.inner.borrow_mut();
-            inner.poll_liveness();
-
-            let Ok(canonical) = validate_quicklook_path(raw_path) else {
+            let Ok(parsed) = validate_quicklook_path_syntax(raw_path) else {
                 return false;
             };
-            match inner.machine.toggle(canonical) {
-                QuickLookTransition::Open(path) | QuickLookTransition::Replace(path) => {
-                    inner.spawn_preview(&path)
-                }
-                QuickLookTransition::Close => {
-                    inner.terminate_child();
-                    true
-                }
-                QuickLookTransition::Noop => false,
+            let normalized = parsed.to_string_lossy().into_owned();
+            let currently_visible = self.visible.load(Ordering::Acquire);
+            let same_target = currently_visible
+                && self
+                    .last_requested_raw
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|prev| prev == normalized);
+
+            if same_target {
+                self.visible.store(false, Ordering::Release);
+                self.last_requested_raw.borrow_mut().take();
+                self.try_send(QuickLookCommand::Close);
+                return true;
+            }
+
+            if !self.try_send(QuickLookCommand::Toggle(raw_path.to_owned())) {
+                return false;
+            }
+            *self.last_requested_raw.borrow_mut() = Some(normalized);
+            self.visible.store(true, Ordering::Release);
+            true
+        }
+
+        fn try_send(&self, cmd: QuickLookCommand) -> bool {
+            let guard = self
+                .sender
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.as_ref().is_some_and(|tx| tx.try_send(cmd).is_ok())
+        }
+    }
+
+    impl Drop for QuickLookSlot {
+        fn drop(&mut self) {
+            self.visible.store(false, Ordering::Release);
+            self.stop.store(true, Ordering::Release);
+            *self
+                .on_external_exit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            let mut guard = self
+                .sender
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(tx) = guard.take() {
+                let _ = tx.try_send(QuickLookCommand::Close);
             }
         }
     }
@@ -464,9 +684,29 @@ mod tests {
             validate_quicklook_path("/Network/Servers/a.txt"),
             Err(QuickLookPathError::BlockedSpecialPath)
         );
+        #[cfg(unix)]
         assert_eq!(
             validate_quicklook_path("/tmp/definitely-missing-sparkflow-ql-target-99999"),
             Err(QuickLookPathError::NotFoundOrUnsupportedType)
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                validate_quicklook_path(r"C:\definitely-missing-sparkflow-ql-target-99999"),
+                Err(QuickLookPathError::NotFoundOrUnsupportedType)
+            );
+            assert_eq!(
+                validate_quicklook_path("file:///C:/definitely-missing-sparkflow-ql-target-99999"),
+                Err(QuickLookPathError::NotFoundOrUnsupportedType)
+            );
+        }
+        assert_eq!(
+            strip_file_url_prefix("file:///C:/Users/demo.txt"),
+            "C:/Users/demo.txt"
+        );
+        assert_eq!(
+            strip_file_url_prefix("file:///tmp/demo.txt"),
+            "/tmp/demo.txt"
         );
 
         let dir =
@@ -479,6 +719,11 @@ mod tests {
         assert!(validate_quicklook_path(dir.to_str().unwrap()).is_ok());
         assert!(validate_quicklook_path(file.to_str().unwrap()).is_ok());
         assert!(validate_quicklook_path(&format!("file://{}", file.display())).is_ok());
+        #[cfg(windows)]
+        {
+            let slash_path = file.to_string_lossy().replace('\\', "/");
+            assert!(validate_quicklook_path(&format!("file:///{slash_path}")).is_ok());
+        }
 
         #[cfg(unix)]
         {

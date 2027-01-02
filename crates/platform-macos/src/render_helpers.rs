@@ -365,12 +365,55 @@ pub(crate) fn render_auxiliary_components(
             entries.push(entry);
         }
     }
+    let full_width = PanelLayout::plain_surface().right_width() - 48.0;
+    let mut cursor_y = top;
+    let mut pending_col: usize = 0;
     let mut last_row_y: Option<f64> = None;
-    for (index, (text, is_path)) in entries.iter().enumerate() {
-        let column = index % 2;
-        let row = index / 2;
-        let x = 24.0 + 215.0 * column as f64;
-        let y = top - 22.0 * row as f64;
+
+    for (text, is_path) in &entries {
+        let is_long_prose = !*is_path && (text.contains('\n') || text.chars().count() > 36);
+        if is_long_prose {
+            if pending_col != 0 {
+                cursor_y -= 22.0;
+                pending_col = 0;
+            }
+            let max_block_h = (cursor_y - min_y).min(58.0);
+            if max_block_h < 18.0 {
+                break;
+            }
+            // SAFETY: `NSFontWeightRegular` is a static AppKit font weight constant.
+            let regular = unsafe { NSFontWeightRegular };
+            let font = NSFont::systemFontOfSize_weight(11.5, regular);
+            let field = multiline_label(
+                text,
+                NSRect::new(
+                    NSPoint::new(24.0, cursor_y - max_block_h + 18.0),
+                    NSSize::new(full_width, max_block_h),
+                ),
+                &font,
+                theme.text_muted,
+                "语义说明详情",
+                3,
+                mtm,
+            );
+            let fit = field.sizeThatFits(NSSize::new(full_width, max_block_h));
+            let actual_h = fit.height.ceil().clamp(18.0, max_block_h);
+            let field_y = cursor_y + 18.0 - actual_h;
+            if field_y < min_y {
+                break;
+            }
+            field.setFrame(NSRect::new(
+                NSPoint::new(24.0, field_y),
+                NSSize::new(full_width, actual_h),
+            ));
+            container.addSubview(&field);
+            last_row_y = Some(field_y);
+            cursor_y = field_y - 24.0;
+            continue;
+        }
+
+        let x = 24.0 + 215.0 * pending_col as f64;
+        let y = cursor_y;
         if y < min_y {
             break;
         }
@@ -395,6 +438,12 @@ pub(crate) fn render_auxiliary_components(
         };
         container.addSubview(&field);
         last_row_y = Some(y);
+        if pending_col == 0 {
+            pending_col = 1;
+        } else {
+            pending_col = 0;
+            cursor_y -= 22.0;
+        }
     }
 
     if !auxiliary_buttons.is_empty() {
@@ -635,26 +684,25 @@ pub(crate) type SearchChrome = (
     Retained<NSView>,
 );
 
-/// Styles the rounded search slot background, applying a restrained 1.5pt
-/// accent border when focused and reverting to a 1pt hairline border when blurred.
+/// Styles the DualPane rounded search slot background with a restrained
+/// neutral hairline border matching `CompactBar` / `CompactList` (eliminating
+/// saturated system-blue focus rings across all three presentation modes).
 pub(crate) fn style_search_bg(view: &NSView, theme: PlainSurfaceTheme, focused: bool) {
     view.setWantsLayer(true);
     if let Some(layer) = view.layer() {
         layer.setBackgroundColor(Some(&color(theme.surface_subtle).CGColor()));
         layer.setCornerRadius(10.0);
-        if focused {
-            let accent_border = RgbColor::rgba(
-                theme.accent.red,
-                theme.accent.green,
-                theme.accent.blue,
-                if theme.is_dark() { 0xB8 } else { 0x8C },
-            );
-            layer.setBorderWidth(1.5);
-            layer.setBorderColor(Some(&color(accent_border).CGColor()));
+        let border = if focused {
+            if theme.is_dark() {
+                RgbColor::rgba(255, 255, 255, 0x22)
+            } else {
+                RgbColor::rgba(15, 23, 42, 0x1C)
+            }
         } else {
-            layer.setBorderWidth(1.0);
-            layer.setBorderColor(Some(&color(theme.border).CGColor()));
-        }
+            theme.border
+        };
+        layer.setBorderWidth(1.0);
+        layer.setBorderColor(Some(&color(border).CGColor()));
     }
 }
 
@@ -1092,6 +1140,33 @@ pub(crate) fn label_styled(
     view.setUsesSingleLineMode(true);
     view.setMaximumNumberOfLines(1);
     view.setLineBreakMode(line_break);
+    view.setAccessibilityLabel(Some(&NSString::from_str(accessibility)));
+    view
+}
+
+/// Builds a multi-line word-wrapping `NSTextField` with trailing ellipsis on
+/// the last visible line (used for dictionary definitions, clipboard/snippet
+/// text previews, and long detail summaries).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn multiline_label(
+    text: &str,
+    frame: NSRect,
+    font: &NSFont,
+    text_color: RgbColor,
+    accessibility: &str,
+    max_lines: usize,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
+    let view = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
+    view.setFrame(frame);
+    view.setFont(Some(font));
+    view.setTextColor(Some(&color(text_color)));
+    view.setUsesSingleLineMode(false);
+    view.setMaximumNumberOfLines(max_lines.max(1) as isize);
+    view.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    if let Some(cell) = view.cell() {
+        cell.setTruncatesLastVisibleLine(true);
+    }
     view.setAccessibilityLabel(Some(&NSString::from_str(accessibility)));
     view
 }

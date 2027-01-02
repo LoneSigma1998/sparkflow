@@ -374,7 +374,8 @@ mod native {
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
-        fn AXIsProcessTrusted() -> bool;
+        // Apple `Boolean` (`MacTypes.h`) is `unsigned char` (`u8`), never Rust `bool`.
+        fn AXIsProcessTrusted() -> u8;
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -394,8 +395,9 @@ mod native {
     }
 
     pub(super) fn is_accessibility_trusted() -> bool {
-        // SAFETY: `AXIsProcessTrusted` is a pure read-only macOS Accessibility API.
-        unsafe { AXIsProcessTrusted() }
+        // SAFETY: `AXIsProcessTrusted` is a pure read-only macOS Accessibility API
+        // returning Apple `Boolean` (`u8`), where any non-zero byte means trusted.
+        unsafe { AXIsProcessTrusted() != 0 }
     }
 
     pub(super) fn frontmost_app_pid() -> Option<i32> {

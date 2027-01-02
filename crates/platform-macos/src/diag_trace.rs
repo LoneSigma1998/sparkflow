@@ -34,16 +34,53 @@ pub const fn is_compiled_in() -> bool {
 mod imp {
     use std::fs::{File, OpenOptions};
     use std::io::Write;
-    use std::path::Path;
-    use std::sync::{Mutex, OnceLock};
+    use std::path::{Component as PathComponent, Path};
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{self, SyncSender};
+    use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use serde_json::{Value, json};
 
+    use crate::preview::{has_disallowed_symlink, is_blocked_special_path};
+
     use super::{MAX_TRACE_FILE_BYTES, TRACE_FILE_ENV};
 
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW_MACOS: i32 = 0x0100;
+    /// Bounded async queue depth between the UI thread and the background
+    /// trace writer thread so UI emission is strictly non-blocking.
+    const TRACE_QUEUE_CAPACITY: usize = 256;
+
+    #[cfg(unix)]
+    const fn unix_nofollow_nonblock_flags() -> i32 {
+        #[cfg(target_os = "macos")]
+        {
+            const O_NONBLOCK: i32 = 0x0004;
+            const O_NOFOLLOW: i32 = 0x0100;
+            O_NONBLOCK | O_NOFOLLOW
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            const O_NONBLOCK: i32 = 0x0800;
+            const O_NOFOLLOW: i32 = 0x20000;
+            O_NONBLOCK | O_NOFOLLOW
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            const O_NONBLOCK: i32 = 0x0800;
+            const O_NOFOLLOW: i32 = 0x10000;
+            O_NONBLOCK | O_NOFOLLOW
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        )))]
+        {
+            0
+        }
+    }
 
     /// Thread-safe, symlink-rejecting, byte-capped JSONL trace writer.
     pub struct TraceSink {
@@ -53,8 +90,9 @@ mod imp {
     }
 
     impl TraceSink {
-        /// Opens `path` for appending if and only if it is not a symlink and
-        /// resolves to a regular file. Creates a new regular file if absent.
+        /// Opens `path` for appending if and only if it is not a symlink,
+        /// has no disallowed parent symlinks or blocked roots (`/net`, `/dev`),
+        /// and resolves to a regular file with `0o600` permissions.
         pub fn open(path: &Path) -> Result<Self, String> {
             Self::open_with_limit(path, MAX_TRACE_FILE_BYTES)
         }
@@ -63,6 +101,26 @@ mod imp {
         pub fn open_with_limit(path: &Path, max_bytes: u64) -> Result<Self, String> {
             if path.as_os_str().is_empty() {
                 return Err("trace path must not be empty".to_owned());
+            }
+            if path
+                .components()
+                .any(|component| matches!(component, PathComponent::ParentDir))
+            {
+                return Err("trace path must not contain parent traversal".to_owned());
+            }
+            if is_blocked_special_path(path) {
+                return Err(
+                    "refusing to write diagnostic trace under blocked special path".to_owned(),
+                );
+            }
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && has_disallowed_symlink(parent)
+            {
+                return Err(
+                    "refusing to write diagnostic trace under symlinked parent directory"
+                        .to_owned(),
+                );
             }
             match std::fs::symlink_metadata(path) {
                 Ok(meta) => {
@@ -79,15 +137,13 @@ mod imp {
 
             let mut options = OpenOptions::new();
             options.create(true).append(true);
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(O_NOFOLLOW_MACOS);
-                options.mode(0o600);
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
+                let flags = unix_nofollow_nonblock_flags();
+                if flags != 0 {
+                    options.custom_flags(flags);
+                }
                 options.mode(0o600);
             }
 
@@ -99,6 +155,15 @@ mod imp {
                 .map_err(|err| format!("could not stat opened trace file: {err}"))?;
             if !meta.file_type().is_file() {
                 return Err("opened trace target is not a regular file".to_owned());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Enforce `fchmod(fd, 0o600)` even when appending to an existing file.
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|err| {
+                        format!("could not enforce 0600 permissions on trace file: {err}")
+                    })?;
             }
 
             Ok(Self {
@@ -133,16 +198,25 @@ mod imp {
         }
     }
 
-    static GLOBAL_SINK: OnceLock<Option<Mutex<TraceSink>>> = OnceLock::new();
+    static GLOBAL_SENDER: OnceLock<Option<SyncSender<Value>>> = OnceLock::new();
 
-    fn global_sink() -> Option<&'static Mutex<TraceSink>> {
-        GLOBAL_SINK
+    fn global_sender() -> Option<&'static SyncSender<Value>> {
+        GLOBAL_SENDER
             .get_or_init(|| {
                 let raw = std::env::var_os(TRACE_FILE_ENV)?;
                 if raw.is_empty() {
                     return None;
                 }
-                TraceSink::open(Path::new(&raw)).ok().map(Mutex::new)
+                let mut sink = TraceSink::open(Path::new(&raw)).ok()?;
+                let (tx, rx) = mpsc::sync_channel::<Value>(TRACE_QUEUE_CAPACITY);
+                let spawn = thread::Builder::new()
+                    .name("sparkflow-diag-trace".to_owned())
+                    .spawn(move || {
+                        while let Ok(record) = rx.recv() {
+                            let _ = sink.write_record(&record);
+                        }
+                    });
+                spawn.ok().map(|_| tx)
             })
             .as_ref()
     }
@@ -155,10 +229,9 @@ mod imp {
     }
 
     pub(crate) fn emit(record: Value) {
-        if let Some(mutex) = global_sink()
-            && let Ok(mut sink) = mutex.lock()
-        {
-            let _ = sink.write_record(&record);
+        if let Some(sender) = global_sender() {
+            // Strictly non-blocking on the UI thread; drop frames if disk lags.
+            let _ = sender.try_send(record);
         }
     }
 
@@ -539,15 +612,44 @@ mod tests {
         )));
         assert!(capped.bytes_written() <= 120);
 
-        // Enforce symlink rejection on Unix.
+        // Enforce blocked special path & parent traversal rejection.
+        assert!(TraceSink::open(std::path::Path::new("/net/host/trace.jsonl")).is_err());
+        assert!(TraceSink::open(std::path::Path::new("/dev/null")).is_err());
+        assert!(TraceSink::open(std::path::Path::new("/tmp/../tmp/trace.jsonl")).is_err());
+
+        // Enforce symlink rejection, parent symlink rejection, FIFO non-blocking rejection,
+        // and 0o600 fchmod on pre-existing permissive files on Unix.
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
+
             let link_path = dir.join("evil-link.jsonl");
             std::os::unix::fs::symlink(&trace_path, &link_path).expect("create symlink");
             let err = TraceSink::open(&link_path)
                 .err()
                 .expect("symlink must be rejected");
             assert!(err.contains("symlink"), "unexpected error: {err}");
+
+            let linked_dir = dir.join("linked-dir");
+            let real_sub = dir.join("real-sub");
+            std::fs::create_dir_all(&real_sub).expect("create real sub");
+            std::os::unix::fs::symlink(&real_sub, &linked_dir).expect("symlink dir");
+            let err = TraceSink::open(&linked_dir.join("trace.jsonl"))
+                .err()
+                .expect("symlinked parent directory must be rejected");
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+
+            let permissive = dir.join("permissive.jsonl");
+            std::fs::write(&permissive, "").expect("create permissive file");
+            std::fs::set_permissions(&permissive, std::fs::Permissions::from_mode(0o644))
+                .expect("set 0644");
+            let _sink = TraceSink::open(&permissive).expect("open existing regular file");
+            let mode = std::fs::metadata(&permissive)
+                .expect("stat")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "TraceSink::open must enforce fchmod 0o600");
         }
 
         let _ = std::fs::remove_dir_all(&dir);

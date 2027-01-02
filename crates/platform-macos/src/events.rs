@@ -71,6 +71,13 @@ impl FocusTracker {
         }
     }
 
+    pub(crate) fn previous_app_pid(&self) -> Option<i32> {
+        self.previous_app
+            .borrow()
+            .as_ref()
+            .map(|app| app.processIdentifier())
+    }
+
     pub(crate) fn restore_previous(&self) {
         if let Some(previous) = self.previous_app.borrow_mut().take() {
             #[cfg(feature = "diag-trace")]
@@ -135,15 +142,20 @@ impl Drop for EventMonitor {
     }
 }
 
-/// Installs an Alfred 6 local `KeyDown | FlagsChanged` monitor that protects
-/// CJK IME composition (`hasMarkedText()`), drives zero-latency hold-to-preview
-/// modifier overrides via `FlagsChanged`, respects search-field cursor position
-/// for `→`, and consumes handled `KeyDown` shortcuts so `NSTextField` neither
-/// beeps nor double-dispatches.
+/// Installs the SINGLE Alfred 6 local `KeyDown | FlagsChanged` monitor that:
+/// 1. Arbitrates ALL `KeyDown` events while Large Type is visible at the very
+///    top (guaranteeing zero FIFO race and zero Esc/key leak-through to search),
+/// 2. Protects CJK IME composition (`hasMarkedText()`), while still delivering
+///    `FlagsChanged` so modifier preview & Shift-QuickLook state clears cleanly,
+/// 3. Respects search-field cursor position for `→`, and consumes handled
+///    `KeyDown` shortcuts so `NSTextField` neither beeps nor double-dispatches.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn install_keyboard_monitor(
     panel: Retained<NSWindow>,
     search: Retained<NSTextField>,
     search_focused: Rc<Cell<bool>>,
+    is_large_type_visible: Rc<dyn Fn() -> bool>,
+    on_large_type_key: Rc<dyn Fn(u16, KeyModifiers)>,
     current_key_context: Rc<dyn Fn() -> (KeyboardMode, bool)>,
     on_action: Rc<dyn Fn(KeyAction)>,
     on_flags_changed: Rc<dyn Fn(KeyModifiers, CursorState, KeyboardMode)>,
@@ -152,18 +164,30 @@ pub(crate) fn install_keyboard_monitor(
     let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit supplies a live event pointer for the duration of the callback.
         let event = unsafe { event_ptr.as_ref() };
+        let modifiers = modifiers_from_flags(event.modifierFlags());
+
+        // Single-arbiter Large Type intercept: when Large Type is visible,
+        // consume EVERY KeyDown right here so Esc never clears the search box
+        // and ordinary keys never execute workflows or move selection.
+        if is_large_type_visible() {
+            if event.r#type() == NSEventType::KeyDown {
+                on_large_type_key(event.keyCode(), modifiers);
+                return null_mut();
+            }
+            return event_ptr.as_ptr();
+        }
+
         if !panel.isVisible() || !panel.isKeyWindow() {
             return event_ptr.as_ptr();
         }
         let cursor = read_cursor_state(&search, search_focused.get());
         let (mode, has_overlay) = current_key_context();
-        let modifiers = modifiers_from_flags(event.modifierFlags());
 
         if event.r#type() == NSEventType::FlagsChanged {
-            // Strict CJK IME guard: never trigger modifier preview while composing.
-            if !cursor.has_marked_text {
-                on_flags_changed(modifiers, cursor, mode);
-            }
+            // Always forward `FlagsChanged` even when `cursor.has_marked_text` is true
+            // so `ModifierPreviewState` and `ShiftQuickLookTapDetector` can execute their
+            // built-in IME reset logic and never leave stale modifier state stuck.
+            on_flags_changed(modifiers, cursor, mode);
             return event_ptr.as_ptr();
         }
 
@@ -189,10 +213,19 @@ pub(crate) fn install_keyboard_monitor(
     Some(EventMonitor { token })
 }
 
-/// Builds the interactive `KeyAction`, `FlagsChanged` (real-time modifier
-/// preview + bare-`Shift` Quick Look tap), and `KeyDown` callbacks for an
-/// active macOS launcher session.
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+/// Interactive callbacks built for an active macOS launcher session.
+pub(crate) struct SessionInputHandlers {
+    pub(crate) is_large_type_visible: Rc<dyn Fn() -> bool>,
+    pub(crate) on_large_type_key: Rc<dyn Fn(u16, KeyModifiers)>,
+    pub(crate) on_key_action: Rc<dyn Fn(KeyAction)>,
+    pub(crate) on_flags_changed: Rc<dyn Fn(KeyModifiers, CursorState, KeyboardMode)>,
+    pub(crate) on_any_key_down: Rc<dyn Fn()>,
+}
+
+/// Builds the interactive Large Type, `KeyAction`, `FlagsChanged` (real-time
+/// modifier preview + bare-`Shift` Quick Look tap), and `KeyDown` callbacks for
+/// an active macOS launcher session.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_session_input_handlers(
     state_weak: Weak<RenderState>,
     source: SnapshotSource,
@@ -203,11 +236,7 @@ pub(crate) fn build_session_input_handlers(
     focus: Rc<FocusTracker>,
     mode: RenderMode,
     mtm: MainThreadMarker,
-) -> (
-    Rc<dyn Fn(KeyAction)>,
-    Rc<dyn Fn(KeyModifiers, CursorState, KeyboardMode)>,
-    Rc<dyn Fn()>,
-) {
+) -> SessionInputHandlers {
     let shift_detector = Rc::new(RefCell::new(ShiftQuickLookTapDetector::new()));
 
     let state_for_keys = state_weak.clone();
@@ -231,6 +260,9 @@ pub(crate) fn build_session_input_handlers(
             let Some(state) = state_hide.upgrade() else {
                 return;
             };
+            state
+                .resign_recheck_gen
+                .set(state.resign_recheck_gen.get().wrapping_add(1));
             state.large_type.dismiss();
             state.quicklook.close();
             state.held_modifiers.borrow_mut().reset();
@@ -382,13 +414,9 @@ pub(crate) fn build_session_input_handlers(
                 if let Some(text) = text {
                     let restore_window = state.content.window();
                     let restore_search = Some(state.search.clone());
-                    state.large_type.show(
-                        &text,
-                        restore_window,
-                        restore_search,
-                        Rc::clone(&hide_for_keys),
-                        mtm,
-                    );
+                    state
+                        .large_type
+                        .show(&text, restore_window, restore_search, mtm);
                 }
             }
             KeyAction::ExitModalMode => {
@@ -433,6 +461,23 @@ pub(crate) fn build_session_input_handlers(
         }
     });
 
+    let state_for_lt_vis = state_weak.clone();
+    let is_large_type_visible: Rc<dyn Fn() -> bool> = Rc::new(move || {
+        state_for_lt_vis
+            .upgrade()
+            .is_some_and(|st| st.large_type.is_visible())
+    });
+
+    let state_for_lt_key = state_weak.clone();
+    let hide_for_lt = Rc::clone(&hide_now);
+    let on_large_type_key: Rc<dyn Fn(u16, KeyModifiers)> = Rc::new(move |key_code, modifiers| {
+        if let Some(state) = state_for_lt_key.upgrade() {
+            state
+                .large_type
+                .handle_key_event(key_code, modifiers, &*hide_for_lt, mtm);
+        }
+    });
+
     let state_for_flags = state_weak;
     let source_for_flags = Arc::clone(&source);
     let shift_for_flags = Rc::clone(&shift_detector);
@@ -467,7 +512,13 @@ pub(crate) fn build_session_input_handlers(
         shift_for_keydown.borrow_mut().on_key_down();
     });
 
-    (on_key_action, on_flags_changed, on_any_key_down)
+    SessionInputHandlers {
+        is_large_type_visible,
+        on_large_type_key,
+        on_key_action,
+        on_flags_changed,
+        on_any_key_down,
+    }
 }
 
 pub(crate) fn read_cursor_state(search: &NSTextField, focused: bool) -> CursorState {

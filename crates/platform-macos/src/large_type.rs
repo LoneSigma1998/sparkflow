@@ -124,6 +124,7 @@ pub fn extract_large_type_text(snapshot: &UiStateSnapshot) -> Option<String> {
             .map(str::trim)
             .filter(|unit| !unit.is_empty())
         {
+            Some(unit) if unit.contains(" · ") => format!("{value}\n{unit}"),
             Some(unit) => format!("{value} {unit}"),
             None => value.to_owned(),
         };
@@ -351,19 +352,50 @@ pub fn compute_large_type_layout(text: &str, screen: ScreenRect) -> LargeTypeLay
     }
 }
 
-fn sanitize_large_type_text(text: &str, max_chars: usize) -> String {
+/// Formats Large Type text so ` · `-separated segments (e.g. calculator
+/// `3,072 · HEX 0xC00 · BIN ...`) break cleanly onto separate lines with the
+/// primary result highlighted on line 1 and ZERO orphaned trailing `·`.
+#[must_use]
+pub fn format_large_type_display_text(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let count = trimmed.chars().count();
+
+    let mut formatted_lines: Vec<String> = Vec::new();
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains(" · ") || line.ends_with(" ·") || line.starts_with("· ") {
+            for segment in line.split('·') {
+                let cleaned = segment.trim();
+                if !cleaned.is_empty() {
+                    formatted_lines.push(cleaned.to_owned());
+                }
+            }
+        } else {
+            let cleaned = line.trim_matches('·').trim();
+            if !cleaned.is_empty() {
+                formatted_lines.push(cleaned.to_owned());
+            }
+        }
+    }
+
+    let joined = formatted_lines.join("\n");
+    let count = joined.chars().count();
     if count <= max_chars {
-        return trimmed.to_owned();
+        return joined;
     }
     let keep = max_chars.saturating_sub(1);
-    let mut out: String = trimmed.chars().take(keep).collect();
+    let mut out: String = joined.chars().take(keep).collect();
     out.push('…');
     out
+}
+
+fn sanitize_large_type_text(text: &str, max_chars: usize) -> String {
+    format_large_type_display_text(text, max_chars)
 }
 
 fn char_em_width(ch: char) -> f64 {
@@ -411,47 +443,82 @@ pub(crate) mod native {
 
     use std::cell::RefCell;
     use std::ptr::{NonNull, null_mut};
-    use std::rc::Rc;
+    use std::rc::{Rc, Weak};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use block2::RcBlock;
+    use dispatch2::{DispatchQueue, MainThreadBound};
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua,
-        NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType, NSFont, NSFontWeightBold,
-        NSLineBreakMode, NSPanel, NSScreen, NSTextAlignment, NSTextField, NSWindow,
-        NSWindowCollectionBehavior, NSWindowStyleMask,
+        NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSFont, NSFontWeightBold,
+        NSFontWeightMedium, NSLineBreakMode, NSPanel, NSScreen, NSTextAlignment, NSTextField,
+        NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-    use crate::events::modifiers_from_flags;
     use crate::large_type::{
         CORNER_RADIUS, FOOTER_HINT_HEIGHT, LARGE_TYPE_WINDOW_LEVEL, LargeTypeKeyAction,
         classify_large_type_key_event, compute_large_type_layout,
     };
     use crate::layout::{ScreenPoint, ScreenRect, select_screen_for_cursor};
     use crate::render_helpers::{color, label, style_view, write_string_to_pasteboard};
+    use crate::shortcuts::KeyModifiers;
     use crate::theme::RgbColor;
 
+    fn remove_monitor_deferred(token: Retained<AnyObject>, mtm: MainThreadMarker) {
+        let bound = MainThreadBound::new(token, mtm);
+        DispatchQueue::main().exec_async(move || {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let token = bound.into_inner(mtm);
+            // SAFETY: Executed asynchronously on the main queue outside any
+            // AppKit event monitor callback stack.
+            unsafe { NSEvent::removeMonitor(&token) };
+        });
+    }
+
+    fn restore_launcher_focus(
+        restore_window: Option<&Retained<NSWindow>>,
+        restore_search: Option<&Retained<NSTextField>>,
+    ) {
+        if let Some(window) = restore_window
+            && window.isVisible()
+        {
+            window.makeKeyAndOrderFront(None);
+            if let Some(search) = restore_search {
+                window.makeFirstResponder(Some(search));
+            }
+        }
+    }
+
     /// Live macOS `NSPanel` overlay for Alfred-style `⌘L` / `⌘⌥L` Large Type.
+    ///
+    /// Keyboard events (`Esc`, `⌘C`, or any key) are arbitrated exclusively by
+    /// the single main keyboard monitor (`events::install_keyboard_monitor`) so
+    /// there is ZERO FIFO monitor race and ZERO leak-through to the search box.
+    /// This overlay only installs a click-to-dismiss mouse monitor whose block
+    /// captures a `Weak` slot handle and defers teardown via `exec_async`.
     pub(crate) struct LargeTypeOverlay {
         panel: Retained<NSPanel>,
-        monitor: Option<Retained<AnyObject>>,
+        mouse_monitor: Option<Retained<AnyObject>>,
+        copy_payload: String,
+        restore_window: Option<Retained<NSWindow>>,
+        restore_search: Option<Retained<NSTextField>>,
     }
 
     impl LargeTypeOverlay {
         /// Shows a soft obsidian rounded Large Type overlay centered on the
         /// display containing the current mouse cursor.
-        ///
-        /// Pressing `⌘C` copies the Large Type text to the pasteboard, closes
-        /// Large Type, and invokes `on_copy_and_hide` (which hides the main
-        /// panel and restores previous-app focus). Any other key press or mouse
-        /// click dismisses the overlay and invokes `on_dismiss`.
         pub(crate) fn show(
             text: &str,
-            on_dismiss: Rc<dyn Fn()>,
-            on_copy_and_hide: Rc<dyn Fn()>,
+            slot_weak: Weak<RefCell<Option<LargeTypeOverlay>>>,
+            restore_window: Option<Retained<NSWindow>>,
+            restore_search: Option<Retained<NSTextField>>,
             mtm: MainThreadMarker,
         ) -> Option<Self> {
             let trimmed = text.trim();
@@ -495,26 +562,78 @@ pub(crate) mod native {
 
             let text_w = (layout.frame.width - layout.text_inset_x * 2.0).max(80.0);
             let text_h = (layout.frame.height - layout.text_inset_y - 24.0).max(40.0);
-            let field = NSTextField::wrappingLabelWithString(
-                &NSString::from_str(&layout.display_text),
-                mtm,
-            );
-            field.setFrame(NSRect::new(
-                NSPoint::new(layout.text_inset_x, FOOTER_HINT_HEIGHT + 18.0),
-                NSSize::new(text_w, text_h),
-            ));
-            field.setAlignment(NSTextAlignment::Center);
-            field.setUsesSingleLineMode(false);
-            field.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-            field.setTextColor(Some(&color(RgbColor::rgb(248, 250, 252))));
-            // SAFETY: `NSFontWeightBold` is a static AppKit font weight constant.
-            let weight = unsafe { NSFontWeightBold };
-            field.setFont(Some(&NSFont::systemFontOfSize_weight(
-                layout.font_size,
-                weight,
-            )));
-            field.setAccessibilityLabel(Some(&NSString::from_str(&layout.display_text)));
-            content.addSubview(&field);
+            let base_y = FOOTER_HINT_HEIGHT + 18.0;
+
+            let split_hero_secondary = trimmed.contains(" · ")
+                && layout.display_text.contains('\n')
+                && layout.display_text.lines().count() >= 2;
+            // SAFETY: `NSFontWeightBold` and `NSFontWeightMedium` are static AppKit constants.
+            let (bold_weight, medium_weight) = unsafe { (NSFontWeightBold, NSFontWeightMedium) };
+
+            if split_hero_secondary
+                && let Some((primary, secondary)) = layout.display_text.split_once('\n')
+            {
+                let sec_lines = secondary.lines().count().max(1);
+                let sec_font_size = (layout.font_size * 0.40).clamp(16.0, 28.0);
+                let sec_h = ((sec_lines as f64) * (sec_font_size * 1.35) + 8.0)
+                    .min(text_h * 0.46)
+                    .max(24.0);
+                let hero_h = (text_h - sec_h - 8.0).max(32.0);
+                let hero_font = layout.font_size.min((hero_h * 0.78).max(24.0));
+
+                let hero_field =
+                    NSTextField::wrappingLabelWithString(&NSString::from_str(primary), mtm);
+                hero_field.setFrame(NSRect::new(
+                    NSPoint::new(layout.text_inset_x, base_y + sec_h + 8.0),
+                    NSSize::new(text_w, hero_h),
+                ));
+                hero_field.setAlignment(NSTextAlignment::Center);
+                hero_field.setUsesSingleLineMode(false);
+                hero_field.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+                hero_field.setTextColor(Some(&color(RgbColor::rgb(248, 250, 252))));
+                hero_field.setFont(Some(&NSFont::systemFontOfSize_weight(
+                    hero_font,
+                    bold_weight,
+                )));
+                hero_field.setAccessibilityLabel(Some(&NSString::from_str(primary)));
+                content.addSubview(&hero_field);
+
+                let sec_field =
+                    NSTextField::wrappingLabelWithString(&NSString::from_str(secondary), mtm);
+                sec_field.setFrame(NSRect::new(
+                    NSPoint::new(layout.text_inset_x, base_y),
+                    NSSize::new(text_w, sec_h),
+                ));
+                sec_field.setAlignment(NSTextAlignment::Center);
+                sec_field.setUsesSingleLineMode(false);
+                sec_field.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+                sec_field.setTextColor(Some(&color(RgbColor::rgba(203, 213, 225, 235))));
+                sec_field.setFont(Some(&NSFont::systemFontOfSize_weight(
+                    sec_font_size,
+                    medium_weight,
+                )));
+                sec_field.setAccessibilityLabel(Some(&NSString::from_str(secondary)));
+                content.addSubview(&sec_field);
+            } else {
+                let field = NSTextField::wrappingLabelWithString(
+                    &NSString::from_str(&layout.display_text),
+                    mtm,
+                );
+                field.setFrame(NSRect::new(
+                    NSPoint::new(layout.text_inset_x, base_y),
+                    NSSize::new(text_w, text_h),
+                ));
+                field.setAlignment(NSTextAlignment::Center);
+                field.setUsesSingleLineMode(false);
+                field.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+                field.setTextColor(Some(&color(RgbColor::rgb(248, 250, 252))));
+                field.setFont(Some(&NSFont::systemFontOfSize_weight(
+                    layout.font_size,
+                    bold_weight,
+                )));
+                field.setAccessibilityLabel(Some(&NSString::from_str(&layout.display_text)));
+                content.addSubview(&field);
+            }
 
             let hint = label(
                 "按 ⌘C 复制并隐藏 · 按 Esc、任意键或点击关闭",
@@ -530,57 +649,96 @@ pub(crate) mod native {
             hint.setAlignment(NSTextAlignment::Center);
             content.addSubview(&hint);
 
-            let dismiss_cb = Rc::clone(&on_dismiss);
-            let copy_hide_cb = Rc::clone(&on_copy_and_hide);
-            let copy_payload = trimmed.to_owned();
-            let mask =
-                NSEventMask::KeyDown | NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
-            let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
-                // SAFETY: AppKit supplies a live event pointer for the callback duration.
-                let event = unsafe { event_ptr.as_ref() };
-                if event.r#type() == NSEventType::KeyDown {
-                    let mods = modifiers_from_flags(event.modifierFlags());
-                    if classify_large_type_key_event(event.keyCode(), mods)
-                        == LargeTypeKeyAction::CopyAndHidePanel
-                    {
-                        let _ = write_string_to_pasteboard(&copy_payload);
-                        copy_hide_cb();
+            // Click-only local monitor (NO KeyDown — keyboard is arbitrated
+            // exclusively by `events::install_keyboard_monitor`). Captures ONLY
+            // a `Weak` slot reference and defers monitor removal via `exec_async`
+            // so `NSEvent::removeMonitor` never runs re-entrantly on its own stack.
+            let dismissed = Arc::new(AtomicBool::new(false));
+            let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
+            let block = RcBlock::new(move |_event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+                if dismissed
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let Some(mtm) = MainThreadMarker::new() else {
                         return null_mut();
-                    }
+                    };
+                    let bound_weak = MainThreadBound::new(slot_weak.clone(), mtm);
+                    DispatchQueue::main().exec_async(move || {
+                        let Some(mtm) = MainThreadMarker::new() else {
+                            return;
+                        };
+                        let weak = bound_weak.into_inner(mtm);
+                        if let Some(slot_rc) = weak.upgrade()
+                            && let Some(mut overlay) = slot_rc.borrow_mut().take()
+                        {
+                            overlay.close_immediate();
+                            crate::diag_trace::large_type_hide();
+                            restore_launcher_focus(
+                                overlay.restore_window.as_ref(),
+                                overlay.restore_search.as_ref(),
+                            );
+                        }
+                    });
                 }
-                dismiss_cb();
                 null_mut()
             });
-            let monitor =
+            let mouse_monitor =
                 unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
 
             panel.orderFrontRegardless();
             panel.displayIfNeeded();
 
-            Some(Self { panel, monitor })
+            Some(Self {
+                panel,
+                mouse_monitor,
+                copy_payload: trimmed.to_owned(),
+                restore_window,
+                restore_search,
+            })
         }
 
-        pub(crate) fn close(&mut self) {
-            if let Some(token) = self.monitor.take() {
+        /// Immediately hides the overlay and defers `NSEvent::removeMonitor`
+        /// to the main queue so monitor removal never occurs inside an active
+        /// event-monitor callback stack.
+        pub(crate) fn close_deferred(&mut self, mtm: MainThreadMarker) {
+            self.panel.orderOut(None);
+            if let Some(token) = self.mouse_monitor.take() {
+                remove_monitor_deferred(token, mtm);
+            }
+        }
+
+        /// Synchronous teardown used from `Drop` or an already-deferred
+        /// `exec_async` block (strictly outside any event-monitor callback).
+        pub(crate) fn close_immediate(&mut self) {
+            self.panel.orderOut(None);
+            if let Some(token) = self.mouse_monitor.take() {
                 // SAFETY: `token` was returned by AppKit `addLocalMonitorForEventsMatchingMask_handler`.
                 unsafe { NSEvent::removeMonitor(&token) };
             }
-            self.panel.orderOut(None);
         }
     }
 
     impl Drop for LargeTypeOverlay {
         fn drop(&mut self) {
-            self.close();
+            self.close_immediate();
         }
     }
 
     /// Holds an optional active [`LargeTypeOverlay`] inside `RenderState` with
-    /// safe deferred teardown on the main queue (preventing re-entrant borrow
-    /// inside an AppKit event monitor callback).
+    /// zero strong reference cycles and safe deferred monitor teardown.
     #[derive(Default)]
     pub(crate) struct LargeTypeSlot {
         active: Rc<RefCell<Option<LargeTypeOverlay>>>,
+    }
+
+    impl Drop for LargeTypeSlot {
+        fn drop(&mut self) {
+            if let Some(mut overlay) = self.active.borrow_mut().take() {
+                overlay.close_immediate();
+                crate::diag_trace::large_type_hide();
+            }
+        }
     }
 
     impl LargeTypeSlot {
@@ -594,10 +752,48 @@ pub(crate) mod native {
             self.active.borrow().is_some()
         }
 
+        /// Dismisses any active Large Type overlay without restoring focus
+        /// (used when hiding or tearing down the main panel).
         pub(crate) fn dismiss(&self) {
             if let Some(mut overlay) = self.active.borrow_mut().take() {
-                overlay.close();
+                if let Some(mtm) = MainThreadMarker::new() {
+                    overlay.close_deferred(mtm);
+                } else {
+                    overlay.close_immediate();
+                }
                 crate::diag_trace::large_type_hide();
+            }
+        }
+
+        /// Handles a `KeyDown` event routed exclusively from the main keyboard
+        /// monitor while Large Type is visible:
+        /// - `⌘C`: copies payload, dismisses Large Type, and hides main panel.
+        /// - `Esc` or any other key: dismisses Large Type ONLY and restores
+        ///   focus to the main panel without clearing or modifying search text.
+        pub(crate) fn handle_key_event(
+            &self,
+            key_code: u16,
+            modifiers: KeyModifiers,
+            on_hide_panel: &dyn Fn(),
+            mtm: MainThreadMarker,
+        ) {
+            let Some(mut overlay) = self.active.borrow_mut().take() else {
+                return;
+            };
+            let action = classify_large_type_key_event(key_code, modifiers);
+            overlay.close_deferred(mtm);
+            crate::diag_trace::large_type_hide();
+            match action {
+                LargeTypeKeyAction::CopyAndHidePanel => {
+                    let _ = write_string_to_pasteboard(&overlay.copy_payload);
+                    on_hide_panel();
+                }
+                LargeTypeKeyAction::DismissOnly => {
+                    restore_launcher_focus(
+                        overlay.restore_window.as_ref(),
+                        overlay.restore_search.as_ref(),
+                    );
+                }
             }
         }
 
@@ -606,34 +802,12 @@ pub(crate) mod native {
             text: &str,
             restore_window: Option<Retained<NSWindow>>,
             restore_search: Option<Retained<NSTextField>>,
-            on_hide_panel: Rc<dyn Fn()>,
             mtm: MainThreadMarker,
         ) {
             self.dismiss();
-            let slot = Rc::clone(&self.active);
-            let on_dismiss: Rc<dyn Fn()> = Rc::new(move || {
-                if let Some(mut overlay) = slot.borrow_mut().take() {
-                    overlay.close();
-                    crate::diag_trace::large_type_hide();
-                }
-                if let Some(window) = &restore_window
-                    && window.isVisible()
-                {
-                    window.makeKeyAndOrderFront(None);
-                    if let Some(search) = &restore_search {
-                        window.makeFirstResponder(Some(search));
-                    }
-                }
-            });
-            let slot_copy = Rc::clone(&self.active);
-            let on_copy_and_hide: Rc<dyn Fn()> = Rc::new(move || {
-                if let Some(mut overlay) = slot_copy.borrow_mut().take() {
-                    overlay.close();
-                    crate::diag_trace::large_type_hide();
-                }
-                on_hide_panel();
-            });
-            let overlay = LargeTypeOverlay::show(text, on_dismiss, on_copy_and_hide, mtm);
+            let slot_weak = Rc::downgrade(&self.active);
+            let overlay =
+                LargeTypeOverlay::show(text, slot_weak, restore_window, restore_search, mtm);
             if overlay.is_some() {
                 crate::diag_trace::large_type_show(text.trim().chars().count());
             }
@@ -921,6 +1095,48 @@ mod tests {
         assert_eq!(
             extract_large_type_raw_expression(&no_query_calc).as_deref(),
             Some("128*24")
+        );
+
+        // Multi-segment ` · ` metadata breaks onto separate lines with zero orphaned `·`.
+        let formatted =
+            format_large_type_display_text("3,072 · HEX 0xC00 · BIN 0b1100_0000_0000", 2_048);
+        assert_eq!(formatted, "3,072\nHEX 0xC00\nBIN 0b1100_0000_0000");
+        for line in formatted.lines() {
+            assert!(
+                !line.ends_with('·'),
+                "line must never end with orphan '·': {line}"
+            );
+            assert!(
+                !line.starts_with('·'),
+                "line must never start with orphan '·': {line}"
+            );
+        }
+
+        // Calculator Metric with ` · ` secondary unit separates hero value onto line 1.
+        let calc_radix_snap = UiStateSnapshot {
+            protocol_version: 1,
+            sequence: 6,
+            keyboard: KeyboardState::new(KeyboardMode::List, 1, 0),
+            capabilities: UiCapabilities::default(),
+            root: SemanticNode::new(
+                "root",
+                "Root",
+                Component::Metric(Metric {
+                    common: PrimitiveCommon::new("calc", "计算结果"),
+                    label: "计算结果".into(),
+                    value: "3,072".into(),
+                    unit: Some("HEX 0xC00 · BIN 0b1100_0000_0000".into()),
+                    trend: None,
+                }),
+            ),
+            execution: None,
+        };
+        let extracted = extract_large_type_text(&calc_radix_snap).expect("radix calc text");
+        let layout =
+            compute_large_type_layout(&extracted, ScreenRect::new(0.0, 0.0, 1440.0, 900.0));
+        assert_eq!(
+            layout.display_text,
+            "3,072\nHEX 0xC00\nBIN 0b1100_0000_0000"
         );
     }
 }

@@ -44,6 +44,88 @@ pub fn parse_hex_color_swatch(text: &str) -> Option<HexColorSwatch> {
     })
 }
 
+/// Computed multi-line layout metrics for right-pane `CodeBlock` / dictionary /
+/// clipboard / snippet detail cards so long prose expands naturally instead of
+/// truncating to a single line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetailCodeBoxLayout {
+    pub box_height: f64,
+    pub max_lines: usize,
+    pub font_size: f64,
+    pub use_prose_font: bool,
+    pub is_multiline: bool,
+}
+
+/// Computes the right-pane detail box height and wrapping policy for `code`.
+///
+/// Short single-line commands/equations stay in a compact `48pt` box, while
+/// dictionary definitions (`define apple`), clipboard text, and multi-line
+/// snippets expand up to `10` wrapped lines utilizing the remaining right-pane
+/// height.
+#[must_use]
+pub fn layout_detail_code_box(
+    code: &str,
+    language: &str,
+    available_height: f64,
+    width: f64,
+) -> DetailCodeBoxLayout {
+    let trimmed = code.trim();
+    let use_prose_font = language.is_empty()
+        || language.eq_ignore_ascii_case("text")
+        || language.eq_ignore_ascii_case("plain")
+        || language.eq_ignore_ascii_case("markdown");
+    let font_size = if use_prose_font { 13.0 } else { 12.0 };
+    let line_height = if use_prose_font { 19.0 } else { 17.5 };
+    let inner_width = (width - 24.0).max(120.0);
+
+    let mut estimated_lines = 0usize;
+    for line in trimmed.lines() {
+        let line_width: f64 = line
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii() {
+                    font_size * 0.58
+                } else {
+                    font_size * 1.04
+                }
+            })
+            .sum();
+        let wrapped = (line_width / inner_width).ceil().max(1.0) as usize;
+        estimated_lines = estimated_lines.saturating_add(wrapped);
+    }
+    let estimated_lines = estimated_lines.max(1);
+
+    let is_short_single_line =
+        !trimmed.contains('\n') && estimated_lines <= 1 && trimmed.chars().count() <= 40;
+    if is_short_single_line {
+        return DetailCodeBoxLayout {
+            box_height: 48.0_f64.min(available_height.max(36.0)),
+            max_lines: 1,
+            font_size: 12.0,
+            use_prose_font: false,
+            is_multiline: false,
+        };
+    }
+
+    let vertical_pad = 20.0;
+    let max_fit_lines = ((available_height - vertical_pad) / line_height)
+        .floor()
+        .clamp(2.0, 10.0) as usize;
+    let max_lines = max_fit_lines.clamp(2, 10);
+    // Reserve one extra line of headroom for word-boundary wrapping without exceeding `max_lines`.
+    let target_lines = estimated_lines.saturating_add(1).clamp(2, max_lines);
+    let desired_h = (target_lines as f64) * line_height + vertical_pad;
+    let box_height = desired_h.clamp(64.0, available_height.max(64.0));
+
+    DetailCodeBoxLayout {
+        box_height,
+        max_lines,
+        font_size,
+        use_prose_font,
+        is_multiline: true,
+    }
+}
+
 /// Hard file-size ceiling for native `NSImage` thumbnail previews (20 MiB).
 pub const MAX_MEDIA_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
 /// Vertical height of a single filter chip capsule.
@@ -512,6 +594,27 @@ mod tests {
         assert_eq!(black.color, RgbColor::rgb(0, 0, 0));
         let white = parse_hex_color_swatch("FFFFFF").expect("white");
         assert_eq!(white.color, RgbColor::rgb(255, 255, 255));
+
+        // DetailCodeBoxLayout keeps short equations compact and expands long definitions to multi-line.
+        let short_calc = layout_detail_code_box("128 * 24 = 3,072", "text", 240.0, 427.0);
+        assert!(!short_calc.is_multiline);
+        assert_eq!(short_calc.box_height, 48.0);
+        assert_eq!(short_calc.max_lines, 1);
+
+        let dict_def = layout_detail_code_box(
+            "apple | ˈæpəl |\nnoun\n1. the round fruit of a tree of the rose family, which typically has thin red or green skin and crisp flesh.\n2. 苹果；苹果树。常用于日常英语词典释义展示与多行自然换行。",
+            "text",
+            250.0,
+            427.0,
+        );
+        assert!(dict_def.is_multiline);
+        assert!(dict_def.use_prose_font);
+        assert!(dict_def.max_lines >= 6 && dict_def.max_lines <= 10);
+        assert!(
+            dict_def.box_height >= 120.0 && dict_def.box_height <= 250.0,
+            "dictionary card should expand naturally into right pane space, got {}",
+            dict_def.box_height
+        );
 
         for invalid in [
             "",
