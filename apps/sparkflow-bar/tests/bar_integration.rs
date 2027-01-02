@@ -933,6 +933,19 @@ fn all_five_starter_plugins_select_and_enter_execute_with_real_side_effects_and_
             .status();
         assert!(st.is_ok_and(|s| s.success()));
     }
+    #[cfg(windows)]
+    {
+        let bridge = rt.plugin_bridge();
+        if let Some(sh) = bridge
+            .registry()
+            .plugins()
+            .iter()
+            .find(|p| p.id == "starter.git-status")
+            .and_then(|p| p.trust.resolved_interpreter_path.as_deref())
+        {
+            let _ = Command::new(sh).args(["-c", "true"]).output();
+        }
+    }
     let gs_q = format!(
         "gs {}",
         git_repo.path().to_string_lossy().replace('\\', "/")

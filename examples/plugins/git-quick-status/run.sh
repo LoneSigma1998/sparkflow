@@ -71,21 +71,22 @@ if [ ! -d "$target_dir" ]; then
   emit_error "Directory not found" "Path does not exist: $target_dir"
 fi
 
-# Prefer Apple CommandLineTools git directly when present to avoid /usr/bin/git xcrun shim overhead.
+# Prefer direct platform git binary when present to avoid xcrun shim overhead on macOS
+# and strict controlled-PATH misses under Windows sparkflow-script-host.
 GIT="git"
 if [ -x /Library/Developer/CommandLineTools/usr/bin/git ]; then
   GIT="/Library/Developer/CommandLineTools/usr/bin/git"
+elif [ -x "/c/Program Files/Git/cmd/git.exe" ]; then
+  GIT="/c/Program Files/Git/cmd/git.exe"
+elif [ -x "C:/Program Files/Git/cmd/git.exe" ]; then
+  GIT="C:/Program Files/Git/cmd/git.exe"
 elif ! command -v git >/dev/null 2>&1; then
   emit_error "Git not found" "Install git or ensure it is available on PATH"
 fi
 
 raw=$(
-  "$GIT" -C "$target_dir" --no-optional-locks status --porcelain=v1 -b 2>/dev/null &
-  p1=$!
-  "$GIT" -C "$target_dir" --no-optional-locks log -1 --format='@SF_COMMIT@%h	%H	%s' 2>/dev/null &
-  p2=$!
-  wait "$p1" 2>/dev/null || true
-  wait "$p2" 2>/dev/null || true
+  "$GIT" -C "$target_dir" --no-optional-locks status --porcelain=v1 -b 2>/dev/null || true
+  "$GIT" -C "$target_dir" --no-optional-locks log -1 --format='@SF_COMMIT@%h	%H	%s' 2>/dev/null || true
 )
 
 branch=""

@@ -528,10 +528,15 @@ pub(super) fn interp_args(interp: &str, script: &Path, extra: &[String]) -> Vec<
     };
     let raw = script.to_string_lossy();
     let script_arg = if cfg!(windows) {
-        raw.strip_prefix(r"\\?\")
+        let stripped = raw
+            .strip_prefix(r"\\?\")
             .filter(|r| !r.starts_with(r"UNC\"))
-            .unwrap_or(&raw)
-            .to_owned()
+            .unwrap_or(&raw);
+        if matches!(interp, "/bin/sh" | "sh" | "/bin/bash" | "bash") {
+            stripped.replace('\\', "/")
+        } else {
+            stripped.to_owned()
+        }
     } else {
         raw.into_owned()
     };

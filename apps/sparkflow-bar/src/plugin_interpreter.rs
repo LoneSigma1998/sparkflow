@@ -706,13 +706,13 @@ fn resolve_platform_interpreter(interpreter: &str) -> Result<(PathBuf, fs::File)
         }
         "/bin/sh" | "sh" | "/bin/bash" | "bash" => {
             let rels: &[&str] = if matches!(interpreter, "/bin/bash" | "bash") {
-                &[r"Git\bin\bash.exe", r"Git\usr\bin\bash.exe"]
+                &[r"Git\usr\bin\bash.exe", r"Git\bin\bash.exe"]
             } else {
                 &[
-                    r"Git\bin\sh.exe",
                     r"Git\usr\bin\sh.exe",
-                    r"Git\bin\bash.exe",
+                    r"Git\bin\sh.exe",
                     r"Git\usr\bin\bash.exe",
+                    r"Git\bin\bash.exe",
                 ]
             };
             for root in &pf_roots {
