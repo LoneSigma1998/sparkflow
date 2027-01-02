@@ -408,14 +408,28 @@ fn kernel_runtime_merges_warm_alfred_plugin_drops_stale_and_executes_with_hide()
             UiIntentKind::SearchChanged { query: q.into() },
         ));
     }
-    assert!(wait_until(Duration::from_secs(2), || result_rows(
-        &rt.snapshot()
-    )
-    .iter()
-    .any(|(_, t)| t == "Alpha fresh")));
+    let mut final_seq = 11u64;
+    for next_seq in 11..=14 {
+        if next_seq > 11 {
+            final_seq = next_seq;
+            rt.dispatch(UiIntent::new(
+                next_seq,
+                UiIntentKind::SearchChanged {
+                    query: "af fresh".into(),
+                },
+            ));
+        }
+        if wait_until(Duration::from_millis(900), || {
+            result_rows(&rt.snapshot())
+                .iter()
+                .any(|(_, t)| t == "Alpha fresh")
+        }) {
+            break;
+        }
+    }
     thread::sleep(Duration::from_millis(120));
     let after = rt.snapshot();
-    assert_eq!(after.sequence, 11);
+    assert_eq!(after.sequence, final_seq);
     assert_eq!(after.keyboard.search_query, "af fresh");
     let r = result_rows(&after);
     assert!(

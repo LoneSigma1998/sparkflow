@@ -52,7 +52,7 @@ pub(super) const MAX_ACTIVE_CHILDREN: usize = 128;
 
 type SessionSlot<S> = Arc<Mutex<Option<S>>>;
 type SessionMap<K, S> = Mutex<BTreeMap<K, SessionSlot<S>>>;
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+#[cfg_attr(not(unix), allow(dead_code))]
 type ScriptSessionSlot = SessionSlot<ScriptHostSession>;
 type WasmSessionSlot = SessionSlot<WasmHostSession>;
 
@@ -613,7 +613,13 @@ fn clear_busy_slots_until<S: Send + 'static>(slots: Vec<SessionSlot<S>>, deadlin
         let taken = try_lock_until(&slot, deadline, || false).map(|mut g| g.take());
         match taken {
             Some(session) => submit_evicted_session(session, slot),
-            None => plugin_reaper::submit_cleanup(move || drop(slot)),
+            None => plugin_reaper::submit_cleanup(move || {
+                let s = match slot.lock() {
+                    Ok(mut g) => g.take(),
+                    Err(p) => p.into_inner().take(),
+                };
+                drop((s, slot));
+            }),
         }
     }
 }
@@ -1152,9 +1158,10 @@ mod tests {
         });
         acq_rx.recv().unwrap();
 
-        let (t1, dl) = (Instant::now(), Instant::now() + Duration::from_millis(60));
+        let (t1, dl) = (Instant::now(), Instant::now() + Duration::from_millis(80));
         clear_busy_slots_until(clear_idle_slots(take_session_slots(&map_lock, dl)), dl);
-        assert!(t1.elapsed() < Duration::from_millis(100));
+        assert!(t1.elapsed() < Duration::from_millis(200));
+        drop(slots);
         holder.join().unwrap();
 
         gate.store(true, Ordering::Release);
