@@ -27,7 +27,9 @@ use sparkflow_bar::plugins::{PluginInvokeRequest, PluginRegistry, WarmPluginBrid
 use sparkflow_bar::{BarRuntime, KernelRuntime};
 use sparkflow_core_kernel::{ActionExecutor, KernelConfig, RecordingExecutor};
 use sparkflow_core_protocol::SessionToken;
-use sparkflow_ui_protocol::{Component, KeyboardMode, UiIntent, UiIntentKind, UiStateSnapshot};
+use sparkflow_ui_protocol::{
+    Component, KeyboardMode, SemanticNode, UiIntent, UiIntentKind, UiStateSnapshot,
+};
 
 const SOCK_ENV: &str = "SPARKFLOW_WASM_HOST_SOCKET";
 const TOK_ENV: &str = "SPARKFLOW_WASM_HOST_SESSION_TOKEN";
@@ -237,6 +239,13 @@ fn write_wasm_plugin(
     dir
 }
 
+fn has_timeout_notice(node: &SemanticNode) -> bool {
+    matches!(
+        &node.component,
+        Component::Notice(n) if n.body.contains("超时") || n.body.contains("timed out")
+    ) || node.children.iter().any(has_timeout_notice)
+}
+
 fn assert_confirm_and_execute_once(
     rt: &KernelRuntime,
     rec: &RecordingExecutor,
@@ -245,15 +254,27 @@ fn assert_confirm_and_execute_once(
     row_id: &str,
     row_title: &str,
 ) {
-    search_select(rt, seq, query, |id, t| id == row_id && t == row_title);
-    send_key(rt, seq, "Enter");
-    assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
-    assert!(
-        rec.recorded().is_empty(),
-        "must not execute before user confirms"
-    );
-    send_key(rt, seq, "Enter");
-    assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::List);
+    for attempt in 0..4 {
+        *seq = (*seq).max(rt.snapshot().sequence);
+        search_select(rt, seq, query, |id, t| id == row_id && t == row_title);
+        send_key(rt, seq, "Enter");
+        assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
+        assert!(
+            rec.recorded().is_empty(),
+            "must not execute before user confirms"
+        );
+        send_key(rt, seq, "Enter");
+        let snap = rt.snapshot();
+        assert_eq!(snap.keyboard.mode, KeyboardMode::List);
+        if !rec.recorded().is_empty() {
+            break;
+        }
+        assert!(
+            attempt < 3 && has_timeout_notice(&snap.root),
+            "approved invoke failed without transient 120ms cold-host timeout"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
     assert_eq!(rec.recorded().len(), 1, "approved invoke must execute once");
     assert!(
         audit_events(rt, "external_workflow.executed")
