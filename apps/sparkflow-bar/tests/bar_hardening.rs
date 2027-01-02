@@ -222,7 +222,7 @@ fn invoke_plugin_executes_uuid_generator_and_forwards_alfred_v2_args_and_variabl
                 query: "sparkflow".into(),
                 ..Default::default()
             },
-            Some("grant-uuid-test"),
+            Some("user-grant-uuid-test"),
             Duration::from_millis(120),
         ) {
             res = Some(r);
@@ -276,7 +276,7 @@ fn invoke_plugin_executes_uuid_generator_and_forwards_alfred_v2_args_and_variabl
                 modifier: Some("cmd".into()),
                 ..Default::default()
             },
-            Some("grant-123"),
+            Some("user-grant-123"),
             Duration::from_millis(120),
         )
         .expect("invoke v2 script");

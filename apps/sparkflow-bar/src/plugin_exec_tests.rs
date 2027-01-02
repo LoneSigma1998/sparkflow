@@ -220,7 +220,7 @@ fn starter_uuid_generator_workflow_is_static_on_query_and_executes_only_with_gra
                 query: "sparkflow".into(),
                 ..Default::default()
             },
-            Some("grant-uuid-1"),
+            Some("user-grant-uuid-1"),
             Duration::from_millis(120),
         ) {
             Ok(r) => {
@@ -238,7 +238,7 @@ fn starter_uuid_generator_workflow_is_static_on_query_and_executes_only_with_gra
         match b.invoke_plugin(
             &p,
             &PluginInvokeRequest::default(),
-            Some("grant-uuid-2"),
+            Some("user-grant-uuid-2"),
             Duration::from_millis(120),
         ) {
             Ok(r) => {
@@ -697,7 +697,7 @@ fn p0_1_host_denial_or_error_terminates_immediately_with_zero_direct_fallback() 
                 query: "test".into(),
                 ..Default::default()
             },
-            Some("grant-1"),
+            Some("user-grant-1"),
             Duration::from_millis(120),
         )
         .expect_err("denied invoke must return Err");
