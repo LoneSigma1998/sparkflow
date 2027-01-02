@@ -409,13 +409,15 @@ impl PanelRuntimeState {
                 }
             }
             WindowsKeyCommand::CopySelectedResult => {
-                if let Some(text) = extract_copy_text(&self.snapshot) {
+                if self.sink.is_some() {
+                    self.dispatch_intent(
+                        UiIntentKind::KeyPress {
+                            key: "ctrl+c".to_owned(),
+                        },
+                        false,
+                    );
+                } else if let Some(text) = extract_copy_text(&self.snapshot) {
                     let _ = write_clipboard_unicode_text_owned(Some(self.hwnd), &text);
-                }
-                if let Some(intent) = command.to_ui_intent(self.next_sequence())
-                    && let Some(sink) = &self.sink
-                {
-                    sink(intent, self.refresh_callback());
                 }
             }
             WindowsKeyCommand::CopyWithoutClosing => {

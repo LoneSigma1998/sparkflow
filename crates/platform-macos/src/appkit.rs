@@ -411,6 +411,9 @@ pub fn run_resident_panel(
                     refresh_session(&state, &source_s(), mode, mtm);
                     if let Some(window) = state.content.window() {
                         window.makeKeyAndOrderFront(None);
+                        window.makeFirstResponder(Some(&state.search));
+                        state.search_focused.set(true);
+                        state.hint.setHidden(true);
                         window.displayIfNeeded();
                     }
                 }
