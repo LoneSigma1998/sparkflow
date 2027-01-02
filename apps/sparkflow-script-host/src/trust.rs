@@ -308,23 +308,43 @@ fn is_forbidden_sentinel(value: &str) -> bool {
         || value.eq_ignore_ascii_case("sparkflow-script-host")
 }
 
-/// Returns `true` if `program` is `cmd` / `cmd.exe` or a Windows batch file
-/// (`.bat` / `.cmd`), which are unconditionally forbidden fail-closed (`P2-13`).
-pub(crate) fn is_forbidden_windows_shell_or_batch_program(program: &str) -> bool {
-    let trimmed = program.trim();
+fn strip_windows_ads_filename(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let has_sep = trimmed.contains(['/', '\\']);
     let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    if file_name.eq_ignore_ascii_case("cmd") || file_name.eq_ignore_ascii_case("cmd.exe") {
+    let without_drive = if !has_sep
+        && file_name.len() >= 2
+        && file_name.as_bytes()[0].is_ascii_alphabetic()
+        && file_name.as_bytes()[1] == b':'
+    {
+        &file_name[2..]
+    } else {
+        file_name
+    };
+    let base = without_drive.split(':').next().unwrap_or(without_drive);
+    base.trim_end_matches(['.', ' '])
+}
+
+/// Returns `true` if `program` is `cmd` / `cmd.exe` or a Windows batch file
+/// (`.bat` / `.cmd`), stripping any `:stream` ADS suffix fail-closed (`P1-1`, `P2-13`).
+pub(crate) fn is_forbidden_windows_shell_or_batch_program(program: &str) -> bool {
+    let base_name = strip_windows_ads_filename(program);
+    if base_name.eq_ignore_ascii_case("cmd") || base_name.eq_ignore_ascii_case("cmd.exe") {
         return true;
     }
-    Path::new(file_name)
+    Path::new(base_name)
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
 }
 
-/// Returns `true` if `path` uses a forbidden Windows batch extension (`.bat` / `.cmd`).
+/// Returns `true` if `path` uses a forbidden Windows batch extension (`.bat` / `.cmd`),
+/// stripping any `:stream` ADS suffix fail-closed (`P1-1`).
 pub(crate) fn is_forbidden_batch_script(path: &Path) -> bool {
-    path.extension()
+    let raw = path.to_string_lossy();
+    let base_name = strip_windows_ads_filename(&raw);
+    Path::new(base_name)
+        .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
 }
@@ -522,6 +542,64 @@ fn is_inline_code_flag(arg: &str) -> bool {
         || arg.eq_ignore_ascii_case("-encodedcommand")
 }
 
+fn has_uri_scheme(value: &str) -> bool {
+    let Some((scheme, _)) = value.split_once("://") else {
+        return false;
+    };
+    let bytes = scheme.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_alphabetic()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn reject_forbidden_positional_arg(trimmed: &str) -> Result<(), HostError> {
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    // 1. UNC, Win32/NT device, mixed-slash UNC, or root-relative (`\...`) prefixes.
+    if bytes[0] == b'\\'
+        || (bytes.len() >= 2 && bytes[0] == b'/' && matches!(bytes[1], b'/' | b'\\'))
+        || trimmed.starts_with("/??/")
+        || trimmed.starts_with(r"/??\")
+    {
+        validate_and_strip_local_path(trimmed).map_err(denied)?;
+        return Ok(());
+    }
+    // 2. Windows drive prefix (`[A-Za-z]:`) — rejects drive-relative (`C:run.py`, `C:`)
+    //    and NTFS ADS (`C:\dir\run.py:evil`, `C:/dir/run.py:$DATA`) while allowing
+    //    clean local drive paths such as `C:/Users/dev` and `C:\Users\dev\run.py`.
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        validate_and_strip_local_path(trimmed).map_err(denied)?;
+        return Ok(());
+    }
+    // 3. Non-drive NTFS ADS while preserving benign URLs (`https://...`, `http://...`)
+    //    and non-path query args (`ts 1700000000`, `12:30`, `key:value`).
+    if trimmed.contains(':') {
+        if trimmed.to_ascii_uppercase().ends_with(":$DATA") || trimmed.starts_with(':') {
+            return Err(denied("Windows NTFS alternate data streams are forbidden"));
+        }
+        if !has_uri_scheme(trimmed) {
+            if trimmed.contains("::") {
+                return Err(denied("Windows NTFS alternate data streams are forbidden"));
+            }
+            if let Some(sep_pos) = trimmed.find(['/', '\\'])
+                && trimmed[sep_pos + 1..].contains(':')
+            {
+                return Err(denied("Windows NTFS alternate data streams are forbidden"));
+            }
+            if let Some((before, _)) = trimmed.split_once(':')
+                && before.contains('.')
+            {
+                return Err(denied("Windows NTFS alternate data streams are forbidden"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn discover_script_file(args: &[String]) -> Result<Option<PathBuf>, HostError> {
     let mut index = 0;
     let mut after_double_dash = false;
@@ -543,20 +621,19 @@ fn discover_script_file(args: &[String]) -> Result<Option<PathBuf>, HostError> {
             }
         }
         if !arg.is_empty() && !arg.contains('\0') {
-            if is_forbidden_batch_script(Path::new(arg)) {
-                return Err(denied(format!("Windows batch script `{arg}` is forbidden")));
-            }
-            if (arg.starts_with(r"\\") || arg.starts_with(r"\??\"))
-                && validate_and_strip_local_path(arg).is_err()
-            {
-                return Err(denied("Windows UNC and Win32 device paths are forbidden"));
-            }
-            if validate_and_strip_local_path(arg).is_ok()
-                && let Ok(meta) = fs::metadata(arg)
-                && meta.is_file()
-                && let Ok(canonical) = fs::canonicalize(arg)
-            {
-                return Ok(Some(canonical));
+            let trimmed = arg.trim();
+            if !trimmed.is_empty() {
+                if is_forbidden_batch_script(Path::new(trimmed)) {
+                    return Err(denied(format!("Windows batch script `{arg}` is forbidden")));
+                }
+                reject_forbidden_positional_arg(trimmed)?;
+                if validate_and_strip_local_path(trimmed).is_ok()
+                    && let Ok(meta) = fs::metadata(trimmed)
+                    && meta.is_file()
+                    && let Ok(canonical) = fs::canonicalize(trimmed)
+                {
+                    return Ok(Some(canonical));
+                }
             }
         }
         index += 1;

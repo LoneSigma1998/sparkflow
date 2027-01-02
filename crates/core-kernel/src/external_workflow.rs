@@ -5,8 +5,8 @@ use crate::{
     kernel::{KernelError, MutableState, PendingExecution, PermissionChoice, SparkflowKernel},
     kernel_helpers::{
         WorkflowTrustMetadata, build_trust_binding, effective_external_signer,
-        execution_effect_from_class, external_authorization_request, unix_seconds,
-        validate_external_trust_metadata,
+        execution_effect_from_class, external_authorization_request, sanitize_audit_workflow_id,
+        unix_seconds, validate_external_trust_metadata,
     },
 };
 use sparkflow_core_capability::{
@@ -192,6 +192,7 @@ impl SparkflowKernel {
             raw_parameters.clone(),
         )?;
         let trimmed_id = workflow_id.trim();
+        let audit_workflow_id = sanitize_audit_workflow_id(trimmed_id);
         let trimmed_resource = resource.trim();
 
         let mut mutable = self.mutable.lock().map_err(|_| KernelError::Poisoned)?;
@@ -228,7 +229,7 @@ impl SparkflowKernel {
                 self.audit.append_value(
                     "external_workflow.denied",
                     serde_json::json!({
-                        "workflow_id": trimmed_id,
+                        "workflow_id": &audit_workflow_id,
                         "signer": request.signer,
                         "policy_version": request.policy_version,
                         "workflow_hash": request.workflow_hash,
@@ -251,7 +252,7 @@ impl SparkflowKernel {
                     let record = self.audit.append_value(
                         "external_workflow.authorized",
                         serde_json::json!({
-                            "workflow_id": trimmed_id,
+                            "workflow_id": &audit_workflow_id,
                             "signer": request.signer,
                             "verified_signature": trust.verified_signature,
                             "policy_version": request.policy_version,
@@ -277,7 +278,7 @@ impl SparkflowKernel {
                     self.audit.append_value(
                         "external_workflow.denied",
                         serde_json::json!({
-                            "workflow_id": trimmed_id,
+                            "workflow_id": &audit_workflow_id,
                             "signer": request.signer,
                             "verified_signature": trust.verified_signature,
                             "policy_version": request.policy_version,
@@ -305,7 +306,7 @@ impl SparkflowKernel {
                 let record = self.audit.append_value(
                     "external_workflow.authorized",
                     serde_json::json!({
-                        "workflow_id": trimmed_id,
+                        "workflow_id": &audit_workflow_id,
                         "signer": request.signer,
                         "verified_signature": trust.verified_signature,
                         "policy_version": request.policy_version,
@@ -327,7 +328,7 @@ impl SparkflowKernel {
                 self.audit.append_value(
                     "external_workflow.confirmation_required",
                     serde_json::json!({
-                        "workflow_id": trimmed_id,
+                        "workflow_id": &audit_workflow_id,
                         "signer": request.signer,
                         "verified_signature": trust.verified_signature,
                         "policy_version": request.policy_version,
@@ -357,7 +358,7 @@ impl SparkflowKernel {
                 );
                 mutable.last_outcome = Some(ExecutionOutcome::keep_open(
                     false,
-                    format!("需要确认外部工作流 {trimmed_id}"),
+                    format!("需要确认外部工作流 {audit_workflow_id}"),
                 ));
                 let snapshot = self.build_snapshot_locked(&mutable, seq);
                 validate_snapshot(&snapshot, &UiLimits::default())
@@ -369,7 +370,7 @@ impl SparkflowKernel {
                 self.audit.append_value(
                     "external_workflow.denied",
                     serde_json::json!({
-                        "workflow_id": trimmed_id,
+                        "workflow_id": &audit_workflow_id,
                         "signer": request.signer,
                         "verified_signature": trust.verified_signature,
                         "policy_version": request.policy_version,
@@ -407,11 +408,12 @@ impl SparkflowKernel {
         let (workflow_hash, dependency_lock_hash) =
             validate_external_trust_metadata(workflow_id, trust)?;
         let trimmed_id = workflow_id.trim();
+        let audit_workflow_id = sanitize_audit_workflow_id(trimmed_id);
         let effective_signer = effective_external_signer(&trust.signer, trust.verified_signature);
         self.audit.append_value(
             "external_workflow.executed",
             serde_json::json!({
-                "workflow_id": trimmed_id,
+                "workflow_id": audit_workflow_id,
                 "signer": effective_signer,
                 "verified_signature": trust.verified_signature,
                 "policy_version": trust.policy_version.trim(),
@@ -470,6 +472,7 @@ impl SparkflowKernel {
         ext: PendingExternalWorkflow,
     ) -> Result<(), KernelError> {
         let verified_signature = ext.trust.verified_signature;
+        let audit_workflow_id = sanitize_audit_workflow_id(&workflow_id);
         if matches!(choice, PermissionChoice::Reject) {
             let _ = self.authorize_external_with_pool(
                 &format!("rejected:{sequence}:{}", request.resource),
@@ -480,7 +483,7 @@ impl SparkflowKernel {
                 "capability.rejected",
                 serde_json::json!({
                     "action": request.resource,
-                    "workflow_id": workflow_id,
+                    "workflow_id": &audit_workflow_id,
                     "signer": request.signer,
                     "verified_signature": verified_signature,
                     "policy_version": request.policy_version,
@@ -492,7 +495,7 @@ impl SparkflowKernel {
             mutable.approved_external = None;
             mutable.last_outcome = Some(ExecutionOutcome::keep_open(
                 false,
-                format!("已拒绝外部工作流 {workflow_id}"),
+                format!("已拒绝外部工作流 {audit_workflow_id}"),
             ));
             return Ok(());
         }
@@ -565,7 +568,7 @@ impl SparkflowKernel {
             "capability.allowed",
             serde_json::json!({
                 "action": request.resource,
-                "workflow_id": workflow_id,
+                "workflow_id": &audit_workflow_id,
                 "signer": request.signer,
                 "verified_signature": verified_signature,
                 "policy_version": request.policy_version,
@@ -592,7 +595,7 @@ impl SparkflowKernel {
         });
         mutable.last_outcome = Some(ExecutionOutcome::keep_open(
             false,
-            format!("已授权外部工作流 {workflow_id}"),
+            format!("已授权外部工作流 {audit_workflow_id}"),
         ));
         Ok(())
     }
