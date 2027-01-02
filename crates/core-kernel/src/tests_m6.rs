@@ -295,7 +295,7 @@ fn calculator_pins_row_zero_renders_metric_and_copies_on_enter() {
     )));
     assert!(has_component(&snapshot.root, |c| matches!(
         c,
-        Component::CodeBlock(block) if block.code == "96"
+        Component::CodeBlock(block) if block.code == "12 * 8 = 96"
     )));
 
     kernel

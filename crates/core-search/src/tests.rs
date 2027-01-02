@@ -614,3 +614,43 @@ fn concurrent_record_selection_and_query_is_safe_and_consistent() {
     }
     assert!(engine.frecency_score("vsc", 1_700_000_500) > 0.0);
 }
+
+#[test]
+fn pinyin_initials_match_chinese_titles_without_ascii_aliases() {
+    let items = vec![
+        SearchItem::new("finder", "访达", "app"),
+        SearchItem::new("settings", "系统设置", "app"),
+        SearchItem::new("monitor", "活动监视器", "app"),
+        SearchItem::new("notes", "备忘录", "app"),
+        SearchItem::new("calc", "计算器", "app"),
+        SearchItem::new("wechat", "微信", "app"),
+        SearchItem::new("mixed", "Finder · 访达", "core"),
+    ];
+    let engine = SearchEngine::new(items, 8);
+
+    for (query, expected_id) in [
+        ("xtsz", "settings"),
+        ("hdjsq", "monitor"),
+        ("hdj", "monitor"),
+        ("bwl", "notes"),
+        ("jsq", "calc"),
+        ("wx", "wechat"),
+    ] {
+        let results = engine.query(query, 5).results;
+        assert_eq!(
+            results.first().map(|r| r.item.id.as_str()),
+            Some(expected_id),
+            "pinyin initial query {query:?} should rank {expected_id:?} first, got {:?}",
+            results.iter().map(|r| &r.item.id).collect::<Vec<_>>()
+        );
+    }
+
+    let fd_ids = engine
+        .query("fd", 5)
+        .results
+        .into_iter()
+        .map(|r| r.item.id)
+        .collect::<Vec<_>>();
+    assert!(fd_ids.contains(&"finder".to_owned()));
+    assert!(fd_ids.contains(&"mixed".to_owned()));
+}

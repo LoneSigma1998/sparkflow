@@ -593,6 +593,95 @@ fn build_system_command_spec(
         ("quit_application", TargetPlatform::Linux) => {
             CommandSpec::sync("wmctrl", vec!["-c".into(), ":ACTIVE:".into()])
         }
+        ("screensaver", TargetPlatform::MacOs) => {
+            CommandSpec::detached("open", vec!["-a".into(), "ScreenSaverEngine".into()])
+        }
+        ("screensaver", TargetPlatform::Windows) => CommandSpec::sync(
+            resolve_windows_system_exe_for_platform(WINDOWS_RUNDLL32_SUBPATH)?,
+            vec!["user32.dll,LockWorkStation".into()],
+        ),
+        ("screensaver", TargetPlatform::Linux) => {
+            CommandSpec::sync("xdg-screensaver", vec!["activate".into()])
+        }
+        ("restart", TargetPlatform::MacOs) => CommandSpec::sync(
+            "osascript",
+            vec![
+                "-e".into(),
+                "tell application \"System Events\" to restart".into(),
+            ],
+        ),
+        ("restart", TargetPlatform::Windows) => CommandSpec::sync(
+            resolve_windows_system_exe_for_platform(WINDOWS_SHUTDOWN_SUBPATH)?,
+            vec!["/r".into(), "/t".into(), "0".into()],
+        ),
+        ("restart", TargetPlatform::Linux) => CommandSpec::sync("systemctl", vec!["reboot".into()]),
+        ("shutdown", TargetPlatform::MacOs) => CommandSpec::sync(
+            "osascript",
+            vec![
+                "-e".into(),
+                "tell application \"System Events\" to shut down".into(),
+            ],
+        ),
+        ("shutdown", TargetPlatform::Windows) => CommandSpec::sync(
+            resolve_windows_system_exe_for_platform(WINDOWS_SHUTDOWN_SUBPATH)?,
+            vec!["/s".into(), "/t".into(), "0".into()],
+        ),
+        ("shutdown", TargetPlatform::Linux) => {
+            CommandSpec::sync("systemctl", vec!["poweroff".into()])
+        }
+        ("logout", TargetPlatform::MacOs) => CommandSpec::sync(
+            "osascript",
+            vec![
+                "-e".into(),
+                "tell application \"System Events\" to log out".into(),
+            ],
+        ),
+        ("logout", TargetPlatform::Windows) => CommandSpec::sync(
+            resolve_windows_system_exe_for_platform(WINDOWS_SHUTDOWN_SUBPATH)?,
+            vec!["/l".into()],
+        ),
+        ("logout", TargetPlatform::Linux) => CommandSpec::sync(
+            "loginctl",
+            vec!["terminate-session".into(), "self".into()],
+        ),
+        ("eject_all" | "eject", TargetPlatform::MacOs) => CommandSpec::sync(
+            "osascript",
+            vec![
+                "-e".into(),
+                "tell application \"Finder\" to eject (every disk whose ejectable is true)".into(),
+            ],
+        ),
+        ("eject_all" | "eject", TargetPlatform::Windows) => CommandSpec::sync(
+            resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "$s = New-Object -ComObject Shell.Application; $s.Namespace(17).Items() | Where-Object { $_.InvokeVerb('Eject') }".into(),
+            ],
+        ),
+        ("eject_all" | "eject", TargetPlatform::Linux) => {
+            CommandSpec::sync("eject", vec!["-a".into(), "off".into()])
+        }
+        ("hide_all" | "hide", TargetPlatform::MacOs) => CommandSpec::sync(
+            "osascript",
+            vec![
+                "-e".into(),
+                "tell application \"System Events\" to set visible of every process whose visible is true and frontmost is false to false".into(),
+            ],
+        ),
+        ("hide_all" | "hide", TargetPlatform::Windows) => CommandSpec::sync(
+            resolve_windows_system_exe_for_platform(WINDOWS_POWERSHELL_SUBPATH)?,
+            vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "(New-Object -ComObject Shell.Application).MinimizeAll()".into(),
+            ],
+        ),
+        ("hide_all" | "hide", TargetPlatform::Linux) => {
+            CommandSpec::sync("wmctrl", vec!["-k".into(), "on".into()])
+        }
         _ => return Err(ActionError::UnsupportedCommand(command.to_owned())),
     };
     Ok(spec)

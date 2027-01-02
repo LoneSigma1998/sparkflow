@@ -664,6 +664,8 @@ fn workflow_action_tag(workflow_id: &str) -> &'static str {
         "open_file"
     } else if strip_ascii_prefix_ignore_case(workflow_id, "calc:").is_some() {
         "copy_calc"
+    } else if strip_ascii_prefix_ignore_case(workflow_id, "dict:copy:").is_some() {
+        "copy_dict"
     } else if strip_ascii_prefix_ignore_case(workflow_id, "text:copy:").is_some() {
         "copy_text"
     } else if strip_ascii_prefix_ignore_case(workflow_id, "web:").is_some()
@@ -738,6 +740,9 @@ fn sanitize_plugin_uid(uid: &str) -> String {
     }
     if strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some() {
         return "calc/result".into();
+    }
+    if strip_ascii_prefix_ignore_case(trimmed, "dict:copy:").is_some() {
+        return "dict/copy".into();
     }
     if strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some() {
         return "clipboard/copy".into();
@@ -837,6 +842,9 @@ pub(crate) fn normalize_scope_resource(workflow_id: &str) -> String {
     }
     if strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some() {
         return "calc/result".into();
+    }
+    if strip_ascii_prefix_ignore_case(trimmed, "dict:copy:").is_some() {
+        return "dict/copy".into();
     }
     if strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some() {
         return "clipboard/copy".into();
@@ -969,6 +977,24 @@ pub(super) fn build_action_request(
             effect: ExecutionEffect::Pure,
         });
     }
+    if let Some(word) = strip_ascii_prefix_ignore_case(workflow_id.trim(), "dict:copy:") {
+        let definition = current_items
+            .iter()
+            .find(|item| item.id == workflow_id)
+            .map(|item| item.content.clone())
+            .filter(|text| !text.trim().is_empty())
+            .ok_or_else(|| {
+                KernelError::Snapshot(format!("dictionary definition not found for {word}"))
+            })?;
+        return Ok(ActionRequest {
+            workflow_id: "dict:copy:<redacted>".into(),
+            kind: ActionKind::CopyText {
+                text: definition,
+                label: format!("词典释义 ({word})"),
+            },
+            effect: ExecutionEffect::Pure,
+        });
+    }
     if let Some(text) = strip_ascii_prefix_ignore_case(workflow_id.trim(), "text:copy:") {
         return Ok(ActionRequest {
             workflow_id: "text:copy:<redacted>".into(),
@@ -1062,14 +1088,78 @@ pub(super) fn build_action_request(
     })
 }
 
+pub(crate) fn file_buffer_trash_authorization_request(
+    paths: &[std::path::PathBuf],
+) -> Result<AuthorizationRequest, KernelError> {
+    if paths.is_empty() {
+        return Err(KernelError::Snapshot(
+            "file buffer is empty for batch trash".into(),
+        ));
+    }
+    let metadata = WorkflowTrustMetadata::builtin().with_batch(true);
+    let workflow_spec_sha256 = metadata.workflow_spec_sha256()?;
+    let dependency_lock_hash = metadata.dependency_lock_sha256()?;
+    let mut canonical_paths = Vec::with_capacity(paths.len());
+    for path in paths {
+        let s = path.to_string_lossy().into_owned();
+        if s.trim().is_empty() || s.contains('\0') || s.contains("..") {
+            return Err(KernelError::Snapshot(
+                "invalid path in file buffer batch trash".into(),
+            ));
+        }
+        canonical_paths.push(s);
+    }
+    canonical_paths.sort();
+    let digest = canonical_sha256(serde_json::json!({ "paths": &canonical_paths }))?;
+    let short = digest
+        .strip_prefix("sha256:")
+        .unwrap_or(&digest)
+        .chars()
+        .take(16)
+        .collect::<String>();
+    let resource = format!("file_buffer/trash/{short}");
+    let normalized_params = canonicalize_json(serde_json::json!({
+        "action": "batch_trash",
+        "count": canonical_paths.len(),
+        "origin": "builtin",
+        "paths": canonical_paths,
+        "target": &resource,
+    }));
+    let workflow_hash = canonical_sha256(serde_json::json!({
+        "capability": "file.trash",
+        "parameters": &normalized_params,
+        "resource_scope": &resource,
+        "workflow_id": "file_buffer:trash",
+        "workflow_spec_sha256": &workflow_spec_sha256,
+    }))?;
+    let request = AuthorizationRequest {
+        capability: Capability {
+            name: "file.trash".into(),
+            parameters: normalized_params,
+        },
+        resource,
+        effect: EffectClass::Irreversible,
+        sensitive: false,
+        batch: true,
+        cross_boundary_write: false,
+        workflow_hash,
+        dependency_lock_hash,
+        signer: metadata.signer,
+        policy_version: metadata.policy_version,
+    };
+    validate_authorization_request(&request)?;
+    Ok(request)
+}
+
 pub(super) fn snapshot_for(
     sequence: u64,
     keyboard: KeyboardState,
     theme: &ThemeTokens,
     query: &str,
     items: &[SearchItem],
+    file_buffer_chip: Option<&str>,
 ) -> UiStateSnapshot {
-    crate::ui::list_snapshot(sequence, keyboard, theme, query, items)
+    crate::ui::list_snapshot(sequence, keyboard, theme, query, items, file_buffer_chip)
 }
 
 pub(super) fn unix_seconds() -> u64 {
@@ -1083,6 +1173,7 @@ pub(crate) fn should_record_frecency(workflow_id: &str) -> bool {
     let trimmed = workflow_id.trim();
     if trimmed.is_empty()
         || strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "dict:").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some()
     {
         return false;

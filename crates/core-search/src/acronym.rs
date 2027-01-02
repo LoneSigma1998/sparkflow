@@ -1,5 +1,6 @@
-//! Word-boundary and CamelCase acronym extraction and matching.
+//! Word-boundary, CamelCase, and CJK Pinyin acronym extraction and matching.
 
+use crate::pinyin::extract_pinyin_initials_into;
 use std::sync::Arc;
 
 /// Maximum byte length retained per extracted acronym to bound arena growth
@@ -8,20 +9,23 @@ pub(crate) const MAX_ACRONYM_BYTES: usize = 64;
 
 /// Compact slice descriptor into [`AcronymTable::buf`].
 ///
-/// Storing all acronyms in one flat buffer avoids two `String` allocations per
-/// item (100k heap allocations on a 50k snapshot) and keeps hot-loop probes
-/// cache-friendly.
+/// Storing all acronyms in one flat buffer avoids heap allocations per item
+/// on a 50k snapshot and keeps hot-loop probes cache-friendly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AcronymSpan {
     start: u32,
     word_len: u8,
     /// `0` indicates the CamelCase acronym is identical to the word acronym.
     camel_len: u8,
+    /// Byte length of the lowercase ASCII Pinyin initials extracted from CJK
+    /// characters in the title (`0` when the title has no mapped CJK chars).
+    pinyin_len: u8,
     /// First byte of the lowercase word/camel acronym (`0` when empty).
     /// Checked inline before dereferencing `AcronymTable::buf` to avoid
     /// random cache misses on 50k-item scans.
     first_byte: u8,
-    _pad: u8,
+    /// First byte of the lowercase Pinyin initials (`0` when empty).
+    pinyin_first_byte: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -45,9 +49,11 @@ impl AcronymTable {
         let mut spans = Vec::with_capacity(count);
         let mut word_scratch = String::with_capacity(16);
         let mut camel_scratch = String::with_capacity(16);
+        let mut pinyin_scratch = String::with_capacity(16);
 
         for title in titles {
             extract_acronyms_into(title, &mut word_scratch, &mut camel_scratch);
+            extract_pinyin_initials_into(title, MAX_ACRONYM_BYTES, &mut pinyin_scratch);
             let start = match u32::try_from(buf.len()) {
                 Ok(offset) => offset,
                 Err(_) => {
@@ -66,12 +72,22 @@ impl AcronymTable {
             } else {
                 0
             };
+            let (pinyin_len, pinyin_first_byte) = if !pinyin_scratch.is_empty()
+                && u32::try_from(buf.len().saturating_add(pinyin_scratch.len())).is_ok()
+            {
+                let first = pinyin_scratch.as_bytes().first().copied().unwrap_or(0);
+                buf.push_str(&pinyin_scratch);
+                (pinyin_scratch.len() as u8, first)
+            } else {
+                (0, 0)
+            };
             spans.push(AcronymSpan {
                 start,
                 word_len,
                 camel_len,
+                pinyin_len,
                 first_byte,
-                _pad: 0,
+                pinyin_first_byte,
             });
         }
 
@@ -82,6 +98,19 @@ impl AcronymTable {
     }
 
     #[inline]
+    pub(crate) fn pinyin_initials(&self, index: usize) -> &str {
+        let Some(&span) = self.spans.get(index) else {
+            return "";
+        };
+        if span.pinyin_len == 0 {
+            return "";
+        }
+        let start = span.start as usize + span.word_len as usize + span.camel_len as usize;
+        let end = start + span.pinyin_len as usize;
+        &self.buf[start..end]
+    }
+
+    #[inline]
     pub(crate) fn match_query(&self, index: usize, query_lower: &str) -> Option<AcronymMatch> {
         let qbytes = query_lower.as_bytes();
         let qlen = qbytes.len();
@@ -89,42 +118,59 @@ impl AcronymTable {
             return None;
         }
         let &span = self.spans.get(index)?;
-        if span.first_byte != qbytes[0] {
-            return None;
+        let qfirst = qbytes[0];
+
+        if span.first_byte == qfirst {
+            let word_len = span.word_len as usize;
+            let camel_len = if span.camel_len == 0 {
+                word_len
+            } else {
+                span.camel_len as usize
+            };
+            if qlen <= word_len || qlen <= camel_len {
+                let start = span.start as usize;
+                let word_end = start + word_len;
+                let word = &self.buf[start..word_end];
+                let camel = if span.camel_len == 0 {
+                    word
+                } else {
+                    &self.buf[word_end..word_end + camel_len]
+                };
+                if word_len == qlen && word == query_lower {
+                    return Some(AcronymMatch::ExactWord);
+                }
+                if camel_len == qlen && camel == query_lower {
+                    return Some(AcronymMatch::ExactCamel);
+                }
+                if word_len > qlen && word.starts_with(query_lower) {
+                    return Some(AcronymMatch::PrefixWord {
+                        ratio: qlen as f64 / word_len as f64,
+                    });
+                }
+                if camel_len > qlen && camel.starts_with(query_lower) {
+                    return Some(AcronymMatch::PrefixCamel {
+                        ratio: qlen as f64 / camel_len as f64,
+                    });
+                }
+            }
         }
-        let word_len = span.word_len as usize;
-        let camel_len = if span.camel_len == 0 {
-            word_len
-        } else {
-            span.camel_len as usize
-        };
-        if qlen > word_len && qlen > camel_len {
-            return None;
+
+        if span.pinyin_first_byte == qfirst {
+            let pinyin_len = span.pinyin_len as usize;
+            if qlen <= pinyin_len {
+                let pstart = span.start as usize + span.word_len as usize + span.camel_len as usize;
+                let pinyin = &self.buf[pstart..pstart + pinyin_len];
+                if pinyin_len == qlen && pinyin == query_lower {
+                    return Some(AcronymMatch::ExactWord);
+                }
+                if pinyin_len > qlen && pinyin.starts_with(query_lower) {
+                    return Some(AcronymMatch::PrefixWord {
+                        ratio: qlen as f64 / pinyin_len as f64,
+                    });
+                }
+            }
         }
-        let start = span.start as usize;
-        let word_end = start + word_len;
-        let word = &self.buf[start..word_end];
-        let camel = if span.camel_len == 0 {
-            word
-        } else {
-            &self.buf[word_end..word_end + camel_len]
-        };
-        if word_len == qlen && word == query_lower {
-            return Some(AcronymMatch::ExactWord);
-        }
-        if camel_len == qlen && camel == query_lower {
-            return Some(AcronymMatch::ExactCamel);
-        }
-        if word_len > qlen && word.starts_with(query_lower) {
-            return Some(AcronymMatch::PrefixWord {
-                ratio: qlen as f64 / word_len as f64,
-            });
-        }
-        if camel_len > qlen && camel.starts_with(query_lower) {
-            return Some(AcronymMatch::PrefixCamel {
-                ratio: qlen as f64 / camel_len as f64,
-            });
-        }
+
         None
     }
 }

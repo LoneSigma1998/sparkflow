@@ -20,8 +20,11 @@ use crate::{
     },
     calculator::Calculator,
     clipboard::ClipboardVault,
+    dictionary::DictionaryLookupFn,
+    file_buffer::{FileBuffer as StagedFileBuffer, parse_file_buffer_hotkey},
     files::{FileBuffer, FileManager},
     snippets::{Snippet, SnippetStore},
+    spotlight::{NoopSpotlightProvider, OsSpotlightProvider, SpotlightEngine, SpotlightProvider},
     universal_actions::ActionCatalog,
     web_search::WebSearch,
 };
@@ -46,7 +49,7 @@ use std::{
 };
 use thiserror::Error;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct KernelConfig {
     pub data_dir: PathBuf,
     pub blob_key: [u8; 32],
@@ -65,6 +68,24 @@ pub struct KernelConfig {
     /// never trigger real OS side effects (locking screen, opening browsers/apps, etc.).
     /// Interactive desktop launches should use `KernelConfig::interactive(data_dir)` or set `true`.
     pub execute_os_actions: bool,
+    /// Optional pluggable native dictionary callback for `define <word>` / `d <word>`.
+    pub dictionary_lookup: Option<DictionaryLookupFn>,
+    /// Optional pluggable Spotlight / OS file search provider for `'<query>`, `open `, `find `.
+    pub spotlight_provider: Option<Arc<dyn SpotlightProvider>>,
+}
+
+impl std::fmt::Debug for KernelConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("KernelConfig")
+            .field("data_dir", &self.data_dir)
+            .field("app_roots", &self.app_roots)
+            .field("dark_mode", &self.dark_mode)
+            .field("execute_os_actions", &self.execute_os_actions)
+            .field("has_dictionary_lookup", &self.dictionary_lookup.is_some())
+            .field("has_spotlight_provider", &self.spotlight_provider.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl KernelConfig {
@@ -82,6 +103,16 @@ impl KernelConfig {
             execute_os_actions: true,
             ..Self::default()
         }
+    }
+
+    pub fn with_dictionary_lookup(mut self, lookup: DictionaryLookupFn) -> Self {
+        self.dictionary_lookup = Some(lookup);
+        self
+    }
+
+    pub fn with_spotlight_provider(mut self, provider: Arc<dyn SpotlightProvider>) -> Self {
+        self.spotlight_provider = Some(provider);
+        self
     }
 }
 
@@ -106,6 +137,8 @@ impl Default for KernelConfig {
             dark_mode: false,
             seal_key: None,
             execute_os_actions: false,
+            dictionary_lookup: None,
+            spotlight_provider: None,
         }
     }
 }
@@ -154,12 +187,17 @@ pub(crate) struct PendingExecution {
     pub(crate) return_selected_index: usize,
     pub(crate) display_title: Option<String>,
     pub(crate) external: Option<crate::external_workflow::PendingExternalWorkflow>,
+    pub(crate) batch_paths: Option<Vec<PathBuf>>,
 }
 
 pub(crate) struct PopoverSession {
     pub(crate) target: SearchItem,
-    pub(crate) actions: Vec<ContextualAction>,
+    pub(crate) all_actions: Vec<ContextualAction>,
+    pub(crate) filtered_actions: Vec<ContextualAction>,
+    pub(crate) filter_query: String,
+    pub(crate) return_query: String,
     pub(crate) return_selected_index: usize,
+    pub(crate) batch_paths: Option<Vec<PathBuf>>,
 }
 
 pub(crate) struct MutableState {
@@ -167,6 +205,7 @@ pub(crate) struct MutableState {
     pub(crate) reducer: KeyboardReducer,
     pub(crate) pending: Option<PendingExecution>,
     pub(crate) popover: Option<PopoverSession>,
+    pub(crate) file_buffer: StagedFileBuffer,
     pub(crate) smart_clipboard: crate::smart_clipboard::SmartClipboardSession,
     pub(crate) current_items: Vec<SearchItem>,
     pub(crate) active_grants: HashMap<String, String>,
@@ -193,6 +232,8 @@ pub struct SparkflowKernel {
     pub(crate) snippets: Mutex<SnippetStore>,
     pub(crate) web_search: Mutex<WebSearch>,
     pub(crate) actions: Mutex<ActionCatalog>,
+    spotlight: SpotlightEngine,
+    dictionary_lookup: Option<DictionaryLookupFn>,
     calculator: Calculator,
     pub(crate) theme: ThemeTokens,
 }
@@ -268,9 +309,18 @@ impl SparkflowKernel {
             ThemeTokens::default()
         };
         let keyboard = KeyboardState::new(KeyboardMode::List, initial_items.len().max(1), 0);
-        let initial = snapshot_for(0, keyboard.clone(), &theme, "", &initial_items);
+        let initial = snapshot_for(0, keyboard.clone(), &theme, "", &initial_items, None);
         validate_snapshot(&initial, &UiLimits::default())
             .map_err(|error| KernelError::Snapshot(error.to_string()))?;
+        let spotlight_provider: Arc<dyn SpotlightProvider> =
+            if let Some(provider) = config.spotlight_provider.clone() {
+                provider
+            } else if config.execute_os_actions {
+                Arc::new(OsSpotlightProvider)
+            } else {
+                Arc::new(NoopSpotlightProvider)
+            };
+        let dictionary_lookup = config.dictionary_lookup.clone();
         let kernel = Self {
             config: config.clone(),
             state: Arc::new(ArcSwap::from_pointee(initial)),
@@ -279,6 +329,7 @@ impl SparkflowKernel {
                 reducer: KeyboardReducer::new(keyboard),
                 pending: None,
                 popover: None,
+                file_buffer: StagedFileBuffer::new(),
                 smart_clipboard: crate::smart_clipboard::SmartClipboardSession::default(),
                 current_items: initial_items,
                 active_grants: HashMap::new(),
@@ -300,6 +351,8 @@ impl SparkflowKernel {
             snippets: Mutex::new(SnippetStore::default()),
             web_search: Mutex::new(WebSearch::default()),
             actions: Mutex::new(crate::universal_actions::built_in_actions()),
+            spotlight: SpotlightEngine::new(spotlight_provider),
+            dictionary_lookup,
             calculator: Calculator,
             theme,
         };
@@ -334,6 +387,7 @@ impl SparkflowKernel {
                             &theme_for_scan,
                             "",
                             &mutable.current_items,
+                            mutable.file_buffer.chip_label().as_deref(),
                         );
                         if validate_snapshot(&snapshot, &UiLimits::default()).is_ok() {
                             state_for_scan.store(Arc::new(snapshot));
@@ -479,6 +533,7 @@ impl SparkflowKernel {
             &self.theme,
             &query,
             &mutable.current_items,
+            mutable.file_buffer.chip_label().as_deref(),
         );
         crate::ui::attach_focus_notice(&mut next, status);
         self.publish(next, sequence, "focus_status".into())
@@ -498,8 +553,14 @@ impl SparkflowKernel {
         self.clear_pending_paste_text();
         let action = match &intent.kind {
             UiIntentKind::SearchChanged { query } => {
-                self.apply_search_locked(&mut mutable, query)?;
-                "search_changed".to_owned()
+                if mutable.reducer.state().mode == KeyboardMode::PopoverForm
+                    && mutable.popover.is_some()
+                {
+                    self.apply_popover_filter_locked(&mut mutable, query)
+                } else {
+                    self.apply_search_locked(&mut mutable, query)?;
+                    "search_changed".to_owned()
+                }
             }
             UiIntentKind::KeyPress { key } => {
                 self.handle_key_press_locked(&mut mutable, sequence, key)?
@@ -600,6 +661,8 @@ impl SparkflowKernel {
                 &snippets,
                 &web,
                 self.calculator,
+                &self.spotlight,
+                self.dictionary_lookup.as_ref(),
             );
         }
         mutable.reducer = KeyboardReducer::new(
@@ -637,7 +700,20 @@ impl SparkflowKernel {
         }
 
         let current_mode = mutable.reducer.state().mode;
+        if current_mode == KeyboardMode::List
+            && let Some(hotkey) = parse_file_buffer_hotkey(key)
+        {
+            return self.handle_file_buffer_hotkey_locked(mutable, hotkey);
+        }
+
         let parsed = parse_key(key);
+
+        if current_mode == KeyboardMode::PopoverForm
+            && matches!(parsed, sparkflow_ui_protocol::Key::Other(_))
+            && let Some(action) = self.try_handle_popover_typing_key_locked(mutable, key)
+        {
+            return Ok(action);
+        }
 
         // In List mode, handle Tab (directory path completion vs Universal Actions popover)
         // and Right (Universal Actions popover) before delegating to the pure reducer.
@@ -661,14 +737,13 @@ impl SparkflowKernel {
             KeyboardAction::Close => {
                 if current_mode == KeyboardMode::PopoverForm {
                     if let Some(session) = mutable.popover.take() {
-                        let query = mutable.reducer.state().search_query.clone();
                         mutable.reducer = KeyboardReducer::new(
                             KeyboardState::new(
                                 KeyboardMode::List,
                                 mutable.current_items.len().max(1),
                                 session.return_selected_index,
                             )
-                            .with_search_query(query),
+                            .with_search_query(session.return_query),
                         );
                     }
                     mutable.last_outcome =
@@ -767,11 +842,14 @@ impl SparkflowKernel {
         let count = actions.len();
         mutable.popover = Some(PopoverSession {
             target,
-            actions,
+            all_actions: actions.clone(),
+            filtered_actions: actions,
+            filter_query: String::new(),
+            return_query: query,
             return_selected_index: selected_index,
+            batch_paths: None,
         });
-        mutable.reducer =
-            KeyboardReducer::new(KeyboardState::popover_form(count).with_search_query(query));
+        mutable.reducer = KeyboardReducer::new(KeyboardState::popover_form(count));
         mutable.last_outcome = Some(ExecutionOutcome::keep_open(
             false,
             "已打开 Universal Actions",
@@ -787,21 +865,33 @@ impl SparkflowKernel {
         let Some(session) = mutable.popover.take() else {
             return Ok("popover_empty".into());
         };
+        if session.filtered_actions.is_empty() {
+            mutable.popover = Some(session);
+            mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, "没有匹配的通用动作"));
+            return Ok("popover_no_match".into());
+        }
         let action_index = mutable
             .reducer
             .state()
             .field_index
-            .min(session.actions.len().saturating_sub(1));
-        let chosen = session.actions[action_index].clone();
-        let query = mutable.reducer.state().search_query.clone();
+            .min(session.filtered_actions.len().saturating_sub(1));
+        let chosen = session.filtered_actions[action_index].clone();
         mutable.reducer = KeyboardReducer::new(
             KeyboardState::new(
                 KeyboardMode::List,
                 mutable.current_items.len().max(1),
                 session.return_selected_index,
             )
-            .with_search_query(query),
+            .with_search_query(session.return_query),
         );
+        if chosen.workflow_id.starts_with("file_buffer:") {
+            return self.execute_file_buffer_action_locked(
+                mutable,
+                &chosen.workflow_id,
+                session.batch_paths,
+                session.return_selected_index,
+            );
+        }
         if let Some(path) = chosen.workflow_id.strip_prefix("file:buffer:") {
             let path_buf = PathBuf::from(path);
             let _buffer = self
@@ -844,6 +934,24 @@ impl SparkflowKernel {
     ) -> Result<String, KernelError> {
         if let Some(action) = self.try_handle_smart_clipboard_action_locked(mutable, workflow_id)? {
             return Ok(action);
+        }
+        if workflow_id.starts_with("file_buffer:") {
+            return self.execute_file_buffer_action_locked(
+                mutable,
+                workflow_id,
+                None,
+                return_selected_index,
+            );
+        }
+        if workflow_id.starts_with("dict:") && !workflow_id.starts_with("dict:copy:") {
+            let msg = mutable
+                .current_items
+                .iter()
+                .find(|item| item.id == workflow_id)
+                .map(|item| item.content.clone())
+                .unwrap_or_else(|| "词典暂不可复制".into());
+            mutable.last_outcome = Some(ExecutionOutcome::keep_open(false, msg));
+            return Ok(format!("noop:{workflow_id}"));
         }
         if let Some(cmd) = find_system_command(workflow_id) {
             match cmd {
@@ -902,6 +1010,7 @@ impl SparkflowKernel {
                     return_selected_index,
                     display_title,
                     external: None,
+                    batch_paths: None,
                 });
                 mutable.reducer = KeyboardReducer::new(
                     KeyboardState::permission_confirm(4).with_search_query(query),
@@ -916,6 +1025,14 @@ impl SparkflowKernel {
                 "capability denied: {reason:?}"
             ))),
         }
+    }
+
+    pub(crate) fn authorize_with_broker_pub(
+        &self,
+        grant_id: &str,
+        request: &AuthorizationRequest,
+    ) -> Result<AuthorizationDecision, KernelError> {
+        self.authorize_with_broker(grant_id, request)
     }
 
     fn authorize_with_broker(
@@ -1002,6 +1119,7 @@ impl SparkflowKernel {
             return_selected_index,
             display_title,
             external,
+            batch_paths,
         } = pending;
         if let Some(ext) = external {
             self.complete_external_permission_locked(
@@ -1083,12 +1201,16 @@ impl SparkflowKernel {
                         .active_grants
                         .insert(request.resource.clone(), grant_id);
                 }
-                self.run_authorized_action_locked(
-                    mutable,
-                    &workflow_id,
-                    return_selected_index,
-                    display_title.as_deref(),
-                )?;
+                if let Some(paths) = batch_paths {
+                    self.run_authorized_batch_trash_locked(mutable, &paths)?;
+                } else {
+                    self.run_authorized_action_locked(
+                        mutable,
+                        &workflow_id,
+                        return_selected_index,
+                        display_title.as_deref(),
+                    )?;
+                }
                 self.audit.append_value(
                     "capability.allowed",
                     serde_json::json!({
@@ -1157,6 +1279,7 @@ impl SparkflowKernel {
                 Some(&pending.request),
             );
         }
+        let buffer_chip = mutable.file_buffer.chip_label();
         if let Some(popover) = mutable.popover.as_ref()
             && keyboard.mode == KeyboardMode::PopoverForm
         {
@@ -1164,9 +1287,10 @@ impl SparkflowKernel {
                 sequence,
                 keyboard,
                 &self.theme,
-                &query,
+                &popover.filter_query,
                 &popover.target,
-                &popover.actions,
+                &popover.filtered_actions,
+                buffer_chip.as_deref(),
             );
         }
         if mutable.smart_clipboard.is_active() {
@@ -1183,6 +1307,7 @@ impl SparkflowKernel {
             &self.theme,
             &query,
             &mutable.current_items,
+            buffer_chip.as_deref(),
         )
     }
 

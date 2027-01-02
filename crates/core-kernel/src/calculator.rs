@@ -53,39 +53,52 @@ impl Calculator {
         if let Some(result) = self.convert(input)? {
             return Ok(result);
         }
-        let value = if let Some(rest) = input.strip_prefix("hex ") {
-            parse_radix(rest, 16)?
-        } else if let Some(rest) = input.strip_prefix("bin ") {
-            parse_radix(rest, 2)?
+        let (value, is_radix_input) = if let Some(rest) = strip_ascii_prefix(input, "hex ") {
+            (parse_radix(rest, 16)?, true)
+        } else if let Some(rest) = strip_ascii_prefix(input, "bin ") {
+            (parse_radix(rest, 2)?, true)
         } else {
-            Parser::new(input).parse()?
+            let has_radix_literal = contains_radix_literal(input);
+            (Parser::new(input).parse()?, has_radix_literal)
         };
         finite(value)?;
+        let display = if is_radix_input {
+            format_radix_summary(value)
+        } else {
+            format_number(value)
+        };
         Ok(CalculationResult {
             expression: input.to_owned(),
             value,
-            display: format_number(value),
+            display,
             unit: None,
         })
     }
 
     fn convert(&self, input: &str) -> Result<Option<CalculationResult>, CalculatorError> {
         let lower = input.to_ascii_lowercase();
-        let separators = [" to ", " in ", " -> "];
-        let Some((left, right)) = separators
-            .iter()
-            .find_map(|separator| lower.split_once(separator))
-        else {
+        let Some((left, right)) = split_conversion_target(&lower) else {
             return Ok(None);
         };
         let target = right.trim();
+        if matches!(target, "hex" | "bin" | "oct" | "dec") {
+            let value = Parser::new(left.trim()).parse()?;
+            finite(value)?;
+            let display = format_radix_target(value, target)?;
+            return Ok(Some(CalculationResult {
+                expression: input.trim().to_owned(),
+                value,
+                display,
+                unit: Some(target.to_owned()),
+            }));
+        }
         let mut parts = left
             .split_whitespace()
             .map(ToOwned::to_owned)
             .collect::<Vec<String>>();
         if parts.len() < 2 {
             if let Some((number, unit)) = split_attached_unit(left.trim()) {
-                parts = vec![number.to_owned(), unit.to_owned()];
+                parts = vec![number, unit];
             } else {
                 return Err(CalculatorError::InvalidConversion);
             }
@@ -104,6 +117,73 @@ impl Calculator {
             unit: Some(target.to_owned()),
         }))
     }
+}
+
+fn split_conversion_target(lower: &str) -> Option<(&str, &str)> {
+    if let Some(pair) = lower.split_once(" to ") {
+        return Some(pair);
+    }
+    if let Some(pair) = lower.split_once(" -> ") {
+        return Some(pair);
+    }
+    lower.rsplit_once(" in ")
+}
+
+fn strip_ascii_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() >= prefix.len()
+        && input.is_char_boundary(prefix.len())
+        && input[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn contains_radix_literal(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i] == b'0' && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B') {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn exact_non_negative_u64(value: f64) -> Option<u64> {
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+    if value.is_finite()
+        && (0.0..=MAX_EXACT_F64_INT).contains(&value)
+        && value.fract().abs() < f64::EPSILON
+    {
+        Some(value.round() as u64)
+    } else {
+        None
+    }
+}
+
+fn format_radix_summary(value: f64) -> String {
+    if let Some(integer) = exact_non_negative_u64(value) {
+        format!("{integer} (0x{integer:x} / 0b{integer:b})")
+    } else {
+        format_number(value)
+    }
+}
+
+fn format_radix_target(value: f64, target: &str) -> Result<String, CalculatorError> {
+    let Some(integer) = exact_non_negative_u64(value) else {
+        return Err(CalculatorError::InvalidConversion);
+    };
+    Ok(match target {
+        "hex" => format!("0x{integer:x}"),
+        "bin" => format!("0b{integer:b}"),
+        "oct" => format!("0o{integer:o}"),
+        "dec" => integer.to_string(),
+        _ => return Err(CalculatorError::UnknownUnit(target.to_owned())),
+    })
 }
 
 fn parse_radix(value: &str, radix: u32) -> Result<f64, CalculatorError> {
@@ -145,16 +225,25 @@ fn format_number(value: f64) -> String {
 
 fn split_attached_unit(value: &str) -> Option<(String, String)> {
     let lower = value.to_ascii_lowercase();
+    // Ordered longest-suffix-first so `kib`/`min`/`cm` match before `b`/`m`.
     [
-        "rem", "km", "mi", "kg", "lb", "px", "gb", "mb", "kb", "c", "f",
+        "kib", "mib", "gib", "tib", "min", "sec", "day", "rem", "mm", "cm", "km", "in", "ft", "yd",
+        "mi", "kg", "oz", "lb", "px", "kb", "mb", "gb", "tb", "ms", "hr", "m", "g", "c", "f", "k",
+        "b", "s", "h", "d",
     ]
     .iter()
     .find_map(|unit| {
         lower
             .strip_suffix(unit)
-            .map(|number| (number.to_owned(), (*unit).to_owned()))
+            .map(|number| (number.trim().to_owned(), (*unit).to_owned()))
     })
-    .filter(|(number, _)| !number.is_empty())
+    .filter(|(number, _)| {
+        !number.is_empty()
+            && number
+                .as_bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_digit() || *b == b')')
+    })
 }
 
 /// Convenience function for callers that do not need to retain an engine.
@@ -166,42 +255,121 @@ pub fn evaluate_expression(expression: &str) -> Result<f64, CalculatorError> {
     Ok(Calculator.evaluate(expression)?.value)
 }
 
+fn length_in_meters(unit: &str) -> Option<f64> {
+    Some(match unit {
+        "mm" => 0.001,
+        "cm" => 0.01,
+        "m" => 1.0,
+        "km" => 1_000.0,
+        "in" => 0.0254,
+        "ft" => 0.3048,
+        "yd" => 0.9144,
+        "mi" => 1_609.344,
+        _ => return None,
+    })
+}
+
+fn weight_in_grams(unit: &str) -> Option<f64> {
+    Some(match unit {
+        "g" => 1.0,
+        "kg" => 1_000.0,
+        "oz" => 28.349_523_125,
+        "lb" => 453.592_37,
+        _ => return None,
+    })
+}
+
+fn data_in_bytes(unit: &str) -> Option<f64> {
+    const K: f64 = 1024.0;
+    Some(match unit {
+        "b" => 1.0,
+        "kb" | "kib" => K,
+        "mb" | "mib" => K * K,
+        "gb" | "gib" => K * K * K,
+        "tb" | "tib" => K * K * K * K,
+        _ => return None,
+    })
+}
+
+fn time_in_seconds(unit: &str) -> Option<f64> {
+    Some(match unit {
+        "ms" => 0.001,
+        "s" | "sec" => 1.0,
+        "min" => 60.0,
+        "h" | "hr" => 3_600.0,
+        "d" | "day" => 86_400.0,
+        _ => return None,
+    })
+}
+
+fn css_in_px(unit: &str) -> Option<f64> {
+    Some(match unit {
+        "px" => 1.0,
+        "rem" => 16.0,
+        _ => return None,
+    })
+}
+
+fn convert_temperature(value: f64, from: &str, to: &str) -> Option<f64> {
+    let celsius = match from {
+        "c" => value,
+        "f" => (value - 32.0) * 5.0 / 9.0,
+        "k" => value - 273.15,
+        _ => return None,
+    };
+    Some(match to {
+        "c" => celsius,
+        "f" => celsius * 9.0 / 5.0 + 32.0,
+        "k" => celsius + 273.15,
+        _ => return None,
+    })
+}
+
 fn convert_value(value: f64, from: &str, to: &str) -> Result<f64, CalculatorError> {
     let from = from.trim().to_ascii_lowercase();
     let to = to.trim().to_ascii_lowercase();
-    if from == to {
+    let (from, to) = (from.as_str(), to.as_str());
+    if from == to && is_unit(from) {
         return Ok(value);
     }
-    let result = match (from.as_str(), to.as_str()) {
-        ("km", "mi") => value * 0.621_371_192,
-        ("mi", "km") => value / 0.621_371_192,
-        ("kg", "lb") => value * 2.204_622_621,
-        ("lb", "kg") => value / 2.204_622_621,
-        ("c", "f") => value * 9.0 / 5.0 + 32.0,
-        ("f", "c") => (value - 32.0) * 5.0 / 9.0,
-        ("px", "rem") => value / 16.0,
-        ("rem", "px") => value * 16.0,
-        ("gb", "mb") => value * 1024.0,
-        ("mb", "gb") => value / 1024.0,
-        ("mb", "kb") => value * 1024.0,
-        ("kb", "mb") => value / 1024.0,
-        ("gb", "kb") => value * 1024.0 * 1024.0,
-        ("kb", "gb") => value / (1024.0 * 1024.0),
-        _ => {
-            return Err(if is_unit(from.as_str()) && is_unit(to.as_str()) {
-                CalculatorError::InvalidConversion
-            } else {
-                CalculatorError::UnknownUnit(format!("{from} or {to}"))
-            });
-        }
-    };
-    Ok(result)
+    if let (Some(f), Some(t)) = (length_in_meters(from), length_in_meters(to)) {
+        return Ok(value * f / t);
+    }
+    if let (Some(f), Some(t)) = (weight_in_grams(from), weight_in_grams(to)) {
+        return Ok(value * f / t);
+    }
+    if let (Some(f), Some(t)) = (data_in_bytes(from), data_in_bytes(to)) {
+        return Ok(value * f / t);
+    }
+    if let (Some(f), Some(t)) = (time_in_seconds(from), time_in_seconds(to)) {
+        return Ok(value * f / t);
+    }
+    if let (Some(f), Some(t)) = (css_in_px(from), css_in_px(to)) {
+        return Ok(value * f / t);
+    }
+    if let Some(temp) = convert_temperature(value, from, to) {
+        return Ok(temp);
+    }
+    Err(if is_unit(from) && is_unit(to) {
+        CalculatorError::InvalidConversion
+    } else {
+        CalculatorError::UnknownUnit(format!("{from} or {to}"))
+    })
 }
+
 fn is_unit(value: &str) -> bool {
-    matches!(
-        value,
-        "km" | "mi" | "kg" | "lb" | "c" | "f" | "px" | "rem" | "gb" | "mb" | "kb"
-    )
+    length_in_meters(value).is_some()
+        || weight_in_grams(value).is_some()
+        || data_in_bytes(value).is_some()
+        || time_in_seconds(value).is_some()
+        || css_in_px(value).is_some()
+        || matches!(value, "c" | "f" | "k")
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TermVal {
+    value: f64,
+    is_percent: bool,
 }
 
 struct Parser<'a> {
@@ -230,13 +398,27 @@ impl<'a> Parser<'a> {
     fn expr(&mut self) -> Result<f64, CalculatorError> {
         self.enter_depth()?;
         let result = (|| {
-            let mut value = self.term()?;
+            let first = self.term()?;
+            let mut value = first.value;
+            let mut lhs_is_percent = first.is_percent;
             loop {
                 self.ws();
                 if self.take(b'+') {
-                    value += self.term()?;
+                    let rhs = self.term()?;
+                    if rhs.is_percent && !lhs_is_percent {
+                        value += value * rhs.value;
+                    } else {
+                        value += rhs.value;
+                    }
+                    lhs_is_percent = false;
                 } else if self.take(b'-') {
-                    value -= self.term()?;
+                    let rhs = self.term()?;
+                    if rhs.is_percent && !lhs_is_percent {
+                        value -= value * rhs.value;
+                    } else {
+                        value -= rhs.value;
+                    }
+                    lhs_is_percent = false;
                 } else {
                     break;
                 }
@@ -246,37 +428,46 @@ impl<'a> Parser<'a> {
         self.leave_depth();
         result
     }
-    fn term(&mut self) -> Result<f64, CalculatorError> {
-        let mut value = self.power()?;
+    fn term(&mut self) -> Result<TermVal, CalculatorError> {
+        let first = self.power()?;
+        let mut value = first.value;
+        let mut is_percent = first.is_percent;
         loop {
             self.ws();
             if self.take(b'*') {
-                value *= self.power()?;
+                value *= self.power()?.value;
+                is_percent = false;
             } else if self.take(b'/') {
-                let divisor = self.power()?;
+                let divisor = self.power()?.value;
                 if divisor == 0.0 {
                     return Err(CalculatorError::DivisionByZero);
                 }
                 value /= divisor;
+                is_percent = false;
             } else if self.take(b'%') {
-                let divisor = self.power()?;
+                let divisor = self.power()?.value;
                 if divisor == 0.0 {
                     return Err(CalculatorError::DivisionByZero);
                 }
                 value %= divisor;
+                is_percent = false;
             } else {
                 break;
             }
         }
-        Ok(value)
+        Ok(TermVal { value, is_percent })
     }
-    fn power(&mut self) -> Result<f64, CalculatorError> {
+    fn power(&mut self) -> Result<TermVal, CalculatorError> {
         self.enter_depth()?;
         let result = (|| {
             let left = self.unary()?;
             self.ws();
             if self.take(b'^') {
-                Ok(left.powf(self.power()?))
+                let exp = self.power()?.value;
+                Ok(TermVal {
+                    value: left.value.powf(exp),
+                    is_percent: false,
+                })
             } else {
                 Ok(left)
             }
@@ -284,14 +475,18 @@ impl<'a> Parser<'a> {
         self.leave_depth();
         result
     }
-    fn unary(&mut self) -> Result<f64, CalculatorError> {
+    fn unary(&mut self) -> Result<TermVal, CalculatorError> {
         self.enter_depth()?;
         let result = (|| {
             self.ws();
             if self.take(b'+') {
                 self.unary()
             } else if self.take(b'-') {
-                Ok(-self.unary()?)
+                let inner = self.unary()?;
+                Ok(TermVal {
+                    value: -inner.value,
+                    is_percent: inner.is_percent,
+                })
             } else {
                 self.primary()
             }
@@ -299,7 +494,7 @@ impl<'a> Parser<'a> {
         self.leave_depth();
         result
     }
-    fn primary(&mut self) -> Result<f64, CalculatorError> {
+    fn primary(&mut self) -> Result<TermVal, CalculatorError> {
         self.ws();
         if self.take(b'(') {
             let value = self.expr()?;
@@ -342,7 +537,7 @@ impl<'a> Parser<'a> {
             self.pos += 2;
             let start = self.pos;
             while self.pos < self.input.len()
-                && (self.input[self.pos].is_ascii_hexdigit()
+                && ((radix == 16 && self.input[self.pos].is_ascii_hexdigit())
                     || (radix == 2 && matches!(self.input[self.pos], b'0' | b'1'))
                     || self.input[self.pos] == b'_')
             {
@@ -379,8 +574,9 @@ impl<'a> Parser<'a> {
             .map_err(|_| CalculatorError::InvalidExpression(std::mem::take(&mut text)))?;
         self.postfix(value)
     }
-    fn postfix(&mut self, mut value: f64) -> Result<f64, CalculatorError> {
+    fn postfix(&mut self, mut value: f64) -> Result<TermVal, CalculatorError> {
         self.ws();
+        let mut is_percent = false;
         if self.pos < self.input.len() && self.input[self.pos] == b'%' {
             let mut next = self.pos + 1;
             while next < self.input.len() && self.input[next].is_ascii_whitespace() {
@@ -397,9 +593,10 @@ impl<'a> Parser<'a> {
             // postfix percentage marker used in natural-language input.
             if !starts_factor && self.take(b'%') {
                 value /= 100.0;
+                is_percent = true;
             }
         }
-        Ok(value)
+        Ok(TermVal { value, is_percent })
     }
     fn ident(&mut self) -> String {
         let start = self.pos;
