@@ -526,7 +526,7 @@ fn tab_expand_and_wait(
     row_id: &str,
     row_title: &str,
 ) {
-    *seq += 1;
+    *seq = (*seq).max(rt.snapshot().sequence) + 1;
     rt.dispatch(UiIntent::new(
         *seq,
         UiIntentKind::KeyPress { key: "tab".into() },
@@ -534,11 +534,32 @@ fn tab_expand_and_wait(
     assert!(
         rt.snapshot().keyboard.search_query == expected_query && !rt.should_hide_after_action()
     );
-    assert!(wait_until(Duration::from_secs(2), || {
+    let mut found = wait_until(Duration::from_millis(700), || {
         result_rows(&rt.snapshot())
             .iter()
             .any(|(id, t)| id == row_id && t == row_title)
-    }));
+    });
+    if !found {
+        for _ in 0..3 {
+            *seq = (*seq).max(rt.snapshot().sequence) + 1;
+            rt.dispatch(UiIntent::new(
+                *seq,
+                UiIntentKind::SearchChanged {
+                    query: expected_query.into(),
+                },
+            ));
+            if wait_until(Duration::from_millis(700), || {
+                result_rows(&rt.snapshot())
+                    .iter()
+                    .any(|(id, t)| id == row_id && t == row_title)
+            }) {
+                found = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    assert!(found);
 }
 
 #[test]

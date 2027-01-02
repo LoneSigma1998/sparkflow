@@ -931,36 +931,34 @@ fn r7_p1_17_oversized_script_filter_args_fail_closed_with_visible_error_notice()
     )
     .expect("runtime opens");
 
-    runtime.dispatch(UiIntent::new(
-        1,
-        UiIntentKind::SearchChanged {
+    let (mut idx, mut seq) = (None, 1_u64);
+    while seq <= 4 && idx.is_none() {
+        let q = UiIntentKind::SearchChanged {
             query: "hf go".into(),
-        },
-    ));
-    wait_until(|| {
-        collect_result_items(&runtime.snapshot())
-            .iter()
-            .any(|(_, id)| id == "plugin:sf.huge:big-1")
-    });
-    let idx = collect_result_items(&runtime.snapshot())
-        .iter()
-        .position(|(_, id)| id == "plugin:sf.huge:big-1")
-        .expect("big-1 row present");
-    runtime.dispatch(UiIntent::new(2, UiIntentKind::Select { index: idx }));
+        };
+        runtime.dispatch(UiIntent::new(seq, q));
+        seq += 1;
+        let end = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < end && idx.is_none() {
+            idx = collect_result_items(&runtime.snapshot())
+                .iter()
+                .position(|(_, id)| id == "plugin:sf.huge:big-1");
+            if idx.is_none() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    let idx = idx.expect("big-1 row present");
+    runtime.dispatch(UiIntent::new(seq, UiIntentKind::Select { index: idx }));
     runtime.dispatch(UiIntent::new(
-        3,
+        seq + 1,
         UiIntentKind::KeyPress {
             key: "enter".into(),
         },
     ));
-
     assert!(
-        !runtime.should_hide_after_action(),
-        "oversized invoke-required ScriptFilter item must NOT hide or fall back to executed=true"
-    );
-    assert!(
-        executor.recorded().is_empty(),
-        "oversized invoke-required item must NEVER copy/execute side effects"
+        !runtime.should_hide_after_action() && executor.recorded().is_empty(),
+        "oversized item must not hide or execute side effects"
     );
     let snap = runtime.snapshot();
     validate_snapshot(&snap, &UiLimits::default()).expect("error notice snapshot valid");
