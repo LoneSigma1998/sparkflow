@@ -4,13 +4,16 @@ use sparkflow_core_protocol::SessionToken;
 use sparkflow_plugin_sdk::{
     CapabilityClaim, ExecutionEvent, ExecutionRequest, PluginManifest, QueryRequest, ResourceQuota,
 };
-use sparkflow_wasm_host::WasmHostClient;
+use sparkflow_wasm_host::{
+    ApprovedGrantPayload, ApprovedGrantToken, CapabilityAuthorization, WasmHostClient,
+    canonical_workflow_hash, compute_canonical_params_digest, generate_grant_nonce,
+};
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 struct ChildGuard(Child);
 
@@ -92,8 +95,11 @@ fn real_binary_runs_seatbelt_host_end_to_end() {
     wait_for_socket(&mut child, &socket);
     let _guard = ChildGuard(child);
     let mut client = WasmHostClient::connect(&socket, &token).expect("connect host");
+    let wasm = plugin_wasm();
+    let plugin_manifest = manifest();
+    let workflow_hash = canonical_workflow_hash(&plugin_manifest, &wasm);
     client
-        .register("binary-demo", plugin_wasm(), manifest())
+        .register("binary-demo", wasm, plugin_manifest.clone())
         .expect("register plugin");
     let items = client
         .query(
@@ -106,17 +112,50 @@ fn real_binary_runs_seatbelt_host_end_to_end() {
         )
         .expect("query plugin");
     assert_eq!(items.first().map(|item| item.score), Some(42.0));
+    let exec_req = ExecutionRequest {
+        request_id: "binary-request".to_owned(),
+        capability: "binary.run".to_owned(),
+        parameters: vec![("value".to_owned(), "hello binary".to_owned())],
+        cancel_token: None,
+    };
+    assert!(
+        client.invoke("binary-demo", exec_req.clone()).is_err(),
+        "ungranted non-pure invoke must fail closed"
+    );
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time")
+        .as_millis() as u64;
+    let params_digest = compute_canonical_params_digest(
+        "binary.run",
+        "plugin://binary-demo/binary.run",
+        &plugin_manifest.capabilities[0].parameters,
+        &exec_req.parameters,
+    );
+    let grant = ApprovedGrantToken::sign(
+        &token,
+        ApprovedGrantPayload {
+            grant_id: "binary-grant-1".to_owned(),
+            nonce: generate_grant_nonce().expect("nonce"),
+            workflow_id: plugin_manifest.id,
+            workflow_hash,
+            capability: "binary.run".to_owned(),
+            canonical_params_digest: params_digest,
+            issued_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms + 30_000,
+        },
+    );
     let events = client
-        .invoke(
+        .invoke_with_authorization(
             "binary-demo",
-            ExecutionRequest {
-                request_id: "binary-request".to_owned(),
-                capability: "binary.run".to_owned(),
-                parameters: vec![("value".to_owned(), "hello binary".to_owned())],
-                cancel_token: None,
+            exec_req,
+            CapabilityAuthorization {
+                grant_id: Some("binary-grant-1".to_owned()),
+                approved_grants: vec![grant],
+                ..CapabilityAuthorization::default()
             },
         )
-        .expect("invoke plugin");
+        .expect("invoke plugin with valid signed grant");
     assert!(events.iter().any(|event| match event {
         ExecutionEvent::Output(value) => value.contains("hello binary"),
         _ => false,
