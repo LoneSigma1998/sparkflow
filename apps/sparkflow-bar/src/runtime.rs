@@ -131,6 +131,10 @@ impl KernelRuntime {
         executor: Arc<dyn ActionExecutor>,
         bridge: Arc<WarmPluginBridge>,
     ) -> Result<Self, KernelError> {
+        #[cfg(target_os = "windows")]
+        if let Some(dir) = sparkflow_platform_windows::trusted_roots::system_windows_dir() {
+            let _ = sparkflow_core_kernel::set_verified_windows_system_root(dir);
+        }
         let kernel = Arc::new(SparkflowKernel::open_with_executor(
             config,
             Arc::clone(&executor),

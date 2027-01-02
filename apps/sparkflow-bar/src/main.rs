@@ -121,6 +121,11 @@ fn resolve_dark_mode(theme: ThemePreference) -> bool {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    if let Some(dir) = sparkflow_platform_windows::trusted_roots::system_windows_dir() {
+        let _ = sparkflow_core_kernel::set_verified_windows_system_root(dir);
+    }
+
     let options = match CliOptions::parse(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(error) => {
