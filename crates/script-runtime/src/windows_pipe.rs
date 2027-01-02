@@ -814,77 +814,102 @@ mod imp {
                 return Ok(None);
             }
 
-            let pipe = match self.take_pending_instance() {
+            let mut pipe = match self.take_pending_instance() {
                 Some(handle) => handle,
                 None => create_pipe_instance(&self.pipe_name_utf16, false)?,
             };
 
-            let slot = reserve_irp_slot()?;
-            let op = BoxedOverlapped::new(EventHandle::new_manual_reset()?, Vec::new(), slot);
-            let ok = unsafe { ConnectNamedPipe(pipe.raw(), op.ov_ptr) };
-            if ok != 0 {
-                let _ = op.reclaim_immediate();
-            } else {
-                match unsafe { GetLastError() } {
-                    ERROR_PIPE_CONNECTED => {
-                        let _ = op.reclaim_immediate();
-                    }
-                    ERROR_IO_PENDING => {
-                        let handles = [op.event_raw(), self.stop_event.raw()];
-                        let wait = unsafe {
-                            WaitForMultipleObjects(2, handles.as_ptr(), 0, WIN32_INFINITE)
-                        };
-                        if wait == WAIT_OBJECT_0 {
-                            let mut transferred = 0_u32;
-                            let res = unsafe {
-                                GetOverlappedResult(pipe.raw(), op.ov_ptr, &mut transferred, 0)
-                            };
-                            let ov_err = if res == 0 {
-                                unsafe { GetLastError() }
-                            } else {
-                                0
-                            };
-                            if res == 0
-                                && (ov_err == ERROR_IO_INCOMPLETE || ov_err == ERROR_IO_PENDING)
-                            {
-                                cancel_connect_op(pipe, op);
-                                return Err(io::Error::from_raw_os_error(ov_err as i32));
-                            }
+            loop {
+                if self.stopped.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let slot = reserve_irp_slot()?;
+                let op = BoxedOverlapped::new(EventHandle::new_manual_reset()?, Vec::new(), slot);
+                let ok = unsafe { ConnectNamedPipe(pipe.raw(), op.ov_ptr) };
+                let mut client_disconnected_early = false;
+                if ok != 0 {
+                    let _ = op.reclaim_immediate();
+                } else {
+                    match unsafe { GetLastError() } {
+                        ERROR_PIPE_CONNECTED => {
                             let _ = op.reclaim_immediate();
-                            if res == 0 && ov_err != ERROR_PIPE_CONNECTED {
-                                return Err(io::Error::from_raw_os_error(ov_err as i32));
-                            }
-                        } else {
-                            let wait_err = if wait == WAIT_OBJECT_0 + 1 {
-                                0
-                            } else {
-                                unsafe { GetLastError() }
+                        }
+                        ERROR_NO_DATA => {
+                            // Client connected and closed before `ConnectNamedPipe` ran;
+                            // create the replacement instance before dropping this dead
+                            // handle so the pipe name never momentarily disappears.
+                            let _ = op.reclaim_immediate();
+                            client_disconnected_early = true;
+                        }
+                        ERROR_IO_PENDING => {
+                            let handles = [op.event_raw(), self.stop_event.raw()];
+                            let wait = unsafe {
+                                WaitForMultipleObjects(2, handles.as_ptr(), 0, WIN32_INFINITE)
                             };
-                            cancel_connect_op(pipe, op);
-                            if wait == WAIT_OBJECT_0 + 1 {
-                                return Ok(None);
+                            if wait == WAIT_OBJECT_0 {
+                                let mut transferred = 0_u32;
+                                let res = unsafe {
+                                    GetOverlappedResult(pipe.raw(), op.ov_ptr, &mut transferred, 0)
+                                };
+                                let ov_err = if res == 0 {
+                                    unsafe { GetLastError() }
+                                } else {
+                                    0
+                                };
+                                if res == 0
+                                    && (ov_err == ERROR_IO_INCOMPLETE || ov_err == ERROR_IO_PENDING)
+                                {
+                                    cancel_connect_op(pipe, op);
+                                    return Err(io::Error::from_raw_os_error(ov_err as i32));
+                                }
+                                let _ = op.reclaim_immediate();
+                                if res == 0 && ov_err == ERROR_NO_DATA {
+                                    client_disconnected_early = true;
+                                } else if res == 0 && ov_err != ERROR_PIPE_CONNECTED {
+                                    return Err(io::Error::from_raw_os_error(ov_err as i32));
+                                }
+                            } else {
+                                let wait_err = if wait == WAIT_OBJECT_0 + 1 {
+                                    0
+                                } else {
+                                    unsafe { GetLastError() }
+                                };
+                                cancel_connect_op(pipe, op);
+                                if wait == WAIT_OBJECT_0 + 1 {
+                                    return Ok(None);
+                                }
+                                return Err(io::Error::from_raw_os_error(wait_err as i32));
                             }
-                            return Err(io::Error::from_raw_os_error(wait_err as i32));
+                        }
+                        other => {
+                            let _ = op.reclaim_immediate();
+                            return Err(io::Error::from_raw_os_error(other as i32));
                         }
                     }
-                    other => {
-                        let _ = op.reclaim_immediate();
-                        return Err(io::Error::from_raw_os_error(other as i32));
-                    }
                 }
-            }
 
-            pipe.mark_connected();
-            if !self.stopped.load(Ordering::Acquire)
-                && let Ok(next) = create_pipe_instance(&self.pipe_name_utf16, false)
-            {
-                let mut slot = self
-                    .pending_instance
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *slot = Some(next);
+                if client_disconnected_early {
+                    if self.stopped.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let next = create_pipe_instance(&self.pipe_name_utf16, false)?;
+                    drop(pipe);
+                    pipe = next;
+                    continue;
+                }
+
+                pipe.mark_connected();
+                if !self.stopped.load(Ordering::Acquire)
+                    && let Ok(next) = create_pipe_instance(&self.pipe_name_utf16, false)
+                {
+                    let mut slot = self
+                        .pending_instance
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *slot = Some(next);
+                }
+                return NamedPipeStream::from_raw(pipe).map(Some);
             }
-            NamedPipeStream::from_raw(pipe).map(Some)
         }
 
         fn take_pending_instance(&self) -> Option<Arc<RawPipeHandle>> {
