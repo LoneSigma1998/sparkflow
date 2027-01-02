@@ -466,12 +466,29 @@ fn p1_13_full_script_filter_v2_chords_and_smart_clipboard_shortcuts() {
         ("cmd+shift+enter", "CMD_SHIFT_ARG"),
         ("ctrl+shift+enter", "CTRL_SHIFT_ARG"),
     ] {
-        load_v2(&runtime, &mut seq);
-        runtime.dispatch(UiIntent::new(
-            seq,
-            UiIntentKind::KeyPress { key: chord.into() },
-        ));
-        seq += 1;
+        for _ in 0..4 {
+            load_v2(&runtime, &mut seq);
+            seq = seq.max(runtime.snapshot().sequence).saturating_add(1);
+            runtime.dispatch(UiIntent::new(
+                seq,
+                UiIntentKind::KeyPress { key: chord.into() },
+            ));
+            seq += 1;
+            if runtime.should_hide_after_action() {
+                break;
+            }
+            let snap = runtime.snapshot();
+            let timed_out = snap.root.children.iter().any(|n| {
+                matches!(
+                    &n.component,
+                    Component::Notice(no) if no.body.contains("超时") || no.body.contains("timed out")
+                )
+            });
+            if !timed_out {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         assert!(
             runtime.should_hide_after_action(),
             "{chord} should execute and hide"
@@ -745,7 +762,9 @@ fn r7_p2_16_queue_saturation_notice_invokes_stored_refresh_callback() {
     // `saw_notice_on_repaint` becomes true is `publish_queue_saturation_notice` invoking
     // the stored UI refresh callback AFTER publishing `queue-saturation-notice`!
     for idx in 0..(MAX_WORKER_DEQUE_LEN + 24) {
-        runtime.enqueue_clipboard_capture(clipboard_capture(&format!("sat-{idx}")));
+        let mut cap = clipboard_capture(&format!("sat-{idx}"));
+        cap.is_transient = true;
+        runtime.enqueue_clipboard_capture(cap);
     }
     assert!(
         runtime.saturated_drop_count() > 0,

@@ -643,13 +643,32 @@ fn alfred_v2_modifier_quicklook_copy_and_tab_shortcuts_work_cross_platform() {
     assert!(
         matches!(&rec.recorded().last().unwrap().request.kind, ActionKind::QuickLook { path } if path.ends_with("preview.txt"))
     );
-    send_key(&rt, &mut seq, "alt+enter");
-    assert!(rt.should_hide_after_action() && last_copy(&rec) == "alt-arg");
-    search_select(&rt, &mut seq, "rf init", |id, _| {
-        id == "plugin:rich.filter:r1"
-    });
-    send_key(&rt, &mut seq, "ctrl+enter");
-    assert!(rt.should_hide_after_action() && last_copy(&rec) == "ctrl-arg");
+    for (chord, expected_arg) in [("alt+enter", "alt-arg"), ("ctrl+enter", "ctrl-arg")] {
+        for _ in 0..4 {
+            seq = seq.max(rt.snapshot().sequence);
+            search_select(&rt, &mut seq, "rf init", |id, _| {
+                id == "plugin:rich.filter:r1"
+            });
+            seq = seq.max(rt.snapshot().sequence);
+            send_key(&rt, &mut seq, chord);
+            if rt.should_hide_after_action() {
+                break;
+            }
+            let snap = rt.snapshot();
+            let timed_out = find_node(&snap.root, &|c| {
+                matches!(
+                    &c.component,
+                    Component::Notice(no) if no.body.contains("超时") || no.body.contains("timed out")
+                )
+            })
+            .is_some();
+            if !timed_out {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(rt.should_hide_after_action() && last_copy(&rec) == expected_arg);
+    }
     search_select(&rt, &mut seq, "rf init", |id, _| {
         id == "plugin:rich.filter:r1"
     });

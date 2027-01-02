@@ -261,6 +261,7 @@ mod windows_overlapped_tests {
         let pipe = unique_pipe("silent-read");
         let listener = Arc::new(WindowsPipeListener::bind(&pipe).unwrap());
         let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let sl = Arc::clone(&listener);
         let srv = std::thread::spawn(move || {
             let mut s = sl.accept().unwrap().unwrap();
@@ -270,6 +271,9 @@ mod windows_overlapped_tests {
             assert_eq!(&req, b"ping");
             s.write_all(b"pong").unwrap();
             s.flush().unwrap();
+            // Keep server pipe connected until client finishes reading `pong`,
+            // otherwise `DisconnectNamedPipe` in `Drop` races with `read_exact` (ERROR_PIPE_NOT_CONNECTED).
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
         });
         let mut cli = NamedPipeStream::connect_with_timeout(&pipe, ms(120)).unwrap();
         cli.set_read_timeout(Some(ms(60)));
@@ -291,6 +295,7 @@ mod windows_overlapped_tests {
         let mut reply = [0_u8; 4];
         cli.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"pong");
+        let _ = done_tx.send(());
         cli.cancel_and_close();
         assert_eq!(
             cli.read(&mut buf).unwrap_err().kind(),

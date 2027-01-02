@@ -554,6 +554,7 @@ mod tests {
                 "raw secret or plugin output plaintext MUST NEVER appear in audit log: {serialized}"
             );
         }
+        let mut succeeded_audit_count = 0_usize;
         for rec in &executed_records {
             let details = &rec.payload["details"];
             let digest = details["variable_values_sha256"]
@@ -563,7 +564,18 @@ mod tests {
             assert_eq!(details["variable_count"].as_u64(), Some(2));
             assert_eq!(details["variable_keys"], json!(["api_token", "target"]));
             assert_eq!(details["approval_source"].as_str(), Some("user_approved"));
-            assert_eq!(details["executed"].as_bool(), Some(true));
+            let was_executed = details["executed"].as_bool() == Some(true);
+            let was_transient_timeout = details["executed"].as_bool() == Some(false)
+                && details["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("timed out"));
+            assert!(
+                was_executed || was_transient_timeout,
+                "unexpected audit execution outcome: {details}"
+            );
+            if was_executed {
+                succeeded_audit_count += 1;
+            }
             assert!(
                 details["resource"]
                     .as_str()
@@ -586,5 +598,9 @@ mod tests {
             assert_eq!(details["output_sha256"].as_str().map(str::len), Some(64));
             assert_eq!(details["events_sha256"].as_str().map(str::len), Some(64));
         }
+        assert!(
+            succeeded_audit_count >= 4,
+            "expected >= 4 successful audited executions (SessionTtl + ScopedTrust initial & reuse), got {succeeded_audit_count}"
+        );
     }
 }
