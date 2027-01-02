@@ -4,9 +4,7 @@
 //! P2-1 (minimalist Smart Clipboard placeholder), and P0-2 (bounded in-memory preview cache).
 
 use super::*;
-use crate::executor::{
-    is_under_windows_system_root, resolve_windows_system_root_from, validate_system_executable_path,
-};
+use crate::executor::is_under_windows_system_root;
 use crate::kernel_helpers::{
     BUILTIN_POLICY_VERSION, BUILTIN_SIGNER, authorization_request_with_metadata,
     build_trust_binding, is_valid_sha256_digest, validate_authorization_request,
@@ -726,27 +724,14 @@ fn r2_p1_2_sync_timeout_kills_grandchild_process_tree_and_returns_promptly() {
 
 #[test]
 fn r2_p1_9_windows_specs_use_trusted_system_root_exes_and_reject_symlinks() {
-    let expected_root = resolve_windows_system_root_from(
-        std::env::var("SystemRoot")
-            .ok()
-            .or_else(|| std::env::var("SYSTEMROOT").ok())
-            .as_deref(),
+    let expected_root = immutable_windows_system_root()
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_owned();
+    assert!(
+        expected_root.to_ascii_lowercase().ends_with(r"\windows"),
+        "expected immutable Windows system root, got {expected_root}"
     );
-    assert_eq!(
-        resolve_windows_system_root_from(Some("D:\\WinSys\\")),
-        "D:\\WinSys"
-    );
-    for invalid in [
-        None,
-        Some(""),
-        Some("Windows"),
-        Some("C:\\"),
-        Some("C:\\Windows\\..\\Evil"),
-        Some("C:\\Windows & calc"),
-        Some("/usr/bin"),
-    ] {
-        assert_eq!(resolve_windows_system_root_from(invalid), "C:\\Windows");
-    }
 
     for subpath in [
         "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
@@ -835,14 +820,14 @@ fn r2_p1_9_windows_specs_use_trusted_system_root_exes_and_reject_symlinks() {
     let dir = tempdir().expect("tempdir");
     let real_exe = dir.path().join("powershell.exe");
     std::fs::write(&real_exe, b"MZ-stub").expect("write stub");
-    validate_system_executable_path(&real_exe).expect("regular file passes");
-    assert!(validate_system_executable_path(dir.path()).is_err());
-    assert!(validate_system_executable_path(&dir.path().join("missing.exe")).is_err());
+    validate_windows_system_executable(&real_exe).expect("regular file passes");
+    assert!(validate_windows_system_executable(dir.path()).is_err());
+    assert!(validate_windows_system_executable(&dir.path().join("missing.exe")).is_err());
     #[cfg(unix)]
     {
         let link_exe = dir.path().join("hijack-link.exe");
         std::os::unix::fs::symlink(&real_exe, &link_exe).expect("create symlink");
-        let err = validate_system_executable_path(&link_exe)
+        let err = validate_windows_system_executable(&link_exe)
             .expect_err("symlinked system executable must fail closed");
         assert!(err.to_string().contains("symlink"));
     }
