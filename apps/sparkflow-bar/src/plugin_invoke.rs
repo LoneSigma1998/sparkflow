@@ -290,9 +290,10 @@ impl WarmPluginBridge {
                 "invalid invoke arguments or control bytes".into(),
             ));
         }
-        if Instant::now() >= verified.deadline() {
+        let (deadline, budget_ms) = (verified.deadline(), verified.budget_ms());
+        if Instant::now() >= deadline {
             return Err(PluginError::TimedOut {
-                timeout_ms: verified.budget_ms(),
+                timeout_ms: budget_ms,
             });
         }
         match &plugin.kind {
@@ -308,6 +309,11 @@ impl WarmPluginBridge {
                 };
                 let bytes =
                     invoke_script_plugin(&self.core, plugin, req, grant_id, verified, drainer)?;
+                if Instant::now() >= deadline {
+                    return Err(PluginError::TimedOut {
+                        timeout_ms: budget_ms,
+                    });
+                }
                 Ok(parse_script_invoke_output(plugin, req, &bytes))
             }
             PluginKind::Workflow { script: None, .. } => Err(PluginError::Execution(format!(
@@ -774,6 +780,7 @@ pub(crate) fn build_script_trust(
     manifest_signer: Option<&str>,
     declared_lock_hash: Option<&str>,
     manifest_caps: &[String],
+    declared_effect: Option<&str>,
     manifest_bytes: &[u8],
     script_path: &Path,
 ) -> Result<PackageTrustInfo, PluginError> {
@@ -822,6 +829,11 @@ pub(crate) fn build_script_trust(
             capabilities.push(trimmed.to_owned());
         }
     }
+    let effect = match non_empty(declared_effect) {
+        Some(raw) => parse_effect_str(raw)?,
+        None if capabilities.is_empty() => ExecutionEffect::Pure,
+        None => ExecutionEffect::Reversible,
+    };
     Ok(finish_trust(
         signer,
         DEFAULT_PLUGIN_POLICY.to_owned(),
@@ -834,9 +846,27 @@ pub(crate) fn build_script_trust(
         plugin_id,
         capabilities,
         Vec::new(),
-        ExecutionEffect::Reversible,
+        effect,
         false,
     ))
+}
+
+/// Returns `true` iff `plugin` is a read-only pure `ScriptFilter` eligible to
+/// spawn during search queries (`P0-1`).
+pub(crate) fn is_pure_query_eligible(plugin: &InstalledPlugin) -> bool {
+    matches!(plugin.kind, PluginKind::ScriptFilter { .. })
+        && plugin.trust.effect == ExecutionEffect::Pure
+        && !plugin.trust.sensitive
+        && !plugin.trust.batch
+        && !plugin.trust.cross_boundary_write
+}
+
+/// Returns `true` iff invoking `plugin` requires an explicit Core-issued grant (`P0-1`).
+pub(crate) fn requires_core_grant(plugin: &InstalledPlugin) -> bool {
+    plugin.trust.effect != ExecutionEffect::Pure
+        || plugin.trust.sensitive
+        || plugin.trust.batch
+        || plugin.trust.cross_boundary_write
 }
 
 fn validate_external_signer(
@@ -1017,177 +1047,5 @@ pub(crate) fn effect_to_wire_str(effect: ExecutionEffect) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::plugins::PluginRegistry;
-    use sparkflow_core_kernel::{ExternalAuthorization, KernelConfig, SparkflowKernel};
-
-    #[test]
-    fn starter_plugins_preserve_full_workflow_ir_and_verify_dependency_locks() {
-        let ex = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
-        let reg = PluginRegistry::scan_with_wasm_host(&ex, None);
-        assert_eq!(reg.len(), 5, "warnings: {:?}", reg.warnings());
-
-        let uuid = reg
-            .plugins()
-            .iter()
-            .find(|p| p.id == "starter.uuid-generator")
-            .expect("uuid");
-        let ir = uuid.workflow_ir.as_ref().expect("workflow ir preserved");
-        assert_eq!(ir.schema_version, 1);
-        assert_eq!(ir.entrypoints, vec!["input"]);
-        assert_eq!(ir.nodes.len(), 3);
-        assert_eq!(ir.edges.len(), 2);
-        assert_eq!(ir.signer.as_deref(), Some("sparkflow.starter"));
-        assert_eq!(ir.policy_version.as_deref(), Some("v1"));
-        assert!(!ir.raw_workflow_toml.is_empty());
-        assert_eq!(
-            uuid.trust.dependency_lock_sha256,
-            "sha256:4f57a00037437780f43248057bd1f588be25e1da05d325e6f34c2eb88e4f0ab2"
-        );
-        assert_eq!(uuid.trust.effect, ExecutionEffect::Reversible);
-        assert!(
-            uuid.trust
-                .capabilities
-                .contains(&"clipboard.write".to_owned())
-        );
-        assert!(
-            uuid.trust
-                .resources
-                .contains(&"clipboard://default".to_owned())
-        );
-
-        let wasm = reg
-            .plugins()
-            .iter()
-            .find(|p| p.id == "starter.wasm-unit-converter")
-            .expect("wasm");
-        assert_eq!(
-            wasm.trust.dependency_lock_sha256,
-            "sha256:e07ba5f257339dbf5b14532eee9540b139184b87cdead7b9a674110bea90d01e"
-        );
-        assert_eq!(wasm.trust.effect, ExecutionEffect::Pure);
-        assert_eq!(wasm.trust.signer, "sparkflow.starter");
-        assert_eq!(wasm.trust.policy_version, "v1");
-        assert!(
-            wasm.trust
-                .wasm_workflow_hash
-                .as_deref()
-                .is_some_and(|h| h.starts_with("sha256:") && h.len() == 71)
-        );
-
-        let data_dir = tempfile::tempdir().expect("kernel dir");
-        let kernel = SparkflowKernel::open(KernelConfig::new(data_dir.path())).expect("kernel");
-        for (seq, plugin) in [uuid, wasm].into_iter().enumerate() {
-            let trust = plugin.trust_metadata().expect("trust metadata");
-            let (effect, resource, params) = plugin.primary_effect_and_resource();
-            let auth = kernel
-                .authorize_external_workflow(
-                    (seq + 1) as u64,
-                    &format!("plugin:{}", plugin.id),
-                    &trust,
-                    effect,
-                    &resource,
-                    params,
-                )
-                .expect("kernel authorizes external starter plugin");
-            assert!(matches!(auth, ExternalAuthorization::Authorized { .. }));
-        }
-    }
-
-    #[test]
-    fn tampered_dependency_lock_is_rejected_fail_closed_at_scan_time() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let wf_dir = tmp.path().join("tampered-wf");
-        fs::create_dir_all(&wf_dir).expect("mkdir");
-        fs::write(wf_dir.join("run.sh"), "#!/bin/sh\necho ok\n").expect("script");
-        fs::write(
-            wf_dir.join("dependency.lock"),
-            "format = \"sparkflow-dependency-lock-v1\"\npackage = \"tampered\"\ndependencies = [\"evil\"]\n",
-        )
-        .expect("lock");
-        fs::write(
-            wf_dir.join("workflow.toml"),
-            "schema_version = 1\nid = \"tampered.wf\"\nname = \"Tampered\"\nkeyword = \"tw\"\nsigner = \"tester\"\ndependencies_lock_hash = \"4f57a00037437780f43248057bd1f588be25e1da05d325e6f34c2eb88e4f0ab2\"\nscript = \"run.sh\"\ninterpreter = \"/bin/sh\"\n",
-        )
-        .expect("wf");
-
-        let wasm_dir = tmp.path().join("tampered-wasm");
-        fs::create_dir_all(&wasm_dir).expect("mkdir");
-        fs::write(wasm_dir.join("plugin.wasm"), b"\0asm\x01\0\0\0").expect("wasm");
-        fs::write(
-            wasm_dir.join("manifest.json"),
-            r#"{"id":"tampered.wasm","name":"TW","keyword":"twm","wasm":"plugin.wasm","signer":"tester"}"#,
-        )
-        .expect("manifest");
-        fs::write(
-            wasm_dir.join("workflow.toml"),
-            "schema_version = 1\nid = \"tampered.wasm\"\nname = \"TW\"\nkeyword = \"twm\"\nsigner = \"tester\"\ndependencies_lock_hash = \"e07ba5f257339dbf5b14532eee9540b139184b87cdead7b9a674110bea90d01e\"\n",
-        )
-        .expect("wf");
-        fs::write(wasm_dir.join("dependency.lock"), "tampered bytes\n").expect("lock");
-
-        let builtin_spoof = tmp.path().join("spoof-builtin");
-        fs::create_dir_all(&builtin_spoof).expect("mkdir");
-        fs::write(builtin_spoof.join("run.sh"), "#!/bin/sh\necho ok\n").expect("script");
-        fs::write(
-            builtin_spoof.join("plugin.json"),
-            r#"{"id":"spoof.builtin","name":"Spoof","keyword":"sb","script":"run.sh","interpreter":"/bin/sh","signer":"sparkflow.builtin"}"#,
-        )
-        .expect("manifest");
-
-        let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
-        assert!(
-            reg.is_empty(),
-            "all tampered/spoofed plugins must be rejected: {:?}",
-            reg.plugins()
-        );
-        assert_eq!(reg.warnings().len(), 3, "warnings: {:?}", reg.warnings());
-        assert!(
-            reg.warnings()
-                .iter()
-                .any(|w| w.contains("SHA-256 mismatch"))
-        );
-        assert!(
-            reg.warnings()
-                .iter()
-                .any(|w| w.contains("disallowed external signer"))
-        );
-    }
-
-    #[test]
-    fn declared_dependencies_lock_hash_without_lock_file_fails_closed() {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let wf_dir = tmp.path().join("missing-lock-wf");
-        fs::create_dir_all(&wf_dir).expect("mkdir");
-        fs::write(wf_dir.join("run.sh"), "#!/bin/sh\necho ok\n").expect("script");
-        fs::write(
-            wf_dir.join("workflow.toml"),
-            "schema_version = 1\nid = \"missing.lock.wf\"\nname = \"Missing Lock\"\nkeyword = \"mlw\"\nsigner = \"tester\"\ndependencies_lock_hash = \"4f57a00037437780f43248057bd1f588be25e1da05d325e6f34c2eb88e4f0ab2\"\nscript = \"run.sh\"\ninterpreter = \"/bin/sh\"\n",
-        )
-        .expect("wf");
-
-        let sf_dir = tmp.path().join("missing-lock-sf");
-        fs::create_dir_all(&sf_dir).expect("mkdir");
-        fs::write(sf_dir.join("run.sh"), "#!/bin/sh\necho ok\n").expect("script");
-        fs::write(
-            sf_dir.join("plugin.json"),
-            r#"{"id":"missing.lock.sf","name":"Missing SF","keyword":"mlf","script":"run.sh","interpreter":"/bin/sh","dependency_lock_hash":"4f57a00037437780f43248057bd1f588be25e1da05d325e6f34c2eb88e4f0ab2"}"#,
-        )
-        .expect("sf");
-
-        let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
-        assert!(
-            reg.is_empty(),
-            "plugins without dependency.lock must fail closed"
-        );
-        assert_eq!(reg.warnings().len(), 2, "warnings: {:?}", reg.warnings());
-        assert!(
-            reg.warnings()
-                .iter()
-                .all(|w| w.contains("dependency.lock is missing")),
-            "expected missing dependency.lock error, got: {:?}",
-            reg.warnings()
-        );
-    }
-}
+#[path = "plugin_invoke_tests.rs"]
+mod tests;

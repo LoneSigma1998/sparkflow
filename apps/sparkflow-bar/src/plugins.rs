@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs};
 
 use serde::Deserialize;
@@ -48,8 +48,11 @@ use plugin_fs::resolve_safe_path;
 
 use plugin_exec::{
     AsyncRequest, AsyncSink, BridgeChannels, BridgeCore, ExecTask, StdoutJob, WasmManifestRaw,
-    build_bridge_channels, default_async_timeout, extract_workflow_script, join_bounded,
+    build_bridge_channels, default_async_timeout, extract_workflow_script, join_until,
     manifest_indicates_wasm, parse_wasm_manifest, parse_workflow_toml_with_bytes, workflow_keyword,
+};
+use plugin_integrity::plugin_interpreter::{
+    is_forbidden_batch_script, is_forbidden_cmd_interpreter,
 };
 use plugin_invoke::{
     build_script_trust, build_wasm_trust, build_workflow_ir, build_workflow_trust,
@@ -70,7 +73,15 @@ pub const MIN_RERUN_SECS: f64 = 0.1;
 pub const MAX_RERUN_SECS: f64 = 5.0;
 pub const WORKER_THREADS: usize = 4;
 pub const WORKER_QUEUE_CAPACITY: usize = 64;
-pub const ALLOWED_INTERPRETERS: &[&str] = &["/bin/sh", "python3", "node", "bash", "pwsh", "cmd"];
+pub const ALLOWED_INTERPRETERS: &[&str] = &[
+    "/bin/sh",
+    "sh",
+    "/bin/bash",
+    "bash",
+    "python3",
+    "node",
+    "pwsh",
+];
 
 #[derive(Debug, Error)]
 pub enum PluginError {
@@ -217,6 +228,19 @@ pub struct PluginItemMeta {
     pub variables: BTreeMap<String, String>,
 }
 
+impl PluginItemMeta {
+    pub(crate) fn is_static_placeholder(&self) -> bool {
+        self.item_id == format!("plugin:{}", self.plugin_id)
+            && self.arg.is_none()
+            && self.autocomplete.is_none()
+            && self.icon.is_none()
+            && self.mods.is_empty()
+            && self.text.is_none()
+            && self.quicklook_url.is_none()
+            && self.variables.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginRichItem {
     pub search_item: SearchItem,
@@ -240,6 +264,7 @@ impl PluginQueryBatch {
     pub fn meta_map(&self) -> BTreeMap<String, PluginItemMeta> {
         self.items
             .iter()
+            .filter(|it| !it.meta.is_static_placeholder())
             .map(|it| (it.meta.item_id.clone(), it.meta.clone()))
             .collect()
     }
@@ -404,6 +429,7 @@ struct ScriptFilterManifest {
     signer: Option<String>,
     dependency_lock_hash: Option<String>,
     capabilities: Vec<String>,
+    effect: Option<String>,
 }
 
 fn validate_script_spec(
@@ -413,10 +439,15 @@ fn validate_script_spec(
     args: Vec<String>,
     timeout_ms: Option<u64>,
 ) -> Result<WorkflowScript, PluginError> {
-    if !ALLOWED_INTERPRETERS.contains(&interp) {
+    if is_forbidden_cmd_interpreter(interp) || !ALLOWED_INTERPRETERS.contains(&interp) {
         return Err(PluginError::DisallowedInterpreter(interp.to_owned()));
     }
     let script_path = resolve_safe_path(dir, script)?;
+    if is_forbidden_batch_script(&script_path) {
+        return Err(PluginError::DisallowedInterpreter(format!(
+            "batch script `{script}` is forbidden"
+        )));
+    }
     let ms = match timeout_ms {
         None => DEFAULT_SCRIPT_TIMEOUT_MS,
         Some(0) => {
@@ -528,6 +559,7 @@ fn load_dir(dir: &Path, wasm_host: Option<&Path>) -> Result<Option<InstalledPlug
                 p.signer.as_deref(),
                 p.dependency_lock_hash.as_deref(),
                 &p.capabilities,
+                p.effect.as_deref(),
                 &bytes,
                 &spec.script_path,
             )?;
@@ -769,419 +801,33 @@ impl WarmPluginBridge {
 
 impl Drop for WarmPluginBridge {
     fn drop(&mut self) {
+        let total_deadline = Instant::now() + Duration::from_millis(350);
         self.core.begin_shutdown();
-        self.core.kill_active_children();
+        self.core.kill_active_children_async();
         drop(self.async_tx.take());
         drop(self.exec_tx.take());
         drop(self.stdout_tx.take());
-        self.core.shutdown_hosts_bounded(Duration::from_millis(120));
-        join_bounded(&mut self.stages[0], Duration::from_millis(300));
+        self.core
+            .shutdown_hosts_until(total_deadline.min(Instant::now() + Duration::from_millis(80)));
+        join_until(
+            &mut self.stages[0],
+            total_deadline.min(Instant::now() + Duration::from_millis(90)),
+        );
         if !self.core.active_children.active_pids().is_empty() {
-            self.core.kill_active_children();
+            self.core.kill_active_children_async();
         }
-        join_bounded(&mut self.stages[1], Duration::from_millis(300));
+        join_until(
+            &mut self.stages[1],
+            total_deadline.min(Instant::now() + Duration::from_millis(90)),
+        );
         if !self.core.active_children.active_pids().is_empty() {
-            self.core.kill_active_children();
+            self.core.kill_active_children_async();
         }
-        self.core.shutdown_hosts_bounded(Duration::from_millis(50));
-        join_bounded(&mut self.stages[2], Duration::from_millis(400));
+        self.core.shutdown_hosts_until(total_deadline);
+        join_until(&mut self.stages[2], total_deadline);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::process::Command;
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
-    use std::thread;
-    use std::time::Instant;
-
-    fn put(dir: &Path, name: &str, body: impl AsRef<[u8]>) {
-        fs::create_dir_all(dir).unwrap();
-        fs::write(dir.join(name), body).unwrap();
-    }
-    fn add_script(root: &Path, id: &str, kw: &str, sh: &str, cmd: &str, timeout: Option<u64>) {
-        let dir = root.join(id);
-        let (interp, file, code) = if cfg!(windows) {
-            ("cmd", "r.cmd", cmd)
-        } else {
-            ("/bin/sh", "r.sh", sh)
-        };
-        put(&dir, file, code);
-        let extra = timeout.map_or(String::new(), |ms| format!(r#","timeout_ms":{ms}"#));
-        put(
-            &dir,
-            "plugin.json",
-            format!(
-                r#"{{"id":"{id}","name":"{id}","keyword":"{kw}","script":"{file}","interpreter":"{interp}"{extra}}}"#
-            ),
-        );
-    }
-    fn bridge_for(dir: &Path) -> WarmPluginBridge {
-        WarmPluginBridge::with_options(PluginRegistry::scan_with_wasm_host(dir, None), 4, None)
-    }
-
-    #[test]
-    fn discovers_workflow_script_filter_and_wasm_plugins_and_runs_normal_script() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        put(
-            &root.join("deploy"),
-            "workflow.toml",
-            "id = \"deploy.staging\"\nname = \"Deploy\"\nkeyword = \"dep\"\ndescription = \"Trigger staging\"\ncommand = \"sparkflow run staging\"\n",
-        );
-        let sh = "#!/bin/sh\nprintf '{\"items\":[{\"uid\":\"u1\",\"title\":\"Alpha %s\",\"subtitle\":\"Matched\",\"arg\":\"https://example.test/%s\",\"valid\":true,\"autocomplete\":\"alpha\"}]}' \"$1\" \"$1\"\n";
-        let cmd = "@echo off\r\necho {\"items\":[{\"uid\":\"u1\",\"title\":\"Alpha %~1\",\"subtitle\":\"Matched\",\"arg\":\"https://example.test/%~1\",\"valid\":true,\"autocomplete\":\"alpha\"}]}\r\n";
-        add_script(root, "alpha.search", "af", sh, cmd, Some(250));
-        put(&root.join("wasm-calc"), "plugin.wasm", b"\0asm\x01\0\0\0");
-        put(
-            &root.join("wasm-calc"),
-            "manifest.json",
-            r#"{"id":"wasm.calc","name":"Wasm","keyword":"wc","wasm":"plugin.wasm"}"#,
-        );
-
-        let b = bridge_for(root);
-        let reg = b.registry();
-        assert!(
-            reg.len() == 3 && reg.warnings().is_empty(),
-            "{:?}",
-            reg.warnings()
-        );
-        assert!(
-            reg.plugins()
-                .iter()
-                .any(|p| matches!(p.kind, PluginKind::Wasm { .. }))
-        );
-        let wf_res = b.query_sync_bounded("dep", 1, Duration::from_millis(120));
-        assert!(wf_res.len() == 1 && wf_res[0].source == "plugin:deploy.staging");
-        let items = b.query_sync_bounded("af hello", 2, Duration::from_millis(120));
-        assert!(
-            items.len() == 1
-                && items[0].id == "plugin:alpha.search:u1"
-                && items[0].title == "Alpha hello"
-                && items[0].content.contains("Matched")
-                && items[0].content.contains("example.test/hello")
-        );
-    }
-
-    #[test]
-    fn scans_all_five_starter_plugins_cleanly_with_correct_kinds() {
-        let ex = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
-        let reg = PluginRegistry::scan_with_wasm_host(&ex, None);
-        assert_eq!(reg.len(), 5, "warnings: {:?}", reg.warnings());
-        assert!(reg.warnings().is_empty(), "warnings: {:?}", reg.warnings());
-        let wasm = reg
-            .plugins()
-            .iter()
-            .find(|p| p.id == "starter.wasm-unit-converter")
-            .expect("wasm");
-        assert!(wasm.keyword == "unit" && matches!(wasm.kind, PluginKind::Wasm { .. }));
-        let uuid = reg
-            .plugins()
-            .iter()
-            .find(|p| p.id == "starter.uuid-generator")
-            .expect("uuid");
-        assert!(
-            uuid.keyword == "uuid"
-                && matches!(
-                    uuid.kind,
-                    PluginKind::Workflow {
-                        script: Some(_),
-                        ..
-                    }
-                )
-        );
-    }
-
-    #[test]
-    fn timeout_script_is_killed_within_budget_without_blocking_fast_plugin() {
-        let tmp = tempfile::tempdir().unwrap();
-        add_script(
-            tmp.path(),
-            "01-fast",
-            "mix",
-            "#!/bin/sh\nprintf '{\"items\":[{\"uid\":\"ok\",\"title\":\"Fast\"}]}'\n",
-            "@echo off\r\necho {\"items\":[{\"uid\":\"ok\",\"title\":\"Fast\"}]}\r\n",
-            Some(120),
-        );
-        add_script(
-            tmp.path(),
-            "02-hung",
-            "mix",
-            "#!/bin/sh\nwhile true; do :; done\n",
-            "@echo off\r\n:l\r\ngoto l\r\n",
-            Some(120),
-        );
-        let bridge = bridge_for(tmp.path());
-        if cfg!(windows) {
-            let _ = bridge.query_sync_bounded("mix warmup", 1, Duration::from_millis(120));
-        }
-        let t0 = Instant::now();
-        let items = bridge.query_sync_bounded("mix test", 2, Duration::from_millis(120));
-        let budget = Duration::from_millis(if cfg!(windows) { 1200 } else { 500 });
-        assert!(t0.elapsed() < budget && items.len() == 1 && items[0].source == "plugin:01-fast");
-    }
-
-    #[test]
-    fn stale_sequence_results_are_dropped_in_sync_and_async_queries() {
-        let tmp = tempfile::tempdir().unwrap();
-        let sh = "#!/bin/sh\nif [ \"$1\" = \"slow\" ]; then i=0; while [ $i -lt 5000 ]; do i=$((i + 1)); done; fi\nprintf '{\"items\":[{\"uid\":\"s\",\"title\":\"Query %s\"}]}' \"$1\"\n";
-        let cmd = "@echo off\r\necho {\"items\":[{\"uid\":\"s\",\"title\":\"Query %~1\"}]}\r\n";
-        add_script(tmp.path(), "seq.plugin", "sq", sh, cmd, Some(120));
-        let (b, d) = (bridge_for(tmp.path()), Duration::from_millis(120));
-        assert_eq!(b.query_sync_bounded("sq newest", 5, d).len(), 1);
-        assert!(b.query_sync_bounded("sq older", 4, d).is_empty());
-        let out = Arc::new(Mutex::new(Vec::<(u64, Vec<SearchItem>)>::new()));
-        let cnt = Arc::new(AtomicUsize::new(0));
-        let make_cb = || {
-            let (o, c) = (Arc::clone(&out), Arc::clone(&cnt));
-            Arc::new(move |s, items| {
-                o.lock().unwrap().push((s, items));
-                c.fetch_add(1, Ordering::AcqRel);
-            })
-        };
-        let mut matched = false;
-        for seq in 11_u64..=14 {
-            if seq == 11 {
-                b.query_async("sq slow", 10, make_cb());
-            }
-            b.query_async("sq fresh", seq, make_cb());
-            let end = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < end && !out.lock().unwrap().iter().any(|(s, _)| *s == seq) {
-                thread::sleep(Duration::from_millis(5));
-            }
-            if out
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(s, it)| *s == seq && it.first().is_some_and(|x| x.title == "Query fresh"))
-            {
-                matched = true;
-                break;
-            }
-        }
-        let g = out.lock().unwrap();
-        assert!(matched, "fresh query did not return item: len={}", g.len());
-        assert!(g.iter().all(|(s, _)| *s != 10) && cnt.load(Ordering::Acquire) >= 1);
-    }
-
-    #[test]
-    fn sensitive_host_env_vars_never_leak_to_plugin_scripts() {
-        let exe = env::current_exe().unwrap();
-        let out = Command::new(exe)
-            .env("OPENAI_API_KEY", "sk-secret-must-never-leak")
-            .env("SPARKFLOW_ENV_LEAK_PROBE", "1")
-            .args(["--exact", "plugins::tests::env_leak_probe_inner"])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{:?}", out.stderr);
-    }
-
-    #[test]
-    fn env_leak_probe_inner() {
-        if env::var_os("SPARKFLOW_ENV_LEAK_PROBE").is_none() {
-            return;
-        }
-        let secret = "sk-secret-must-never-leak";
-        assert_eq!(env::var("OPENAI_API_KEY").unwrap(), secret);
-        let tmp = tempfile::tempdir().unwrap();
-        let sh = "#!/bin/sh\nprintf '{\"items\":[{\"uid\":\"e\",\"title\":\"Env\",\"subtitle\":\"key=%s|id=%s|q=%s\"}]}' \"${OPENAI_API_KEY:-NONE}\" \"${SPARKFLOW_PLUGIN_ID:-NONE}\" \"${SPARKFLOW_QUERY:-NONE}\"\n";
-        let cmd = "@echo off\r\nset K=%OPENAI_API_KEY%\r\nif \"%K%\"==\"\" set K=NONE\r\necho {\"items\":[{\"uid\":\"e\",\"title\":\"Env\",\"subtitle\":\"key=%K%|id=%SPARKFLOW_PLUGIN_ID%|q=%SPARKFLOW_QUERY%\"}]}\r\n";
-        add_script(tmp.path(), "env.check", "ec", sh, cmd, Some(120));
-        let items =
-            bridge_for(tmp.path()).query_sync_bounded("ec check", 1, Duration::from_millis(120));
-        let c = &items[0].content;
-        assert!(
-            items.len() == 1
-                && !c.contains(secret)
-                && c.contains("key=NONE")
-                && c.contains("id=env.check")
-        );
-    }
-
-    #[test]
-    fn rejects_unknown_manifest_fields_traversal_symlinks_and_corrupted_json() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        put(root, "evil.sh", "#!/bin/sh\necho pwned\n");
-        let m = |id, kw, sc, interp, extra| {
-            format!(
-                r#"{{"id":"{id}","name":"N","keyword":"{kw}","script":"{sc}","interpreter":"{interp}"{extra}}}"#
-            )
-        };
-        let add = |dir: &str, file: &str, body: String| {
-            let d = root.join(dir);
-            put(&d, "run.rb", "");
-            put(&d, "ok.sh", "#!/bin/sh\n");
-            put(&d, file, body);
-        };
-        add(
-            "tr",
-            "plugin.json",
-            m("bad.tr", "ev", "../evil.sh", "/bin/sh", ""),
-        );
-        add("rb", "plugin.json", m("bad.rb", "rb", "run.rb", "ruby", ""));
-        add("bad", "plugin.json", "{bad".into());
-        add(
-            "unk-p",
-            "plugin.json",
-            m("unk.p", "up", "ok.sh", "/bin/sh", r#","bogus":true"#),
-        );
-        put(
-            &root.join("unk-w"),
-            "workflow.toml",
-            "id = \"unk.w\"\nname = \"W\"\ncommand = \"echo ok\"\nbogus = 1\n",
-        );
-        put(&root.join("unk-m"), "plugin.wasm", b"\0asm\x01\0\0\0");
-        put(
-            &root.join("unk-m"),
-            "manifest.json",
-            r#"{"id":"unk.m","wasm":"plugin.wasm","bogus":1}"#,
-        );
-        add(
-            "zt",
-            "alfred-script.json",
-            m("zero.t", "zt", "ok.sh", "/bin/sh", r#","timeout_ms":0"#),
-        );
-        add(
-            "ct",
-            "alfred-script.json",
-            m("clamp.t", "ct", "ok.sh", "/bin/sh", r#","timeout_ms":9999"#),
-        );
-        #[cfg(unix)]
-        let _outside = {
-            let out = tempfile::tempdir().unwrap();
-            put(out.path(), "esc.sh", "#!/bin/sh\necho '{}'");
-            std::os::unix::fs::symlink(out.path(), root.join("linked")).unwrap();
-            let snk = root.join("sneaky");
-            fs::create_dir_all(&snk).unwrap();
-            std::os::unix::fs::symlink(out.path().join("esc.sh"), snk.join("f.sh")).unwrap();
-            put(&snk, "plugin.json", m("snk", "snk", "f.sh", "/bin/sh", ""));
-            out
-        };
-        add_script(
-            root,
-            "bad.output",
-            "bo",
-            "#!/bin/sh\nprintf '{bad'\n",
-            "@echo off\r\necho {bad\r\n",
-            None,
-        );
-
-        let reg = PluginRegistry::scan_with_wasm_host(root, None);
-        assert_eq!(reg.len(), 2, "warnings: {:?}", reg.warnings());
-        assert!(reg.warnings().len() >= if cfg!(unix) { 9 } else { 7 });
-        let t_of = |id: &str| {
-            reg.plugins().iter().find_map(|p| match p.kind {
-                PluginKind::ScriptFilter { timeout, .. } if p.id == id => Some(timeout),
-                _ => None,
-            })
-        };
-        assert_eq!(t_of("clamp.t"), Some(Duration::from_millis(120)));
-        assert_eq!(t_of("bad.output"), Some(Duration::from_millis(120)));
-
-        let b = WarmPluginBridge::with_options(reg, 4, None);
-        assert!(
-            b.query_sync_bounded("bo test", 1, Duration::from_millis(120))
-                .is_empty()
-                && parse_alfred_json("bad", b"{broken").is_err()
-        );
-        assert!(matches!(
-            parse_alfred_json("bad", &vec![b' '; MAX_STDOUT_BYTES + 1]),
-            Err(PluginError::OutputTooLarge { .. })
-        ));
-        let v2 = parse_alfred_json(
-            "demo",
-            br#"{"items":[{"title":"V2","arg":["a","b"],"valid":false,"autocomplete":"v2-auto"}]}"#,
-        )
-        .unwrap();
-        assert!(v2[0].content.contains("a b") && v2[0].content.contains("autocomplete:v2-auto"));
-    }
-
-    #[test]
-    fn read_bounded_rejects_symlinks_atomically() {
-        let (tmp, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        put(outside.path(), "secret.txt", b"secret-content");
-        put(tmp.path(), "ok.txt", b"hello");
-        assert_eq!(read_bounded(tmp.path(), "ok.txt", 16).unwrap(), b"hello");
-        assert!(matches!(
-            read_bounded(tmp.path(), "ok.txt", 3),
-            Err(PluginError::InvalidManifest(_))
-        ));
-        fs::create_dir_all(tmp.path().join("subdir")).unwrap();
-        assert!(matches!(
-            read_bounded_file(&tmp.path().join("subdir"), "subdir", 16),
-            Err(PluginError::UnsafePath(_))
-        ));
-        #[cfg(unix)]
-        {
-            let link = tmp.path().join("sym.txt");
-            std::os::unix::fs::symlink(outside.path().join("secret.txt"), &link).unwrap();
-            assert!(matches!(
-                read_bounded(tmp.path(), "sym.txt", 64),
-                Err(PluginError::UnsafePath(_))
-            ));
-            assert!(matches!(
-                read_bounded_file(&link, "sym.txt", 64),
-                Err(PluginError::UnsafePath(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn drop_kills_children_and_joins_all_drainers_cleanly() {
-        let tmp = tempfile::tempdir().unwrap();
-        add_script(
-            tmp.path(),
-            "hang.plugin",
-            "hg",
-            "#!/bin/sh\nsleep 30 &\nwhile true; do sleep 1; done\n",
-            "@echo off\r\n:l\r\ngoto l\r\n",
-            Some(120),
-        );
-        let bridge = bridge_for(tmp.path());
-        let live_drainers = Arc::clone(&bridge.core.live_drainers);
-        let active_children = bridge.core.active_children.clone();
-        assert_eq!(live_drainers.load(Ordering::Acquire), 4);
-        bridge.query_async("hg go", 1, Arc::new(|_, _| {}));
-        let start = Instant::now();
-        while active_children.active_pids().is_empty()
-            && start.elapsed() < Duration::from_millis(500)
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(!active_children.active_pids().is_empty(), "child must run");
-        let t0 = Instant::now();
-        drop(bridge);
-        let budget = Duration::from_millis(if cfg!(windows) { 2000 } else { 800 });
-        assert!(t0.elapsed() < budget, "Drop blocked: {:?}", t0.elapsed());
-        assert_eq!(live_drainers.load(Ordering::Acquire), 0, "stuck drainers");
-        assert!(active_children.active_pids().is_empty(), "leaked children");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dangling_symlink_manifest_fails_closed_even_beside_valid_workflow_toml() {
-        let tmp = tempfile::tempdir().unwrap();
-        let plugin_dir = tmp.path().join("shadowed");
-        put(
-            &plugin_dir,
-            "workflow.toml",
-            "id = \"wf.ok\"\nname = \"OK\"\nkeyword = \"ok\"\ncommand = \"echo ok\"\n",
-        );
-        std::os::unix::fs::symlink(
-            tmp.path().join("nonexistent-target.json"),
-            plugin_dir.join("plugin.json"),
-        )
-        .unwrap();
-
-        assert!(matches!(
-            load_dir(&plugin_dir, None),
-            Err(PluginError::UnsafePath(_))
-        ));
-        let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
-        assert!(reg.is_empty(), "dangling symlink must not fall through");
-        assert_eq!(reg.warnings().len(), 1, "warnings: {:?}", reg.warnings());
-    }
-}
+#[path = "plugins_tests.rs"]
+mod tests;

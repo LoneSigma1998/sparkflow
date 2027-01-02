@@ -1,6 +1,7 @@
-//! Scan-to-execute anti-TOCTOU package integrity verification, pure-Rust FIPS 180-4
-//! SHA-256 helpers, and canonical `sparkflow-wasm-host` workflow hash computation
-//! (`#![forbid(unsafe_code)]`).
+//! Scan-to-execute anti-TOCTOU package integrity verification with strict `120ms`
+//! total deadline enforcement (chunked hashing + bounded background scan with
+//! `CleanupCoordinator` handoff), pure-Rust FIPS 180-4 SHA-256 helpers, and
+//! canonical `sparkflow-wasm-host` workflow hash computation (`#![forbid(unsafe_code)]`).
 
 #[path = "plugin_interpreter.rs"]
 pub(crate) mod plugin_interpreter;
@@ -14,13 +15,18 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::plugins::plugin_exec::{WasmCapabilityRaw, WasmManifestRaw, parse_wasm_manifest};
+use crate::plugins::plugin_reaper;
 use crate::plugins::{
     InstalledPlugin, MAX_MANIFEST_BYTES, MAX_SCRIPT_TIMEOUT_MS, PluginError, PluginKind, non_empty,
     read_bounded,
@@ -28,9 +34,12 @@ use crate::plugins::{
 
 const WORKFLOW_HASH_DOMAIN: &[u8] = b"sparkflow:wasm-workflow:v1\0";
 const SHA256_PREFIX: &str = "sha256:";
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_CONCURRENT_INTEGRITY_SCANS: usize = 16;
 pub(crate) const MAX_WASM_MODULE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_SCRIPT_FILE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_DEPENDENCY_LOCK_BYTES: usize = 64 * 1024;
+static ACTIVE_INTEGRITY_SCANS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(unix)]
 static WASM_SOCK_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -205,11 +214,40 @@ pub(crate) fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn verify_package_files_and_interpreter(
+fn check_scan_deadline(deadline: Instant, budget_ms: u64) -> Result<(), PluginError> {
+    if Instant::now() >= deadline {
+        return Err(PluginError::TimedOut {
+            timeout_ms: budget_ms,
+        });
+    }
+    Ok(())
+}
+
+fn sha256_hex_chunked(
+    bytes: &[u8],
+    deadline: Instant,
+    budget_ms: u64,
+) -> Result<String, PluginError> {
+    let mut hasher = Sha256::new();
+    for chunk in bytes.chunks(HASH_CHUNK_BYTES) {
+        check_scan_deadline(deadline, budget_ms)?;
+        hasher.update(chunk);
+    }
+    check_scan_deadline(deadline, budget_ms)?;
+    let raw: [u8; 32] = hasher.finalize().into();
+    let mut hex = String::with_capacity(64);
+    for byte in raw {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn verify_package_files_and_interpreter_inner(
     plugin: &InstalledPlugin,
+    deadline: Instant,
+    budget_ms: u64,
 ) -> Result<Option<plugin_interpreter::ResolvedInterpreter>, PluginError> {
-    #[cfg(test)]
-    TEST_VERIFY_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    check_scan_deadline(deadline, budget_ms)?;
     let mismatch =
         || PluginError::Execution("plugin package integrity mismatch (modified after scan)".into());
     let root_meta = fs::symlink_metadata(&plugin.root_dir).map_err(|_| mismatch())?;
@@ -221,24 +259,29 @@ fn verify_package_files_and_interpreter(
         return Err(mismatch());
     }
     for entry in &integrity.tracked_files {
+        check_scan_deadline(deadline, budget_ms)?;
         let raw = read_bounded(&plugin.root_dir, &entry.rel_path, entry.max_bytes)
             .map_err(|_| mismatch())?;
+        check_scan_deadline(deadline, budget_ms)?;
         let actual = if entry.normalize_lf {
-            sha256_hex(&normalize_lf(&raw))
+            let normalized = normalize_lf(&raw);
+            sha256_hex_chunked(&normalized, deadline, budget_ms)?
         } else {
-            sha256_hex(&raw)
+            sha256_hex_chunked(&raw, deadline, budget_ms)?
         };
         if actual != entry.sha256_hex {
             return Err(mismatch());
         }
     }
     for absent_name in &integrity.absent_optional_files {
+        check_scan_deadline(deadline, budget_ms)?;
         match fs::symlink_metadata(plugin.root_dir.join(absent_name)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             _ => return Err(mismatch()),
         }
     }
     if let Some(ref frozen) = integrity.wasm_package {
+        check_scan_deadline(deadline, budget_ms)?;
         let (_, recomputed, _) = build_wasm_wire_manifest_and_hash(
             &plugin.id,
             &plugin.trust.signer,
@@ -246,6 +289,7 @@ fn verify_package_files_and_interpreter(
             &frozen.wasm_bytes,
         )
         .map_err(|_| mismatch())?;
+        check_scan_deadline(deadline, budget_ms)?;
         if recomputed != frozen.workflow_hash
             || plugin.trust.wasm_workflow_hash.as_deref() != Some(frozen.workflow_hash.as_str())
         {
@@ -260,13 +304,14 @@ fn verify_package_files_and_interpreter(
         PluginKind::Workflow { script: None, .. } | PluginKind::Wasm { .. } => None,
     };
     if let Some(interp) = script_interp {
+        check_scan_deadline(deadline, budget_ms)?;
         let Some(frozen_bytes) = integrity.frozen_script_bytes.as_deref() else {
             return Err(mismatch());
         };
         if frozen_bytes.len() > MAX_SCRIPT_FILE_BYTES {
             return Err(mismatch());
         }
-        let frozen_digest = sha256_hex(frozen_bytes);
+        let frozen_digest = sha256_hex_chunked(frozen_bytes, deadline, budget_ms)?;
         if !integrity
             .tracked_files
             .iter()
@@ -274,15 +319,119 @@ fn verify_package_files_and_interpreter(
         {
             return Err(mismatch());
         }
-        let resolved = verify_and_resolve_script_interpreter(plugin, interp)?;
+        let resolved =
+            verify_and_resolve_script_interpreter_with_deadline(plugin, interp, Some(deadline))?;
+        check_scan_deadline(deadline, budget_ms)?;
         return Ok(Some(resolved));
     }
+    check_scan_deadline(deadline, budget_ms)?;
     Ok(None)
+}
+
+struct ActiveScanSlotGuard;
+impl ActiveScanSlotGuard {
+    fn try_acquire() -> Result<Self, PluginError> {
+        loop {
+            let cur = ACTIVE_INTEGRITY_SCANS.load(Ordering::Acquire);
+            if cur >= MAX_CONCURRENT_INTEGRITY_SCANS {
+                return Err(PluginError::Execution(
+                    "integrity verification concurrency cap reached".into(),
+                ));
+            }
+            if ACTIVE_INTEGRITY_SCANS
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(Self);
+            }
+        }
+    }
+}
+impl Drop for ActiveScanSlotGuard {
+    fn drop(&mut self) {
+        ACTIVE_INTEGRITY_SCANS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Runs package + interpreter integrity verification on a bounded background
+/// thread waited on strictly until `deadline`. If a stalled filesystem read
+/// exceeds `deadline`, the unfinished `JoinHandle` is handed to
+/// `CleanupCoordinator` using a pre-reserved cleanup slot and the caller
+/// immediately returns `Err(PluginError::TimedOut)` (`P1-5`).
+fn run_bounded_integrity_scan(
+    plugin: &InstalledPlugin,
+    deadline: Instant,
+) -> Result<(u64, Option<plugin_interpreter::ResolvedInterpreter>), PluginError> {
+    let rem_before = deadline.saturating_duration_since(Instant::now());
+    if rem_before.is_zero() {
+        return Err(PluginError::TimedOut {
+            timeout_ms: MAX_SCRIPT_TIMEOUT_MS,
+        });
+    }
+    let budget_ms = rem_before
+        .as_millis()
+        .clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
+
+    #[cfg(test)]
+    TEST_VERIFY_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    #[cfg(test)]
+    let injected_delay = TEST_SCAN_DELAY.with(std::cell::Cell::get);
+
+    let cleanup_slot = plugin_reaper::reserve_cleanup_slots(1)?;
+    let scan_guard = ActiveScanSlotGuard::try_acquire()?;
+    let plugin_cloned = plugin.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+
+    let handle = thread::Builder::new()
+        .name("sf-verify".into())
+        .spawn(move || {
+            let _guard = scan_guard;
+            #[cfg(test)]
+            if !injected_delay.is_zero() {
+                thread::sleep(injected_delay);
+            }
+            let res =
+                verify_package_files_and_interpreter_inner(&plugin_cloned, deadline, budget_ms);
+            let _ = tx.try_send(res);
+        })
+        .map_err(|e| PluginError::Execution(format!("failed to spawn verifier thread: {e}")))?;
+
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        cleanup_slot.submit_join_handle(handle);
+        return Err(PluginError::TimedOut {
+            timeout_ms: budget_ms,
+        });
+    }
+
+    match rx.recv_timeout(rem) {
+        Ok(result) => {
+            if handle.is_finished() {
+                let _ = handle.join();
+                drop(cleanup_slot);
+            } else {
+                cleanup_slot.submit_join_handle(handle);
+            }
+            if Instant::now() >= deadline {
+                return Err(PluginError::TimedOut {
+                    timeout_ms: budget_ms,
+                });
+            }
+            result.map(|interp| (budget_ms, interp))
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+            cleanup_slot.submit_join_handle(handle);
+            Err(PluginError::TimedOut {
+                timeout_ms: budget_ms,
+            })
+        }
+    }
 }
 
 #[cfg(test)]
 thread_local! {
     static TEST_VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_SCAN_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
 
 #[cfg(test)]
@@ -293,6 +442,24 @@ pub(crate) fn reset_test_verify_call_count() {
 #[cfg(test)]
 pub(crate) fn test_verify_call_count() -> usize {
     TEST_VERIFY_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) struct TestScanDelayGuard(Duration);
+
+#[cfg(test)]
+impl TestScanDelayGuard {
+    pub(crate) fn set(delay: Duration) -> Self {
+        let prev = TEST_SCAN_DELAY.with(|c| c.replace(delay));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestScanDelayGuard {
+    fn drop(&mut self) {
+        TEST_SCAN_DELAY.with(|c| c.set(self.0));
+    }
 }
 
 /// Unforgeable proof that package files and controlled interpreter were verified ONCE
@@ -346,21 +513,12 @@ impl PreVerifiedExecution {
 }
 
 /// Verifies plugin package files and (for script plugins) controlled interpreter ONCE
-/// inside `deadline`, failing closed immediately if `deadline` is already exceeded.
+/// inside `deadline`, failing closed immediately if `deadline` is exceeded (`P1-5`).
 pub(crate) fn verify_plugin_for_execution(
     plugin: &InstalledPlugin,
     deadline: Instant,
 ) -> Result<PreVerifiedExecution, PluginError> {
-    let rem_before = deadline.saturating_duration_since(Instant::now());
-    if rem_before.is_zero() {
-        return Err(PluginError::TimedOut {
-            timeout_ms: MAX_SCRIPT_TIMEOUT_MS,
-        });
-    }
-    let budget_ms = rem_before
-        .as_millis()
-        .clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
-    let resolved_interpreter = verify_package_files_and_interpreter(plugin)?;
+    let (budget_ms, resolved_interpreter) = run_bounded_integrity_scan(plugin, deadline)?;
     if Instant::now() >= deadline {
         return Err(PluginError::TimedOut {
             timeout_ms: budget_ms,
@@ -374,19 +532,32 @@ pub(crate) fn verify_plugin_for_execution(
     })
 }
 
-/// Re-verifies all frozen plugin package files on disk using strict no-follow metadata checks
-/// and bounded SHA-256 rehashing, eliminating scan-to-execute TOCTOU tampering.
+/// Re-verifies all frozen plugin package files on disk using strict no-follow metadata
+/// checks and bounded SHA-256 rehashing within the `120ms` warm-path budget.
 pub fn verify_plugin_package_integrity(plugin: &InstalledPlugin) -> Result<(), PluginError> {
-    verify_package_files_and_interpreter(plugin).map(|_| ())
+    verify_plugin_package_integrity_with_deadline(
+        plugin,
+        Instant::now() + Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS),
+    )
 }
 
-/// Verifies package integrity once and returns the freshly single-handle-verified
-/// controlled interpreter (both SHA-256 digest and OS file identity checked).
-pub(crate) fn verify_script_package_and_interpreter(
+/// Deadline-bounded variant of [`verify_plugin_package_integrity`] (`P1-5`).
+pub fn verify_plugin_package_integrity_with_deadline(
+    plugin: &InstalledPlugin,
+    deadline: Instant,
+) -> Result<(), PluginError> {
+    run_bounded_integrity_scan(plugin, deadline).map(|_| ())
+}
+
+/// Verifies package integrity once within `deadline` and returns the freshly
+/// single-handle-verified controlled interpreter (SHA-256, OS file identity,
+/// and held open file handle bound).
+pub(crate) fn verify_script_package_and_interpreter_with_deadline(
     plugin: &InstalledPlugin,
     interpreter: &str,
+    deadline: Instant,
 ) -> Result<plugin_interpreter::ResolvedInterpreter, PluginError> {
-    let resolved = verify_package_files_and_interpreter(plugin)?;
+    let (_, resolved) = run_bounded_integrity_scan(plugin, deadline)?;
     let declared = match &plugin.kind {
         PluginKind::ScriptFilter { interpreter: i, .. } => Some(i.as_str()),
         PluginKind::Workflow {
@@ -399,14 +570,15 @@ pub(crate) fn verify_script_package_and_interpreter(
     {
         return Ok(fresh);
     }
-    verify_and_resolve_script_interpreter(plugin, interpreter)
+    verify_and_resolve_script_interpreter_with_deadline(plugin, interpreter, Some(deadline))
 }
 
 /// Resolves `interpreter` from OS-controlled directories and freshly verifies it matches the
 /// canonical path, SHA-256 digest, and OS file identity bound into `plugin.trust` at scan time.
-pub(crate) fn verify_and_resolve_script_interpreter(
+pub(crate) fn verify_and_resolve_script_interpreter_with_deadline(
     plugin: &InstalledPlugin,
     interpreter: &str,
+    deadline: Option<Instant>,
 ) -> Result<plugin_interpreter::ResolvedInterpreter, PluginError> {
     let expected_path = plugin
         .trust
@@ -433,7 +605,8 @@ pub(crate) fn verify_and_resolve_script_interpreter(
                 "{interpreter} (missing interpreter file identity)"
             ))
         })?;
-    let resolved = plugin_interpreter::resolve_controlled_interpreter(interpreter)?;
+    let resolved =
+        plugin_interpreter::resolve_controlled_interpreter_with_deadline(interpreter, deadline)?;
     if resolved.canonical_path != expected_path
         || resolved.sha256 != expected_sha
         || &resolved.identity != expected_identity
@@ -459,7 +632,6 @@ pub(crate) fn relative_package_path(root_dir: &Path, path: &Path) -> Result<Stri
 
 /// SHA-256 returning 32 raw digest bytes (`#![forbid(unsafe_code)]`, hardware-accelerated via `sha2`).
 pub(crate) fn sha256_raw(data: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
     Sha256::digest(data).into()
 }
 
@@ -650,5 +822,45 @@ mod tests {
         )
         .expect("hash diff");
         assert_ne!(h1, h_diff);
+    }
+
+    #[test]
+    fn slow_or_expired_integrity_scan_fails_closed_within_budget() {
+        use crate::plugins::PluginRegistry;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("slow-scan");
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        let (interp, file, body) = ("/bin/sh", "run.sh", "#!/bin/sh\necho ok\n");
+        #[cfg(windows)]
+        let (interp, file, body) = ("python3", "run.py", "print('ok')\n");
+        fs::write(dir.join(file), body).unwrap();
+        fs::write(
+            dir.join("plugin.json"),
+            format!(
+                r#"{{"id":"slow.scan","name":"Slow","keyword":"ss","script":"{file}","interpreter":"{interp}"}}"#
+            ),
+        )
+        .unwrap();
+        let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+        let plugin = &reg.plugins()[0];
+
+        let expired = Instant::now() - Duration::from_millis(1);
+        let err = verify_plugin_package_integrity_with_deadline(plugin, expired).unwrap_err();
+        assert!(matches!(err, PluginError::TimedOut { .. }));
+
+        let _delay = TestScanDelayGuard::set(Duration::from_millis(350));
+        let t0 = Instant::now();
+        let err = verify_plugin_package_integrity_with_deadline(
+            plugin,
+            Instant::now() + Duration::from_millis(45),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PluginError::TimedOut { .. }), "got {err:?}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(150),
+            "slow scan exceeded deadline: {:?}",
+            t0.elapsed()
+        );
     }
 }
