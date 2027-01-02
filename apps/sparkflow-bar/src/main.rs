@@ -202,6 +202,25 @@ fn init_verified_windows_system_root() -> Result<(), String> {
         })
 }
 
+fn build_bar_kernel_config(
+    data_dir: &std::path::Path,
+    is_interactive: bool,
+    theme: ThemePreference,
+) -> KernelConfig {
+    let mut config = if is_interactive {
+        KernelConfig::interactive(data_dir)
+    } else {
+        KernelConfig::new(data_dir)
+    };
+    config.dark_mode = resolve_dark_mode(theme);
+    #[cfg(target_os = "macos")]
+    {
+        config.dictionary_lookup =
+            Some(Arc::new(sparkflow_platform_macos::lookup_system_dictionary));
+    }
+    config
+}
+
 fn main() {
     let options = match CliOptions::parse(std::env::args().skip(1)) {
         Ok(options) => options,
@@ -243,12 +262,7 @@ fn main() {
         apply_theme_preference(&mut snap, options.theme);
         Arc::new(LocalSnapshotRuntime::new(snap))
     } else {
-        let mut config = if is_interactive {
-            KernelConfig::interactive(&data_dir)
-        } else {
-            KernelConfig::new(&data_dir)
-        };
-        config.dark_mode = resolve_dark_mode(options.theme);
+        let config = build_bar_kernel_config(&data_dir, is_interactive, options.theme);
         let kr = Arc::new(
             KernelRuntime::open_with_plugins_dir(config, &plugins_dir).unwrap_or_else(|error| {
                 eprintln!("sparkflow-bar: kernel failed to open: {error}");
@@ -814,6 +828,18 @@ mod tests {
             build_win_resident_options(&disabled, Arc::new(|| {}), Arc::new(|| false));
         assert_eq!(disabled_resident.secondary_hotkey, None);
         assert!(!disabled_resident.enable_hotkey);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bar_kernel_config_wires_native_system_dictionary_lookup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = build_bar_kernel_config(dir.path(), false, ThemePreference::Light);
+        let lookup = config
+            .dictionary_lookup
+            .as_ref()
+            .expect("macOS bar config must inject lookup_system_dictionary");
+        assert_eq!(lookup("bad\0word"), None);
     }
 
     #[cfg(target_os = "macos")]

@@ -218,6 +218,61 @@ pub fn contextual_actions_for_item(
             },
         ];
     }
+    if let Some(ext_id) = item.id.strip_prefix("settings:") {
+        let deep_link = format!("x-apple.systempreferences:{ext_id}");
+        return vec![
+            ContextualAction {
+                id: "open-settings".into(),
+                title: "打开系统设置".into(),
+                subtitle: format!("打开 {}", item.title),
+                workflow_id: item.id.clone(),
+                requires_confirmation: false,
+            },
+            ContextualAction {
+                id: "copy-settings-url".into(),
+                title: "复制深度链接".into(),
+                subtitle: deep_link.clone(),
+                workflow_id: format!("text:copy:{deep_link}"),
+                requires_confirmation: false,
+            },
+        ];
+    }
+    if let Some(url) = item.id.strip_prefix("bookmark:") {
+        return vec![
+            ContextualAction {
+                id: "open-bookmark".into(),
+                title: "在浏览器打开".into(),
+                subtitle: url.to_owned(),
+                workflow_id: item.id.clone(),
+                requires_confirmation: false,
+            },
+            ContextualAction {
+                id: "copy-bookmark-url".into(),
+                title: "复制链接".into(),
+                subtitle: url.to_owned(),
+                workflow_id: format!("text:copy:{url}"),
+                requires_confirmation: false,
+            },
+        ];
+    }
+    if let Some(cmd) = item.id.strip_prefix("terminal:run:") {
+        return vec![
+            ContextualAction {
+                id: "run-terminal".into(),
+                title: "在终端执行".into(),
+                subtitle: "不可逆终端命令 · 需四按钮确认".into(),
+                workflow_id: item.id.clone(),
+                requires_confirmation: true,
+            },
+            ContextualAction {
+                id: "copy-terminal-cmd".into(),
+                title: "复制命令".into(),
+                subtitle: cmd.to_owned(),
+                workflow_id: format!("text:copy:{cmd}"),
+                requires_confirmation: false,
+            },
+        ];
+    }
     if let Some(url) = item.id.strip_prefix("web:") {
         let resolved_url = if url.starts_with("https://") || url.starts_with("http://") {
             url

@@ -23,6 +23,7 @@ const ALLOWED_BUILTIN_CAPABILITIES: &[&str] = &[
     "system.command",
     "clipboard.destroy",
     "file.trash",
+    "terminal.run",
     "workflow.execute",
 ];
 
@@ -585,9 +586,33 @@ pub(crate) fn authorization_request_with_metadata(
                     "target": resource,
                 }),
             )
+        } else if let Some(raw_cmd) = trimmed_id.strip_prefix("terminal:run:") {
+            let clean_cmd = crate::executor_validation::validate_terminal_command(raw_cmd)?;
+            let digest = sha256_bytes(clean_cmd.as_bytes());
+            let short = digest
+                .strip_prefix("sha256:")
+                .unwrap_or(&digest)
+                .chars()
+                .take(16)
+                .collect::<String>();
+            let resource = format!("terminal/run/{short}");
+            (
+                format!("terminal:run:{short}"),
+                "terminal.run",
+                EffectClass::Irreversible,
+                resource.clone(),
+                serde_json::json!({
+                    "action": "run_terminal_command",
+                    "command_sha256": digest,
+                    "origin": origin,
+                    "target": resource,
+                }),
+            )
         } else {
             let effect = if trimmed_id.starts_with("app:")
                 || trimmed_id.starts_with("file:")
+                || trimmed_id.starts_with("settings:")
+                || strip_ascii_prefix_ignore_case(trimmed_id, "bookmark:").is_some()
                 || strip_ascii_prefix_ignore_case(trimmed_id, "web:").is_some()
                 || strip_ascii_prefix_ignore_case(trimmed_id, "https://").is_some()
                 || strip_ascii_prefix_ignore_case(trimmed_id, "http://").is_some()
@@ -628,7 +653,7 @@ pub(crate) fn authorization_request_with_metadata(
         },
         resource,
         effect,
-        sensitive: metadata.sensitive,
+        sensitive: metadata.sensitive || capability_name == "terminal.run",
         batch: metadata.batch,
         cross_boundary_write: metadata.cross_boundary_write,
         workflow_hash,
@@ -668,6 +693,12 @@ fn workflow_action_tag(workflow_id: &str) -> &'static str {
         "copy_dict"
     } else if strip_ascii_prefix_ignore_case(workflow_id, "text:copy:").is_some() {
         "copy_text"
+    } else if workflow_id.starts_with("settings:") {
+        "open_system_settings"
+    } else if strip_ascii_prefix_ignore_case(workflow_id, "bookmark:").is_some() {
+        "open_bookmark"
+    } else if workflow_id.starts_with("terminal:run:") {
+        "run_terminal_command"
     } else if strip_ascii_prefix_ignore_case(workflow_id, "web:").is_some()
         || strip_ascii_prefix_ignore_case(workflow_id, "https://").is_some()
         || strip_ascii_prefix_ignore_case(workflow_id, "http://").is_some()
@@ -795,6 +826,8 @@ pub(crate) fn sanitize_audit_workflow_id(workflow_id: &str) -> String {
         return "workflow:empty".into();
     }
     if strip_ascii_prefix_ignore_case(trimmed, "web:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "bookmark:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "terminal:run:").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "https://").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "http://").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some()
@@ -830,6 +863,23 @@ pub(crate) fn normalize_scope_resource(workflow_id: &str) -> String {
             return "web/redacted".into();
         }
         return format!("web/{body}");
+    }
+    if let Some(url) = strip_ascii_prefix_ignore_case(trimmed, "bookmark:") {
+        let body = sanitize_url_body(url);
+        if body.is_empty() {
+            return "bookmark/redacted".into();
+        }
+        return format!("bookmark/{body}");
+    }
+    if let Some(raw_cmd) = strip_ascii_prefix_ignore_case(trimmed, "terminal:run:") {
+        let digest = sha256_bytes(raw_cmd.trim().as_bytes());
+        let short = digest
+            .strip_prefix("sha256:")
+            .unwrap_or(&digest)
+            .chars()
+            .take(16)
+            .collect::<String>();
+        return format!("terminal/run/{short}");
     }
     if strip_ascii_prefix_ignore_case(trimmed, "https://").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "http://").is_some()
@@ -1005,6 +1055,35 @@ pub(super) fn build_action_request(
             effect: ExecutionEffect::Pure,
         });
     }
+    if workflow_id.starts_with("settings:") {
+        let url = crate::system_settings::resolve_system_settings_url(workflow_id)?;
+        return Ok(ActionRequest {
+            workflow_id: workflow_id.to_owned(),
+            kind: ActionKind::OpenSystemSettings { url },
+            effect: ExecutionEffect::Reversible,
+        });
+    }
+    if let Some(raw_url) = strip_ascii_prefix_ignore_case(workflow_id.trim(), "bookmark:") {
+        let url = crate::executor_validation::validate_bookmark_url(raw_url)?;
+        let kind = if url.starts_with("https://") {
+            ActionKind::OpenUrl { url }
+        } else {
+            ActionKind::OpenBookmarkUrl { url }
+        };
+        return Ok(ActionRequest {
+            workflow_id: normalize_scope_resource(workflow_id),
+            kind,
+            effect: ExecutionEffect::Reversible,
+        });
+    }
+    if let Some(raw_cmd) = workflow_id.trim().strip_prefix("terminal:run:") {
+        let command = crate::executor_validation::validate_terminal_command(raw_cmd)?;
+        return Ok(ActionRequest {
+            workflow_id: normalize_scope_resource(workflow_id),
+            kind: ActionKind::RunTerminalCommand { command },
+            effect: ExecutionEffect::Irreversible,
+        });
+    }
     if let Some(rest) = strip_ascii_prefix_ignore_case(workflow_id.trim(), "web:") {
         let url = if rest.contains("://") || rest.contains(':') {
             rest.to_owned()
@@ -1175,10 +1254,12 @@ pub(crate) fn should_record_frecency(workflow_id: &str) -> bool {
         || strip_ascii_prefix_ignore_case(trimmed, "calc:").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "dict:").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "text:copy:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "terminal:").is_some()
     {
         return false;
     }
     let is_web_or_url = strip_ascii_prefix_ignore_case(trimmed, "web:").is_some()
+        || strip_ascii_prefix_ignore_case(trimmed, "bookmark:").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "https://").is_some()
         || strip_ascii_prefix_ignore_case(trimmed, "http://").is_some();
     if is_web_or_url && trimmed.contains(['?', '#', '@']) {

@@ -7,6 +7,7 @@ use sparkflow_core_protocol as _;
 
 mod app_localization;
 mod apps_and_system;
+mod bookmarks;
 mod calculator;
 mod clipboard;
 mod dictionary;
@@ -20,6 +21,7 @@ mod files;
 mod kernel;
 mod kernel_file_buffer;
 mod kernel_helpers;
+mod query_history;
 mod search_modes;
 mod smart_clipboard;
 mod smart_clipboard_kernel;
@@ -28,6 +30,7 @@ mod smart_clipboard_time;
 mod smart_clipboard_ui;
 mod snippets;
 mod spotlight;
+mod system_settings;
 mod ui;
 mod universal_actions;
 mod web_search;
@@ -50,6 +53,8 @@ mod tests_round7_wave14a;
 mod tests_smart_clipboard;
 #[cfg(test)]
 mod tests_smart_clipboard_ui;
+#[cfg(test)]
+mod tests_wave2b_alfred_parity;
 
 pub use app_localization::{
     BundleLocalization, MAX_LOCALIZATION_FILE_BYTES, decode_strings_bytes, parse_dot_strings_name,
@@ -59,6 +64,11 @@ pub use app_localization::{
 pub use apps_and_system::{
     AppEntry, AppScanner, CommandResult, EffectLevel, SystemCommand, app_search_items,
     default_app_roots, describe_command, scan_app_bundles,
+};
+pub use bookmarks::{
+    BOOKMARK_CACHE_TTL, BookmarkEntry, BookmarkIndex, MAX_BOOKMARK_FILE_BYTES,
+    default_bookmark_sources, default_bookmark_sources_for_home, is_safe_bookmark_url,
+    parse_chromium_bookmarks_json, read_bookmark_file,
 };
 pub use calculator::{
     CalculationResult, Calculator, CalculatorError, evaluate, evaluate_expression,
@@ -71,11 +81,12 @@ pub use dictionary::{
 };
 pub use executor::{
     ActionError, ActionExecutor, ActionKind, ActionRequest, CommandSpec, DEFAULT_SYNC_TIMEOUT,
-    ExecutionEffect, ExecutionOutcome, LaunchMode, NoopExecutor, OsActionExecutor, RecordedAction,
-    RecordingExecutor, TargetPlatform, build_command_spec, build_command_spec_for_platform,
-    execute_command_spec, immutable_windows_system_root, set_verified_windows_system_root,
-    trusted_windows_system_exe, try_trusted_windows_system_exe, validate_https_url, validate_path,
-    validate_windows_system_executable, verified_windows_system_root,
+    ExecutionEffect, ExecutionOutcome, LaunchMode, MAX_TERMINAL_COMMAND_BYTES, NoopExecutor,
+    OsActionExecutor, RecordedAction, RecordingExecutor, TargetPlatform, build_command_spec,
+    build_command_spec_for_platform, execute_command_spec, immutable_windows_system_root,
+    set_verified_windows_system_root, trusted_windows_system_exe, try_trusted_windows_system_exe,
+    validate_bookmark_url, validate_https_url, validate_path, validate_system_settings_url,
+    validate_terminal_command, validate_windows_system_executable, verified_windows_system_root,
 };
 pub use external_workflow::{
     ApprovedExternalExecution, ExternalAuthorization, ExternalWorkflowTrust,
@@ -90,6 +101,10 @@ pub use files::{
 };
 pub use kernel::{KernelConfig, KernelError, KernelEvent, PermissionChoice, SparkflowKernel};
 pub use kernel_helpers::WorkflowTrustMetadata;
+pub use query_history::{
+    HistoryNavigation, MAX_QUERY_HISTORY_ENTRIES, MAX_QUERY_HISTORY_ITEM_BYTES, QueryHistory,
+    should_record_query,
+};
 pub use smart_clipboard::{
     ClipboardCapture, ClipboardDateFilter, ClipboardItemKind, HybridSemanticScore,
     SmartClipboardEntry, SmartClipboardFilterState, classify_clipboard_kind, hybrid_semantic_score,
@@ -106,6 +121,11 @@ pub use spotlight::{
     NoopSpotlightProvider, OsSpotlightProvider, SPOTLIGHT_CACHE_TTL, SPOTLIGHT_TIMEOUT,
     SpotlightEngine, SpotlightProvider, StaticSpotlightProvider, escape_mdfind_literal,
     parse_spotlight_query, rank_spotlight_paths, sanitize_spotlight_query,
+};
+pub use system_settings::{
+    SYSTEM_SETTINGS_URL_PREFIX, SYSTEM_SETTINGS_WORKFLOW_PREFIX, SystemSettingsPane,
+    all_system_settings_panes, find_system_settings_pane, resolve_system_settings_url,
+    system_settings_search_items,
 };
 pub use universal_actions::{
     ActionCatalog, ActionOrigin, ContextualAction, FocusStatus, ResourceKind, UniversalAction,
