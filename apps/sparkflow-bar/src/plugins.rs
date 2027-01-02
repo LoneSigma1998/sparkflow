@@ -9,6 +9,8 @@ mod plugin_fs;
 mod plugin_integrity;
 #[path = "plugin_invoke.rs"]
 mod plugin_invoke;
+#[path = "plugin_ipc_io.rs"]
+pub(crate) mod plugin_ipc_io;
 #[path = "plugin_reaper.rs"]
 pub(crate) mod plugin_reaper;
 
@@ -288,6 +290,7 @@ impl PluginQueryBatch {
 pub struct PluginRegistry {
     plugins: Vec<InstalledPlugin>,
     warnings: Vec<String>,
+    script_host_binary: Option<PathBuf>,
 }
 
 impl PluginRegistry {
@@ -313,7 +316,10 @@ impl PluginRegistry {
 
     #[must_use]
     pub fn scan_with_wasm_host(plugins_dir: &Path, wasm_host: Option<&Path>) -> Self {
-        let mut reg = Self::default();
+        let mut reg = Self {
+            script_host_binary: find_sibling_binary("sparkflow-script-host"),
+            ..Self::default()
+        };
         let w = &mut reg.warnings;
         match fs::symlink_metadata(plugins_dir) {
             Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
@@ -367,6 +373,15 @@ impl PluginRegistry {
         reg
     }
 
+    #[must_use]
+    pub fn script_host_binary(&self) -> Option<&Path> {
+        self.script_host_binary.as_deref()
+    }
+    #[must_use]
+    pub fn with_script_host_binary(mut self, path: Option<PathBuf>) -> Self {
+        self.script_host_binary = path;
+        self
+    }
     #[must_use]
     pub fn plugins(&self) -> &[InstalledPlugin] {
         &self.plugins
@@ -672,10 +687,41 @@ pub(crate) fn non_empty(raw: Option<&str>) -> Option<&str> {
 }
 
 fn find_sibling_binary(name: &str) -> Option<PathBuf> {
-    let dir = env::current_exe().ok()?.parent()?.to_path_buf();
-    let cand = dir.join(format!("{name}{}", if cfg!(windows) { ".exe" } else { "" }));
-    let m = fs::symlink_metadata(&cand).ok()?;
-    (!m.file_type().is_symlink() && m.is_file()).then_some(cand)
+    let bin_name = format!("{name}{}", if cfg!(windows) { ".exe" } else { "" });
+    let is_regular = |p: &Path| {
+        fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    };
+    let exe_dir = env::current_exe().ok()?.parent()?.to_path_buf();
+    let direct = exe_dir.join(&bin_name);
+    if is_regular(&direct) {
+        return Some(direct);
+    }
+    // Cargo test executables live in `target/<profile>/deps/` or
+    // `target/<profile>/build/<pkg>/<hash>/out/`; locate the sibling profile dir.
+    let dir_name = exe_dir.file_name().and_then(|n| n.to_str());
+    if dir_name == Some("deps")
+        && let Some(profile_dir) = exe_dir.parent()
+    {
+        let cand = profile_dir.join(&bin_name);
+        if is_regular(&cand) {
+            return Some(cand);
+        }
+    }
+    if dir_name == Some("out")
+        && exe_dir
+            .ancestors()
+            .nth(3)
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("build")
+        && let Some(profile_dir) = exe_dir.ancestors().nth(4)
+    {
+        let cand = profile_dir.join(&bin_name);
+        if is_regular(&cand) {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 pub type PluginResultCallback = Arc<dyn Fn(u64, Vec<SearchItem>) + Send + Sync>;
@@ -688,6 +734,7 @@ pub struct WarmPluginBridge {
     exec_tx: Option<std::sync::mpsc::SyncSender<ExecTask>>,
     stdout_tx: Option<std::sync::mpsc::SyncSender<StdoutJob>>,
     stages: [Vec<JoinHandle<()>>; 3],
+    teardown_slots: Option<plugin_reaper::CleanupSlotReservation>,
 }
 
 impl std::fmt::Debug for WarmPluginBridge {
@@ -702,11 +749,11 @@ impl std::fmt::Debug for WarmPluginBridge {
 impl WarmPluginBridge {
     #[must_use]
     pub fn new(registry: PluginRegistry) -> Self {
-        Self::with_options(
-            registry,
-            WORKER_THREADS,
-            find_sibling_binary("sparkflow-script-host"),
-        )
+        let host = registry
+            .script_host_binary()
+            .map(Path::to_path_buf)
+            .or_else(|| find_sibling_binary("sparkflow-script-host"));
+        Self::with_explicit_options(registry, WORKER_THREADS, host)
     }
     #[must_use]
     pub fn from_dir(plugins_dir: &Path) -> Self {
@@ -719,19 +766,60 @@ impl WarmPluginBridge {
         worker_count: usize,
         script_host_binary: Option<PathBuf>,
     ) -> Self {
+        let resolved_host =
+            script_host_binary.or_else(|| registry.script_host_binary().map(Path::to_path_buf));
+        Self::with_explicit_options(registry, worker_count, resolved_host)
+    }
+
+    /// Constructs a bridge with an explicit `script_host_binary` (does NOT inherit
+    /// from `registry.script_host_binary()`), with direct-exec fallback disabled
+    /// (fail-closed) by default (`P0-3`).
+    #[must_use]
+    pub fn with_explicit_options(
+        registry: PluginRegistry,
+        worker_count: usize,
+        script_host_binary: Option<PathBuf>,
+    ) -> Self {
+        Self::build_internal(registry, worker_count, script_host_binary, false)
+    }
+
+    /// Test-only helper explicitly enabling direct OS-process execution ONLY for
+    /// unit tests exercising direct-exec internals (`FrozenScriptFile` / `sanitized_env`).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_direct_exec_fallback_for_test(
+        registry: PluginRegistry,
+        worker_count: usize,
+    ) -> Self {
+        Self::build_internal(registry, worker_count, None, true)
+    }
+
+    fn build_internal(
+        registry: PluginRegistry,
+        worker_count: usize,
+        script_host_binary: Option<PathBuf>,
+        allow_direct_exec_fallback: bool,
+    ) -> Self {
         let BridgeChannels {
             core,
             async_tx,
             exec_tx,
             stdout_tx,
             stages,
-        } = build_bridge_channels(registry, worker_count, script_host_binary);
+            teardown_slots,
+        } = build_bridge_channels(
+            registry,
+            worker_count,
+            script_host_binary,
+            allow_direct_exec_fallback,
+        );
         Self {
             core,
             async_tx,
             exec_tx,
             stdout_tx,
             stages,
+            teardown_slots,
         }
     }
 
@@ -806,6 +894,7 @@ impl WarmPluginBridge {
 impl Drop for WarmPluginBridge {
     fn drop(&mut self) {
         let total_deadline = Instant::now() + Duration::from_millis(350);
+        let mut slots = self.teardown_slots.take();
         self.core.begin_shutdown();
         self.core.kill_active_children_async();
         drop(self.async_tx.take());
@@ -816,6 +905,7 @@ impl Drop for WarmPluginBridge {
         join_until(
             &mut self.stages[0],
             total_deadline.min(Instant::now() + Duration::from_millis(90)),
+            slots.as_mut(),
         );
         if !self.core.active_children.active_pids().is_empty() {
             self.core.kill_active_children_async();
@@ -823,12 +913,13 @@ impl Drop for WarmPluginBridge {
         join_until(
             &mut self.stages[1],
             total_deadline.min(Instant::now() + Duration::from_millis(90)),
+            slots.as_mut(),
         );
         if !self.core.active_children.active_pids().is_empty() {
             self.core.kill_active_children_async();
         }
         self.core.shutdown_hosts_until(total_deadline);
-        join_until(&mut self.stages[2], total_deadline);
+        join_until(&mut self.stages[2], total_deadline, slots.as_mut());
     }
 }
 

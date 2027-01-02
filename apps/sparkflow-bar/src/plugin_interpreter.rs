@@ -951,12 +951,13 @@ pub(crate) struct FrozenScriptFile {
     dir: PathBuf,
     filename: String,
     script_path: PathBuf,
-    #[cfg_attr(not(unix), allow(dead_code))]
     sha256_hex: String,
     #[cfg(unix)]
     dir_dev_ino: (u64, u64),
     #[cfg(unix)]
     unix_dev_ino: (u64, u64),
+    #[cfg(windows)]
+    windows_identity: (u32, u64),
 }
 
 impl FrozenScriptFile {
@@ -1025,6 +1026,9 @@ impl FrozenScriptFile {
             let meta = file.metadata()?;
             (meta.dev(), meta.ino())
         };
+        #[cfg(windows)]
+        let windows_identity =
+            sparkflow_platform_windows::trusted_roots::file_identity_by_handle(&file)?;
         drop(file);
         Ok(Self {
             dir,
@@ -1035,6 +1039,8 @@ impl FrozenScriptFile {
             dir_dev_ino,
             #[cfg(unix)]
             unix_dev_ino,
+            #[cfg(windows)]
+            windows_identity,
         })
     }
 
@@ -1042,7 +1048,6 @@ impl FrozenScriptFile {
         &self.script_path
     }
 
-    #[cfg(unix)]
     pub(crate) fn sha256_hex(&self) -> &str {
         &self.sha256_hex
     }
@@ -1050,6 +1055,11 @@ impl FrozenScriptFile {
     #[cfg(unix)]
     pub(crate) fn unix_dev_ino(&self) -> (u64, u64) {
         self.unix_dev_ino
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn windows_file_identity(&self) -> (u32, u64) {
+        self.windows_identity
     }
 }
 

@@ -8,8 +8,7 @@ mod plugin_script_exec;
 mod plugin_wasm_exec;
 
 use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::io::{self, Read, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -18,17 +17,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-#[cfg(any(unix, test))]
 use serde_json::Value;
 use sparkflow_core_protocol::decode_bounded_json;
 use sparkflow_core_search::SearchItem;
 
 pub(crate) use plugin_script_exec::invoke_script_plugin;
-#[cfg(unix)]
-use plugin_script_exec::read_bounded_line;
 use plugin_script_exec::{
-    ScriptHostOutcome, ScriptHostSession, kill_pid_tree, kill_process_tree,
-    kill_reaped_child_group, read_bounded_stdout, run_script_direct, try_script_host,
+    SCRIPT_HOST_UNAVAILABLE_MSG, ScriptHostOutcome, ScriptHostSession, kill_pid_tree,
+    kill_process_tree, kill_reaped_child_group, read_bounded_line, read_bounded_stdout,
+    run_script_direct, try_script_host,
 };
 pub(crate) use plugin_wasm_exec::invoke_wasm_plugin;
 use plugin_wasm_exec::{WasmHostSession, run_wasm_plugin};
@@ -37,6 +34,7 @@ use super::plugin_integrity::ResolvedWasmQuota;
 #[cfg(test)]
 use super::plugin_integrity::build_wasm_wire_manifest_and_hash;
 use super::plugin_invoke::{is_pure_query_eligible, requires_core_grant};
+use super::plugin_ipc_io::{DeadlineStream, FrameRpcError, rpc_json_with_deadline};
 use super::plugin_reaper::{self, CleanupSlotReservation};
 use super::{
     DEFAULT_SCRIPT_TIMEOUT_MS, InstalledPlugin, MAX_MANIFEST_BYTES, MAX_SCRIPT_TIMEOUT_MS,
@@ -51,7 +49,6 @@ pub(super) const MAX_ACTIVE_CHILDREN: usize = 128;
 
 type SessionSlot<S> = Arc<Mutex<Option<S>>>;
 type SessionMap<K, S> = Mutex<BTreeMap<K, SessionSlot<S>>>;
-#[cfg_attr(not(unix), allow(dead_code))]
 type ScriptSessionSlot = SessionSlot<ScriptHostSession>;
 type WasmSessionSlot = SessionSlot<WasmHostSession>;
 
@@ -310,6 +307,9 @@ pub(super) struct ChildSlotReservation {
     registry: ActiveChildRegistry,
 }
 impl ChildSlotReservation {
+    pub(super) fn take_cleanup_slot(&mut self) -> Option<CleanupSlotReservation> {
+        self.cleanup_slot.take()
+    }
     pub(super) fn bind(mut self, pid: u32) -> Result<ChildPidGuard, PluginError> {
         if pid == 0 {
             return Err(PluginError::Execution("invalid child process id".into()));
@@ -408,7 +408,6 @@ impl Drop for ChildPidGuard {
 pub(super) type OutTx = mpsc::SyncSender<Result<Vec<u8>, PluginError>>;
 pub(super) enum StdoutJob {
     All(std::process::ChildStdout, OutTx),
-    #[cfg(unix)]
     Line(
         std::process::ChildStdout,
         mpsc::SyncSender<io::Result<String>>,
@@ -437,8 +436,8 @@ pub(super) struct BridgeCore {
     pub(super) registry: Arc<PluginRegistry>,
     pub(super) latest_sequence: Arc<AtomicU64>,
     pub(super) shutting_down: Arc<AtomicBool>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) script_host_binary: Option<PathBuf>,
+    pub(super) allow_direct_exec_fallback: bool,
     script_host_sessions: Arc<SessionMap<String, ScriptHostSession>>,
     wasm_host_sessions: Arc<SessionMap<(PathBuf, String), WasmHostSession>>,
     pub(super) active_children: ActiveChildRegistry,
@@ -452,20 +451,24 @@ pub(super) struct BridgeChannels {
     pub(super) exec_tx: Option<mpsc::SyncSender<ExecTask>>,
     pub(super) stdout_tx: Option<mpsc::SyncSender<StdoutJob>>,
     pub(super) stages: [Vec<JoinHandle<()>>; 3],
+    pub(super) teardown_slots: Option<CleanupSlotReservation>,
 }
 
 pub(super) fn build_bridge_channels(
     registry: PluginRegistry,
     worker_count: usize,
     script_host_binary: Option<PathBuf>,
+    allow_direct_exec_fallback: bool,
 ) -> BridgeChannels {
     let n = worker_count.clamp(1, WORKER_THREADS);
+    let teardown_slots = plugin_reaper::reserve_cleanup_slots(n * 2 + 1).ok();
     let (stdout_tx, stdout_rx) = mpsc::sync_channel::<StdoutJob>(WORKER_QUEUE_CAPACITY);
     let (exec_tx, exec_rx) = mpsc::sync_channel::<ExecTask>(WORKER_QUEUE_CAPACITY);
     let (async_tx, async_rx) = mpsc::sync_channel::<AsyncRequest>(WORKER_QUEUE_CAPACITY);
     let core = BridgeCore {
         registry: Arc::new(registry),
         script_host_binary,
+        allow_direct_exec_fallback,
         ..BridgeCore::default()
     };
     let (dc, wc, wo, cc, ce) = (
@@ -484,7 +487,6 @@ pub(super) fn build_bridge_channels(
             if !dc.is_shutting_down() {
                 match job {
                     StdoutJob::All(out, tx) => drop(tx.try_send(read_bounded_stdout(out))),
-                    #[cfg(unix)]
                     StdoutJob::Line(out, tx) => drop(tx.try_send(read_bounded_line(out))),
                 }
             }
@@ -521,6 +523,7 @@ pub(super) fn build_bridge_channels(
         exec_tx: Some(exec_tx),
         stdout_tx: Some(stdout_tx),
         stages: [coord, workers, drainers],
+        teardown_slots,
     }
 }
 
@@ -565,10 +568,15 @@ fn spawn_pool<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
 
 #[cfg(test)]
 pub(super) fn join_bounded(handles: &mut Vec<JoinHandle<()>>, budget: Duration) {
-    join_until(handles, Instant::now() + budget);
+    let mut slots = plugin_reaper::reserve_cleanup_slots(handles.len().max(1)).ok();
+    join_until(handles, Instant::now() + budget, slots.as_mut());
 }
 
-pub(super) fn join_until(handles: &mut Vec<JoinHandle<()>>, deadline: Instant) {
+pub(super) fn join_until(
+    handles: &mut Vec<JoinHandle<()>>,
+    deadline: Instant,
+    mut slots: Option<&mut CleanupSlotReservation>,
+) {
     let mut pending = std::mem::take(handles);
     while !pending.is_empty() {
         let (done, rest): (Vec<_>, Vec<_>) = pending.into_iter().partition(JoinHandle::is_finished);
@@ -582,7 +590,8 @@ pub(super) fn join_until(handles: &mut Vec<JoinHandle<()>>, deadline: Instant) {
                 if h.is_finished() {
                     drop(h.join())
                 } else {
-                    plugin_reaper::submit_join_handle(h)
+                    let res = slots.as_deref_mut().and_then(|s| s.split(1));
+                    plugin_reaper::submit_join_handle_reserved(res, h);
                 }
             });
             return;
@@ -613,11 +622,15 @@ pub(super) fn try_lock_until<'a, T>(
     None
 }
 
-fn submit_evicted_session<S: Send + 'static>(session: Option<S>, slot: SessionSlot<S>) {
+fn submit_evicted_session<S: Send + 'static>(
+    reservation: Option<CleanupSlotReservation>,
+    session: Option<S>,
+    slot: SessionSlot<S>,
+) {
     if let Some(session) = session {
-        plugin_reaper::submit_cleanup(move || drop((session, slot)));
+        plugin_reaper::submit_cleanup_reserved(reservation, move || drop((session, slot)));
     } else if Arc::strong_count(&slot) > 1 {
-        plugin_reaper::submit_cleanup(move || drop(slot));
+        plugin_reaper::submit_cleanup_reserved(reservation, move || drop(slot));
     }
 }
 
@@ -630,19 +643,20 @@ fn get_or_insert_slot<K: Ord + Clone, S: Send + 'static>(
         return Some(Arc::clone(slot));
     }
     let evicted = if map.len() >= MAX_SESSION_SLOTS {
-        // Evict strictly one idle (uncontested) slot; if all slots are busy, fail closed.
+        // P1-6: Reserve cleanup slot UPFRONT before evicting; fail closed if reaper saturated.
+        let cleanup_slot = plugin_reaper::reserve_cleanup_slots(1).ok()?;
         let (k, s) = map
             .iter()
             .find_map(|(k, v)| Some((k.clone(), v.try_lock().ok()?.take())))?;
-        map.remove(&k).map(|arc| (s, arc))
+        map.remove(&k).map(|arc| (cleanup_slot, s, arc))
     } else {
         None
     };
     let slot = Arc::new(Mutex::new(None));
     map.insert(key, Arc::clone(&slot));
     drop(map);
-    if let Some((session, removed)) = evicted {
-        submit_evicted_session(session, removed);
+    if let Some((cleanup_slot, session, removed)) = evicted {
+        submit_evicted_session(Some(cleanup_slot), session, removed);
     }
     Some(slot)
 }
@@ -665,11 +679,13 @@ fn take_and_clear_idle_slots<K, S: Send + 'static>(
     let slots: Vec<_> = map.values().cloned().collect();
     map.clear();
     drop(map);
+    let mut cleanup_res = plugin_reaper::reserve_cleanup_slots(slots.len()).ok();
     slots
         .into_iter()
         .filter(|slot| match try_take_slot(slot) {
             Some(session) => {
-                submit_evicted_session(session, Arc::clone(slot));
+                let res = cleanup_res.as_mut().and_then(|r| r.split(1));
+                submit_evicted_session(res, session, Arc::clone(slot));
                 false
             }
             None => true,
@@ -678,17 +694,29 @@ fn take_and_clear_idle_slots<K, S: Send + 'static>(
 }
 
 fn clear_busy_slots_until<S: Send + 'static>(slots: Vec<SessionSlot<S>>, deadline: Instant) {
+    let mut poll_res = plugin_reaper::reserve_cleanup_slots(slots.len().saturating_mul(2)).ok();
     for slot in slots {
         match try_lock_until(&slot, deadline, || false).map(|mut g| g.take()) {
-            Some(session) => submit_evicted_session(session, slot),
-            None => plugin_reaper::submit_poll_cleanup(move || match try_take_slot(&slot) {
-                Some(Some(s)) => {
-                    plugin_reaper::submit_cleanup(move || drop(s));
-                    true
-                }
-                Some(None) => true,
-                None => false,
-            }),
+            Some(session) => {
+                let res = poll_res.as_mut().and_then(|r| r.split(1));
+                submit_evicted_session(res, session, slot);
+            }
+            None => {
+                let p_res = poll_res.as_mut().and_then(|r| r.split(1));
+                let mut drop_res = poll_res.as_mut().and_then(|r| r.split(1));
+                plugin_reaper::submit_poll_cleanup_reserved(p_res, move || {
+                    match try_take_slot(&slot) {
+                        Some(Some(s)) => {
+                            plugin_reaper::submit_cleanup_reserved(drop_res.take(), move || {
+                                drop(s)
+                            });
+                            true
+                        }
+                        Some(None) => true,
+                        None => false,
+                    }
+                });
+            }
         }
     }
 }
@@ -774,13 +802,13 @@ impl BridgeCore {
                 && let Some(removed) = map.remove(&key)
             {
                 drop(map);
-                plugin_reaper::submit_cleanup(move || drop(removed));
+                let res = plugin_reaper::reserve_cleanup_slots(1).ok();
+                plugin_reaper::submit_cleanup_reserved(res, move || drop(removed));
             }
             return None;
         }
         Some(slot)
     }
-    #[cfg(unix)]
     fn script_session_slot(&self, plugin_id: &str) -> Option<ScriptSessionSlot> {
         self.session_slot(&self.script_host_sessions, plugin_id.to_owned())
     }
@@ -915,7 +943,14 @@ impl BridgeCore {
                     match try_script_host(self, task, rem, drainer) {
                         ScriptHostOutcome::Completed(batch) => batch,
                         ScriptHostOutcome::HostBinaryUnavailable => {
-                            run_script_direct(self, task, drainer).unwrap_or_default()
+                            if self.allow_direct_exec_fallback {
+                                run_script_direct(self, task, drainer).unwrap_or_default()
+                            } else {
+                                PluginQueryBatch {
+                                    warnings: vec![SCRIPT_HOST_UNAVAILABLE_MSG.into()],
+                                    ..Default::default()
+                                }
+                            }
                         }
                         ScriptHostOutcome::Rejected(_)
                         | ScriptHostOutcome::TimedOut
@@ -1005,29 +1040,22 @@ pub(super) fn workflow_rich_item(p: &InstalledPlugin) -> PluginRichItem {
     )
 }
 
-#[cfg(unix)]
-pub(super) fn host_rpc_bounded<S: Read + Write>(
+pub(super) fn host_rpc_bounded_with_deadline<S: DeadlineStream>(
     stream: &mut S,
     req: &Value,
     max: usize,
+    deadline: Instant,
 ) -> Result<Value, PluginError> {
-    let over = || PluginError::OutputTooLarge { limit: max };
-    let data = serde_json::to_vec(req).map_err(|e| PluginError::Execution(e.to_string()))?;
-    if data.len() > max || data.len() > u32::MAX as usize {
-        return Err(over());
+    match rpc_json_with_deadline(stream, req, max, deadline) {
+        Ok(val) => Ok(val),
+        Err(FrameRpcError::TimedOut) => Err(PluginError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "script-host RPC deadline exceeded",
+        ))),
+        Err(FrameRpcError::FrameTooLarge { limit }) => Err(PluginError::OutputTooLarge { limit }),
+        Err(FrameRpcError::Io(err)) => Err(PluginError::Io(err)),
+        Err(FrameRpcError::Protocol(msg)) => Err(PluginError::Execution(msg)),
     }
-    stream.write_all(&(data.len() as u32).to_be_bytes())?;
-    stream.write_all(&data)?;
-    stream.flush()?;
-    let mut len = [0_u8; 4];
-    stream.read_exact(&mut len)?;
-    let size = u32::from_be_bytes(len) as usize;
-    if size > max {
-        return Err(over());
-    }
-    let mut resp = vec![0_u8; size];
-    stream.read_exact(&mut resp)?;
-    decode_bounded_json(&resp, max).map_err(|e| PluginError::Execution(e.to_string()))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

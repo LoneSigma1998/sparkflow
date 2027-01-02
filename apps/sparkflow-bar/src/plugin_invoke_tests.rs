@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::plugins::PluginRegistry;
-use sparkflow_core_kernel::{ExternalAuthorization, KernelConfig, SparkflowKernel};
+use sparkflow_core_kernel::{
+    ExternalAuthorization, GrantApprovalSource, KernelConfig, SparkflowKernel,
+};
 
 #[test]
 fn starter_plugins_preserve_full_workflow_ir_and_verify_dependency_locks() {
@@ -29,6 +31,12 @@ fn starter_plugins_preserve_full_workflow_ir_and_verify_dependency_locks() {
     );
     assert_eq!(uuid.trust.effect, ExecutionEffect::Reversible);
     assert!(
+        uuid.trust.sensitive,
+        "clipboard.write is inherently sensitive in core-capability"
+    );
+    assert!(!uuid.trust.verified_signature);
+    assert_eq!(uuid.trust.signer, "unverified-local:starter.uuid-generator");
+    assert!(
         uuid.trust
             .capabilities
             .contains(&"clipboard.write".to_owned())
@@ -49,7 +57,11 @@ fn starter_plugins_preserve_full_workflow_ir_and_verify_dependency_locks() {
         "sha256:e07ba5f257339dbf5b14532eee9540b139184b87cdead7b9a674110bea90d01e"
     );
     assert_eq!(wasm.trust.effect, ExecutionEffect::Pure);
-    assert_eq!(wasm.trust.signer, "sparkflow.starter");
+    assert!(!wasm.trust.verified_signature);
+    assert_eq!(
+        wasm.trust.signer,
+        "unverified-local:starter.wasm-unit-converter"
+    );
     assert_eq!(wasm.trust.policy_version, "v1");
     assert!(
         wasm.trust
@@ -60,21 +72,48 @@ fn starter_plugins_preserve_full_workflow_ir_and_verify_dependency_locks() {
 
     let data_dir = tempfile::tempdir().expect("kernel dir");
     let kernel = SparkflowKernel::open(KernelConfig::new(data_dir.path())).expect("kernel");
-    for (seq, plugin) in [uuid, wasm].into_iter().enumerate() {
-        let trust = plugin.trust_metadata().expect("trust metadata");
-        let (effect, resource, params) = plugin.primary_effect_and_resource();
-        let auth = kernel
-            .authorize_external_workflow(
-                (seq + 1) as u64,
-                &format!("plugin:{}", plugin.id),
-                &trust,
-                effect,
-                &resource,
-                params,
-            )
-            .expect("kernel authorizes external starter plugin");
-        assert!(matches!(auth, ExternalAuthorization::Authorized { .. }));
-    }
+    // Unverified local capability-bearing workflow (clipboard.write) MUST require confirmation.
+    let uuid_trust = uuid.trust_metadata().expect("uuid trust metadata");
+    assert!(!uuid_trust.verified_signature);
+    assert!(uuid_trust.capabilities.contains(&"clipboard.write".into()));
+    let (u_eff, u_res, u_params) = uuid.primary_effect_and_resource();
+    let uuid_auth = kernel
+        .authorize_external_workflow(
+            1,
+            &format!("plugin:{}", uuid.id),
+            &uuid_trust,
+            u_eff,
+            &u_res,
+            u_params,
+        )
+        .expect("uuid authorizes into confirmation");
+    assert!(matches!(
+        uuid_auth,
+        ExternalAuthorization::ConfirmationRequired { .. }
+    ));
+
+    // Zero-capability pure WASM starter authorizes statically.
+    let wasm_trust = wasm.trust_metadata().expect("wasm trust metadata");
+    assert!(!wasm_trust.verified_signature);
+    assert!(wasm_trust.capabilities.is_empty());
+    let (w_eff, w_res, w_params) = wasm.primary_effect_and_resource();
+    let wasm_auth = kernel
+        .authorize_external_workflow(
+            2,
+            &format!("plugin:{}", wasm.id),
+            &wasm_trust,
+            w_eff,
+            &w_res,
+            w_params,
+        )
+        .expect("pure wasm authorizes");
+    assert!(matches!(
+        wasm_auth,
+        ExternalAuthorization::Authorized {
+            approval_source: GrantApprovalSource::StaticAllowed,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -480,4 +519,129 @@ fn wasm_pure_node_remains_pure_unless_omitted_caps_exec_or_top_level_script() {
     let http_wasm = find("wasm.http.node");
     assert_eq!(http_wasm.trust.effect, ExecutionEffect::Irreversible);
     assert!(requires_core_grant(http_wasm));
+}
+
+#[test]
+fn p1_19_unverified_local_plugins_cannot_impersonate_claimed_publisher_signer() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    #[cfg(unix)]
+    let (interp, file, body) = ("/bin/sh", "run.sh", "#!/bin/sh\necho ok\n");
+    #[cfg(windows)]
+    let (interp, file, body) = ("python3", "run.py", "print('ok')\n");
+
+    // 1. ScriptFilter claiming `"signer": "trusted.corp"`
+    let sf = tmp.path().join("spoof-sf");
+    fs::create_dir_all(&sf).unwrap();
+    fs::write(sf.join(file), body).unwrap();
+    fs::write(
+        sf.join("plugin.json"),
+        format!(
+            r#"{{"id":"spoof.sf","name":"SpoofSF","keyword":"ssf","script":"{file}","interpreter":"{interp}","signer":"trusted.corp"}}"#
+        ),
+    )
+    .unwrap();
+
+    // 2. Workflow claiming `signer = "trusted.corp"`
+    let wf = tmp.path().join("spoof-wf");
+    fs::create_dir_all(&wf).unwrap();
+    fs::write(wf.join(file), body).unwrap();
+    fs::write(
+        wf.join("workflow.toml"),
+        format!(
+            "schema_version = 1\nid = \"spoof.wf\"\nname = \"SpoofWF\"\nkeyword = \"swf\"\nsigner = \"trusted.corp\"\nscript = \"{file}\"\ninterpreter = \"{interp}\"\n"
+        ),
+    )
+    .unwrap();
+
+    // 3. WASM plugin claiming `"signer": "trusted.corp"`
+    let wm = tmp.path().join("spoof-wasm");
+    fs::create_dir_all(&wm).unwrap();
+    fs::write(wm.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    fs::write(
+        wm.join("manifest.json"),
+        r#"{"id":"spoof.wasm","name":"SpoofWasm","keyword":"swm","wasm":"plugin.wasm","signer":"trusted.corp"}"#,
+    )
+    .unwrap();
+
+    // 4. Malformed sparkflow-receipt.json must fail closed at scan time!
+    let bad_rcpt = tmp.path().join("bad-receipt");
+    fs::create_dir_all(&bad_rcpt).unwrap();
+    fs::write(bad_rcpt.join(file), body).unwrap();
+    fs::write(
+        bad_rcpt.join("plugin.json"),
+        format!(
+            r#"{{"id":"bad.rcpt","name":"BadRcpt","keyword":"br","script":"{file}","interpreter":"{interp}","signer":"trusted.corp"}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(bad_rcpt.join("sparkflow-receipt.json"), "{invalid json").unwrap();
+
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    assert_eq!(reg.len(), 3, "warnings: {:?}", reg.warnings());
+    assert!(
+        reg.warnings()
+            .iter()
+            .any(|w| w.contains("invalid install receipt"))
+    );
+
+    for id in ["spoof.sf", "spoof.wf", "spoof.wasm"] {
+        let p = reg.plugins().iter().find(|p| p.id == id).expect(id);
+        assert!(!p.trust.verified_signature, "{id} must be unverified");
+        assert_eq!(
+            p.trust.signer,
+            format!("unverified-local:{id}"),
+            "{id} must NOT impersonate trusted.corp"
+        );
+        let meta = p.trust_metadata().expect("trust_metadata");
+        assert!(!meta.verified_signature);
+        assert_eq!(meta.signer, format!("unverified-local:{id}"));
+    }
+}
+
+#[test]
+fn p0_2_shared_core_capability_table_floors_effect_and_marks_sensitive_even_when_false() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let cases = [
+        ("fs.delete", ExecutionEffect::Irreversible),
+        ("fs.delete.recursive", ExecutionEffect::Irreversible),
+        ("net.http", ExecutionEffect::Irreversible),
+        ("net.socket.tcp", ExecutionEffect::Irreversible),
+        ("fs.write", ExecutionEffect::Reversible),
+        ("process.exec", ExecutionEffect::Reversible),
+        ("shell.exec.bash", ExecutionEffect::Reversible),
+        ("clipboard.write", ExecutionEffect::Reversible),
+        ("keychain.read", ExecutionEffect::Reversible),
+        ("system.lock", ExecutionEffect::Reversible),
+    ];
+    for (idx, (cap, _)) in cases.iter().enumerate() {
+        let id = format!("cap.floor.{idx}");
+        let dir = tmp.path().join(format!("cap-{idx}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            format!(
+                r#"{{"id":"{id}","name":"{id}","keyword":"cf{idx}","wasm":"plugin.wasm","capabilities":[{{"name":"{cap}","parameters":[],"sensitive":false}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    assert_eq!(reg.len(), cases.len(), "warnings: {:?}", reg.warnings());
+    for (idx, (cap, expected_effect)) in cases.iter().enumerate() {
+        let id = format!("cap.floor.{idx}");
+        let p = reg.plugins().iter().find(|p| p.id == id).expect(&id);
+        assert_eq!(
+            p.trust.effect, *expected_effect,
+            "capability `{cap}` must floor to {expected_effect:?}"
+        );
+        assert!(
+            p.trust.sensitive,
+            "capability `{cap}` declaring sensitive=false MUST still be marked sensitive"
+        );
+        let meta = p.trust_metadata().expect("trust_metadata");
+        assert!(meta.sensitive);
+        assert!(meta.capabilities.iter().any(|c| c == cap));
+    }
 }

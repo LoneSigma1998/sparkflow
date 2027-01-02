@@ -1,19 +1,16 @@
-//! Warm-path script execution: `sparkflow-script-host` UDS delegation (`P0-1`),
-//! direct OS-process fallback ONLY when host binary is unavailable (`P0-1`),
-//! zero `cmd.exe` shell execution (`P0-2`), reaped-PID-safe process-group
-//! teardown (`P1-4`), strict `120ms` post-`try_wait` deadline gates (`P1-5`),
-//! and pinned interpreter handles across spawn (`P1-6`, `#![forbid(unsafe_code)]`).
+//! Warm-path script execution: cross-platform (Unix UDS & Windows Named Pipe)
+//! `sparkflow-script-host` delegation (`P0-3`, `P1-4`, `P1-8`), fail-closed
+//! production admission with zero uncontrolled direct-exec fallback, reaped-PID-safe
+//! process-group teardown, strict `120ms` deadline gates, and pinned interpreter
+//! handles (`#![forbid(unsafe_code)]`).
 
-#[cfg(unix)]
-#[path = "plugin_script_auth.rs"]
-mod plugin_script_auth;
+#[path = "plugin_script_grant.rs"]
+mod plugin_script_grant;
 #[path = "plugin_script_host_client.rs"]
 mod plugin_script_host_client;
 
 use std::collections::BTreeMap;
-use std::io::Read;
-#[cfg(unix)]
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read};
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
@@ -22,7 +19,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
 use plugin_script_host_client::invoke_via_script_host;
 pub(super) use plugin_script_host_client::{ScriptHostSession, try_script_host};
 
@@ -42,14 +38,13 @@ use crate::plugins::{
     PluginInvokeRequest, PluginKind, PluginQueryBatch, non_empty, parse_alfred_batch,
 };
 
-#[cfg(unix)]
 const MAX_HOST_LINE_BYTES: u64 = 8 * 1024;
+pub(super) const SCRIPT_HOST_UNAVAILABLE_MSG: &str =
+    "sparkflow-script-host unavailable; direct script execution disabled";
 
-/// Distinguishes host binary absence (the ONLY case allowed to fall back to
-/// direct execution for authorized/pure requests) from host rejection, timeout,
-/// or protocol/transport failure (which MUST terminate immediately with zero
-/// direct fallback, `P0-1`).
-#[cfg_attr(not(unix), allow(dead_code))]
+/// Outcome of routing a script request through `sparkflow-script-host`.
+/// In production (`allow_direct_exec_fallback == false`), even
+/// `HostBinaryUnavailable` fails closed (`P0-3`).
 pub(super) enum ScriptHostOutcome<T> {
     Completed(T),
     HostBinaryUnavailable,
@@ -379,9 +374,8 @@ pub(crate) fn invoke_script_plugin(
         return Err(timed_out());
     }
 
-    // Route through `sparkflow-script-host` when installed; ZERO fallback on host
-    // rejection, protocol error, or timeout (`P0-1`).
-    #[cfg(unix)]
+    // Route through isolated `sparkflow-script-host` on BOTH Unix and Windows (`P0-3`, `P1-4`, `P1-8`).
+    // Fail closed when host is missing unless explicit test-only direct fallback is enabled!
     match invoke_via_script_host(
         core,
         plugin,
@@ -399,7 +393,11 @@ pub(crate) fn invoke_script_plugin(
             }
             return Ok(bytes);
         }
-        ScriptHostOutcome::HostBinaryUnavailable => {}
+        ScriptHostOutcome::HostBinaryUnavailable => {
+            if !core.allow_direct_exec_fallback {
+                return Err(PluginError::Execution(SCRIPT_HOST_UNAVAILABLE_MSG.into()));
+            }
+        }
         ScriptHostOutcome::Rejected(msg) => {
             return Err(PluginError::Execution(format!(
                 "script-host denied execution: {msg}"
@@ -543,26 +541,45 @@ pub(super) fn interp_args(interp: &str, script: &Path, extra: &[String]) -> Vec<
 }
 
 /// Returns the strict scrubbed environment allowlist for `sparkflow-script-host`:
-/// controlled `PATH`, `LANG`, `LC_ALL`, and safe `TMPDIR` — zero inherited ambient secrets.
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+/// controlled `PATH`, locale/temp dirs (and `SystemRoot` on Windows) — zero ambient secrets.
 pub(crate) fn script_host_env() -> BTreeMap<String, String> {
-    let path = if cfg!(target_os = "macos") {
-        "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-    } else {
-        "/usr/bin:/bin:/usr/local/bin"
-    };
-    let tmpdir = std::fs::canonicalize(std::env::temp_dir())
-        .ok()
-        .filter(|p| p.is_dir())
-        .and_then(|p| p.to_str().map(str::to_owned))
-        .filter(|s| !s.is_empty() && !s.contains('\0') && !s.chars().any(char::is_control))
-        .unwrap_or_else(|| "/tmp".to_owned());
-    BTreeMap::from([
-        ("PATH".into(), path.to_owned()),
-        ("LANG".into(), "C.UTF-8".into()),
-        ("LC_ALL".into(), "C.UTF-8".into()),
-        ("TMPDIR".into(), tmpdir),
-    ])
+    #[cfg(windows)]
+    {
+        let root_path = sparkflow_platform_windows::trusted_roots::system_windows_dir()
+            .or_else(|| sparkflow_core_kernel::verified_windows_system_root().ok())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let root = root_path.to_string_lossy().into_owned();
+        let temp_dir = std::env::temp_dir().to_string_lossy().into_owned();
+        BTreeMap::from([
+            ("PATH".into(), format!(r"{root}\System32;{root}")),
+            ("SystemRoot".into(), root),
+            ("PATHEXT".into(), ".COM;.EXE".into()),
+            ("TEMP".into(), temp_dir.clone()),
+            ("TMP".into(), temp_dir),
+            ("PYTHONUTF8".into(), "1".into()),
+            ("PYTHONIOENCODING".into(), "utf-8".into()),
+        ])
+    }
+    #[cfg(not(windows))]
+    {
+        let path = if cfg!(target_os = "macos") {
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        } else {
+            "/usr/bin:/bin:/usr/local/bin"
+        };
+        let tmpdir = std::fs::canonicalize(std::env::temp_dir())
+            .ok()
+            .filter(|p| p.is_dir())
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .filter(|s| !s.is_empty() && !s.contains('\0') && !s.chars().any(char::is_control))
+            .unwrap_or_else(|| "/tmp".to_owned());
+        BTreeMap::from([
+            ("PATH".into(), path.to_owned()),
+            ("LANG".into(), "C.UTF-8".into()),
+            ("LC_ALL".into(), "C.UTF-8".into()),
+            ("TMPDIR".into(), tmpdir),
+        ])
+    }
 }
 
 /// Resolves the `%SystemRoot%`-anchored absolute `System32\taskkill.exe` path
@@ -727,7 +744,6 @@ pub(super) fn read_bounded_stdout(
         })
 }
 
-#[cfg(unix)]
 pub(super) fn read_bounded_line(stdout: std::process::ChildStdout) -> io::Result<String> {
     let mut reader = io::BufReader::new(stdout.take(MAX_HOST_LINE_BYTES));
     let mut line = String::new();

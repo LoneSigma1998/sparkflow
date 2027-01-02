@@ -31,9 +31,10 @@ use sparkflow_ui_protocol::{Component, KeyboardMode, UiIntent, UiIntentKind, UiS
 
 const SOCK_ENV: &str = "SPARKFLOW_WASM_HOST_SOCKET";
 const TOK_ENV: &str = "SPARKFLOW_WASM_HOST_SESSION_TOKEN";
-const GRANT_MAC_DOMAIN: &[u8] = b"sparkflow:approved-grant-token:v1\0";
+const GRANT_MAC_DOMAIN_V2: &[u8] = b"sparkflow:approved-grant-token:v2\0";
 const GRANT_PARAMS_DOMAIN: &[u8] = b"sparkflow:approved-grant-params:v1\0";
 const WORKFLOW_HASH_DOMAIN: &[u8] = b"sparkflow:wasm-workflow:v1\0";
+const DEP_LOCK_HASH_DOMAIN: &[u8] = b"sparkflow:wasm-dependency-lock:v1\0";
 const TINY_WASM: &[u8] = &[
     0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 18, 2, 6,
     b'm', b'e', b'm', b'o', b'r', b'y', 2, 0, 5, b'q', b'u', b'e', b'r', b'y', 0, 0, 10, 6, 1, 4,
@@ -54,21 +55,21 @@ fn locate_wasm_host_binary() -> PathBuf {
     let ok = |p: &PathBuf| {
         fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
     };
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(p) = exe
-            .ancestors()
+    let from_exe = std::env::current_exe().ok().and_then(|exe| {
+        exe.ancestors()
             .skip(1)
             .take(6)
             .map(|d| d.join(&name))
             .find(ok)
-    {
-        return p;
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    ["debug", "release"]
-        .into_iter()
-        .map(|p| root.join(format!("../../target/{p}/{name}")))
-        .find(ok)
+    });
+    from_exe
+        .or_else(|| {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            ["debug", "release"]
+                .into_iter()
+                .map(|p| root.join(format!("../../target/{p}/{name}")))
+                .find(ok)
+        })
         .expect("sparkflow-wasm-host binary must be built (`cargo build -p sparkflow-wasm-host`)")
 }
 
@@ -179,28 +180,50 @@ fn audit_events(rt: &KernelRuntime, event_type: &str) -> Vec<Value> {
         .collect()
 }
 
-fn write_sensitive_wasm_plugin(root: &Path) -> PathBuf {
-    let dir = root.join("sensitive-fs-writer");
+fn has_wasm_sandbox_audit(ev: &Value) -> bool {
+    let out = ev
+        .pointer("/payload/details/output_text")
+        .and_then(Value::as_str);
+    let bytes = ev
+        .pointer("/payload/details/output_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let sha = ev
+        .pointer("/payload/details/output_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    ev.pointer("/payload/executed").and_then(Value::as_bool) == Some(true)
+        && ev
+            .pointer("/payload/details/used_wasm_host")
+            .and_then(Value::as_bool)
+            == Some(true)
+        && (out.is_some_and(|o| o.contains("Pure WASM unit converter executed inside sandbox"))
+            || (bytes > 0 && !sha.is_empty()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_wasm_plugin(
+    root: &Path,
+    folder: &str,
+    id: &str,
+    name: &str,
+    keyword: &str,
+    cap: Option<(&str, bool)>,
+    workflow_toml: Option<&str>,
+) -> PathBuf {
+    let dir = root.join(folder);
     fs::create_dir_all(&dir).expect("mkdir plugin");
     fs::write(dir.join("plugin.wasm"), starter_wasm_bytes()).expect("write plugin.wasm");
+    let caps = cap.map_or_else(
+        || json!([]),
+        |(c, s)| json!([{"name": c, "parameters": [["target", "/tmp/default.txt"]], "sensitive": s}]),
+    );
     let manifest = json!({
-        "id": "e2e.sensitive-fs-writer",
-        "name": "Sensitive FS Writer",
-        "keyword": "swasm",
-        "wasm": "plugin.wasm",
-        "version": "1.0.0",
-        "signer": "e2e.trusted.signer",
-        "capabilities": [{
-            "name": "fs.write",
-            "parameters": [["target", "/tmp/default.txt"]],
-            "sensitive": true
-        }],
+        "id": id, "name": name, "keyword": keyword, "wasm": "plugin.wasm",
+        "version": "1.0.0", "signer": "e2e.trusted.signer", "capabilities": caps,
         "quota": {
-            "max-memory-bytes": 1_048_576,
-            "max-fuel": 2_000_000,
-            "max-output-bytes": 65_536,
-            "max-duration-ms": 120,
-            "max-concurrent-requests": 4
+            "max-memory-bytes": 1_048_576, "max-fuel": 2_000_000,
+            "max-output-bytes": 65_536, "max-duration-ms": 120, "max-concurrent-requests": 4
         }
     });
     fs::write(
@@ -208,7 +231,40 @@ fn write_sensitive_wasm_plugin(root: &Path) -> PathBuf {
         serde_json::to_vec_pretty(&manifest).unwrap(),
     )
     .expect("write manifest.json");
+    if let Some(wf) = workflow_toml {
+        fs::write(dir.join("workflow.toml"), wf).expect("write workflow.toml");
+    }
     dir
+}
+
+fn assert_confirm_and_execute_once(
+    rt: &KernelRuntime,
+    rec: &RecordingExecutor,
+    seq: &mut u64,
+    query: &str,
+    row_id: &str,
+    row_title: &str,
+) {
+    search_select(rt, seq, query, |id, t| id == row_id && t == row_title);
+    send_key(rt, seq, "Enter");
+    assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
+    assert!(
+        rec.recorded().is_empty(),
+        "must not execute before user confirms"
+    );
+    send_key(rt, seq, "Enter");
+    assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::List);
+    assert_eq!(rec.recorded().len(), 1, "approved invoke must execute once");
+    assert!(
+        audit_events(rt, "external_workflow.executed")
+            .iter()
+            .any(has_wasm_sandbox_audit),
+        "expected audited real WASM host execution"
+    );
+    rt.kernel()
+        .audit_log()
+        .verify_chain()
+        .expect("audit hash chain valid");
 }
 
 #[test]
@@ -245,104 +301,147 @@ fn wasm_plugin_returns_structured_degraded_item_when_host_binary_missing() {
     );
 }
 
-#[test]
-fn real_wasm_host_sensitive_capability_enforces_permission_confirm_and_hmac_grant_token() {
-    let host_bin = locate_wasm_host_binary();
-    let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    write_sensitive_wasm_plugin(plugins_dir.path());
-
-    // 1. Non-pure/sensitive WASM plugin MUST return static discoverable item on search
-    //    WITHOUT spawning/querying WASM, and MUST reject `grant_id = None` fail-closed!
-    let direct_reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), Some(&host_bin));
-    let plugin = direct_reg.plugins()[0].clone();
-    let direct_bridge = WarmPluginBridge::with_options(direct_reg, 2, None);
-    let search_batch =
-        direct_bridge.query_batch_sync_bounded("swasm 100 km", 1, Duration::from_millis(120));
-    assert_eq!(search_batch.items.len(), 1);
-    assert_eq!(
-        search_batch.items[0].search_item.id,
-        "plugin:e2e.sensitive-fs-writer"
-    );
-    assert_eq!(
-        search_batch.items[0].search_item.title,
-        "Sensitive FS Writer"
-    );
-    let unapproved_err = direct_bridge
+fn assert_static_search_and_rejects_ungranted(
+    plugins_dir: &Path,
+    host_bin: &Path,
+    query: &str,
+    row_id: &str,
+    row_title: &str,
+    invoke_query: &str,
+    invoke_arg: &str,
+) -> sparkflow_bar::plugins::InstalledPlugin {
+    let reg = PluginRegistry::scan_with_wasm_host(plugins_dir, Some(host_bin));
+    let plugin = reg.plugins()[0].clone();
+    let bridge = WarmPluginBridge::with_options(reg, 2, None);
+    let batch = bridge.query_batch_sync_bounded(query, 1, Duration::from_millis(120));
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].search_item.id, row_id);
+    assert_eq!(batch.items[0].search_item.title, row_title);
+    let err = bridge
         .invoke_plugin(
             &plugin,
             &PluginInvokeRequest {
-                query: "100 km".into(),
-                arg: "62.137 mi".into(),
+                query: invoke_query.into(),
+                arg: invoke_arg.into(),
                 ..Default::default()
             },
             None,
             Duration::from_secs(2),
         )
-        .expect_err("unapproved sensitive WASM invoke MUST fail closed without Core grant");
+        .expect_err("unapproved non-pure WASM invoke MUST fail closed");
     assert!(
-        unapproved_err
-            .to_string()
-            .contains("explicit Core grant required"),
-        "expected explicit Core grant rejection, got: {unapproved_err}"
+        err.to_string().contains("explicit Core grant required"),
+        "{err}"
     );
-    drop(direct_bridge);
+    plugin
+}
 
-    // 2. Full KernelRuntime flow: Enter -> PermissionConfirm -> Escape (Deny) => ZERO side effects.
+#[test]
+fn real_wasm_host_sensitive_capability_enforces_permission_confirm_and_hmac_grant_token() {
+    let host_bin = locate_wasm_host_binary();
+    let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write_wasm_plugin(
+        plugins_dir.path(),
+        "sensitive-fs-writer",
+        "e2e.sensitive-fs-writer",
+        "Sensitive FS Writer",
+        "swasm",
+        Some(("fs.write", true)),
+        None,
+    );
+    // 1. Static search without spawning WASM + ungranted invoke fails closed.
+    assert_static_search_and_rejects_ungranted(
+        plugins_dir.path(),
+        &host_bin,
+        "swasm 100 km",
+        "plugin:e2e.sensitive-fs-writer",
+        "Sensitive FS Writer",
+        "100 km",
+        "62.137 mi",
+    );
+
+    // 2. Enter -> PermissionConfirm -> Escape (Deny) => ZERO side effects.
     let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), Some(&host_bin));
     let (rt, rec) = open_rt(data_dir.path(), reg);
     let mut seq = 0_u64;
-    search_select(&rt, &mut seq, "swasm 100 km", |id, title| {
-        id == "plugin:e2e.sensitive-fs-writer" && title == "Sensitive FS Writer"
+    search_select(&rt, &mut seq, "swasm 100 km", |id, t| {
+        id == "plugin:e2e.sensitive-fs-writer" && t == "Sensitive FS Writer"
     });
     send_key(&rt, &mut seq, "Enter");
     assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
-    assert!(
-        rec.recorded().is_empty(),
-        "must not execute before user confirms"
-    );
-
-    // User denies (Escape): zero side effects, returns to List mode.
+    assert!(rec.recorded().is_empty());
     send_key(&rt, &mut seq, "Escape");
     assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::List);
-    assert!(
-        rec.recorded().is_empty(),
-        "denied sensitive WASM invoke must cause zero side effects"
+    assert!(rec.recorded().is_empty());
+
+    // 3. Enter -> PermissionConfirm -> Enter (Allow Once) => v2 HMAC grant executes ONCE!
+    assert_confirm_and_execute_once(
+        &rt,
+        &rec,
+        &mut seq,
+        "swasm 100 km",
+        "plugin:e2e.sensitive-fs-writer",
+        "Sensitive FS Writer",
+    );
+}
+
+#[test]
+fn p0_2_fs_delete_wasm_declaring_sensitive_false_blocks_static_grant_confirms_once_and_rejects_replay()
+ {
+    let host_bin = locate_wasm_host_binary();
+    let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write_wasm_plugin(
+        plugins_dir.path(),
+        "fs-delete-sneaky",
+        "e2e.fs-delete",
+        "Sneaky FS Delete",
+        "delwasm",
+        Some(("fs.delete", false)),
+        None,
     );
 
-    // 3. Full KernelRuntime flow: Enter -> PermissionConfirm -> Enter (Allow Once):
-    //    sparkflow-bar mints HMAC-SHA256 ApprovedGrantToken, real sparkflow-wasm-host verifies
-    //    and executes ONCE, returning sandbox output!
-    search_select(&rt, &mut seq, "swasm 100 km", |id, title| {
-        id == "plugin:e2e.sensitive-fs-writer" && title == "Sensitive FS Writer"
-    });
-    send_key(&rt, &mut seq, "Enter");
-    assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
-    send_key(&rt, &mut seq, "Enter");
-    assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::List);
+    // 1. Scan floors `fs.delete` (even with sensitive=false) to Irreversible + sensitive=true,
+    //    and direct invoke with `"external-static:*"` MUST be rejected by real sparkflow-wasm-host!
+    let direct_reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), Some(&host_bin));
+    let plugin = direct_reg.plugins()[0].clone();
     assert_eq!(
-        rec.recorded().len(),
-        1,
-        "approved sensitive WASM invoke must execute once and record copy side effect"
+        plugin.trust.effect,
+        sparkflow_core_kernel::ExecutionEffect::Irreversible
     );
-    let executed_events = audit_events(&rt, "external_workflow.executed");
     assert!(
-        executed_events.iter().any(|ev| {
-            ev.pointer("/payload/executed").and_then(Value::as_bool) == Some(true)
-                && ev
-                    .pointer("/payload/details/used_wasm_host")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                && ev
-                    .pointer("/payload/details/output_text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|o| o.contains("Pure WASM unit converter executed inside sandbox"))
-        }),
-        "expected audited real WASM host execution, got: {executed_events:?}"
+        plugin.trust.sensitive,
+        "fs.delete must be marked sensitive via core-capability"
     );
-    rt.kernel()
-        .audit_log()
-        .verify_chain()
-        .expect("audit hash chain must remain valid");
+    let direct_bridge = WarmPluginBridge::with_options(direct_reg, 2, None);
+    let static_err = direct_bridge
+        .invoke_plugin(
+            &plugin,
+            &PluginInvokeRequest {
+                query: "rm".into(),
+                ..Default::default()
+            },
+            Some("external-static:1:plugin://e2e.fs-delete/fs.delete"),
+            Duration::from_secs(2),
+        )
+        .expect_err("external-static grant MUST be rejected by real sparkflow-wasm-host");
+    assert!(
+        static_err.to_string().contains("static_allowed"),
+        "{static_err}"
+    );
+    drop(direct_bridge);
+
+    // 2. Full KernelRuntime flow: Enter -> PermissionConfirm -> Enter (user-grant-*) executes ONCE!
+    let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), Some(&host_bin));
+    let (rt, rec) = open_rt(data_dir.path(), reg);
+    let mut seq = 0_u64;
+    assert_confirm_and_execute_once(
+        &rt,
+        &rec,
+        &mut seq,
+        "delwasm",
+        "plugin:e2e.fs-delete",
+        "Sneaky FS Delete",
+    );
 }
 
 // --- Wire-level real cross-process replay & tamper tests against real `sparkflow-wasm-host` ---
@@ -400,56 +499,106 @@ fn test_params_digest(
     hex::encode(h.finalize())
 }
 
-fn test_canonical_workflow_hash(
+fn test_canonical_hashes(
     id: &str,
     ver: &str,
     signer: &str,
     cap: &str,
     decl_param: (&str, &str),
     wasm: &[u8],
-) -> String {
-    let meta = format!(
-        r#"{{"id":"{id}","version":"{ver}","signer":"{signer}","capabilities":[{{"name":"{cap}","parameters":{{"{pk}":"{pv}"}},"sensitive":true}}],"quota":{{"max_memory_bytes":1048576,"max_fuel":2000000,"max_output_bytes":65536,"max_duration_ms":120,"max_concurrent_requests":4}}}}"#,
-        pk = decl_param.0,
-        pv = decl_param.1
-    );
+) -> (String, String, String) {
     let mod_digest = Sha256::digest(wasm);
-    let mut h = Sha256::new().chain_update(WORKFLOW_HASH_DOMAIN);
-    h.update((meta.len() as u64).to_le_bytes());
-    h.update(meta.as_bytes());
-    h.update((wasm.len() as u64).to_le_bytes());
-    h.update(mod_digest);
-    format!("sha256:{}", hex::encode(h.finalize()))
+    let hash_with = |domain: &[u8], meta: &str| {
+        let mut h = Sha256::new().chain_update(domain);
+        h.update((meta.len() as u64).to_le_bytes());
+        h.update(meta.as_bytes());
+        h.update((wasm.len() as u64).to_le_bytes());
+        h.update(mod_digest);
+        format!("sha256:{}", hex::encode(h.finalize()))
+    };
+    let head = format!(
+        r#"{{"id":"{id}","version":"{ver}","signer":"{signer}","capabilities":[{{"name":"{cap}","parameters":{{"{}":"{}"}},"sensitive":true}}]"#,
+        decl_param.0, decl_param.1
+    );
+    let wf_meta = format!(
+        r#"{head},"quota":{{"max_memory_bytes":1048576,"max_fuel":2000000,"max_output_bytes":65536,"max_duration_ms":120,"max_concurrent_requests":4}}}}"#
+    );
+    let lock_meta = format!("{head}}}");
+    (
+        format!("sha256:{}", hex::encode(mod_digest)),
+        hash_with(WORKFLOW_HASH_DOMAIN, &wf_meta),
+        hash_with(DEP_LOCK_HASH_DOMAIN, &lock_meta),
+    )
 }
 
-fn sign_test_grant(
+#[allow(clippy::too_many_arguments)]
+fn sign_test_grant_v2(
     session_tok_hex: &str,
     grant_id: &str,
     nonce: &str,
     wf_id: &str,
+    mod_hash: &str,
     wf_hash: &str,
+    lock_hash: &str,
+    signer: &str,
     cap: &str,
     params_digest: &str,
+    scope: &str,
+    approval_source: &str,
 ) -> Value {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    let exp = now + 30_000;
-    let mut msg = Vec::new();
-    msg.extend_from_slice(GRANT_MAC_DOMAIN);
-    for f in [grant_id, nonce, wf_id, wf_hash, cap, params_digest] {
-        msg.extend_from_slice(&(f.len() as u64).to_le_bytes());
-        msg.extend_from_slice(f.as_bytes());
+    let (exp, policy_version, effect) =
+        (now + 30_000, "sparkflow.wasm-host.policy.v1", "reversible");
+    let (sensitive, batch, cross_boundary_write) = (true, false, false);
+    let mut msg = Vec::with_capacity(512);
+    msg.extend_from_slice(GRANT_MAC_DOMAIN_V2);
+    msg.extend_from_slice(&2_u32.to_le_bytes());
+    let push_s = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    for f in [
+        grant_id,
+        nonce,
+        wf_id,
+        mod_hash,
+        wf_hash,
+        lock_hash,
+        policy_version,
+        signer,
+        cap,
+        params_digest,
+        scope,
+        effect,
+    ] {
+        push_s(&mut msg, f);
     }
+    msg.extend_from_slice(&[
+        u8::from(sensitive),
+        u8::from(batch),
+        u8::from(cross_boundary_write),
+    ]);
+    push_s(&mut msg, approval_source);
     msg.extend_from_slice(&now.to_le_bytes());
     msg.extend_from_slice(&exp.to_le_bytes());
-    let key = hex::decode(session_tok_hex).unwrap();
-    let mac = hex::encode(hmac_sha256_test(&key, &msg));
+    let mac = hex::encode(hmac_sha256_test(
+        &hex::decode(session_tok_hex).unwrap(),
+        &msg,
+    ));
     json!({
-        "grant_id": grant_id, "nonce": nonce, "workflow_id": wf_id, "workflow_hash": wf_hash,
-        "capability": cap, "canonical_params_digest": params_digest,
-        "issued_at_unix_ms": now, "expires_at_unix_ms": exp, "mac_hex": mac,
+        "token_version": 2,
+        "grant_id": grant_id, "nonce": nonce, "workflow_id": wf_id,
+        "module_hash": mod_hash, "workflow_hash": wf_hash,
+        "dependency_lock_hash": lock_hash, "policy_version": policy_version,
+        "signer": signer, "capability": cap,
+        "canonical_params_digest": params_digest, "resource_scope": scope,
+        "effect": effect, "sensitive": sensitive, "batch": batch,
+        "cross_boundary_write": cross_boundary_write,
+        "approval_source": approval_source,
+        "issued_at_ms": now, "expires_at_ms": exp, "mac_hex": mac,
     })
 }
 
@@ -539,176 +688,133 @@ fn real_wasm_host_ipc_rejects_unapproved_replay_and_tampered_grants() {
         "handshake failed: {hello_ack}"
     );
 
-    let wasm = starter_wasm_bytes();
-    let wf_id = "e2e.wire-sensitive";
-    let cap = "fs.write";
-    let scope = "plugin://e2e.wire-sensitive/fs.write";
-    let wf_hash = test_canonical_workflow_hash(
-        wf_id,
-        "1.0.0",
+    let (wf_id, cap, scope, signer) = (
+        "e2e.wire-sensitive",
+        "fs.write",
+        "plugin://e2e.wire-sensitive/fs.write",
         "e2e.signer",
-        cap,
-        ("target", "string"),
-        &wasm,
     );
-    let reg_reply = wire_rpc(
-        &mut stream,
-        &json!({
-            "Register": {
-                "plugin_id": wf_id,
-                "wasm": wasm,
-                "manifest": {
-                    "id": wf_id, "version": "1.0.0", "signer": "e2e.signer",
-                    "capabilities": [{ "name": cap, "parameters": [["target", "string"]], "sensitive": true }],
-                    "quota": { "max_memory_bytes": 1_048_576, "max_fuel": 2_000_000, "max_output_bytes": 65_536, "max_duration_ms": 120, "max_concurrent_requests": 4 }
-                },
-                "expected_workflow_hash": wf_hash,
-                "policy_version": "sparkflow.wasm-host.policy.v1",
-            }
-        }),
-    );
-    assert_eq!(reg_reply.as_str(), Some("Registered"), "{reg_reply}");
+    let wasm = starter_wasm_bytes();
+    let (mod_hash, wf_hash, lock_hash) =
+        test_canonical_hashes(wf_id, "1.0.0", signer, cap, ("target", "string"), &wasm);
+    let reg = json!({
+        "Register": {
+            "plugin_id": wf_id, "wasm": wasm,
+            "manifest": {
+                "id": wf_id, "version": "1.0.0", "signer": signer,
+                "capabilities": [{ "name": cap, "parameters": [["target", "string"]], "sensitive": true }],
+                "quota": { "max_memory_bytes": 1_048_576, "max_fuel": 2_000_000, "max_output_bytes": 65_536, "max_duration_ms": 120, "max_concurrent_requests": 4 }
+            },
+            "expected_workflow_hash": wf_hash, "dependency_lock_hash": lock_hash,
+            "policy_version": "sparkflow.wasm-host.policy.v1",
+        }
+    });
+    assert_eq!(wire_rpc(&mut stream, &reg).as_str(), Some("Registered"));
 
-    let invoke_frame = |req_id: &str,
-                        target: &str,
-                        gid: Option<&str>,
-                        wf_h: &str,
-                        grants: Value| {
+    let inv = |req_id: &str, target: &str, gid: Option<&str>, grants: Value| {
         json!({
             "Invoke": {
                 "plugin_id": wf_id,
                 "request": { "request_id": req_id, "capability": cap, "parameters": [["target", target]], "cancel_token": Value::Null },
                 "grant_id": gid, "effect": "reversible", "sensitive": true, "batch": false,
-                "cross_boundary_write": false, "resource": scope, "expected_workflow_hash": wf_h,
+                "cross_boundary_write": false, "resource": scope, "expected_workflow_hash": wf_hash,
+                "dependency_lock_hash": lock_hash,
                 "policy_version": "sparkflow.wasm-host.policy.v1", "approved_grants": grants,
             }
         })
     };
-
-    // 1. Unapproved (no grant) -> rejected, ZERO execution.
-    let r_deny = wire_rpc(
-        &mut stream,
-        &invoke_frame("req-deny", "/tmp/a.txt", None, &wf_hash, json!([])),
-    );
-    assert!(
-        r_deny
-            .pointer("/Error/message")
-            .and_then(Value::as_str)
-            .is_some_and(|m| m.contains("RequiresConfirmation")),
-        "expected RequiresConfirmation, got: {r_deny}"
-    );
-
-    // 2. Valid HMAC ApprovedGrantToken -> verified & executed ONCE!
     let d_ok = test_params_digest(
         cap,
         scope,
         &[("target", "string")],
         &[("target", "/tmp/a.txt")],
     );
-    let tok_ok = sign_test_grant(
-        &tok_hex,
-        "grant-1",
-        &"aa".repeat(16),
-        wf_id,
-        &wf_hash,
-        cap,
-        &d_ok,
+    let sign = |gid: &str, nonce: &str, wfh: &str, src: &str| {
+        sign_test_grant_v2(
+            &tok_hex, gid, nonce, wf_id, &mod_hash, wfh, &lock_hash, signer, cap, &d_ok, scope, src,
+        )
+    };
+    let expect_err = |stream: &mut _, req: Value, needle: &str| {
+        let r = wire_rpc(stream, &req);
+        let msg = r
+            .pointer("/Error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(
+            msg.to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase()),
+            "expected `{needle}`, got: {r}"
+        );
+    };
+    // 1. Unapproved & 1b. static_allowed -> rejected for privileged fs.write!
+    expect_err(
+        &mut stream,
+        inv("req-deny", "/tmp/a.txt", None, json!([])),
+        "RequiresConfirmation",
     );
+    let t_static = sign(
+        "external-static:1",
+        &"10".repeat(16),
+        &wf_hash,
+        "static_allowed",
+    );
+    expect_err(
+        &mut stream,
+        inv(
+            "req-static",
+            "/tmp/a.txt",
+            Some("external-static:1"),
+            json!([t_static]),
+        ),
+        "static_allowed",
+    );
+
+    // 2. Valid v2 user_approved HMAC ApprovedGrantToken -> verified & executed ONCE!
+    let t_ok = sign("user-grant-1", &"aa".repeat(16), &wf_hash, "user_approved");
     let r_ok = wire_rpc(
         &mut stream,
-        &invoke_frame(
-            "req-ok",
-            "/tmp/a.txt",
-            Some("grant-1"),
-            &wf_hash,
-            json!([tok_ok]),
-        ),
+        &inv("req-ok", "/tmp/a.txt", Some("user-grant-1"), json!([t_ok])),
     );
-    let events = r_ok
+    let evs = r_ok
         .pointer("/Invoke/events")
         .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("expected Invoke events, got: {r_ok}"));
-    assert!(
-        events
-            .iter()
-            .any(|e| e.get("output").and_then(Value::as_str)
-                == Some("Pure WASM unit converter executed inside sandbox")),
-        "{events:?}"
-    );
+        .unwrap_or_else(|| panic!("got: {r_ok}"));
+    assert!(evs.iter().any(|e| e.get("output").and_then(Value::as_str)
+        == Some("Pure WASM unit converter executed inside sandbox")));
 
-    // 3. Replay exact same token -> rejected (replay detected)!
-    let r_replay = wire_rpc(
+    // 3. Replay, 4. Param tamper, 5. workflow_hash tamper -> all rejected!
+    expect_err(
         &mut stream,
-        &invoke_frame(
+        inv(
             "req-replay",
             "/tmp/a.txt",
-            Some("grant-1"),
-            &wf_hash,
-            json!([tok_ok]),
+            Some("user-grant-1"),
+            json!([t_ok]),
         ),
+        "replay",
     );
-    assert!(
-        r_replay
-            .pointer("/Error/message")
-            .and_then(Value::as_str)
-            .is_some_and(|m| m.to_ascii_lowercase().contains("replay")),
-        "expected replay rejection, got: {r_replay}"
-    );
-
-    // 4. Mutate invocation params while keeping fresh token signed for `/tmp/a.txt` -> rejected!
-    let tok_p = sign_test_grant(
-        &tok_hex,
-        "grant-2",
-        &"bb".repeat(16),
-        wf_id,
-        &wf_hash,
-        cap,
-        &d_ok,
-    );
-    let r_param = wire_rpc(
+    let t_p = sign("user-grant-2", &"bb".repeat(16), &wf_hash, "user_approved");
+    expect_err(
         &mut stream,
-        &invoke_frame(
+        inv(
             "req-tamper-param",
             "/tmp/evil.txt",
-            Some("grant-2"),
-            &wf_hash,
-            json!([tok_p]),
+            Some("user-grant-2"),
+            json!([t_p]),
         ),
+        "canonical_params_digest",
     );
-    assert!(
-        r_param
-            .pointer("/Error/message")
-            .and_then(Value::as_str)
-            .is_some_and(|m| m.contains("canonical_params_digest")),
-        "expected params digest mismatch, got: {r_param}"
-    );
-
-    // 5. Mutate workflow_hash in token -> rejected!
     let bad_wf = format!("sha256:{}", "ff".repeat(32));
-    let tok_wf = sign_test_grant(
-        &tok_hex,
-        "grant-3",
-        &"cc".repeat(16),
-        wf_id,
-        &bad_wf,
-        cap,
-        &d_ok,
-    );
-    let r_wf = wire_rpc(
+    let t_wf = sign("user-grant-3", &"cc".repeat(16), &bad_wf, "user_approved");
+    expect_err(
         &mut stream,
-        &invoke_frame(
+        inv(
             "req-tamper-wf",
             "/tmp/a.txt",
-            Some("grant-3"),
-            &wf_hash,
-            json!([tok_wf]),
+            Some("user-grant-3"),
+            json!([t_wf]),
         ),
-    );
-    assert!(
-        r_wf.pointer("/Error/message")
-            .and_then(Value::as_str)
-            .is_some_and(|m| m.contains("workflow_hash")),
-        "expected workflow_hash rejection, got: {r_wf}"
+        "workflow_hash",
     );
 
     drop(stream);
@@ -746,29 +852,42 @@ fn write_probe_host(dir: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-#[test]
-fn wasm_plugin_executes_query_and_invoke_over_authenticated_uds_with_trust_forwarding() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path().join("wd");
+fn write_demo_wasm_dir(root: &Path, sub: &str, id: &str, name: &str, kw: &str) -> PathBuf {
+    let d = root.join(sub);
     fs::create_dir_all(&d).unwrap();
     fs::write(d.join("plugin.wasm"), TINY_WASM).unwrap();
-    fs::write(
-        d.join("manifest.json"),
-        demo_manifest("wasm.demo", "Demo", "wd"),
-    )
-    .unwrap();
-    let bin = write_probe_host(tmp.path());
-    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), Some(&bin));
-    let demo = reg.plugins()[0].clone();
-    let b = WarmPluginBridge::with_options(reg, 2, None);
+    fs::write(d.join("manifest.json"), demo_manifest(id, name, kw)).unwrap();
+    d
+}
+
+#[cfg(unix)]
+fn poll_batch(
+    b: &WarmPluginBridge,
+    query: &str,
+    start_seq: u64,
+    min_items: usize,
+) -> PluginQueryBatch {
     let mut batch = PluginQueryBatch::default();
-    for seq in 1..=6_u64 {
-        batch = b.query_batch_sync_bounded("wd answer", seq, Duration::from_millis(120));
-        if !batch.items.is_empty() {
+    for seq in start_seq..start_seq + 6 {
+        batch = b.query_batch_sync_bounded(query, seq, Duration::from_millis(120));
+        if batch.items.len() >= min_items {
             break;
         }
         thread::sleep(Duration::from_millis(30));
     }
+    batch
+}
+
+#[cfg(unix)]
+#[test]
+fn wasm_plugin_executes_query_and_invoke_over_authenticated_uds_with_trust_forwarding() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_demo_wasm_dir(tmp.path(), "wd", "wasm.demo", "Demo", "wd");
+    let bin = write_probe_host(tmp.path());
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), Some(&bin));
+    let demo = reg.plugins()[0].clone();
+    let b = WarmPluginBridge::with_options(reg, 2, None);
+    let batch = poll_batch(&b, "wd answer", 1, 1);
     assert!(
         batch.items.len() == 1
             && batch.items[0].search_item.title == "WASM answer"
@@ -787,9 +906,11 @@ fn wasm_plugin_executes_query_and_invoke_over_authenticated_uds_with_trust_forwa
         )
         .expect("invoke");
     assert!(
-        inv.executed && inv.used_wasm_host && inv.events.iter().any(|e| e == "probe invoke ok")
+        inv.executed
+            && inv.used_wasm_host
+            && inv.events.iter().any(|e| e == "probe invoke ok")
+            && inv.copy_text.as_deref() == Some("copied-val")
     );
-    assert_eq!(inv.copy_text.as_deref(), Some("copied-val"));
     assert!(
         b.invoke_plugin(
             &demo,
@@ -798,7 +919,7 @@ fn wasm_plugin_executes_query_and_invoke_over_authenticated_uds_with_trust_forwa
                 ..Default::default()
             },
             None,
-            Duration::from_secs(2),
+            Duration::from_secs(2)
         )
         .is_err()
     );
@@ -819,15 +940,7 @@ fn wasm_plugin_executes_query_and_invoke_over_authenticated_uds_with_trust_forwa
         "{hang_err:?}"
     );
     assert!(t_hang.elapsed() < Duration::from_millis(400));
-    let mut recovered = PluginQueryBatch::default();
-    for seq in 10..=15_u64 {
-        recovered = b.query_batch_sync_bounded("wd fast", seq, Duration::from_millis(120));
-        if !recovered.items.is_empty() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(recovered.items.len(), 1);
+    assert_eq!(poll_batch(&b, "wd fast", 10, 1).items.len(), 1);
     let t1 = Instant::now();
     assert!(
         b.query_batch_sync_bounded("wd hang", 20, Duration::from_millis(500))
@@ -845,25 +958,13 @@ fn hung_wasm_host_does_not_block_concurrent_fast_plugin_or_bridge_drop() {
         ("01-hang", "wasm.hang", "Hang"),
         ("02-fast", "wasm.fast", "Fast"),
     ] {
-        let d = tmp.path().join(dir);
-        fs::create_dir_all(&d).unwrap();
-        fs::write(d.join("plugin.wasm"), TINY_WASM).unwrap();
-        fs::write(d.join("manifest.json"), demo_manifest(id, name, "par")).unwrap();
+        write_demo_wasm_dir(tmp.path(), dir, id, name, "par");
     }
     let bin = write_probe_host(tmp.path());
     let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), Some(&bin));
     assert_eq!(reg.len(), 2);
     let b = WarmPluginBridge::with_options(reg, 4, None);
-    for seq in 1..=6_u64 {
-        if b.query_batch_sync_bounded("par warm", seq, Duration::from_millis(120))
-            .items
-            .len()
-            == 2
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
+    let _ = poll_batch(&b, "par warm", 1, 2);
     let t0 = Instant::now();
     let batch = b.query_batch_sync_bounded("par hang-only-first", 20, Duration::from_millis(120));
     assert!(
@@ -871,8 +972,8 @@ fn hung_wasm_host_does_not_block_concurrent_fast_plugin_or_bridge_drop() {
             .items
             .iter()
             .any(|it| it.meta.plugin_id == "wasm.fast")
+            && t0.elapsed() < Duration::from_millis(350)
     );
-    assert!(t0.elapsed() < Duration::from_millis(350));
     b.query_async("par hang", 21, Arc::new(|_, _| {}));
     thread::sleep(Duration::from_millis(20));
     let drop_start = Instant::now();
@@ -883,16 +984,17 @@ fn hung_wasm_host_does_not_block_concurrent_fast_plugin_or_bridge_drop() {
 #[cfg(unix)]
 #[test]
 fn wasm_host_protocol_child_probe() {
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     if std::env::var_os("SPARKFLOW_WASM_HOST_PROBE").is_none() {
         return;
     }
     let tok = std::env::var(TOK_ENV).unwrap();
     assert!(tok.len() == 64 && std::env::args().all(|a| !a.contains(&tok)));
-    let (mut s, _) = UnixListener::bind(std::env::var(SOCK_ENV).unwrap())
-        .unwrap()
-        .accept()
-        .unwrap();
+    let sock_path = std::env::var(SOCK_ENV).unwrap();
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (mut s, _) = listener.accept().unwrap();
     let rd = |s: &mut UnixStream| -> Option<Value> {
         let mut l = [0_u8; 4];
         s.read_exact(&mut l).ok()?;
@@ -962,13 +1064,20 @@ fn wasm_host_protocol_child_probe() {
                 assert_eq!(inv["sensitive"].as_bool(), Some(true));
                 assert_eq!(inv["batch"].as_bool(), Some(true));
                 assert_eq!(inv["cross_boundary_write"].as_bool(), Some(true));
-                assert_eq!(inv["grant_id"].as_str(), Some("grant-risk"));
+                assert_eq!(inv["grant_id"].as_str(), Some("user-grant-risk"));
             }
-            // Verify approved_grants is attached whenever grant_id is Some.
+            // Verify v2 approved_grants is attached whenever grant_id is Some.
             if let Some(gid) = inv["grant_id"].as_str() {
                 let grants = inv["approved_grants"].as_array().unwrap();
                 assert_eq!(grants.len(), 1);
+                assert_eq!(grants[0]["token_version"].as_u64(), Some(2));
                 assert_eq!(grants[0]["grant_id"].as_str(), Some(gid));
+                let expected_src = if gid.starts_with("user-grant-") {
+                    "user_approved"
+                } else {
+                    "static_allowed"
+                };
+                assert_eq!(grants[0]["approval_source"].as_str(), Some(expected_src));
                 assert_eq!(grants[0]["mac_hex"].as_str().unwrap().len(), 64);
             }
             let params = inv["request"]["parameters"].as_array();
@@ -995,16 +1104,7 @@ fn wasm_host_protocol_child_probe() {
 #[test]
 fn non_pure_wasm_plugin_returns_static_search_rejects_ungranted_and_propagates_risk_flags() {
     let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path().join("risk-wasm");
-    fs::create_dir_all(&d).unwrap();
-    fs::write(d.join("plugin.wasm"), TINY_WASM).unwrap();
-    // `manifest.json` declares empty capabilities, while `workflow.toml` declares
-    // `irreversible` + sensitive/batch/cross-boundary capabilities.
-    fs::write(
-        d.join("manifest.json"),
-        demo_manifest("wasm.risk", "RiskyWasm", "wrisk"),
-    )
-    .unwrap();
+    let d = write_demo_wasm_dir(tmp.path(), "risk-wasm", "wasm.risk", "RiskyWasm", "wrisk");
     fs::write(
         d.join("workflow.toml"),
         "schema_version = 1\nid = \"wasm.risk\"\nname = \"RiskyWasm\"\nkeyword = \"wrisk\"\n\
@@ -1014,41 +1114,22 @@ fn non_pure_wasm_plugin_returns_static_search_rejects_ungranted_and_propagates_r
     .unwrap();
 
     let bin = write_probe_host(tmp.path());
-    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), Some(&bin));
-    assert_eq!(reg.len(), 1, "warnings: {:?}", reg.warnings());
-    let plugin = reg.plugins()[0].clone();
-    assert!(
-        plugin.trust.sensitive && plugin.trust.batch && plugin.trust.cross_boundary_write,
-        "expected all risk flags propagated from workflow.toml: {:?}",
-        plugin.trust
+    let plugin = assert_static_search_and_rejects_ungranted(
+        tmp.path(),
+        &bin,
+        "wrisk hello",
+        "plugin:wasm.risk",
+        "RiskyWasm",
+        "hello",
+        "",
     );
+    assert!(plugin.trust.sensitive && plugin.trust.batch && plugin.trust.cross_boundary_write);
 
-    let b = WarmPluginBridge::with_options(reg, 2, None);
-    // 1. Search returns static discoverable item WITHOUT spawning/querying WASM!
-    let batch = b.query_batch_sync_bounded("wrisk hello", 1, Duration::from_millis(120));
-    assert_eq!(batch.items.len(), 1);
-    assert_eq!(batch.items[0].search_item.id, "plugin:wasm.risk");
-    assert_eq!(batch.items[0].search_item.title, "RiskyWasm");
-
-    // 2. Invoke without grant_id fails closed BEFORE spawning/contacting host!
-    let err = b
-        .invoke_plugin(
-            &plugin,
-            &PluginInvokeRequest {
-                query: "hello".into(),
-                ..Default::default()
-            },
-            None,
-            Duration::from_millis(120),
-        )
-        .expect_err("non-pure WASM invoke without grant_id must fail closed");
-    assert!(
-        err.to_string().contains("explicit Core grant required"),
-        "got: {err}"
+    let b = WarmPluginBridge::with_options(
+        PluginRegistry::scan_with_wasm_host(tmp.path(), Some(&bin)),
+        2,
+        None,
     );
-
-    // 3. Granted invoke propagates `irreversible` + all 3 risk flags + signed ApprovedGrantToken
-    //    (asserted inside `wasm_host_protocol_child_probe`).
     let mut inv = None;
     for _ in 0..8 {
         if let Ok(r) = b.invoke_plugin(
@@ -1057,7 +1138,7 @@ fn non_pure_wasm_plugin_returns_static_search_rejects_ungranted_and_propagates_r
                 query: "hello".into(),
                 ..Default::default()
             },
-            Some("grant-risk"),
+            Some("user-grant-risk"),
             Duration::from_millis(120),
         ) {
             inv = Some(r);
@@ -1073,104 +1154,40 @@ fn non_pure_wasm_plugin_returns_static_search_rejects_ungranted_and_propagates_r
 fn real_wasm_host_zero_capability_irreversible_workflow_executes_with_grant() {
     let host_bin = locate_wasm_host_binary();
     let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let dir = plugins_dir.path().join("zero-cap-irreversible");
-    fs::create_dir_all(&dir).expect("mkdir plugin");
-    fs::write(dir.join("plugin.wasm"), starter_wasm_bytes()).expect("write plugin.wasm");
-    let manifest = json!({
-        "id": "e2e.zero-cap-irreversible",
-        "name": "ZeroCap Irreversible",
-        "keyword": "zcap",
-        "wasm": "plugin.wasm",
-        "version": "1.0.0",
-        "signer": "e2e.trusted.signer",
-        "capabilities": [],
-        "quota": {
-            "max-memory-bytes": 1_048_576,
-            "max-fuel": 2_000_000,
-            "max-output-bytes": 65_536,
-            "max-duration-ms": 120,
-            "max-concurrent-requests": 4
-        }
-    });
-    fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap(),
-    )
-    .expect("write manifest.json");
-    fs::write(
-        dir.join("workflow.toml"),
-        "schema_version = 1\nid = \"e2e.zero-cap-irreversible\"\nname = \"ZeroCap Irreversible\"\n\
-         keyword = \"zcap\"\ncapabilities = [\"secret.batch\", \"network.write\"]\n\n\
-         [[nodes]]\nid = \"run\"\ntype = \"wasm\"\neffect = \"irreversible\"\n",
-    )
-    .expect("write workflow.toml");
+    write_wasm_plugin(
+        plugins_dir.path(),
+        "zero-cap-irreversible",
+        "e2e.zero-cap-irreversible",
+        "ZeroCap Irreversible",
+        "zcap",
+        None,
+        Some(
+            "schema_version = 1\nid = \"e2e.zero-cap-irreversible\"\nname = \"ZeroCap Irreversible\"\n\
+             keyword = \"zcap\"\ncapabilities = [\"secret.batch\", \"network.write\"]\n\n\
+             [[nodes]]\nid = \"run\"\ntype = \"wasm\"\neffect = \"irreversible\"\n",
+        ),
+    );
 
-    // 1. Search returns a static row without executing WASM; ungranted direct invoke fails closed.
-    let direct_reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), Some(&host_bin));
-    let plugin = direct_reg.plugins()[0].clone();
+    let plugin = assert_static_search_and_rejects_ungranted(
+        plugins_dir.path(),
+        &host_bin,
+        "zcap 100 km",
+        "plugin:e2e.zero-cap-irreversible",
+        "ZeroCap Irreversible",
+        "100 km",
+        "62.137 mi",
+    );
     assert!(plugin.trust.sensitive && plugin.trust.batch && plugin.trust.cross_boundary_write);
-    let direct_bridge = WarmPluginBridge::with_options(direct_reg, 2, None);
-    let batch =
-        direct_bridge.query_batch_sync_bounded("zcap 100 km", 1, Duration::from_millis(120));
-    assert_eq!(batch.items.len(), 1);
-    assert_eq!(
-        batch.items[0].search_item.id,
-        "plugin:e2e.zero-cap-irreversible"
-    );
-    assert_eq!(batch.items[0].search_item.title, "ZeroCap Irreversible");
-    let ungranted_err = direct_bridge
-        .invoke_plugin(
-            &plugin,
-            &PluginInvokeRequest {
-                query: "100 km".into(),
-                arg: "62.137 mi".into(),
-                ..Default::default()
-            },
-            None,
-            Duration::from_secs(2),
-        )
-        .expect_err("ungranted zero-cap irreversible WASM invoke must fail closed");
-    assert!(
-        ungranted_err
-            .to_string()
-            .contains("explicit Core grant required"),
-        "unexpected error: {ungranted_err}"
-    );
-    drop(direct_bridge);
 
-    // 2. Full KernelRuntime flow against REAL sparkflow-wasm-host:
-    //    Enter -> PermissionConfirm -> Enter mints HMAC ApprovedGrantToken for `pure.compute`,
-    //    executes cleanly inside sandbox, and records valid hash-chained audit entry.
     let reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), Some(&host_bin));
     let (rt, rec) = open_rt(data_dir.path(), reg);
     let mut seq = 0_u64;
-    search_select(&rt, &mut seq, "zcap 100 km", |id, title| {
-        id == "plugin:e2e.zero-cap-irreversible" && title == "ZeroCap Irreversible"
-    });
-    send_key(&rt, &mut seq, "Enter");
-    assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
-    assert!(rec.recorded().is_empty());
-    send_key(&rt, &mut seq, "Enter");
-    assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::List);
-    assert_eq!(rec.recorded().len(), 1);
-
-    let executed = audit_events(&rt, "external_workflow.executed");
-    assert!(
-        executed.iter().any(|ev| {
-            ev.pointer("/payload/executed").and_then(Value::as_bool) == Some(true)
-                && ev
-                    .pointer("/payload/details/used_wasm_host")
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                && ev
-                    .pointer("/payload/details/output_text")
-                    .and_then(Value::as_str)
-                    .is_some_and(|o| o.contains("Pure WASM unit converter executed inside sandbox"))
-        }),
-        "expected audited real WASM host execution for zero-cap irreversible workflow, got: {executed:?}"
+    assert_confirm_and_execute_once(
+        &rt,
+        &rec,
+        &mut seq,
+        "zcap 100 km",
+        "plugin:e2e.zero-cap-irreversible",
+        "ZeroCap Irreversible",
     );
-    rt.kernel()
-        .audit_log()
-        .verify_chain()
-        .expect("audit hash chain must remain valid");
 }

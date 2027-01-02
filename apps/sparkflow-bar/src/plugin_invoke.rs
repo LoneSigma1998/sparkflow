@@ -2,14 +2,19 @@
 //! verification), and real warm-path plugin invocation engine (`#![forbid(unsafe_code)]`).
 
 use std::collections::{BTreeMap, HashSet};
-#[cfg(test)]
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
-use sparkflow_core_kernel::{ExecutionEffect, WorkflowTrustMetadata};
+use sparkflow_core_kernel::{
+    ExecutionEffect, WorkflowTrustMetadata, capability_floor_effect,
+    is_inherently_sensitive_capability,
+};
+use sparkflow_core_protocol::decode_bounded_json;
 
 use crate::plugins::plugin_exec::{
     WfCap, WfRes, WorkflowToml, invoke_script_plugin, invoke_wasm_plugin,
@@ -26,17 +31,15 @@ use crate::plugins::plugin_integrity::{
 };
 use crate::plugins::{
     InstalledPlugin, MAX_ALFRED_ARG_ARRAY_LEN, MAX_ALFRED_VARIABLE_VALUE_BYTES,
-    MAX_ALFRED_VARIABLES, MAX_SCRIPT_TIMEOUT_MS, PluginArg, PluginError, PluginKind,
-    WarmPluginBridge, non_empty, parse_alfred_batch, read_bounded,
+    MAX_ALFRED_VARIABLES, MAX_MANIFEST_BYTES, MAX_SCRIPT_TIMEOUT_MS, PluginArg, PluginError,
+    PluginKind, WarmPluginBridge, non_empty, parse_alfred_batch, read_bounded,
 };
 
 pub(crate) const MAX_INVOKE_TIMEOUT_MS: u64 = MAX_SCRIPT_TIMEOUT_MS;
 const BUILTIN_SIGNER: &str = "sparkflow.builtin";
-const DEFAULT_WORKFLOW_SIGNER: &str = "sparkflow.local.workflow";
-const DEFAULT_WASM_SIGNER: &str = "sparkflow.local.wasm";
-const DEFAULT_SCRIPT_SIGNER: &str = "sparkflow.local.script";
 const DEFAULT_PLUGIN_POLICY: &str = "sparkflow.plugin.policy.v1";
 const DEFAULT_WASM_POLICY: &str = "sparkflow.wasm-host.policy.v1";
+const INSTALL_RECEIPT_FILE: &str = "sparkflow-receipt.json";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkflowCapabilityIr {
@@ -88,6 +91,7 @@ pub struct WorkflowIrMeta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageTrustInfo {
     pub signer: String,
+    pub verified_signature: bool,
     pub policy_version: String,
     pub workflow_spec_bytes: Vec<u8>,
     pub dependency_lock_metadata: Value,
@@ -177,7 +181,9 @@ impl InstalledPlugin {
         )
         .with_sensitive(self.trust.sensitive)
         .with_batch(self.trust.batch)
-        .with_cross_boundary_write(self.trust.cross_boundary_write))
+        .with_cross_boundary_write(self.trust.cross_boundary_write)
+        .with_capabilities(self.trust.capabilities.clone())
+        .with_verified_signature(self.trust.verified_signature))
     }
 
     /// Returns the plugin's highest declared effect class, canonical resource scope,
@@ -561,6 +567,7 @@ pub(crate) fn build_workflow_ir(
 #[allow(clippy::too_many_arguments)]
 fn finish_trust(
     signer: String,
+    verified_signature: bool,
     policy_version: String,
     workflow_spec_bytes: Vec<u8>,
     lock_hex: String,
@@ -571,9 +578,12 @@ fn finish_trust(
     plugin_id: &str,
     capabilities: Vec<String>,
     resources: Vec<String>,
-    effect: ExecutionEffect,
+    mut effect: ExecutionEffect,
     sensitive_claim: bool,
 ) -> PackageTrustInfo {
+    for cap in &capabilities {
+        effect = max_effect(effect, capability_floor_execution_effect(cap));
+    }
     let (sensitive, batch, cross_boundary_write) =
         classify_risk_flags(&capabilities, &resources, sensitive_claim);
     let (resolved_interpreter_path, resolved_interpreter_sha256, resolved_interpreter_identity) =
@@ -583,6 +593,7 @@ fn finish_trust(
         };
     PackageTrustInfo {
         signer,
+        verified_signature,
         policy_version,
         workflow_spec_bytes,
         dependency_lock_metadata: json!({
@@ -612,11 +623,13 @@ pub(crate) fn build_workflow_trust(
     script_path: Option<&Path>,
     has_exec: bool,
 ) -> Result<PackageTrustInfo, PluginError> {
-    let signer = validate_external_signer(ir.signer.as_deref(), DEFAULT_WORKFLOW_SIGNER)?;
+    validate_declared_signer(ir.signer.as_deref())?;
     let policy_version =
         validate_policy_version(ir.policy_version.as_deref(), DEFAULT_PLUGIN_POLICY)?;
     let mut tracked = vec![tracked_manifest("workflow.toml", &ir.raw_workflow_toml)];
     let mut absent = Vec::new();
+    let (signer, verified_signature) =
+        resolve_package_signer(dir, plugin_id, &mut tracked, &mut absent)?;
     let mut frozen_script_bytes = None;
     let mut script_filename = None;
     let mut resolved_interp = None;
@@ -667,6 +680,7 @@ pub(crate) fn build_workflow_trust(
     let effect = workflow_max_effect(ir, has_exec)?;
     Ok(finish_trust(
         signer,
+        verified_signature,
         policy_version,
         workflow_spec_bytes,
         lock_hex,
@@ -694,13 +708,17 @@ pub(crate) fn build_wasm_trust(
     has_top_level_exec: bool,
 ) -> Result<PackageTrustInfo, PluginError> {
     let signer_raw = non_empty(manifest_signer).or_else(|| wf_ir.and_then(|w| w.signer.as_deref()));
-    let signer = validate_external_signer(signer_raw, DEFAULT_WASM_SIGNER)?;
+    validate_declared_signer(signer_raw)?;
     let policy_version = validate_policy_version(
         wf_ir.and_then(|w| w.policy_version.as_deref()),
         DEFAULT_WASM_POLICY,
     )?;
     let rel_wasm = relative_package_path(dir, wasm_path)?;
     let wasm_bytes = read_bounded(dir, &rel_wasm, MAX_WASM_MODULE_BYTES)?;
+    let mut tracked = vec![tracked_manifest("manifest.json", manifest_bytes)];
+    let mut absent = Vec::new();
+    let (signer, verified_signature) =
+        resolve_package_signer(dir, plugin_id, &mut tracked, &mut absent)?;
     let (_, wasm_workflow_hash, _) =
         build_wasm_wire_manifest_and_hash(plugin_id, &signer, manifest_bytes, &wasm_bytes)?;
     let wasm_sha256 = sha256_hex(&wasm_bytes);
@@ -719,16 +737,12 @@ pub(crate) fn build_wasm_trust(
         wf_ir.and_then(|w| w.dependencies_lock_hash.as_deref()),
         &spec_bytes,
     )?;
-    let mut tracked = vec![
-        tracked_manifest("manifest.json", manifest_bytes),
-        FrozenFileDigest {
-            rel_path: rel_wasm,
-            sha256_hex: wasm_sha256,
-            max_bytes: MAX_WASM_MODULE_BYTES,
-            normalize_lf: false,
-        },
-    ];
-    let mut absent = Vec::new();
+    tracked.push(FrozenFileDigest {
+        rel_path: rel_wasm,
+        sha256_hex: wasm_sha256,
+        max_bytes: MAX_WASM_MODULE_BYTES,
+        normalize_lf: false,
+    });
     if let Some(ir) = wf_ir {
         tracked.push(tracked_manifest("workflow.toml", &ir.raw_workflow_toml));
     } else {
@@ -772,6 +786,7 @@ pub(crate) fn build_wasm_trust(
     };
     Ok(finish_trust(
         signer,
+        verified_signature,
         policy_version,
         spec_bytes,
         lock_hex,
@@ -799,7 +814,7 @@ pub(crate) fn build_script_trust(
     manifest_bytes: &[u8],
     script_path: &Path,
 ) -> Result<PackageTrustInfo, PluginError> {
-    let signer = validate_external_signer(manifest_signer, DEFAULT_SCRIPT_SIGNER)?;
+    validate_declared_signer(manifest_signer)?;
     let rel_script = relative_package_path(dir, script_path)?;
     let script_bytes = read_bounded(dir, &rel_script, MAX_SCRIPT_FILE_BYTES)?;
     let script_sha256 = sha256_hex(&script_bytes);
@@ -829,6 +844,8 @@ pub(crate) fn build_script_trust(
         },
     ];
     let mut absent = Vec::new();
+    let (signer, verified_signature) =
+        resolve_package_signer(dir, plugin_id, &mut tracked, &mut absent)?;
     push_lock_integrity(&mut tracked, &mut absent, lock_on_disk.as_deref());
     let integrity = PackageIntegrity {
         tracked_files: tracked,
@@ -856,6 +873,7 @@ pub(crate) fn build_script_trust(
     };
     Ok(finish_trust(
         signer,
+        verified_signature,
         DEFAULT_PLUGIN_POLICY.to_owned(),
         spec_bytes,
         lock_hex,
@@ -889,17 +907,106 @@ pub(crate) fn requires_core_grant(plugin: &InstalledPlugin) -> bool {
         || plugin.trust.cross_boundary_write
 }
 
-fn validate_external_signer(
-    raw: Option<&str>,
-    default_signer: &str,
-) -> Result<String, PluginError> {
-    let signer = non_empty(raw).unwrap_or(default_signer);
-    if signer == BUILTIN_SIGNER || signer.chars().any(char::is_control) || signer.len() > 256 {
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallReceiptRaw {
+    schema_version: u32,
+    plugin_id: String,
+    signer: String,
+    package_sha256: String,
+    algorithm: String,
+    key_id: String,
+    signature_hex: String,
+}
+
+fn validate_declared_signer(raw: Option<&str>) -> Result<(), PluginError> {
+    if let Some(signer) = non_empty(raw)
+        && (signer == BUILTIN_SIGNER
+            || signer.strip_prefix("unverified:") == Some(BUILTIN_SIGNER)
+            || signer.chars().any(char::is_control)
+            || signer.len() > 256)
+    {
         return Err(PluginError::InvalidManifest(format!(
             "disallowed external signer `{signer}`"
         )));
     }
-    Ok(signer.to_owned())
+    Ok(())
+}
+
+/// Resolves verified vs unverified-local package identity (`P1-19`).
+/// Never trusts raw unverified `manifest.signer` claims as publisher identity:
+/// without a cryptographically verified `sparkflow-receipt.json` signed by a
+/// trusted key, plugins receive `verified_signature = false` and explicit
+/// `unverified-local:<plugin_id>` identity.
+fn resolve_package_signer(
+    dir: &Path,
+    plugin_id: &str,
+    tracked: &mut Vec<FrozenFileDigest>,
+    absent: &mut Vec<String>,
+) -> Result<(String, bool), PluginError> {
+    let unverified = format!("unverified-local:{plugin_id}");
+    let receipt_path = dir.join(INSTALL_RECEIPT_FILE);
+    match fs::symlink_metadata(&receipt_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            absent.push(INSTALL_RECEIPT_FILE.into());
+            Ok((unverified, false))
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            Err(PluginError::UnsafePath(INSTALL_RECEIPT_FILE.into()))
+        }
+        Ok(_) => {
+            let bytes = read_bounded(dir, INSTALL_RECEIPT_FILE, MAX_MANIFEST_BYTES)?;
+            let receipt: InstallReceiptRaw = decode_bounded_json(&bytes, MAX_MANIFEST_BYTES)
+                .map_err(|e| {
+                    PluginError::InvalidManifest(format!("invalid install receipt: {e}"))
+                })?;
+            if receipt.schema_version != 1
+                || receipt.plugin_id != plugin_id
+                || receipt.signer.trim().is_empty()
+                || receipt.signer.trim() == BUILTIN_SIGNER
+                || receipt.package_sha256.trim().is_empty()
+                || receipt.algorithm != "ed25519"
+                || receipt.key_id.trim().is_empty()
+                || receipt.signature_hex.len() != 128
+                || !receipt.signature_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(PluginError::InvalidManifest(
+                    "malformed or mismatched sparkflow-receipt.json".into(),
+                ));
+            }
+            tracked.push(tracked_manifest(INSTALL_RECEIPT_FILE, &bytes));
+            // Fail closed: no trusted external store public keys are embedded in-binary,
+            // so an unverified receipt can never assert a verified publisher identity.
+            Ok((unverified, false))
+        }
+        Err(err) => Err(PluginError::Io(err)),
+    }
+}
+
+fn capability_floor_execution_effect_fallback(floor: impl serde::Serialize) -> ExecutionEffect {
+    match serde_json::to_value(floor)
+        .ok()
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("pure") => ExecutionEffect::Pure,
+        Some("reversible") => ExecutionEffect::Reversible,
+        Some("compensable") => ExecutionEffect::Compensable,
+        _ => ExecutionEffect::Irreversible,
+    }
+}
+
+pub(crate) fn capability_floor_execution_effect(cap: &str) -> ExecutionEffect {
+    let floor = capability_floor_effect(cap);
+    if floor == capability_floor_effect("") {
+        ExecutionEffect::Pure
+    } else if floor == capability_floor_effect("fs.delete") {
+        ExecutionEffect::Irreversible
+    } else if floor == capability_floor_effect("fs.write") {
+        ExecutionEffect::Reversible
+    } else {
+        capability_floor_execution_effect_fallback(floor)
+    }
 }
 
 fn validate_policy_version(raw: Option<&str>, default_policy: &str) -> Result<String, PluginError> {
@@ -939,26 +1046,21 @@ fn convert_res(res: &WfRes) -> WorkflowResourceIr {
 }
 
 fn collect_workflow_capabilities(ir: &WorkflowIrMeta) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for cap in &ir.capabilities {
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    let caps = ir
+        .capabilities
+        .iter()
+        .chain(ir.nodes.iter().flat_map(|n| &n.capabilities));
+    for cap in caps {
         if !cap.name.is_empty() && seen.insert(cap.name.clone()) {
             out.push(cap.name.clone());
-        }
-    }
-    for node in &ir.nodes {
-        for cap in &node.capabilities {
-            if !cap.name.is_empty() && seen.insert(cap.name.clone()) {
-                out.push(cap.name.clone());
-            }
         }
     }
     out
 }
 
 fn collect_workflow_resources(ir: &WorkflowIrMeta) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
     for res in &ir.resources {
         if !res.resource.is_empty() && seen.insert(res.resource.clone()) {
             out.push(res.resource.clone());
@@ -978,16 +1080,14 @@ fn parse_effect_str(raw: &str) -> Result<ExecutionEffect, PluginError> {
         ))),
     }
 }
-
-fn effect_rank(effect: ExecutionEffect) -> u8 {
-    match effect {
+fn effect_rank(e: ExecutionEffect) -> u8 {
+    match e {
         ExecutionEffect::Pure => 0,
         ExecutionEffect::Reversible => 1,
         ExecutionEffect::Compensable => 2,
         ExecutionEffect::Irreversible => 3,
     }
 }
-
 fn max_effect(a: ExecutionEffect, b: ExecutionEffect) -> ExecutionEffect {
     if effect_rank(b) > effect_rank(a) {
         b
@@ -1048,31 +1148,29 @@ fn classify_risk_flags(
     resources: &[String],
     sensitive_claim: bool,
 ) -> (bool, bool, bool) {
-    let mut sensitive = sensitive_claim;
-    let mut batch = false;
-    let mut cross_boundary = false;
+    let mut sensitive = sensitive_claim
+        || capabilities
+            .iter()
+            .any(|c| is_inherently_sensitive_capability(c));
+    let (mut batch, mut cross_boundary) = (false, false);
+    const SENS_KW: &[&str] = &["secret", "credential", "password"];
+    const CROSS_KW: &[&str] = &[
+        "network.write",
+        "net.http",
+        "net.socket",
+        "http.post",
+        "http.put",
+        "http.delete",
+        "fs.write",
+        "fs.delete",
+        "exfiltrat",
+        "publish",
+    ];
     for item in capabilities.iter().chain(resources.iter()) {
         let lower = item.to_ascii_lowercase();
-        if lower.contains("secret")
-            || lower.contains("keychain")
-            || lower.contains("credential")
-            || lower.contains("password")
-        {
-            sensitive = true;
-        }
-        if lower.contains("batch") {
-            batch = true;
-        }
-        if lower.contains("network.write")
-            || lower.contains("http.post")
-            || lower.contains("http.put")
-            || lower.contains("http.delete")
-            || lower.contains("fs.write")
-            || lower.contains("exfiltrat")
-            || lower.contains("publish")
-        {
-            cross_boundary = true;
-        }
+        sensitive |= SENS_KW.iter().any(|k| lower.contains(k));
+        batch |= lower.contains("batch");
+        cross_boundary |= CROSS_KW.iter().any(|k| lower.contains(k));
     }
     (sensitive, batch, cross_boundary)
 }
