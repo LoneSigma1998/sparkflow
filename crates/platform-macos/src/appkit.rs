@@ -6,22 +6,23 @@ use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
-    NSBackingStoreType, NSColor, NSImageScaling, NSImageView, NSRunningApplication, NSStatusItem,
-    NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
-    NSWorkspace,
+    NSBackingStoreType, NSColor, NSImage, NSImageScaling, NSImageView, NSRunningApplication,
+    NSStatusItem, NSTextAlignment, NSTextField, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use sparkflow_ui_protocol::{
     Component, KeyboardMode, ListItem, StatusState, UiIntent, UiIntentKind, UiStateSnapshot,
 };
 
+use crate::asset_loader::{MAX_CACHED_PREVIEWS, MacAssetLoader, RedrawCallback};
 use crate::clipboard_monitor::{
     ClipboardMonitor, DEFAULT_CLIPBOARD_POLL_INTERVAL_SECS, record_previous_app_pid,
 };
@@ -30,13 +31,14 @@ use crate::events::{
     EventMonitor, dismiss_intent, install_keyboard_monitor, open_studio_intent, search_intent,
 };
 use crate::hotkey::GlobalHotKey;
-use crate::icons::native::NativeIconResolver;
+use crate::icons::{BoundedIconCache, native::NativeIconResolver};
 use crate::layout::{DEFAULT_VISIBLE_ROWS, PanelLayout, ViewportWindow};
 use crate::metrics::RenderMetrics;
 use crate::preview::layout_chip_bar;
 use crate::render_helpers::*;
 use crate::shortcuts::{
-    KeyAction, extract_copy_text, format_hotkey_display, is_executable_key_action,
+    KeyAction, QuickSelectResolution, extract_copy_text, format_hotkey_display,
+    is_executable_key_action, quick_select_digit_from_key, resolve_viewport_quick_select,
 };
 use crate::smart_controls::{
     ButtonTarget, ButtonTargetRegistry, PermissionDecisionTarget, collect_left_rail_chips,
@@ -73,7 +75,11 @@ pub(crate) struct RenderState {
     pub(crate) search_focused: Rc<Cell<bool>>,
     pub(crate) theme_mode: ThemeMode,
     pub(crate) viewport: RefCell<ViewportWindow>,
+    pub(crate) rendered_sequence: Cell<u64>,
     pub(crate) icons: RefCell<NativeIconResolver>,
+    pub(crate) asset_loader: Arc<MacAssetLoader>,
+    pub(crate) preview_images: RefCell<BoundedIconCache<Retained<NSImage>>>,
+    pub(crate) asset_redraw: RefCell<RedrawCallback>,
     pub(crate) button_targets: Rc<RefCell<ButtonTargetRegistry>>,
 }
 
@@ -552,6 +558,8 @@ fn build_interactive_session(
         });
         let completion = make_main_refresh(Rc::clone(&refresh), mtm);
         *refresh_slot.borrow_mut() = Some(Arc::clone(&completion));
+        let asset_redraw = make_coalesced_redraw(Arc::clone(&completion));
+        *session.state.asset_redraw.borrow_mut() = asset_redraw;
 
         let source_for_context = Arc::clone(&source);
         let current_key_context: Rc<dyn Fn() -> (KeyboardMode, bool)> = Rc::new(move || {
@@ -560,6 +568,7 @@ fn build_interactive_session(
         });
 
         let panel_for_keys = session.panel.clone();
+        let state_for_keys = Rc::clone(&session.state);
         let search_for_keys = session.state.search.clone();
         let focused_for_keys = Rc::clone(&session.state.search_focused);
         let hint_for_keys = session.state.hint.clone();
@@ -579,6 +588,55 @@ fn build_interactive_session(
             match key_action {
                 KeyAction::PassThrough => {}
                 KeyAction::KeyPress(key) => {
+                    if let Some(digit) = quick_select_digit_from_key(key) {
+                        let latest = source_for_keys();
+                        let viewport = *state_for_keys.viewport.borrow();
+                        let rendered_seq = state_for_keys.rendered_sequence.get();
+                        match resolve_viewport_quick_select(
+                            &latest,
+                            Some(rendered_seq),
+                            viewport,
+                            digit,
+                        ) {
+                            QuickSelectResolution::SmartClipboardCategory(cat_key) => {
+                                sink_for_keys(
+                                    UiIntent::new(
+                                        next(),
+                                        UiIntentKind::KeyPress {
+                                            key: cat_key.into(),
+                                        },
+                                    ),
+                                    Arc::clone(&completion_for_keys),
+                                );
+                            }
+                            QuickSelectResolution::ExecuteItem {
+                                global_index,
+                                item_id,
+                            } => {
+                                pending_for_keys.set(true);
+                                sink_for_keys(
+                                    UiIntent::new(
+                                        next(),
+                                        UiIntentKind::Select {
+                                            index: global_index,
+                                        },
+                                    ),
+                                    Arc::new(|| {}),
+                                );
+                                sink_for_keys(
+                                    UiIntent::new(
+                                        next(),
+                                        UiIntentKind::Execute {
+                                            workflow_id: item_id,
+                                        },
+                                    ),
+                                    Arc::clone(&completion_for_keys),
+                                );
+                            }
+                            QuickSelectResolution::Ignore => {}
+                        }
+                        return;
+                    }
                     if is_executable_key_action(key_action) {
                         pending_for_keys.set(true);
                     }
@@ -671,6 +729,24 @@ fn make_main_refresh(refresh: RefreshSink, mtm: MainThreadMarker) -> RefreshCall
     })
 }
 
+fn make_coalesced_redraw(refresh: RefreshCallback) -> RedrawCallback {
+    let pending = Arc::new(AtomicBool::new(false));
+    Arc::new(move || {
+        if pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let pending_clear = Arc::clone(&pending);
+        let refresh = Arc::clone(&refresh);
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            pending_clear.store(false, Ordering::Release);
+            refresh();
+        });
+    })
+}
+
 fn make_session(
     snapshot: &UiStateSnapshot,
     mode: RenderMode,
@@ -754,7 +830,11 @@ fn make_session(
         search_focused: Rc::new(Cell::new(false)),
         theme_mode,
         viewport: RefCell::new(ViewportWindow::default_plain_surface()),
+        rendered_sequence: Cell::new(snapshot.sequence),
         icons: RefCell::new(NativeIconResolver::new()),
+        asset_loader: Arc::new(MacAssetLoader::new()),
+        preview_images: RefCell::new(BoundedIconCache::new(MAX_CACHED_PREVIEWS)),
+        asset_redraw: RefCell::new(Arc::new(|| {})),
         button_targets,
     });
     refresh_session(&state, snapshot, mode, mtm);
@@ -826,15 +906,21 @@ pub(crate) fn refresh_session(
         target_obj,
         mtm,
     );
-    render_list(state, snapshot, theme, mtm);
+    let redraw_cb = Arc::clone(&state.asset_redraw.borrow());
+    render_list(state, snapshot, theme, &redraw_cb, mtm);
+    let mut preview_images = state.preview_images.borrow_mut();
     render_right(
         &state.right,
         snapshot,
         theme,
         &mut registry,
         target_obj,
+        &state.asset_loader,
+        &mut preview_images,
+        &redraw_cb,
         mtm,
     );
+    drop(preview_images);
     render_footer(&state.footer, snapshot, theme, mtm);
     drop(registry);
     if snapshot.keyboard.mode == KeyboardMode::List
@@ -853,8 +939,10 @@ fn render_list(
     state: &RenderState,
     snapshot: &UiStateSnapshot,
     theme: PlainSurfaceTheme,
+    on_ready_redraw: &RedrawCallback,
     mtm: MainThreadMarker,
 ) {
+    state.rendered_sequence.set(snapshot.sequence);
     let container = &state.left;
     let chips = collect_left_rail_chips(&snapshot.root);
     let chip_layout = layout_chip_bar(
@@ -924,6 +1012,8 @@ fn render_list(
             title,
             detail.map(|item| item.common.id.as_str()),
             detail.and_then(|item| item.subtitle.as_deref()),
+            &state.asset_loader,
+            on_ready_redraw,
         ) {
             let icon = NSImageView::initWithFrame(
                 NSImageView::alloc(mtm),

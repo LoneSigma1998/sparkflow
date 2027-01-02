@@ -1,0 +1,589 @@
+//! Bounded off-main-thread asset loader for macOS icons and media previews.
+//!
+//! Enforces the Hot Path invariant (`AGENTS.md` §1): the AppKit UI thread MUST
+//! NEVER call `Path::exists()`, `fs::metadata()`, `NSWorkspace::iconForFile`,
+//! or `NSImage::initWithContentsOfFile`. Instead, the UI thread calls
+//! [`MacAssetLoader::lookup_or_enqueue`], which only checks bounded in-memory
+//! LRU caches and performs a non-blocking `try_send` to a dedicated
+//! low-priority background thread. When an asset finishes loading, the
+//! background thread populates the cache and invokes the redraw callback.
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component as PathComponent, Path};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use crate::icons::BoundedIconCache;
+use crate::preview::{
+    MediaPreviewTarget, has_disallowed_symlink, validate_local_image_source_with_limit,
+};
+
+/// Bounded request queue depth between the UI thread and the background loader.
+pub const MAX_PENDING_ASSETS: usize = 64;
+/// Bounded LRU cache capacity for decoded native file/app icons.
+pub const MAX_CACHED_ICONS: usize = 256;
+/// Bounded LRU cache capacity for decoded local media previews.
+pub const MAX_CACHED_PREVIEWS: usize = 32;
+/// Hard file-size ceiling for background-loaded media preview images (10 MiB).
+pub const MAX_ASSET_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+
+const ASSET_LOADER_THREAD_NAME: &str = "sparkflow-macos-asset-loader";
+
+/// Callback invoked by the background thread when an asset becomes ready in cache.
+pub type RedrawCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Cache key identifying a native asset loaded off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AssetKey {
+    /// Local filesystem or `.app` bundle path whose OS icon should be loaded.
+    FileIcon(String),
+    /// Local image preview source path and MIME type.
+    MediaPreview { source: String, mime_type: String },
+}
+
+impl AssetKey {
+    fn cache_key(&self) -> String {
+        match self {
+            Self::FileIcon(path) => path.clone(),
+            Self::MediaPreview { source, mime_type } => format!("{mime_type}\0{source}"),
+        }
+    }
+}
+
+/// Cached output produced by the background asset loader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadedAsset {
+    /// Validated encoded image bytes (PNG/TIFF/etc.) ready for in-memory decoding.
+    Bytes(Arc<[u8]>),
+    /// Asset is missing, symlinked, oversized, or unsupported.
+    Unavailable,
+}
+
+/// Immediate, non-blocking result returned to the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetLookup {
+    /// Asset bytes are ready in memory for immediate zero-I/O rendering.
+    Ready(Arc<[u8]>),
+    /// Asset is queued or in-flight on the background thread; render fallback now.
+    Pending,
+    /// Asset was already checked off-thread and is unavailable; render fallback.
+    Unavailable,
+}
+
+struct AssetRequest {
+    key: AssetKey,
+    on_ready_redraw: RedrawCallback,
+}
+
+struct AssetCacheState {
+    icons: BoundedIconCache<LoadedAsset>,
+    previews: BoundedIconCache<LoadedAsset>,
+    in_flight: HashSet<AssetKey>,
+}
+
+impl AssetCacheState {
+    fn new(icon_cap: usize, preview_cap: usize) -> Self {
+        Self {
+            icons: BoundedIconCache::new(icon_cap),
+            previews: BoundedIconCache::new(preview_cap),
+            in_flight: HashSet::with_capacity(MAX_PENDING_ASSETS.min(64)),
+        }
+    }
+
+    fn get(&mut self, key: &AssetKey) -> Option<LoadedAsset> {
+        let k = key.cache_key();
+        match key {
+            AssetKey::FileIcon(_) => self.icons.get(&k).cloned(),
+            AssetKey::MediaPreview { .. } => self.previews.get(&k).cloned(),
+        }
+    }
+
+    fn insert(&mut self, key: &AssetKey, value: LoadedAsset) {
+        let k = key.cache_key();
+        match key {
+            AssetKey::FileIcon(_) => self.icons.insert(k, value),
+            AssetKey::MediaPreview { .. } => self.previews.insert(k, value),
+        }
+    }
+}
+
+/// Dedicated background asset loader ensuring zero synchronous filesystem I/O
+/// on the macOS AppKit UI thread.
+pub struct MacAssetLoader {
+    cache: Arc<Mutex<AssetCacheState>>,
+    sender: Mutex<Option<SyncSender<AssetRequest>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Default for MacAssetLoader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MacAssetLoader {
+    /// Spawns a bounded low-priority background loader using the native macOS
+    /// filesystem/AppKit asset loader.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_loader(
+            MAX_CACHED_ICONS,
+            MAX_CACHED_PREVIEWS,
+            MAX_PENDING_ASSETS,
+            Arc::new(load_asset_background),
+        )
+    }
+
+    /// Spawns a loader with custom cache capacities, queue bound, and loader
+    /// backend (used by deterministic unit tests).
+    #[must_use]
+    pub fn with_loader<F>(
+        icon_capacity: usize,
+        preview_capacity: usize,
+        queue_capacity: usize,
+        loader: Arc<F>,
+    ) -> Self
+    where
+        F: Fn(&AssetKey) -> LoadedAsset + Send + Sync + 'static,
+    {
+        let cache = Arc::new(Mutex::new(AssetCacheState::new(
+            icon_capacity.max(1),
+            preview_capacity.max(1),
+        )));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<AssetRequest>(queue_capacity.max(1));
+
+        let worker_cache = Arc::clone(&cache);
+        let worker_stop = Arc::clone(&stop);
+        let spawn_result = thread::Builder::new()
+            .name(ASSET_LOADER_THREAD_NAME.to_owned())
+            .spawn(move || {
+                set_low_priority_qos();
+                while let Ok(request) = rx.recv() {
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let loaded = loader(&request.key);
+                    let is_ready = matches!(loaded, LoadedAsset::Bytes(_));
+                    {
+                        let mut state = worker_cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state.in_flight.remove(&request.key);
+                        state.insert(&request.key, loaded);
+                    }
+                    if is_ready && !worker_stop.load(Ordering::Acquire) {
+                        (request.on_ready_redraw)();
+                    }
+                }
+            });
+
+        let sender = match spawn_result {
+            Ok(_handle) => Some(tx),
+            Err(error) => {
+                eprintln!("sparkflow-platform-macos: failed to spawn asset loader thread: {error}");
+                None
+            }
+        };
+
+        Self {
+            cache,
+            sender: Mutex::new(sender),
+            stop,
+        }
+    }
+
+    /// Looks up `key` purely in memory and, on cache miss, enqueues a
+    /// non-blocking background load request.
+    ///
+    /// Strictly non-blocking: performs ZERO filesystem I/O, ZERO disk metadata
+    /// checks, and ZERO synchronous AppKit file decoding.
+    #[must_use]
+    pub fn lookup_or_enqueue(
+        &self,
+        key: &AssetKey,
+        on_ready_redraw: RedrawCallback,
+    ) -> AssetLookup {
+        {
+            let mut state = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(hit) = state.get(key) {
+                return match hit {
+                    LoadedAsset::Bytes(bytes) => AssetLookup::Ready(bytes),
+                    LoadedAsset::Unavailable => AssetLookup::Unavailable,
+                };
+            }
+            if state.in_flight.contains(key) {
+                return AssetLookup::Pending;
+            }
+            if state.in_flight.len() >= MAX_PENDING_ASSETS {
+                return AssetLookup::Pending;
+            }
+            state.in_flight.insert(key.clone());
+        }
+
+        let send_result = {
+            let guard = self
+                .sender
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match guard.as_ref() {
+                Some(tx) => tx.try_send(AssetRequest {
+                    key: key.clone(),
+                    on_ready_redraw,
+                }),
+                None => Err(TrySendError::Disconnected(AssetRequest {
+                    key: key.clone(),
+                    on_ready_redraw,
+                })),
+            }
+        };
+
+        if send_result.is_err() {
+            let mut state = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.in_flight.remove(key);
+        }
+        AssetLookup::Pending
+    }
+
+    /// Returns the number of cached icon entries (for diagnostics and tests).
+    #[cfg(test)]
+    pub(crate) fn cached_icon_count(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .icons
+            .len()
+    }
+
+    /// Returns the number of cached media preview entries (for diagnostics and tests).
+    #[cfg(test)]
+    pub(crate) fn cached_preview_count(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .previews
+            .len()
+    }
+}
+
+impl Drop for MacAssetLoader {
+    fn drop(&mut self) {
+        // Never block or join on the UI thread: signal stop and close the channel
+        // so the low-priority background thread exits cleanly on its own.
+        self.stop.store(true, Ordering::Release);
+        let mut guard = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take();
+    }
+}
+
+fn set_low_priority_qos() {
+    #[cfg(target_os = "macos")]
+    {
+        // QOS_CLASS_UTILITY (0x11): keeps asset I/O off the UI priority band.
+        const QOS_CLASS_UTILITY: u32 = 0x11;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+        }
+        // SAFETY: Setting the current background thread's QoS class is safe.
+        unsafe {
+            let _ = pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        }
+    }
+}
+
+/// Validates a candidate icon path on the background thread (absolute, no `..`,
+/// no null bytes, non-symlink/non-reparse, and exists on disk).
+fn validate_icon_path_off_thread(raw_path: &str) -> Option<&Path> {
+    if raw_path.is_empty() || raw_path.contains('\0') {
+        return None;
+    }
+    let path = Path::new(raw_path);
+    if !path.is_absolute() {
+        return None;
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, PathComponent::ParentDir))
+    {
+        return None;
+    }
+    if has_disallowed_symlink(path) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    Some(path)
+}
+
+fn load_asset_background(key: &AssetKey) -> LoadedAsset {
+    match key {
+        AssetKey::FileIcon(path) => load_file_icon_background(path),
+        AssetKey::MediaPreview { source, mime_type } => {
+            load_media_preview_background(source, mime_type)
+        }
+    }
+}
+
+fn load_media_preview_background(source: &str, mime_type: &str) -> LoadedAsset {
+    let MediaPreviewTarget::LocalImage(canonical_path) =
+        validate_local_image_source_with_limit(source, mime_type, MAX_ASSET_IMAGE_BYTES)
+    else {
+        return LoadedAsset::Unavailable;
+    };
+    let Ok(file) = File::open(&canonical_path) else {
+        return LoadedAsset::Unavailable;
+    };
+    let Ok(meta) = file.metadata() else {
+        return LoadedAsset::Unavailable;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ASSET_IMAGE_BYTES {
+        return LoadedAsset::Unavailable;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
+    if file
+        .take(MAX_ASSET_IMAGE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return LoadedAsset::Unavailable;
+    }
+    if buf.is_empty() || (buf.len() as u64) > MAX_ASSET_IMAGE_BYTES {
+        return LoadedAsset::Unavailable;
+    }
+    LoadedAsset::Bytes(Arc::from(buf))
+}
+
+#[cfg(target_os = "macos")]
+fn load_file_icon_background(path_str: &str) -> LoadedAsset {
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSSize, NSString};
+
+    let Some(valid_path) = validate_icon_path_off_thread(path_str) else {
+        return LoadedAsset::Unavailable;
+    };
+    let Some(path_utf8) = valid_path.to_str() else {
+        return LoadedAsset::Unavailable;
+    };
+
+    autoreleasepool(|_| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        let image = workspace.iconForFile(&NSString::from_str(path_utf8));
+        // Request crisp 2x Retina 36x36px representation for 18pt icon slots.
+        image.setSize(NSSize::new(36.0, 36.0));
+        let Some(tiff_data) = image.TIFFRepresentation() else {
+            return LoadedAsset::Unavailable;
+        };
+        let bytes = tiff_data.to_vec();
+        if bytes.is_empty() || (bytes.len() as u64) > MAX_ASSET_IMAGE_BYTES {
+            return LoadedAsset::Unavailable;
+        }
+        LoadedAsset::Bytes(Arc::from(bytes))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_file_icon_background(path_str: &str) -> LoadedAsset {
+    if validate_icon_path_off_thread(path_str).is_none() {
+        return LoadedAsset::Unavailable;
+    }
+    LoadedAsset::Unavailable
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn ui_lookup_returns_immediately_without_blocking_and_populates_async() {
+        let loader_thread_id = Arc::new(Mutex::new(None));
+        let loader_tid_clone = Arc::clone(&loader_thread_id);
+        let ui_tid = thread::current().id();
+
+        let loader = MacAssetLoader::with_loader(
+            MAX_CACHED_ICONS,
+            MAX_CACHED_PREVIEWS,
+            MAX_PENDING_ASSETS,
+            Arc::new(move |key: &AssetKey| {
+                *loader_tid_clone.lock().expect("lock") = Some(thread::current().id());
+                // Simulate slow disk I/O on the background thread.
+                thread::sleep(Duration::from_millis(60));
+                match key {
+                    AssetKey::FileIcon(path) => {
+                        LoadedAsset::Bytes(Arc::from(format!("icon:{path}").into_bytes()))
+                    }
+                    AssetKey::MediaPreview { source, .. } => {
+                        LoadedAsset::Bytes(Arc::from(format!("img:{source}").into_bytes()))
+                    }
+                }
+            }),
+        );
+
+        let ready = Arc::new((Mutex::new(false), Condvar::new()));
+        let ready_cb_state = Arc::clone(&ready);
+        let redraw_count = Arc::new(AtomicUsize::new(0));
+        let redraw_count_cb = Arc::clone(&redraw_count);
+        let on_ready: RedrawCallback = Arc::new(move || {
+            redraw_count_cb.fetch_add(1, Ordering::AcqRel);
+            let (lock, cvar) = &*ready_cb_state;
+            *lock.lock().expect("lock") = true;
+            cvar.notify_all();
+        });
+
+        let key = AssetKey::FileIcon("/Applications/Safari.app".to_owned());
+        let started = Instant::now();
+        let first = loader.lookup_or_enqueue(&key, Arc::clone(&on_ready));
+        let ui_elapsed = started.elapsed();
+
+        assert_eq!(first, AssetLookup::Pending);
+        assert!(
+            ui_elapsed < Duration::from_millis(10),
+            "UI lookup must return immediately (< 10ms), took {ui_elapsed:?}"
+        );
+
+        // Duplicate UI lookup while in-flight also returns immediately without re-enqueueing.
+        let dup_started = Instant::now();
+        assert_eq!(
+            loader.lookup_or_enqueue(&key, Arc::clone(&on_ready)),
+            AssetLookup::Pending
+        );
+        assert!(dup_started.elapsed() < Duration::from_millis(5));
+
+        // Wait for background completion.
+        let (lock, cvar) = &*ready;
+        let guard = lock.lock().expect("lock");
+        let (guard, timeout) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(2), |done| !*done)
+            .expect("wait");
+        assert!(
+            !timeout.timed_out() && *guard,
+            "asset loader never finished"
+        );
+        assert_eq!(redraw_count.load(Ordering::Acquire), 1);
+
+        // Verify loading ran off the UI thread.
+        let bg_tid = loader_thread_id
+            .lock()
+            .expect("lock")
+            .expect("worker thread id recorded");
+        assert_ne!(bg_tid, ui_tid);
+
+        // Subsequent UI lookup hits the in-memory cache immediately.
+        let hit_started = Instant::now();
+        let second = loader.lookup_or_enqueue(&key, on_ready);
+        assert!(hit_started.elapsed() < Duration::from_millis(1));
+        assert_eq!(
+            second,
+            AssetLookup::Ready(Arc::from(b"icon:/Applications/Safari.app".as_slice()))
+        );
+    }
+
+    #[test]
+    fn background_preview_loader_enforces_10mib_and_non_symlink_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "sparkflow-asset-loader-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let valid_png = dir.join("ok.png");
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        fs::write(&valid_png, png_bytes).expect("write png");
+
+        let oversized = dir.join("big.png");
+        let f = File::create(&oversized).expect("create oversized");
+        f.set_len(MAX_ASSET_IMAGE_BYTES + 1).expect("set len");
+        drop(f);
+
+        assert_eq!(
+            load_media_preview_background(valid_png.to_str().unwrap(), "image/png"),
+            LoadedAsset::Bytes(Arc::from(png_bytes.as_slice()))
+        );
+        assert_eq!(
+            load_media_preview_background(oversized.to_str().unwrap(), "image/png"),
+            LoadedAsset::Unavailable
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.png");
+            std::os::unix::fs::symlink(&valid_png, &link).expect("symlink");
+            assert_eq!(
+                load_media_preview_background(link.to_str().unwrap(), "image/png"),
+                LoadedAsset::Unavailable
+            );
+            assert!(validate_icon_path_off_thread(link.to_str().unwrap()).is_none());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_lru_caches_never_exceed_icon_or_preview_caps() {
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let done_signal = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let done_cb_count = Arc::clone(&done_count);
+        let done_cb_sig = Arc::clone(&done_signal);
+        let on_ready: RedrawCallback = Arc::new(move || {
+            let n = done_cb_count.fetch_add(1, Ordering::AcqRel) + 1;
+            let (lock, cvar) = &*done_cb_sig;
+            *lock.lock().expect("lock") = n;
+            cvar.notify_all();
+        });
+
+        let loader = MacAssetLoader::with_loader(
+            4,
+            2,
+            MAX_PENDING_ASSETS,
+            Arc::new(|key: &AssetKey| match key {
+                AssetKey::FileIcon(_) => LoadedAsset::Bytes(Arc::from(&[1u8, 2, 3][..])),
+                AssetKey::MediaPreview { .. } => LoadedAsset::Bytes(Arc::from(&[4u8, 5, 6][..])),
+            }),
+        );
+
+        for i in 0..8 {
+            let _ = loader.lookup_or_enqueue(
+                &AssetKey::FileIcon(format!("/Applications/App{i}.app")),
+                Arc::clone(&on_ready),
+            );
+        }
+        for i in 0..5 {
+            let _ = loader.lookup_or_enqueue(
+                &AssetKey::MediaPreview {
+                    source: format!("/tmp/img{i}.png"),
+                    mime_type: "image/png".to_owned(),
+                },
+                Arc::clone(&on_ready),
+            );
+        }
+
+        let (lock, cvar) = &*done_signal;
+        let guard = lock.lock().expect("lock");
+        let (guard, timeout) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(2), |n| *n < 13)
+            .expect("wait");
+        assert!(!timeout.timed_out() && *guard >= 13);
+        assert!(loader.cached_icon_count() <= 4);
+        assert!(loader.cached_preview_count() <= 2);
+    }
+}

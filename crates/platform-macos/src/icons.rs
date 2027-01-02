@@ -233,6 +233,10 @@ pub fn fallback_symbol(title: &str, id: Option<&str>, subtitle: Option<&str>) ->
 }
 
 /// Resolves an item to either an existing filesystem path or a semantic SF Symbol.
+///
+/// NOTE: Calls [`extract_existing_path`] (filesystem `exists()`), so it MUST
+/// only be used off the UI thread. The AppKit UI thread uses
+/// [`extract_candidate_path`] + [`crate::asset_loader::MacAssetLoader`].
 #[must_use]
 pub fn resolve_icon_descriptor(
     title: &str,
@@ -248,17 +252,23 @@ pub fn resolve_icon_descriptor(
 
 #[cfg(target_os = "macos")]
 pub(crate) mod native {
-    use objc2::rc::Retained;
-    use objc2_app_kit::{NSImage, NSWorkspace};
-    use objc2_foundation::NSString;
+    use std::sync::Arc;
 
-    use super::{BoundedIconCache, ICON_CACHE_CAPACITY, IconDescriptor, resolve_icon_descriptor};
+    use objc2::AnyThread;
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSImage;
+    use objc2_foundation::{NSData, NSString};
+
+    use super::{BoundedIconCache, ICON_CACHE_CAPACITY, extract_candidate_path, fallback_symbol};
+    use crate::asset_loader::{AssetKey, AssetLookup, MacAssetLoader, RedrawCallback};
 
     pub(crate) struct ResolvedIcon {
         pub image: Retained<NSImage>,
         pub is_native_file: bool,
     }
 
+    /// UI-thread icon cache that NEVER performs blocking filesystem I/O or
+    /// synchronous `NSWorkspace::iconForFile` calls.
     pub(crate) struct NativeIconResolver {
         file_cache: BoundedIconCache<Retained<NSImage>>,
         symbol_cache: BoundedIconCache<Retained<NSImage>>,
@@ -279,46 +289,54 @@ pub(crate) mod native {
             }
         }
 
+        /// Resolves an icon purely from in-memory caches and non-blocking
+        /// background asset requests (ZERO disk I/O on the UI thread).
         pub(crate) fn resolve(
             &mut self,
             title: &str,
             id: Option<&str>,
             subtitle: Option<&str>,
+            loader: &MacAssetLoader,
+            on_ready_redraw: &RedrawCallback,
         ) -> Option<ResolvedIcon> {
-            match resolve_icon_descriptor(title, id, subtitle) {
-                IconDescriptor::FilePath(path) => {
-                    if let Some(cached) = self.file_cache.get(&path) {
+            if let Some(path) = extract_candidate_path(id, subtitle) {
+                if let Some(cached) = self.file_cache.get(&path) {
+                    return Some(ResolvedIcon {
+                        image: cached.clone(),
+                        is_native_file: true,
+                    });
+                }
+                if let AssetLookup::Ready(bytes) = loader.lookup_or_enqueue(
+                    &AssetKey::FileIcon(path.clone()),
+                    Arc::clone(on_ready_redraw),
+                ) {
+                    let data = NSData::with_bytes(&bytes);
+                    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+                        self.file_cache.insert(path, image.clone());
                         return Some(ResolvedIcon {
-                            image: cached.clone(),
+                            image,
                             is_native_file: true,
                         });
                     }
-                    let workspace = NSWorkspace::sharedWorkspace();
-                    let image = workspace.iconForFile(&NSString::from_str(&path));
-                    self.file_cache.insert(path, image.clone());
-                    Some(ResolvedIcon {
-                        image,
-                        is_native_file: true,
-                    })
-                }
-                IconDescriptor::Symbol(symbol) => {
-                    if let Some(cached) = self.symbol_cache.get(symbol) {
-                        return Some(ResolvedIcon {
-                            image: cached.clone(),
-                            is_native_file: false,
-                        });
-                    }
-                    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                        &NSString::from_str(symbol),
-                        Some(&NSString::from_str("工作流线性图标")),
-                    )?;
-                    self.symbol_cache.insert(symbol.to_owned(), image.clone());
-                    Some(ResolvedIcon {
-                        image,
-                        is_native_file: false,
-                    })
                 }
             }
+
+            let symbol = fallback_symbol(title, id, subtitle);
+            if let Some(cached) = self.symbol_cache.get(symbol) {
+                return Some(ResolvedIcon {
+                    image: cached.clone(),
+                    is_native_file: false,
+                });
+            }
+            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(symbol),
+                Some(&NSString::from_str("工作流线性图标")),
+            )?;
+            self.symbol_cache.insert(symbol.to_owned(), image.clone());
+            Some(ResolvedIcon {
+                image,
+                is_native_file: false,
+            })
         }
     }
 }

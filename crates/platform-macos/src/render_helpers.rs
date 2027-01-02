@@ -3,6 +3,7 @@
 #![allow(deprecated)]
 
 use std::path::Path;
+use std::sync::Arc;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -20,11 +21,13 @@ use sparkflow_ui_protocol::{
     StatusState, ThemeTokens, UiStateSnapshot,
 };
 
+use crate::asset_loader::{AssetKey, AssetLookup, MacAssetLoader, RedrawCallback};
 use crate::controls::{CHIP_TAG_BASE, StatusMenuTarget};
+use crate::icons::BoundedIconCache;
 use crate::layout::{
     PanelLayout, ScreenPoint, ScreenRect, panel_origin_for_screen, select_screen_for_cursor,
 };
-use crate::preview::{ChipBarLayout, MediaPreviewTarget, validate_local_image_source};
+use crate::preview::{ChipBarLayout, MediaPreviewSyntax, classify_media_preview_syntax};
 use crate::smart_controls::ButtonTargetRegistry;
 use crate::smart_controls_macos::render_auxiliary_action_button;
 use crate::theme::{
@@ -141,12 +144,13 @@ fn chip_colors(tone: ChipTone, theme: PlainSurfaceTheme) -> (RgbColor, RgbColor,
     }
 }
 
-/// Renders a `Component::MediaPreview` in the right detail pane.
+/// Renders a `Component::MediaPreview` in the right detail pane without
+/// performing any synchronous filesystem I/O on the AppKit UI thread.
 ///
-/// Verified local regular image files (`<= 20 MiB`, non-symlink) are decoded
-/// natively via `NSImage::initWithContentsOfFile` and scaled proportionally
-/// inside a rounded bordered frame. Video assets and missing/invalid sources
-/// render a clean semantic media placeholder with title and caption metadata.
+/// Only already-ready in-memory image bytes from [`MacAssetLoader`] (decoded
+/// via `NSImage::initWithData`) are rendered immediately; cache misses enqueue
+/// a non-blocking background load and render a clean semantic placeholder until
+/// the background loader triggers a lightweight repaint.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_media_preview(
     container: &NSView,
@@ -156,6 +160,9 @@ pub(crate) fn render_media_preview(
     width: f64,
     box_height: f64,
     theme: PlainSurfaceTheme,
+    asset_loader: &MacAssetLoader,
+    preview_cache: &mut BoundedIconCache<Retained<NSImage>>,
+    on_ready_redraw: &RedrawCallback,
     mtm: MainThreadMarker,
 ) -> f64 {
     let box_y = top_y - box_height;
@@ -170,11 +177,29 @@ pub(crate) fn render_media_preview(
     )));
     container.addSubview(&frame_view);
 
-    let target = validate_local_image_source(&preview.source, &preview.mime_type);
+    let syntax = classify_media_preview_syntax(&preview.source, &preview.mime_type);
     let mut rendered_native = false;
-    if let MediaPreviewTarget::LocalImage(path) = &target {
-        let path_str = NSString::from_str(&path.to_string_lossy());
-        if let Some(image) = NSImage::initWithContentsOfFile(NSImage::alloc(), &path_str) {
+    if let MediaPreviewSyntax::CandidateLocalImage(candidate_path) = &syntax {
+        let cache_key = format!("{}\0{}", preview.mime_type, candidate_path);
+        let ready_image = if let Some(cached) = preview_cache.get(&cache_key) {
+            Some(cached.clone())
+        } else {
+            let key = AssetKey::MediaPreview {
+                source: preview.source.clone(),
+                mime_type: preview.mime_type.clone(),
+            };
+            match asset_loader.lookup_or_enqueue(&key, Arc::clone(on_ready_redraw)) {
+                AssetLookup::Ready(bytes) => {
+                    let data = NSData::with_bytes(&bytes);
+                    NSImage::initWithData(NSImage::alloc(), &data).inspect(|decoded| {
+                        preview_cache.insert(cache_key, decoded.clone());
+                    })
+                }
+                AssetLookup::Pending | AssetLookup::Unavailable => None,
+            }
+        };
+
+        if let Some(image) = ready_image {
             let inset = 6.0;
             let img_view = NSImageView::initWithFrame(
                 NSImageView::alloc(mtm),
@@ -214,9 +239,10 @@ pub(crate) fn render_media_preview(
         } else {
             box_y + box_height / 2.0 - 42.0
         };
-        let symbol = match target {
-            MediaPreviewTarget::VideoPlaceholder => "film",
-            MediaPreviewTarget::LocalImage(_) | MediaPreviewTarget::FallbackPlaceholder => "photo",
+        let symbol = match syntax {
+            MediaPreviewSyntax::VideoPlaceholder => "film",
+            MediaPreviewSyntax::CandidateLocalImage(_)
+            | MediaPreviewSyntax::FallbackPlaceholder => "photo",
         };
         if let Some(icon_img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             &NSString::from_str(symbol),

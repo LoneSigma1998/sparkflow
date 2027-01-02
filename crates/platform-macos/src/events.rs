@@ -113,6 +113,7 @@ pub(crate) fn modifiers_from_flags(flags: NSEventModifierFlags) -> KeyModifiers 
         control: flags.contains(NSEventModifierFlags::Control),
         option: flags.contains(NSEventModifierFlags::Option),
         shift: flags.contains(NSEventModifierFlags::Shift),
+        fn_key: flags.contains(NSEventModifierFlags::Function),
     }
 }
 
