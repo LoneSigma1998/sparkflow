@@ -7,6 +7,15 @@
 //! 7-row `ViewportWindow` scrolling, `Alt+1`–`Alt+9` row badges, and mode-local
 //! Windows keyboard hints.
 
+pub use crate::button_targets::{
+    ButtonClickDispatch, ButtonClickTarget, ButtonHitTarget, ButtonSurfaceRole, PermissionDecision,
+    SEARCH_ROW_ICON_ACTIVE_OPACITY, SEARCH_ROW_ICON_INACTIVE_OPACITY, SEARCH_ROW_ICON_SIZE_DIP,
+    blend_with_opacity, classify_button_click_target,
+};
+use crate::button_targets::{
+    is_smart_clipboard_search_control_id, layout_calendar_strip, layout_search_row_controls,
+    resolve_button_id,
+};
 pub use crate::contrast::{
     Color, ContrastCheck, OBSIDIAN_DARK_ACCENT, OBSIDIAN_DARK_SURFACE,
     OBSIDIAN_DARK_SURFACE_SUBTLE, OBSIDIAN_DARK_TEXT, OBSIDIAN_DARK_TEXT_MUTED, ResolvedTheme,
@@ -108,13 +117,26 @@ pub struct RenderPlan {
     pub resolved_theme: ResolvedTheme,
     pub commands: Vec<D2dDrawCommand>,
     pub native_controls: Vec<NativeControlSync>,
+    pub search_edit_rect: PixelRect,
     pub viewport: Option<ViewportWindow>,
     pub shortcut_badges: Vec<ShortcutBadge>,
     pub chip_bar_rect: Option<PixelRect>,
     pub chips: Vec<ChipPlan>,
+    pub calendar_rect: Option<PixelRect>,
+    pub buttons: Vec<ButtonHitTarget>,
     pub media_previews: Vec<MediaPreviewPlan>,
     pub surface_tokens: SurfaceContrastTokens,
     pub keyboard_hints: Vec<WindowsKeyboardHint>,
+}
+
+impl RenderPlan {
+    /// Returns the typed button target covering `(x, y)`, if any.
+    #[must_use]
+    pub fn hit_button(&self, x: i32, y: i32) -> Option<&ButtonHitTarget> {
+        self.buttons
+            .iter()
+            .find(|button| button.contains_point(x, y))
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -134,8 +156,12 @@ struct Flow<'a> {
     border: Color,
     risk: Color,
     previous_viewport_offset: usize,
+    search_edit_rect: PixelRect,
+    has_search_row_buttons: bool,
     viewport: Option<ViewportWindow>,
     shortcut_badges: Vec<ShortcutBadge>,
+    calendar_rect: Option<PixelRect>,
+    buttons: Vec<ButtonHitTarget>,
     media_previews: Vec<MediaPreviewPlan>,
     cursor_y: i32,
     button_x: Option<i32>,
@@ -152,7 +178,10 @@ impl<'a> Flow<'a> {
         border: Color,
         risk: Color,
         previous_viewport_offset: usize,
+        search_edit_rect: PixelRect,
+        buttons: Vec<ButtonHitTarget>,
     ) -> Self {
+        let has_search_row_buttons = !buttons.is_empty();
         Self {
             layout,
             rows,
@@ -162,8 +191,12 @@ impl<'a> Flow<'a> {
             border,
             risk,
             previous_viewport_offset,
+            search_edit_rect,
+            has_search_row_buttons,
             viewport: None,
             shortcut_badges: Vec::new(),
+            calendar_rect: None,
+            buttons,
             media_previews: Vec::new(),
             cursor_y: layout.right_content.y,
             button_x: None,
@@ -294,6 +327,9 @@ pub fn compile_render_plan_with_options(
     let risk = surface_tokens.destructive_button_background;
 
     let chip_bar = layout_chip_bar(snapshot, layout, &surface_tokens);
+    let search_controls =
+        layout_search_row_controls(snapshot, layout, &surface_tokens, theme.radii.control);
+    let search_edit_rect = search_controls.edit_rect;
     let mut commands = vec![
         D2dDrawCommand::FillRect {
             rect: layout.window,
@@ -322,6 +358,7 @@ pub fn compile_render_plan_with_options(
             stroke_width: 1.8,
         },
     ];
+    commands.extend(search_controls.commands);
 
     for chip in &chip_bar.chips {
         if !chip.rect.is_empty() {
@@ -361,6 +398,8 @@ pub fn compile_render_plan_with_options(
         border,
         risk,
         options.previous_viewport_offset,
+        search_edit_rect,
+        search_controls.buttons,
     );
     walk(
         &snapshot.root,
@@ -373,6 +412,8 @@ pub fn compile_render_plan_with_options(
 
     let viewport = flow.viewport;
     let shortcut_badges = flow.shortcut_badges;
+    let calendar_rect = flow.calendar_rect;
+    let buttons = flow.buttons;
     let media_previews = flow.media_previews;
     let keyboard_hints = windows_keyboard_hints(snapshot.keyboard.mode);
     Ok(RenderPlan {
@@ -381,10 +422,13 @@ pub fn compile_render_plan_with_options(
         resolved_theme,
         commands,
         native_controls: controls,
+        search_edit_rect,
         viewport,
         shortcut_badges,
         chip_bar_rect: chip_bar.bar_rect,
         chips: chip_bar.chips,
+        calendar_rect,
+        buttons,
         media_previews,
         surface_tokens,
         keyboard_hints,
@@ -398,6 +442,25 @@ fn walk(
     commands: &mut Vec<D2dDrawCommand>,
     controls: &mut Vec<NativeControlSync>,
 ) {
+    if node.id == "sc-calendar" {
+        flow.flush_buttons();
+        let cal = layout_calendar_strip(
+            node,
+            snapshot,
+            flow.layout,
+            flow.theme,
+            flow.tokens,
+            flow.cursor_y,
+        );
+        commands.extend(cal.commands);
+        flow.buttons.extend(cal.buttons);
+        if !cal.card_rect.is_empty() {
+            flow.calendar_rect = Some(cal.card_rect);
+            flow.cursor_y = cal.next_cursor_y;
+        }
+        return;
+    }
+
     match &node.component {
         Component::SearchField(v) => {
             let focused = snapshot.keyboard.mode == sparkflow_ui_protocol::KeyboardMode::List;
@@ -407,7 +470,7 @@ fn walk(
                 (v.query.clone(), flow.tokens.search_text)
             };
             commands.push(D2dDrawCommand::DrawText {
-                rect: flow.layout.search.text_rect,
+                rect: flow.search_edit_rect,
                 text: display_text,
                 style: flow.style(
                     display_color,
@@ -415,7 +478,8 @@ fn walk(
                     flow.theme.typography.body_weight,
                 ),
             });
-            if let Some(rect) = flow.layout.search.shortcut_rect
+            if !flow.has_search_row_buttons
+                && let Some(rect) = flow.layout.search.shortcut_rect
                 && let Some(hint) = &v.shortcut
             {
                 commands.push(D2dDrawCommand::DrawText {
@@ -431,7 +495,7 @@ fn walk(
             controls.push(NativeControlSync {
                 id: v.common.id.clone(),
                 kind: NativeControlKind::Edit,
-                rect: flow.layout.search.text_rect,
+                rect: flow.search_edit_rect,
                 text: v.query.clone(),
                 visible: true,
                 focused,
@@ -583,6 +647,11 @@ fn walk(
             });
         }
         Component::Button(v) => {
+            let id = resolve_button_id(node, v);
+            if is_smart_clipboard_search_control_id(id) {
+                // Laid out and painted right-aligned in the search bar row.
+                return;
+            }
             let rect = flow.button();
             let (fill, label_color) = match v.kind {
                 ButtonKind::Primary => (
@@ -611,6 +680,16 @@ fn walk(
                     flow.theme.typography.body_size,
                     flow.theme.typography.body_weight,
                 ),
+            });
+            flow.buttons.push(ButtonHitTarget {
+                id: id.to_owned(),
+                label: v.label.clone(),
+                action: v.action.clone(),
+                rect,
+                opacity: 1.0,
+                kind: v.kind,
+                role: ButtonSurfaceRole::DetailPane,
+                target: classify_button_click_target(snapshot.keyboard.mode, &v.action),
             });
         }
         Component::RiskBadge(v) => {
@@ -853,329 +932,5 @@ fn walk(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::layout::{LayoutInput, PlainSurfaceLayout};
-    use sparkflow_ui_protocol::{
-        Button, Chip, ChipTone, ColorToken, Component, KeyboardMode, KeyboardState, List,
-        MediaPreview, PrimitiveCommon, SearchField, SemanticNode, UiCapabilities, UiStateSnapshot,
-    };
-
-    #[test]
-    fn plan_uses_component_search_id_and_clip() {
-        let root = SemanticNode::new(
-            "query",
-            "Search",
-            Component::SearchField(SearchField {
-                common: PrimitiveCommon::new("query", "Search"),
-                placeholder: "Find".into(),
-                query: "abc".into(),
-                shortcut: Some("Ctrl+K".into()),
-            }),
-        );
-        let snapshot = UiStateSnapshot {
-            protocol_version: 1,
-            sequence: 7,
-            keyboard: KeyboardState::new(KeyboardMode::List, 1, 0),
-            capabilities: UiCapabilities::default(),
-            root,
-            execution: None,
-        };
-        let layout = PlainSurfaceLayout::compute(LayoutInput::default()).expect("layout");
-        let plan = compile_render_plan(&snapshot, &layout).expect("plan");
-        assert!(
-            plan.commands
-                .iter()
-                .any(|command| matches!(command, D2dDrawCommand::Clip { .. }))
-        );
-        assert!(plan.native_controls.iter().any(|control| control.focused));
-        assert!(plan.surface_tokens.all_checks_passed());
-        assert!(!plan.keyboard_hints.is_empty());
-    }
-
-    #[test]
-    fn render_plan_scrolls_long_list_to_seven_rows_with_alt_badges() {
-        let items = (0..18).map(|i| format!("Workflow {i}")).collect::<Vec<_>>();
-        let list = SemanticNode::new(
-            "list",
-            "Results",
-            Component::List(List {
-                common: PrimitiveCommon::new("list", "Results"),
-                items,
-                selected_index: 11,
-                empty_label: "None".into(),
-            }),
-        );
-        let root = SemanticNode::new(
-            "query",
-            "Search",
-            Component::SearchField(SearchField {
-                common: PrimitiveCommon::new("query", "Search"),
-                placeholder: "搜索应用、文件、命令或工作流".into(),
-                query: String::new(),
-                shortcut: None,
-            }),
-        )
-        .with_children(vec![list]);
-        let snapshot = UiStateSnapshot {
-            protocol_version: 1,
-            sequence: 12,
-            keyboard: KeyboardState::new(KeyboardMode::List, 18, 11),
-            capabilities: UiCapabilities::default(),
-            root,
-            execution: None,
-        };
-        let layout = PlainSurfaceLayout::compute(LayoutInput {
-            row_count: 10,
-            ..LayoutInput::default()
-        })
-        .expect("layout");
-        let plan = compile_render_plan(&snapshot, &layout).expect("plan");
-        let viewport = plan.viewport.expect("viewport populated");
-        assert_eq!(viewport.visible_count, DEFAULT_MAX_VISIBLE_ROWS);
-        assert_eq!(viewport.visible_range(), 5..12);
-        assert_eq!(plan.shortcut_badges.len(), DEFAULT_MAX_VISIBLE_ROWS);
-        assert_eq!(plan.shortcut_badges[0].label, "Alt+1");
-        assert_eq!(plan.shortcut_badges[0].item_index, 5);
-        assert_eq!(plan.shortcut_badges[6].label, "Alt+7");
-        assert_eq!(plan.shortcut_badges[6].item_index, 11);
-        assert!(plan.shortcut_badges[6].selected);
-
-        let placeholder_cmd = plan.commands.iter().find_map(|cmd| match cmd {
-            D2dDrawCommand::DrawText { text, style, .. }
-                if text == "搜索应用、文件、命令或工作流" =>
-            {
-                Some(style.color)
-            }
-            _ => None,
-        });
-        assert_eq!(
-            placeholder_cmd,
-            Some(plan.surface_tokens.search_placeholder)
-        );
-    }
-
-    #[test]
-    fn high_contrast_tokens_prevent_light_gray_on_white_under_dark_mode_bleed() {
-        let mut capabilities = UiCapabilities::default();
-        capabilities.theme.colors.surface = ColorToken::new("#FFFFFF");
-        capabilities.theme.colors.surface_subtle = ColorToken::new("#F5F7FA");
-        capabilities.theme.colors.text_muted = ColorToken::new("#D4D4D8");
-
-        let primary = SemanticNode::new(
-            "allow",
-            "Allow",
-            Component::Button(Button {
-                common: PrimitiveCommon::new("allow", "Allow"),
-                label: "Allow".into(),
-                action: "allow".into(),
-                kind: ButtonKind::Primary,
-                disabled: false,
-            }),
-        );
-        let secondary = SemanticNode::new(
-            "cancel",
-            "Cancel",
-            Component::Button(Button {
-                common: PrimitiveCommon::new("cancel", "Cancel"),
-                label: "Cancel".into(),
-                action: "cancel".into(),
-                kind: ButtonKind::Secondary,
-                disabled: false,
-            }),
-        );
-        let root = SemanticNode::new(
-            "query",
-            "Search",
-            Component::SearchField(SearchField {
-                common: PrimitiveCommon::new("query", "Search"),
-                placeholder: "Search".into(),
-                query: String::new(),
-                shortcut: None,
-            }),
-        )
-        .with_children(vec![primary, secondary]);
-
-        let snapshot = UiStateSnapshot {
-            protocol_version: 1,
-            sequence: 3,
-            keyboard: KeyboardState::permission_confirm(2),
-            capabilities,
-            root,
-            execution: None,
-        };
-        let layout = PlainSurfaceLayout::compute(LayoutInput::default()).expect("layout");
-        let plan = compile_render_plan(&snapshot, &layout).expect("plan");
-
-        assert!(plan.surface_tokens.all_checks_passed());
-        assert!(
-            plan.surface_tokens.minimum_contrast_ratio() >= WCAG_AA_NORMAL_TEXT_RATIO,
-            "minimum contrast dropped below WCAG AA: {}",
-            plan.surface_tokens.minimum_contrast_ratio()
-        );
-        let placeholder_check = plan
-            .surface_tokens
-            .check_for("search_placeholder_on_search_background")
-            .expect("placeholder contrast check");
-        assert!(placeholder_check.passed);
-        assert!(placeholder_check.ratio >= WCAG_AA_NORMAL_TEXT_RATIO);
-
-        let primary_text = plan.commands.iter().find_map(|cmd| match cmd {
-            D2dDrawCommand::DrawText { text, style, .. } if text == "Allow" => Some(style.color),
-            _ => None,
-        });
-        assert_eq!(primary_text, Some(plan.surface_tokens.primary_button_text));
-        assert!(
-            plan.surface_tokens
-                .primary_button_text
-                .meets_wcag_aa(plan.surface_tokens.primary_button_background)
-        );
-
-        let secondary_text = plan.commands.iter().find_map(|cmd| match cmd {
-            D2dDrawCommand::DrawText { text, style, .. } if text == "Cancel" => Some(style.color),
-            _ => None,
-        });
-        assert_eq!(
-            secondary_text,
-            Some(plan.surface_tokens.secondary_button_text)
-        );
-        assert!(
-            plan.surface_tokens
-                .secondary_button_text
-                .meets_wcag_aa(plan.surface_tokens.secondary_button_background)
-        );
-    }
-
-    #[test]
-    fn chip_bar_shifts_list_without_overlap_and_plans_media_preview_in_obsidian_dark() {
-        let chips = vec![
-            SemanticNode::new(
-                "chip-all",
-                "全部",
-                Component::Chip(Chip {
-                    common: PrimitiveCommon::new("chip-all", "全部"),
-                    text: "全部".into(),
-                    tone: ChipTone::Accent,
-                    removable: false,
-                }),
-            ),
-            SemanticNode::new(
-                "chip-image",
-                "图片",
-                Component::Chip(Chip {
-                    common: PrimitiveCommon::new("chip-image", "图片"),
-                    text: "图片".into(),
-                    tone: ChipTone::Neutral,
-                    removable: false,
-                }),
-            ),
-        ];
-        let list = SemanticNode::new(
-            "results",
-            "剪贴板历史",
-            Component::List(List {
-                common: PrimitiveCommon::new("results", "剪贴板历史"),
-                items: vec!["Clip A".into(), "Clip B".into()],
-                selected_index: 0,
-                empty_label: "无历史".into(),
-            }),
-        );
-        let safe_media = SemanticNode::new(
-            "preview-asset",
-            "截图预览",
-            Component::MediaPreview(MediaPreview {
-                common: PrimitiveCommon::new("preview-asset", "截图预览"),
-                source: "asset:clip-thumb".into(),
-                alt_text: "PNG 截图".into(),
-                width: 640,
-                height: 360,
-                mime_type: "image/png".into(),
-            }),
-        );
-        let unsafe_media = SemanticNode::new(
-            "preview-unsafe",
-            "危险预览",
-            Component::MediaPreview(MediaPreview {
-                common: PrimitiveCommon::new("preview-unsafe", "危险预览"),
-                source: "https://evil.example/leak.png".into(),
-                alt_text: "外链图片".into(),
-                width: 200,
-                height: 200,
-                mime_type: "image/png".into(),
-            }),
-        );
-        let mut children = chips;
-        children.extend([list, safe_media, unsafe_media]);
-        let root = SemanticNode::new(
-            "query",
-            "Search",
-            Component::SearchField(SearchField {
-                common: PrimitiveCommon::new("query", "Search"),
-                placeholder: "搜索剪贴板".into(),
-                query: String::new(),
-                shortcut: None,
-            }),
-        )
-        .with_children(children);
-
-        let snapshot = UiStateSnapshot {
-            protocol_version: 1,
-            sequence: 21,
-            keyboard: KeyboardState::new(KeyboardMode::List, 2, 0),
-            capabilities: UiCapabilities::default(),
-            root,
-            execution: None,
-        };
-        let layout = PlainSurfaceLayout::compute(LayoutInput::default()).expect("layout");
-        let plan = compile_render_plan_with_theme(&snapshot, &layout, 0, ThemeMode::Auto, true)
-            .expect("dark plan");
-
-        assert_eq!(plan.theme_mode, ThemeMode::Auto);
-        assert_eq!(plan.resolved_theme, ResolvedTheme::Dark);
-        assert_eq!(plan.surface_tokens.surface, OBSIDIAN_DARK_SURFACE);
-        assert!(plan.surface_tokens.all_checks_passed());
-
-        let bar_rect = plan.chip_bar_rect.expect("chip bar rect");
-        assert_eq!(plan.chips.len(), 2);
-        assert!(plan.chips[0].active);
-        assert!(!plan.chips[1].active);
-        assert_eq!(plan.chips[0].id, "chip-all");
-        assert_eq!(plan.chips[1].id, "chip-image");
-        for chip in &plan.chips {
-            assert!(chip.text_color.meets_wcag_aa(chip.background));
-            assert!(layout.left_column.contains(chip.rect));
-        }
-
-        // First list row text must be pushed strictly below the chip bar (no overlap).
-        let first_row_rect = plan
-            .commands
-            .iter()
-            .find_map(|cmd| match cmd {
-                D2dDrawCommand::DrawText { rect, text, .. } if text == "Clip A" => Some(*rect),
-                _ => None,
-            })
-            .expect("Clip A drawn");
-        assert!(
-            first_row_rect.y >= bar_rect.bottom(),
-            "list row y={} overlapped chip bar bottom={}",
-            first_row_rect.y,
-            bar_rect.bottom()
-        );
-        assert!(first_row_rect.y > layout.rows[0].y);
-
-        // Structured MediaPreview entries in right pane (asset ready + unsafe rejected).
-        assert_eq!(plan.media_previews.len(), 2);
-        assert_eq!(plan.media_previews[0].status, MediaPreviewStatus::Asset);
-        assert!(
-            layout
-                .right_column
-                .contains(plan.media_previews[0].container_rect)
-        );
-        assert_eq!(plan.media_previews[1].status, MediaPreviewStatus::Rejected);
-        assert_eq!(
-            plan.media_previews[1].rejection,
-            Some(MediaPreviewRejection::UnsupportedScheme)
-        );
-        assert!(plan.media_previews[1].fallback_label.is_some());
-    }
-}
+#[path = "render_plan_tests.rs"]
+mod tests;

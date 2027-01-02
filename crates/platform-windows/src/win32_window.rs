@@ -31,6 +31,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_POPUP, WS_VISIBLE,
 };
 
+use crate::button_targets::PermissionDecision;
 use crate::contrast::ThemeMode;
 use crate::keyboard::{SearchInputCursor, WindowsKeyCommand};
 use crate::layout::{LayoutGeometry, LayoutInput, PlainSurfaceLayout};
@@ -177,7 +178,7 @@ impl PanelRuntimeState {
             if let Some(vp) = plan.viewport {
                 self.viewport_offset = vp.offset;
             }
-            self.hit_targets = compute_hit_targets(&plan, &layout, &self.snapshot);
+            self.hit_targets = compute_hit_targets(&plan, &layout);
             self.layout = layout;
             self.plan = plan;
             self.sync_edit_geometry_and_theme();
@@ -188,7 +189,7 @@ impl PanelRuntimeState {
         if self.edit_hwnd.is_null() {
             return;
         }
-        let tr = self.layout.search.text_rect;
+        let tr = self.plan.search_edit_rect;
         let font_px = self.layout.dpi.logical_to_physical(15).max(12);
         let top_pad = (tr.height.saturating_sub(font_px + 4)) / 2;
         unsafe {
@@ -319,18 +320,18 @@ impl PanelRuntimeState {
         }
     }
 
-    pub(crate) fn dispatch_decision(&mut self, index: usize) {
+    pub(crate) fn dispatch_decision(&mut self, decision: PermissionDecision) {
         self.pending_hide_check = true;
         let refresh = self.refresh_callback();
         if let Some(decisions) = &self.decisions {
-            decisions(index, refresh);
+            decisions(decision.decision_index(), refresh);
         } else if let Some(sink) = &self.sink {
             let seq = self.next_sequence();
             sink(
                 UiIntent::new(
                     seq,
                     UiIntentKind::PermissionDecision {
-                        allowed: index != 3,
+                        allowed: decision.is_allowed(),
                     },
                 ),
                 refresh,
@@ -569,7 +570,7 @@ impl PanelWindowGuard {
             system_dark,
             false,
         )?;
-        let hit_targets = compute_hit_targets(&plan, &layout, &initial_snapshot);
+        let hit_targets = compute_hit_targets(&plan, &layout);
         let seq = initial_snapshot.sequence;
 
         let hwnd = unsafe {
@@ -600,7 +601,7 @@ impl PanelWindowGuard {
         let edit_class = to_wide_null("EDIT");
         let initial_query = extract_search_query(&initial_snapshot.root).unwrap_or_default();
         let edit_text = to_wide_null(&initial_query);
-        let tr = layout.search.text_rect;
+        let tr = plan.search_edit_rect;
         let edit_hwnd = unsafe {
             CreateWindowExW(
                 0,
@@ -849,11 +850,4 @@ pub(crate) fn extract_search_query(node: &SemanticNode) -> Option<String> {
         }
     }
     None
-}
-
-pub(crate) fn snapshot_has_chips(node: &SemanticNode) -> bool {
-    if matches!(node.component, Component::Chip(_)) {
-        return true;
-    }
-    node.children.iter().any(snapshot_has_chips)
 }

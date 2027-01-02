@@ -7,6 +7,7 @@
 //! `cfg(windows)` native Win32 Plain Surface shell adapter that owns OS handles.
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
+pub mod button_targets;
 pub mod contrast;
 pub mod keyboard;
 pub mod launcher;
@@ -19,6 +20,7 @@ pub mod types;
 pub mod uia;
 pub mod viewport;
 
+mod clipboard_reaper;
 mod win32_clipboard;
 #[cfg(windows)]
 mod win32_paint;
@@ -262,6 +264,14 @@ mod win32_shell {
     }
 }
 
+pub use button_targets::{
+    ButtonClickDispatch, ButtonClickTarget, ButtonHitTarget, ButtonSurfaceRole, PermissionDecision,
+    SEARCH_ROW_ICON_ACTIVE_OPACITY, SEARCH_ROW_ICON_GLYPH_SIZE_DIP,
+    SEARCH_ROW_ICON_INACTIVE_OPACITY, SEARCH_ROW_ICON_SIZE_DIP, blend_with_opacity,
+    classify_button_click_target, is_smart_clipboard_search_control_id,
+    is_smart_clipboard_snapshot, search_control_icon_name,
+};
+pub use clipboard_reaper::ClipboardWorkerReaper;
 pub use keyboard::{
     DateStepDirection, ExecutionModifier, KeyModifiers, SearchInputCursor, WindowsKeyCommand,
     WindowsKeyContext, WindowsKeyboardHint, map_windows_key, vk, windows_keyboard_hints,
