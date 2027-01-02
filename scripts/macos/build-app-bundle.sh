@@ -405,12 +405,6 @@ fi
 AD_HOC_SIGNED=false
 if [[ "$AD_HOC_SIGN" -eq 1 ]]; then
   if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
-    for helper in "${HELPER_BINARIES[@]}"; do
-      codesign --force --sign - "$APP_PATH/Contents/Helpers/$helper" >/dev/null 2>&1
-      codesign --force --sign - "$APP_PATH/Contents/MacOS/$helper" >/dev/null 2>&1
-    done
-    codesign --force --deep --sign - --identifier "com.sparkflow.bar" "$APP_PATH" >/dev/null 2>&1
-    codesign --verify --deep --strict "$APP_PATH" >/dev/null 2>&1
     AD_HOC_SIGNED=true
   else
     echo "warning: --ad-hoc-sign requested but codesign is unavailable on $(uname -s)" >&2
@@ -434,5 +428,14 @@ cat > "$APP_PATH/Contents/Resources/bundle-metadata.json" <<EOF
   "ad_hoc_signed": ${AD_HOC_SIGNED}
 }
 EOF
+
+if [[ "$AD_HOC_SIGNED" == "true" ]]; then
+  for helper in "${HELPER_BINARIES[@]}"; do
+    codesign --force --sign - "$APP_PATH/Contents/Helpers/$helper" >/dev/null 2>&1
+    codesign --force --sign - "$APP_PATH/Contents/MacOS/$helper" >/dev/null 2>&1
+  done
+  codesign --force --deep --sign - --identifier "com.sparkflow.bar" "$APP_PATH" >/dev/null 2>&1
+  codesign --verify --deep --strict "$APP_PATH" >/dev/null 2>&1
+fi
 
 echo "Built Sparkflow.app bundle at: $APP_PATH (version=$VERSION, icon=$ICON_GENERATED, studio_web=$STUDIO_WEB_BUNDLED, signed=$AD_HOC_SIGNED)"
