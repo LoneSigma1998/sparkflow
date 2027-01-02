@@ -187,6 +187,8 @@ def run_git_queries(git_bin, target_dir, need_log):
         "core.preloadindex=false",
     ]
 
+    win_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
     if not need_log:
         try:
             proc = subprocess.run(
@@ -194,6 +196,7 @@ def run_git_queries(git_bin, target_dir, need_log):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 env=git_env,
+                creationflags=win_flags,
             )
             status_out = proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else ""
             return status_out, ""
@@ -207,6 +210,7 @@ def run_git_queries(git_bin, target_dir, need_log):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 env=git_env,
+                creationflags=win_flags,
             )
         except OSError:
             return None

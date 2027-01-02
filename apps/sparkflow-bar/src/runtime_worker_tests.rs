@@ -259,10 +259,17 @@ fn p1_10_scrolled_stable_item_id_execution_and_stale_id_rejection() {
             },
         ));
         let end = Instant::now() + Duration::from_millis(800);
-        while Instant::now() < end && collect_result_items(&runtime.snapshot()).len() < 14 {
+        while Instant::now() < end
+            && !collect_result_items(&runtime.snapshot())
+                .iter()
+                .any(|(_, id)| id.ends_with("row-12"))
+        {
             thread::sleep(Duration::from_millis(10));
         }
-        if collect_result_items(&runtime.snapshot()).len() >= 14 {
+        if collect_result_items(&runtime.snapshot())
+            .iter()
+            .any(|(_, id)| id.ends_with("row-12"))
+        {
             break;
         }
     }
