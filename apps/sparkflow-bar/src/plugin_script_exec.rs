@@ -21,14 +21,17 @@ use serde_json::Value;
 #[cfg(unix)]
 use sparkflow_core_protocol::decode_bounded_json;
 
-use super::{BridgeCore, ExecTask, StdoutJob};
+use super::{BridgeCore, ChildPidGuard, ExecTask, StdoutJob};
 #[cfg(unix)]
-use super::{ChildPidGuard, host_rpc_bounded, try_lock_until};
+use super::{host_rpc_bounded, try_lock_until};
 use crate::plugins::plugin_integrity::plugin_interpreter::FrozenScriptFile;
+#[cfg(unix)]
+use crate::plugins::plugin_integrity::plugin_interpreter::connect_unix_stream_with_deadline;
 use crate::plugins::plugin_integrity::verify_script_package_and_interpreter;
 use crate::plugins::plugin_invoke::{
     MAX_INVOKE_TIMEOUT_MS, sanitize_invoke_variables, var_env_name,
 };
+use crate::plugins::plugin_reaper::submit_cleanup;
 use crate::plugins::{
     ALLOWED_INTERPRETERS, InstalledPlugin, MAX_SCRIPT_TIMEOUT_MS, MAX_STDOUT_BYTES, PluginError,
     PluginInvokeRequest, PluginKind, PluginQueryBatch, non_empty, parse_alfred_batch,
@@ -80,9 +83,44 @@ pub(super) fn script_spec_for(kind: &PluginKind) -> Option<ScriptExecSpec<'_>> {
     }
 }
 
+#[cfg(unix)]
+fn evict_script_session_async(slot: &mut Option<ScriptHostSession>) {
+    if let Some(session) = slot.take() {
+        let _ = session.stream.shutdown(Shutdown::Both);
+        submit_cleanup(move || drop(session));
+    }
+}
+
+#[cfg(unix)]
+fn reap_script_child_async(mut child: Child, pid_guard: ChildPidGuard) {
+    submit_cleanup(move || {
+        kill_process_tree(&mut child);
+        drop(pid_guard);
+    });
+}
+
+fn reap_direct_child_async(
+    mut child: Child,
+    pid_guard: ChildPidGuard,
+    frozen_script: FrozenScriptFile,
+) {
+    submit_cleanup(move || {
+        kill_process_tree(&mut child);
+        drop(pid_guard);
+        drop(frozen_script);
+    });
+}
+
+fn reap_pid_async(child_pid: u32, pid_guard: ChildPidGuard, frozen_script: FrozenScriptFile) {
+    submit_cleanup(move || {
+        kill_pid_tree(child_pid);
+        drop(pid_guard);
+        drop(frozen_script);
+    });
+}
+
 fn drain_stdout_bounded(
     out_rx: &mpsc::Receiver<Result<Vec<u8>, PluginError>>,
-    child_pid: u32,
     drain_wait: Duration,
     is_cancelled: impl Fn() -> bool,
     timed_out: impl Fn() -> PluginError,
@@ -90,25 +128,17 @@ fn drain_stdout_bounded(
     let drain_deadline = Instant::now() + drain_wait;
     loop {
         if is_cancelled() {
-            kill_pid_tree(child_pid);
             return Err(timed_out());
         }
         let rem = drain_deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            kill_pid_tree(child_pid);
             return Err(timed_out());
         }
         match out_rx.recv_timeout(rem.min(Duration::from_millis(5))) {
             Ok(Ok(bytes)) => return Ok(bytes),
-            Ok(Err(err)) => {
-                kill_pid_tree(child_pid);
-                return Err(err);
-            }
+            Ok(Err(err)) => return Err(err),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                kill_pid_tree(child_pid);
-                return Err(timed_out());
-            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(timed_out()),
         }
     }
 }
@@ -126,7 +156,6 @@ pub(super) fn run_script_direct(
             spec.interpreter.to_owned(),
         ));
     }
-    let resolved_interp = verify_script_package_and_interpreter(&task.0, spec.interpreter)?;
     let rem_now = || task.3.saturating_duration_since(Instant::now());
     let budget_ms = rem_now()
         .as_millis()
@@ -134,10 +163,17 @@ pub(super) fn run_script_direct(
     let timed_out = || PluginError::TimedOut {
         timeout_ms: budget_ms,
     };
-    if rem_now().is_zero() {
+    if rem_now().is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
+        return Err(timed_out());
+    }
+    let resolved_interp = verify_script_package_and_interpreter(&task.0, spec.interpreter)?;
+    if rem_now().is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
         return Err(timed_out());
     }
     let frozen_script = FrozenScriptFile::materialize(&task.0)?;
+    if rem_now().is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
+        return Err(timed_out());
+    }
     let reservation = core.reserve_child_slot()?;
     let mut cmd = Command::new(&resolved_interp.canonical_path);
     cmd.args(interp_args(
@@ -159,58 +195,67 @@ pub(super) fn run_script_direct(
     }
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
-    let _pid_guard = core.bind_child_slot(reservation, &mut child)?;
+    let pid_guard = core.bind_child_slot(reservation, &mut child)?;
     let Some(stdout) = child.stdout.take() else {
-        kill_process_tree(&mut child);
+        reap_direct_child_async(child, pid_guard, frozen_script);
         return Err(PluginError::Execution("no stdout".into()));
     };
     let (out_tx, out_rx) = mpsc::sync_channel(1);
     if drainer.try_send(StdoutJob::All(stdout, out_tx)).is_err() {
-        kill_process_tree(&mut child);
+        reap_direct_child_async(child, pid_guard, frozen_script);
         return Err(PluginError::Execution("drainer queue full".into()));
     }
     let exited_ok = loop {
         if core.is_stale(task.2) || core.is_shutting_down() {
-            kill_process_tree(&mut child);
+            reap_direct_child_async(child, pid_guard, frozen_script);
             return Ok(PluginQueryBatch::default());
         }
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
             Ok(None) => {}
             Err(err) => {
-                kill_process_tree(&mut child);
+                reap_direct_child_async(child, pid_guard, frozen_script);
                 return Err(err.into());
             }
         }
         let rem = rem_now();
         if rem.is_zero() {
-            kill_process_tree(&mut child);
+            reap_direct_child_async(child, pid_guard, frozen_script);
             return Err(timed_out());
         }
         thread::sleep(rem.min(Duration::from_millis(2)));
     };
     let bytes = match out_rx.try_recv() {
-        Ok(res) => res?,
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            reap_pid_async(child_pid, pid_guard, frozen_script);
+            return Err(err);
+        }
         Err(mpsc::TryRecvError::Disconnected) => {
-            kill_pid_tree(child_pid);
+            reap_pid_async(child_pid, pid_guard, frozen_script);
             return Err(timed_out());
         }
         Err(mpsc::TryRecvError::Empty) => {
             let drain_wait = rem_now().min(Duration::from_millis(10));
             if drain_wait.is_zero() {
-                kill_pid_tree(child_pid);
+                reap_pid_async(child_pid, pid_guard, frozen_script);
                 return Err(timed_out());
             }
-            drain_stdout_bounded(
+            match drain_stdout_bounded(
                 &out_rx,
-                child_pid,
                 drain_wait,
                 || core.is_stale(task.2) || core.is_shutting_down(),
                 timed_out,
-            )?
+            ) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    reap_pid_async(child_pid, pid_guard, frozen_script);
+                    return Err(err);
+                }
+            }
         }
     };
-    drop(_pid_guard);
+    drop(pid_guard);
     drop(frozen_script);
     if !exited_ok || core.is_stale(task.2) || core.is_shutting_down() {
         return Ok(PluginQueryBatch::default());
@@ -237,7 +282,20 @@ pub(crate) fn invoke_script_plugin(
             spec.interpreter.to_owned(),
         ));
     }
+    let rem_now = || deadline.saturating_duration_since(Instant::now());
+    let budget_ms = rem_now()
+        .as_millis()
+        .clamp(1, MAX_INVOKE_TIMEOUT_MS as u128) as u64;
+    let timed_out = || PluginError::TimedOut {
+        timeout_ms: budget_ms,
+    };
+    if rem_now().is_zero() {
+        return Err(timed_out());
+    }
     let resolved_interp = verify_script_package_and_interpreter(plugin, spec.interpreter)?;
+    if rem_now().is_zero() {
+        return Err(timed_out());
+    }
     let vars = sanitize_invoke_variables(&req.variables)?;
     let query_env = if !req.query.is_empty() {
         req.query.as_str()
@@ -259,18 +317,13 @@ pub(crate) fn invoke_script_plugin(
     if let Some(gid) = non_empty(grant_id) {
         env.insert("SPARKFLOW_GRANT_ID".into(), gid.to_owned());
     }
-
-    let rem_now = || deadline.saturating_duration_since(Instant::now());
-    let budget_ms = rem_now()
-        .as_millis()
-        .clamp(1, MAX_INVOKE_TIMEOUT_MS as u128) as u64;
-    let timed_out = || PluginError::TimedOut {
-        timeout_ms: budget_ms,
-    };
     if rem_now().is_zero() {
         return Err(timed_out());
     }
     let frozen_script = FrozenScriptFile::materialize(plugin)?;
+    if rem_now().is_zero() {
+        return Err(timed_out());
+    }
     let reservation = core.reserve_child_slot()?;
     let mut cmd = Command::new(&resolved_interp.canonical_path);
     cmd.args(interp_args(
@@ -298,58 +351,62 @@ pub(crate) fn invoke_script_plugin(
     }
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
-    let _pid_guard = core.bind_child_slot(reservation, &mut child)?;
+    let pid_guard = core.bind_child_slot(reservation, &mut child)?;
     let Some(stdout) = child.stdout.take() else {
-        kill_process_tree(&mut child);
+        reap_direct_child_async(child, pid_guard, frozen_script);
         return Err(PluginError::Execution("no stdout".into()));
     };
     let (out_tx, out_rx) = mpsc::sync_channel(1);
     if drainer.try_send(StdoutJob::All(stdout, out_tx)).is_err() {
-        kill_process_tree(&mut child);
+        reap_direct_child_async(child, pid_guard, frozen_script);
         return Err(PluginError::Execution("drainer queue full".into()));
     }
     let status = loop {
         if core.is_shutting_down() {
-            kill_process_tree(&mut child);
+            reap_direct_child_async(child, pid_guard, frozen_script);
             return Err(PluginError::Execution("plugin bridge shutting down".into()));
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(err) => {
-                kill_process_tree(&mut child);
+                reap_direct_child_async(child, pid_guard, frozen_script);
                 return Err(err.into());
             }
         }
         let rem = rem_now();
         if rem.is_zero() {
-            kill_process_tree(&mut child);
+            reap_direct_child_async(child, pid_guard, frozen_script);
             return Err(timed_out());
         }
         thread::sleep(rem.min(Duration::from_millis(2)));
     };
     let bytes = match out_rx.try_recv() {
-        Ok(res) => res?,
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            reap_pid_async(child_pid, pid_guard, frozen_script);
+            return Err(err);
+        }
         Err(mpsc::TryRecvError::Disconnected) => {
-            kill_pid_tree(child_pid);
+            reap_pid_async(child_pid, pid_guard, frozen_script);
             return Err(timed_out());
         }
         Err(mpsc::TryRecvError::Empty) => {
             let drain_wait = rem_now().min(Duration::from_millis(10));
             if drain_wait.is_zero() {
-                kill_pid_tree(child_pid);
+                reap_pid_async(child_pid, pid_guard, frozen_script);
                 return Err(timed_out());
             }
-            drain_stdout_bounded(
-                &out_rx,
-                child_pid,
-                drain_wait,
-                || core.is_shutting_down(),
-                timed_out,
-            )?
+            match drain_stdout_bounded(&out_rx, drain_wait, || core.is_shutting_down(), timed_out) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    reap_pid_async(child_pid, pid_guard, frozen_script);
+                    return Err(err);
+                }
+            }
         }
     };
-    drop(_pid_guard);
+    drop(pid_guard);
     drop(frozen_script);
     if !status.success() {
         return Err(PluginError::Execution(format!(
@@ -369,13 +426,16 @@ pub(super) fn try_script_host(
 ) -> Option<PluginQueryBatch> {
     let bin = core.script_host_binary.as_deref()?;
     let spec = script_spec_for(&task.0.kind)?;
+    let deadline = task
+        .3
+        .min(Instant::now() + timeout.min(Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS)));
+    if Instant::now() >= deadline || core.is_stale(task.2) || core.is_shutting_down() {
+        return Some(PluginQueryBatch::default());
+    }
     let Ok(resolved_interp) = verify_script_package_and_interpreter(&task.0, spec.interpreter)
     else {
         return Some(PluginQueryBatch::default());
     };
-    let deadline = task
-        .3
-        .min(Instant::now() + timeout.min(Duration::from_millis(MAX_SCRIPT_TIMEOUT_MS)));
     if Instant::now() >= deadline || core.is_stale(task.2) || core.is_shutting_down() {
         return Some(PluginQueryBatch::default());
     }
@@ -404,6 +464,10 @@ pub(super) fn try_script_host(
     let Ok(frozen_script) = FrozenScriptFile::materialize(&task.0) else {
         return Some(PluginQueryBatch::default());
     };
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() || core.is_stale(task.2) || core.is_shutting_down() {
+        return Some(PluginQueryBatch::default());
+    }
     let s = guard.as_mut()?;
     s.seq = s.seq.saturating_add(1);
     let ms = rem.as_millis().clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
@@ -420,13 +484,13 @@ pub(super) fn try_script_host(
     if s.stream.set_read_timeout(Some(rem)).is_err()
         || s.stream.set_write_timeout(Some(rem)).is_err()
     {
-        *guard = None;
+        evict_script_session_async(&mut guard);
         return None;
     }
     let rpc_res = host_rpc_bounded(&mut s.stream, &req, 1024 * 1024);
     drop(frozen_script);
     let Ok(resp) = rpc_res else {
-        *guard = None;
+        evict_script_session_async(&mut guard);
         return Some(PluginQueryBatch::default());
     };
     let res = resp.get("Result")?;
@@ -469,48 +533,55 @@ fn connect_script_host(
         .process_group(0);
     let mut child = cmd.spawn().ok()?;
     let pid_guard = core.bind_child_slot(reservation, &mut child).ok()?;
-    let out = child.stdout.take()?;
+    let Some(out) = child.stdout.take() else {
+        reap_script_child_async(child, pid_guard);
+        return None;
+    };
     let (line_tx, line_rx) = mpsc::sync_channel(1);
     if drainer.try_send(StdoutJob::Line(out, line_tx)).is_err() {
-        kill_process_tree(&mut child);
+        reap_script_child_async(child, pid_guard);
         return None;
     }
     let line = loop {
         if core.is_shutting_down() {
-            kill_process_tree(&mut child);
+            reap_script_child_async(child, pid_guard);
             return None;
         }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            kill_process_tree(&mut child);
+            reap_script_child_async(child, pid_guard);
             return None;
         }
         match line_rx.recv_timeout(rem.min(Duration::from_millis(5))) {
             Ok(Ok(l)) if !l.trim().is_empty() => break l,
             Ok(_) => {
-                kill_process_tree(&mut child);
+                reap_script_child_async(child, pid_guard);
                 return None;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(Some(_)) = child.try_wait() {
-                    kill_process_tree(&mut child);
+                    reap_script_child_async(child, pid_guard);
                     return None;
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                kill_process_tree(&mut child);
+                reap_script_child_async(child, pid_guard);
                 return None;
             }
         }
     };
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() || core.is_shutting_down() {
-        kill_process_tree(&mut child);
+    if Instant::now() >= deadline || core.is_shutting_down() {
+        reap_script_child_async(child, pid_guard);
         return None;
     }
     let stream = (|| -> Option<std::os::unix::net::UnixStream> {
         let ep: Value = decode_bounded_json(line.as_bytes(), 8 * 1024).ok()?;
-        let mut s = std::os::unix::net::UnixStream::connect(ep.get("socket")?.as_str()?).ok()?;
+        let sock_path = Path::new(ep.get("socket")?.as_str()?);
+        let mut s = connect_unix_stream_with_deadline(sock_path, deadline).ok()?;
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
         let hs = Some(rem.max(Duration::from_millis(1)));
         s.set_read_timeout(hs).ok()?;
         s.set_write_timeout(hs).ok()?;
@@ -526,7 +597,7 @@ fn connect_script_host(
             _pid_guard: pid_guard,
         });
     }
-    kill_process_tree(&mut child);
+    reap_script_child_async(child, pid_guard);
     None
 }
 
@@ -630,14 +701,18 @@ pub(super) fn kill_process_tree(child: &mut Child) {
 pub(super) fn sanitized_env(plugin_id: &str, query_arg: &str) -> BTreeMap<String, String> {
     #[cfg(windows)]
     {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let root = sparkflow_platform_windows::trusted_roots::system_windows_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| r"C:\Windows".to_owned());
         let mut path_parts = vec![format!(r"{root}\System32"), root.clone()];
-        let mut git_roots = vec![PathBuf::from(r"C:\Program Files\Git")];
-        if let Some(pf) = std::env::var_os("ProgramFiles") {
-            let p = PathBuf::from(pf).join("Git");
-            if !git_roots.contains(&p) {
-                git_roots.push(p);
-            }
+        let mut git_roots: Vec<PathBuf> =
+            sparkflow_platform_windows::trusted_roots::program_files_dirs()
+                .into_iter()
+                .map(|p| p.join("Git"))
+                .collect();
+        let fallback_git = PathBuf::from(r"C:\Program Files\Git");
+        if git_roots.is_empty() {
+            git_roots.push(fallback_git);
         }
         for git_root in git_roots {
             for sub in ["cmd", "bin", r"usr\bin"] {

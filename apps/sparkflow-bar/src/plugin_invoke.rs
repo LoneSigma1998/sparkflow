@@ -15,8 +15,8 @@ use crate::plugins::plugin_exec::{
     WfCap, WfRes, WorkflowToml, invoke_script_plugin, invoke_wasm_plugin,
 };
 use crate::plugins::plugin_integrity::plugin_interpreter::{
-    ResolvedInterpreter, extract_script_manifest_interpreter, extract_workflow_interpreter,
-    resolve_controlled_interpreter, sanitize_script_filename,
+    InterpreterFileIdentity, ResolvedInterpreter, extract_script_manifest_interpreter,
+    extract_workflow_interpreter, resolve_controlled_interpreter, sanitize_script_filename,
 };
 use crate::plugins::plugin_integrity::{
     FrozenFileDigest, FrozenWasmPackage, MAX_SCRIPT_FILE_BYTES, MAX_WASM_MODULE_BYTES,
@@ -94,6 +94,7 @@ pub struct PackageTrustInfo {
     pub wasm_workflow_hash: Option<String>,
     pub resolved_interpreter_path: Option<PathBuf>,
     pub resolved_interpreter_sha256: Option<String>,
+    pub resolved_interpreter_identity: Option<InterpreterFileIdentity>,
     pub integrity: PackageIntegrity,
     pub capabilities: Vec<String>,
     pub resources: Vec<String>,
@@ -159,6 +160,7 @@ impl InstalledPlugin {
         if is_script
             && (self.trust.resolved_interpreter_path.is_none()
                 || self.trust.resolved_interpreter_sha256.is_none()
+                || self.trust.resolved_interpreter_identity.is_none()
                 || self.trust.integrity.frozen_script_bytes.is_none())
         {
             return Err(PluginError::InvalidManifest(
@@ -242,6 +244,12 @@ impl WarmPluginBridge {
         grant_id: Option<&str>,
         timeout: Duration,
     ) -> Result<PluginInvokeResult, PluginError> {
+        let clamped = timeout.clamp(
+            Duration::from_millis(1),
+            Duration::from_millis(MAX_INVOKE_TIMEOUT_MS),
+        );
+        let deadline = Instant::now() + clamped;
+        let timeout_ms = clamped.as_millis() as u64;
         if self.core.is_shutting_down() {
             return Err(PluginError::Execution(
                 "plugin bridge is shutting down".into(),
@@ -258,12 +266,9 @@ impl WarmPluginBridge {
                 "invalid invoke arguments or control bytes".into(),
             ));
         }
-        verify_plugin_package_integrity(plugin)?;
-        let bounded = timeout.clamp(
-            Duration::from_millis(1),
-            Duration::from_millis(MAX_INVOKE_TIMEOUT_MS),
-        );
-        let deadline = Instant::now() + bounded;
+        if Instant::now() >= deadline {
+            return Err(PluginError::TimedOut { timeout_ms });
+        }
         match &plugin.kind {
             PluginKind::Wasm { .. } => {
                 invoke_wasm_plugin(&self.core, plugin, req, grant_id, deadline)
@@ -279,10 +284,13 @@ impl WarmPluginBridge {
                     invoke_script_plugin(&self.core, plugin, req, grant_id, deadline, drainer)?;
                 Ok(parse_script_invoke_output(plugin, req, &bytes))
             }
-            PluginKind::Workflow { script: None, .. } => Err(PluginError::Execution(format!(
-                "workflow `{}` has no runnable script entrypoint",
-                plugin.id
-            ))),
+            PluginKind::Workflow { script: None, .. } => {
+                verify_plugin_package_integrity(plugin)?;
+                Err(PluginError::Execution(format!(
+                    "workflow `{}` has no runnable script entrypoint",
+                    plugin.id
+                )))
+            }
         }
     }
 }
@@ -493,10 +501,11 @@ fn finish_trust(
 ) -> PackageTrustInfo {
     let (sensitive, batch, cross_boundary_write) =
         classify_risk_flags(&capabilities, &resources, sensitive_claim);
-    let (resolved_interpreter_path, resolved_interpreter_sha256) = match resolved_interp {
-        Some(r) => (Some(r.canonical_path), Some(r.sha256)),
-        None => (None, None),
-    };
+    let (resolved_interpreter_path, resolved_interpreter_sha256, resolved_interpreter_identity) =
+        match resolved_interp {
+            Some(r) => (Some(r.canonical_path), Some(r.sha256), Some(r.identity)),
+            None => (None, None, None),
+        };
     PackageTrustInfo {
         signer,
         policy_version,
@@ -510,6 +519,7 @@ fn finish_trust(
         wasm_workflow_hash,
         resolved_interpreter_path,
         resolved_interpreter_sha256,
+        resolved_interpreter_identity,
         integrity,
         capabilities,
         resources,

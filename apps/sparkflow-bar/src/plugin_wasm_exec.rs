@@ -29,11 +29,13 @@ use super::{
 };
 #[cfg(unix)]
 use crate::plugins::plugin_integrity::create_private_wasm_socket;
-use crate::plugins::plugin_integrity::plugin_interpreter::spawn_bounded_reaper;
+#[cfg(unix)]
+use crate::plugins::plugin_integrity::plugin_interpreter::connect_unix_stream_with_deadline;
 use crate::plugins::plugin_integrity::{
     build_wasm_wire_manifest_and_hash, decode_hex_32, verify_plugin_package_integrity,
 };
 use crate::plugins::plugin_invoke::effect_to_wire_str;
+use crate::plugins::plugin_reaper::submit_cleanup;
 use crate::plugins::{
     InstalledPlugin, MAX_SCRIPT_TIMEOUT_MS, PluginArg, PluginError, PluginInvokeRequest,
     PluginInvokeResult, PluginKind, PluginQueryBatch, non_empty,
@@ -47,12 +49,12 @@ const TOK_ENV: &str = "SPARKFLOW_WASM_HOST_SESSION_TOKEN";
 static NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Evicts a timed-out/broken `WasmHostSession`: closes/cancels the stream immediately
-/// and offloads process-tree kill + `socket_dir` cleanup to a bounded reaper thread so
-/// the 120ms caller returns immediately while `_pid_guard` stays tracked until reaped.
+/// in O(1) and transfers ownership to `plugin_reaper::submit_cleanup` so the 120ms caller
+/// never executes blocking kill/wait/rm and never drops an unkilled `Child`.
 fn evict_wasm_session_async(slot: &mut Option<WasmHostSession>) {
     if let Some(mut session) = slot.take() {
         close_stream(&mut session.stream);
-        spawn_bounded_reaper("sf-wasm-reap", move || drop(session));
+        submit_cleanup(move || drop(session));
     }
 }
 
@@ -61,7 +63,7 @@ fn reap_connect_child_async(
     pid_guard: ChildPidGuard,
     #[cfg(unix)] socket_dir: PathBuf,
 ) {
-    spawn_bounded_reaper("sf-wasm-reap", move || {
+    submit_cleanup(move || {
         kill_process_tree(&mut child);
         #[cfg(unix)]
         let _ = std::fs::remove_dir_all(&socket_dir);
@@ -173,6 +175,9 @@ pub(super) fn run_wasm_plugin(core: &BridgeCore, task: &ExecTask) -> PluginQuery
         try_evict_plugin_slot(core, bin, &task.0.id);
         return wasm_error_batch(&task.0, "integrity_mismatch", &err.to_string());
     }
+    if Instant::now() >= task.3 || core.is_stale(task.2) || core.is_shutting_down() {
+        return PluginQueryBatch::default();
+    }
     // Outer map lock is held strictly for O(1) lookup and released before slot lock or I/O.
     let Some(slot) = core.wasm_session_slot(bin, &task.0.id) else {
         return wasm_error_batch(&task.0, "session_lock", "WASM 宿主会话锁不可用");
@@ -235,6 +240,9 @@ pub(crate) fn invoke_wasm_plugin(
     if let Err(err) = verify_plugin_package_integrity(plugin) {
         try_evict_plugin_slot(core, bin, &plugin.id);
         return Err(err);
+    }
+    if Instant::now() >= deadline || core.is_shutting_down() {
+        return Err(PluginError::TimedOut { timeout_ms: rem_ms });
     }
     let slot = core
         .wasm_session_slot(bin, &plugin.id)
@@ -415,7 +423,9 @@ impl WasmHostSession {
         }
         #[cfg(windows)]
         {
-            let r = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let r = sparkflow_platform_windows::trusted_roots::system_windows_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| r"C:\Windows".into());
             cmd.env("SystemRoot", &r)
                 .env("PATH", format!(r"{r}\System32;{r}"));
         }
@@ -435,17 +445,8 @@ impl WasmHostSession {
             tr(e.to_string())
         })?;
         let mut stream = loop {
-            if core.is_shutting_down() {
-                reap_connect_child_async(
-                    child,
-                    pid_guard,
-                    #[cfg(unix)]
-                    socket_dir,
-                );
-                return Err(WasmErr::TimedOut);
-            }
             let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
+            if core.is_shutting_down() || rem.is_zero() {
                 reap_connect_child_async(
                     child,
                     pid_guard,
@@ -455,38 +456,39 @@ impl WasmHostSession {
                 return Err(WasmErr::TimedOut);
             }
             #[cfg(unix)]
-            {
-                if let Ok(s) = std::os::unix::net::UnixStream::connect(&ep) {
-                    break s;
-                }
-                if let Ok(Some(st)) = child.try_wait() {
-                    reap_connect_child_async(child, pid_guard, socket_dir);
-                    return Err(tr(format!("exited ({st})")));
-                }
-                let rem2 = deadline.saturating_duration_since(Instant::now());
-                if rem2.is_zero() {
+            match connect_unix_stream_with_deadline(&ep, deadline) {
+                Ok(s) => break s,
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => {
                     reap_connect_child_async(child, pid_guard, socket_dir);
                     return Err(WasmErr::TimedOut);
                 }
-                thread::sleep(rem2.min(Duration::from_millis(3)));
+                Err(_) => {
+                    if let Ok(Some(st)) = child.try_wait() {
+                        reap_connect_child_async(child, pid_guard, socket_dir);
+                        return Err(tr(format!("exited ({st})")));
+                    }
+                    let rem2 = deadline.saturating_duration_since(Instant::now());
+                    if rem2.is_zero() {
+                        reap_connect_child_async(child, pid_guard, socket_dir);
+                        return Err(WasmErr::TimedOut);
+                    }
+                    thread::sleep(rem2.min(Duration::from_millis(3)));
+                }
             }
             #[cfg(windows)]
-            {
-                let connect_budget = rem.min(Duration::from_millis(20));
-                match sparkflow_core_control_plane::windows_pipe::NamedPipeStream::connect_or_wait(
-                    &ep,
-                    connect_budget,
-                ) {
-                    Ok(s) => break s,
-                    Err(_) => {
-                        if let Ok(Some(st)) = child.try_wait() {
-                            reap_connect_child_async(child, pid_guard);
-                            return Err(tr(format!("exited ({st})")));
-                        }
-                        if Instant::now() >= deadline {
-                            reap_connect_child_async(child, pid_guard);
-                            return Err(WasmErr::TimedOut);
-                        }
+            match sparkflow_core_control_plane::windows_pipe::NamedPipeStream::connect_or_wait(
+                &ep,
+                rem.min(Duration::from_millis(20)),
+            ) {
+                Ok(s) => break s,
+                Err(_) => {
+                    if let Ok(Some(st)) = child.try_wait() {
+                        reap_connect_child_async(child, pid_guard);
+                        return Err(tr(format!("exited ({st})")));
+                    }
+                    if Instant::now() >= deadline {
+                        reap_connect_child_async(child, pid_guard);
+                        return Err(WasmErr::TimedOut);
                     }
                 }
             }
@@ -503,7 +505,7 @@ impl WasmHostSession {
                 invoke_seq: 0,
                 _pid_guard: pid_guard,
             }),
-            Ok(r) => {
+            outcome => {
                 close_stream(&mut stream);
                 reap_connect_child_async(
                     child,
@@ -511,28 +513,23 @@ impl WasmHostSession {
                     #[cfg(unix)]
                     socket_dir,
                 );
-                Err(WasmErr::Rejected(
-                    r.pointer("/Rejected/reason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("rejected")
-                        .into(),
-                ))
-            }
-            Err(e) => {
-                close_stream(&mut stream);
-                reap_connect_child_async(
-                    child,
-                    pid_guard,
-                    #[cfg(unix)]
-                    socket_dir,
-                );
-                Err(e)
+                match outcome {
+                    Ok(r) => Err(WasmErr::Rejected(
+                        r.pointer("/Rejected/reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("rejected")
+                            .into(),
+                    )),
+                    Err(e) => Err(e),
+                }
             }
         }
     }
 
     fn register(&mut self, p: &InstalledPlugin, dl: Instant) -> Result<(), WasmErr> {
-        verify_plugin_package_integrity(p).map_err(|e| WasmErr::Rejected(e.to_string()))?;
+        if Instant::now() >= dl {
+            return Err(WasmErr::TimedOut);
+        }
         let frozen = p
             .trust
             .integrity
@@ -664,7 +661,9 @@ impl WasmHostSession {
             Cancelled,
         }
 
-        verify_plugin_package_integrity(p).map_err(|e| WasmErr::Rejected(e.to_string()))?;
+        if Instant::now() >= dl {
+            return Err(WasmErr::TimedOut);
+        }
         let frozen = p
             .trust
             .integrity

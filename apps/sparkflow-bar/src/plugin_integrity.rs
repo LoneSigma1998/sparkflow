@@ -204,9 +204,9 @@ pub(crate) fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Re-verifies all frozen plugin package files on disk using strict no-follow metadata checks
-/// and bounded SHA-256 rehashing, eliminating scan-to-execute TOCTOU tampering.
-pub fn verify_plugin_package_integrity(plugin: &InstalledPlugin) -> Result<(), PluginError> {
+fn verify_package_files_and_interpreter(
+    plugin: &InstalledPlugin,
+) -> Result<Option<plugin_interpreter::ResolvedInterpreter>, PluginError> {
     let mismatch =
         || PluginError::Execution("plugin package integrity mismatch (modified after scan)".into());
     let root_meta = fs::symlink_metadata(&plugin.root_dir).map_err(|_| mismatch())?;
@@ -271,42 +271,42 @@ pub fn verify_plugin_package_integrity(plugin: &InstalledPlugin) -> Result<(), P
         {
             return Err(mismatch());
         }
-        let _ = verify_and_resolve_script_interpreter(plugin, interp)?;
+        let resolved = verify_and_resolve_script_interpreter(plugin, interp)?;
+        return Ok(Some(resolved));
     }
-    Ok(())
+    Ok(None)
 }
 
-/// Verifies package integrity once and returns the verified controlled interpreter
-/// without repeating interpreter resolution inside the 120ms execution budget.
+/// Re-verifies all frozen plugin package files on disk using strict no-follow metadata checks
+/// and bounded SHA-256 rehashing, eliminating scan-to-execute TOCTOU tampering.
+pub fn verify_plugin_package_integrity(plugin: &InstalledPlugin) -> Result<(), PluginError> {
+    verify_package_files_and_interpreter(plugin).map(|_| ())
+}
+
+/// Verifies package integrity once and returns the freshly single-handle-verified
+/// controlled interpreter (both SHA-256 digest and OS file identity checked).
 pub(crate) fn verify_script_package_and_interpreter(
     plugin: &InstalledPlugin,
     interpreter: &str,
 ) -> Result<plugin_interpreter::ResolvedInterpreter, PluginError> {
-    verify_plugin_package_integrity(plugin)?;
-    let expected_path = plugin
-        .trust
-        .resolved_interpreter_path
-        .as_deref()
-        .ok_or_else(|| {
-            PluginError::DisallowedInterpreter(format!("{interpreter} (unresolved at scan time)"))
-        })?;
-    let expected_sha = plugin
-        .trust
-        .resolved_interpreter_sha256
-        .as_deref()
-        .ok_or_else(|| {
-            PluginError::DisallowedInterpreter(format!(
-                "{interpreter} (missing interpreter digest)"
-            ))
-        })?;
-    Ok(plugin_interpreter::ResolvedInterpreter {
-        canonical_path: expected_path.to_path_buf(),
-        sha256: expected_sha.to_owned(),
-    })
+    let resolved = verify_package_files_and_interpreter(plugin)?;
+    let declared = match &plugin.kind {
+        PluginKind::ScriptFilter { interpreter: i, .. } => Some(i.as_str()),
+        PluginKind::Workflow {
+            script: Some(s), ..
+        } => Some(s.interpreter.as_str()),
+        PluginKind::Workflow { script: None, .. } | PluginKind::Wasm { .. } => None,
+    };
+    if declared == Some(interpreter)
+        && let Some(fresh) = resolved
+    {
+        return Ok(fresh);
+    }
+    verify_and_resolve_script_interpreter(plugin, interpreter)
 }
 
-/// Resolves `interpreter` from OS-controlled directories and verifies it matches the
-/// canonical path and SHA-256 digest bound into `plugin.trust` at scan time.
+/// Resolves `interpreter` from OS-controlled directories and freshly verifies it matches the
+/// canonical path, SHA-256 digest, and OS file identity bound into `plugin.trust` at scan time.
 pub(crate) fn verify_and_resolve_script_interpreter(
     plugin: &InstalledPlugin,
     interpreter: &str,
@@ -327,8 +327,20 @@ pub(crate) fn verify_and_resolve_script_interpreter(
                 "{interpreter} (missing interpreter digest)"
             ))
         })?;
+    let expected_identity = plugin
+        .trust
+        .resolved_interpreter_identity
+        .as_ref()
+        .ok_or_else(|| {
+            PluginError::DisallowedInterpreter(format!(
+                "{interpreter} (missing interpreter file identity)"
+            ))
+        })?;
     let resolved = plugin_interpreter::resolve_controlled_interpreter(interpreter)?;
-    if resolved.canonical_path != expected_path || resolved.sha256 != expected_sha {
+    if resolved.canonical_path != expected_path
+        || resolved.sha256 != expected_sha
+        || &resolved.identity != expected_identity
+    {
         return Err(PluginError::Execution(
             "plugin interpreter integrity mismatch (modified after scan)".into(),
         ));

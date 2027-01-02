@@ -826,8 +826,14 @@ fn starter_script_plugins_bind_controlled_interpreter_path_and_digest_in_trust_m
         .resolved_interpreter_sha256
         .clone()
         .expect("resolved_interpreter_sha256 must be bound");
+    let orig_identity = uuid
+        .trust
+        .resolved_interpreter_identity
+        .clone()
+        .expect("resolved_interpreter_identity must be bound");
     assert!(interp_path.is_absolute());
     assert!(interp_sha.starts_with("sha256:") && interp_sha.len() == 71);
+    assert!(orig_identity.len > 0);
 
     let (_, _, params) = uuid.primary_effect_and_resource();
     assert_eq!(
@@ -844,11 +850,21 @@ fn starter_script_plugins_bind_controlled_interpreter_path_and_digest_in_trust_m
         "WorkflowTrustMetadata must bind resolved_interpreter_sha256"
     );
 
+    // Mutating bound interpreter file identity fails closed even when SHA-256 matches.
+    let mut bad_identity = orig_identity.clone();
+    bad_identity.len = bad_identity.len.saturating_add(1);
+    uuid.trust.resolved_interpreter_identity = Some(bad_identity);
+    assert!(verify_plugin_package_integrity(&uuid).is_err());
+    uuid.trust.resolved_interpreter_identity = Some(orig_identity);
+    verify_plugin_package_integrity(&uuid).expect("restored identity passes");
+
     // Mutating bound interpreter digest fails closed at integrity verification.
     uuid.trust.resolved_interpreter_sha256 = Some(format!("sha256:{}", "0".repeat(64)));
     assert!(verify_plugin_package_integrity(&uuid).is_err());
 
-    // Clearing resolved interpreter fails closed at trust_metadata().
+    // Clearing resolved interpreter identity or path fails closed at trust_metadata().
+    uuid.trust.resolved_interpreter_identity = None;
+    assert!(uuid.trust_metadata().is_err());
     uuid.trust.resolved_interpreter_path = None;
     assert!(uuid.trust_metadata().is_err());
 }
