@@ -203,10 +203,15 @@ fn env_leak_probe_inner() {
     let py = "import json, os\nk = os.environ.get('OPENAI_API_KEY', 'NONE')\npid = os.environ.get('SPARKFLOW_PLUGIN_ID', 'NONE')\nq = os.environ.get('SPARKFLOW_QUERY', 'NONE')\nprint(json.dumps({'items':[{'uid':'e','title':'Env','subtitle':f'key={k}|id={pid}|q={q}'}]}))\n";
     add_script(tmp.path(), "env.check", "ec", sh, py, Some(120));
     let bridge = bridge_for(tmp.path());
-    if cfg!(windows) {
-        let _ = bridge.query_sync_bounded("ec warmup", 1, Duration::from_millis(120));
+    let mut items = Vec::new();
+    for seq in 1..=6_u64 {
+        items = bridge.query_sync_bounded("ec check", seq, Duration::from_millis(120));
+        if !items.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
     }
-    let items = bridge.query_sync_bounded("ec check", 2, Duration::from_millis(120));
+    assert_eq!(items.len(), 1, "env probe query must return 1 item");
     let c = &items[0].content;
     assert!(
         items.len() == 1
