@@ -5,15 +5,19 @@
 //! Windows), with a pure-safe-Rust TZif (RFC 8536) fallback reading `TZ` / `/etc/localtime`
 //! on multi-threaded Unix processes where `time` returns `IndeterminateOffset`.
 
+#[cfg(any(unix, test))]
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::Mutex,
 };
 use time::{Date, Month, OffsetDateTime, UtcOffset};
 
 /// Precomputed DST/offset transition table parsed from TZif or constructed for tests.
+#[cfg(any(unix, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TzTransitions {
     /// Sorted `(utc_transition_timestamp_secs, offset_secs_after)` pairs.
@@ -22,6 +26,7 @@ pub(crate) struct TzTransitions {
     pub(crate) initial_offset: i64,
 }
 
+#[cfg(any(unix, test))]
 impl TzTransitions {
     pub(crate) fn offset_secs_at(&self, utc_secs: i64) -> i64 {
         if self.transitions.is_empty() {
@@ -197,6 +202,7 @@ fn parse_simple_posix_utc_offset(spec: &str) -> Option<i64> {
 
 /// Pure safe Rust RFC 8536 TZif v1/v2/v3 parser returning exact transition timestamps
 /// and UTC offsets.
+#[cfg(any(unix, test))]
 pub(crate) fn parse_tzif(bytes: &[u8]) -> Option<TzTransitions> {
     if bytes.len() < 44 || &bytes[0..4] != b"TZif" {
         return None;
@@ -219,6 +225,7 @@ pub(crate) fn parse_tzif(bytes: &[u8]) -> Option<TzTransitions> {
     parse_tzif_body(bytes, 44, v1_hdr, false)
 }
 
+#[cfg(any(unix, test))]
 #[derive(Clone, Copy)]
 struct TzifHeader {
     isutcnt: usize,
@@ -229,6 +236,7 @@ struct TzifHeader {
     charcnt: usize,
 }
 
+#[cfg(any(unix, test))]
 fn parse_tzif_header(bytes: &[u8], offset: usize) -> Option<TzifHeader> {
     let slice = bytes.get(offset..offset + 44)?;
     if &slice[0..4] != b"TZif" {
@@ -247,6 +255,7 @@ fn parse_tzif_header(bytes: &[u8], offset: usize) -> Option<TzifHeader> {
     })
 }
 
+#[cfg(any(unix, test))]
 fn parse_tzif_body(
     bytes: &[u8],
     body_start: usize,

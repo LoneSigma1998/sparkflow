@@ -199,8 +199,13 @@ fn hash_interpreter_enforces_expired_deadline_and_held_handle_detects_swap_befor
     assert!(matches!(err, PluginError::TimedOut { .. }));
 
     let (sha, id, handle) = hash_interpreter_single_handle_bounded(&bin, None).unwrap();
+    #[cfg(windows)]
+    let canonical_path =
+        sparkflow_platform_windows::trusted_roots::final_path_by_handle(&handle).unwrap();
+    #[cfg(not(windows))]
+    let canonical_path = bin.clone();
     let resolved = ResolvedInterpreter {
-        canonical_path: bin.clone(),
+        canonical_path,
         sha256: sha,
         identity: id,
         held_handle: handle,

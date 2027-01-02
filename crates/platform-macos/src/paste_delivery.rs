@@ -14,6 +14,7 @@
 //!    AND the frontmost PID matches `target_pid`; otherwise return
 //!    [`PasteDeliveryOutcome::CopiedOnlyForegroundLost`] with zero keystroke.
 
+#[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 
 #[cfg(target_os = "macos")]
