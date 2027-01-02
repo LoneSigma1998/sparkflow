@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sparkflow_core_capability::EffectClass;
+use sparkflow_core_capability::{EffectClass, GrantApprovalSource};
 use sparkflow_script_runtime::FileIdentity;
 use std::collections::BTreeMap;
 
@@ -20,11 +20,13 @@ const MAX_NONCE_LEN: usize = 128;
 const MAX_GRANT_ID_LEN: usize = 128;
 const MAX_USED_NONCES: usize = 1024;
 const MAC_KEY_DOMAIN: &[u8] = b"sparkflow.script-host.grant-mac.v1\0";
+const GRANT_CLAIMS_MAC_DOMAIN: &[u8] = b"sparkflow.script-host.core-grant-claims.v2\0";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoreGrantClaims {
     pub grant_id: String,
+    pub approval_source: GrantApprovalSource,
     pub workflow_hash: String,
     pub dependency_lock_hash: String,
     pub program_digest: String,
@@ -47,8 +49,16 @@ pub struct CoreGrantClaims {
 #[serde(deny_unknown_fields)]
 pub struct CoreGrantToken {
     pub claims: CoreGrantClaims,
-    /// Lowercase hex HMAC-SHA256 over canonical JSON of `claims`.
+    /// Lowercase hex HMAC-SHA256 over domain-separated canonical JSON of `claims`.
     pub mac_hex: String,
+}
+
+fn canonical_claims_mac_preimage(claims: &CoreGrantClaims) -> Result<Vec<u8>, HostError> {
+    let canonical = serde_json::to_vec(claims)?;
+    let mut preimage = Vec::with_capacity(GRANT_CLAIMS_MAC_DOMAIN.len() + canonical.len());
+    preimage.extend_from_slice(GRANT_CLAIMS_MAC_DOMAIN);
+    preimage.extend_from_slice(&canonical);
+    Ok(preimage)
 }
 
 /// Derives the per-launch grant MAC key from the 32-byte hex session token.
@@ -67,15 +77,17 @@ pub fn derive_grant_mac_key(session_token_hex: &str) -> Result<[u8; 32], HostErr
 }
 
 /// Builds `CoreGrantClaims` bound to every security dimension of an
-/// `AuthorizedExecutionSpec`.
+/// `AuthorizedExecutionSpec`, including its cryptographic `approval_source`.
 pub fn build_core_grant_claims(
     grant_id: impl Into<String>,
+    approval_source: GrantApprovalSource,
     authorized: &AuthorizedExecutionSpec,
     expires_at_unix_ms: u64,
     nonce: impl Into<String>,
 ) -> CoreGrantClaims {
     CoreGrantClaims {
         grant_id: grant_id.into(),
+        approval_source,
         workflow_hash: authorized.request.workflow_hash.clone(),
         dependency_lock_hash: authorized.request.dependency_lock_hash.clone(),
         program_digest: authorized.program_digest.clone(),
@@ -100,8 +112,8 @@ pub fn sign_core_grant_token(
     claims: CoreGrantClaims,
 ) -> Result<CoreGrantToken, HostError> {
     let mac_key = derive_grant_mac_key(session_token_hex)?;
-    let canonical = serde_json::to_vec(&claims)?;
-    let mac = hmac_sha256(&mac_key, &canonical);
+    let preimage = canonical_claims_mac_preimage(&claims)?;
+    let mac = hmac_sha256(&mac_key, &preimage);
     Ok(CoreGrantToken {
         claims,
         mac_hex: hex::encode(mac),
@@ -138,8 +150,8 @@ pub(crate) fn verify_core_grant_token(
     let provided_mac: [u8; 32] = provided_mac
         .try_into()
         .map_err(|_| HostError::CapabilityDenied("core grant token MAC length mismatch".into()))?;
-    let canonical = serde_json::to_vec(claims)?;
-    let expected_mac = hmac_sha256(mac_key, &canonical);
+    let preimage = canonical_claims_mac_preimage(claims)?;
+    let expected_mac = hmac_sha256(mac_key, &preimage);
     if !ct_eq_32(&expected_mac, &provided_mac) {
         return Err(HostError::CapabilityDenied(
             "core grant token signature verification failed".into(),
@@ -147,6 +159,21 @@ pub(crate) fn verify_core_grant_token(
     }
 
     let req = &authorized.request;
+    let requires_user_approval =
+        req.effect != EffectClass::Pure || req.sensitive || req.batch || req.cross_boundary_write;
+    if requires_user_approval && claims.approval_source != GrantApprovalSource::UserApproved {
+        return Err(HostError::CapabilityDenied(
+            "core grant token requires user_approved approval_source for non-pure or risk-flagged execution"
+                .into(),
+        ));
+    }
+    if claims.approval_source == GrantApprovalSource::UserApproved
+        && claims.grant_id.starts_with("external-static:")
+    {
+        return Err(HostError::CapabilityDenied(
+            "external-static grant_id cannot carry user_approved approval_source".into(),
+        ));
+    }
     if claims.policy_version != DEFAULT_POLICY_VERSION
         || claims.policy_version != req.policy_version
     {

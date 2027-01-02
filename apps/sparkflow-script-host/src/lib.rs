@@ -12,12 +12,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparkflow_core_audit::AuditLog;
+pub use sparkflow_core_capability::GrantApprovalSource;
 use sparkflow_core_capability::{CapabilityBroker, EffectClass};
 use sparkflow_core_protocol::SessionToken;
 use sparkflow_script_runtime::{
-    AlfredLimits, AlfredResponse, CancellationToken, FrameMode, PersistentJsonRpcWorker,
-    PersistentWorkerConfig, ProcessSpec, RunnerConfig, ScriptProcessRunner,
-    allowed_plugin_runtime_env_keys, default_controlled_path, parse_alfred_filter,
+    AlfredLimits, AlfredResponse, CancellationToken, FrameMode, JsonRpcError,
+    PersistentJsonRpcWorker, PersistentWorkerConfig, ProcessSpec, RunnerConfig,
+    ScriptProcessRunner, allowed_plugin_runtime_env_keys, default_controlled_path,
+    parse_alfred_filter,
 };
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -731,6 +733,13 @@ impl ScriptHostServer {
         self.end_request(&request_id);
         let value = match result {
             Ok(value) => value,
+            Err(JsonRpcError::TimedOut) => {
+                worker.terminate();
+                return Response::timeout(
+                    Some(request_id),
+                    "persistent script worker query timed out",
+                );
+            }
             Err(error) => {
                 worker.terminate();
                 return Response::error(Some(request_id), error.to_string());

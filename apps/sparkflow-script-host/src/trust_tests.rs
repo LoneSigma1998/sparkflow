@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    HostConfig, QUERY_TIMEOUT, RequestMode, ScriptHostServer, build_core_grant_claims,
-    sign_core_grant_token,
+    GrantApprovalSource, HostConfig, QUERY_TIMEOUT, RequestMode, ScriptHostServer,
+    build_core_grant_claims, sign_core_grant_token,
 };
 use sha2::{Digest, Sha256};
 use sparkflow_script_runtime::default_controlled_path;
@@ -363,7 +363,8 @@ fn non_pure_and_omitted_effect_requests_never_self_grant() {
         .build_authorized_execution(&irrev)
         .expect("build auth preview");
     let claims = build_core_grant_claims(
-        "core-grant-1",
+        "user-grant-core-1",
+        GrantApprovalSource::UserApproved,
         &auth_preview,
         unix_now_ms() + 10_000,
         "nonce-unique-1",
@@ -708,5 +709,155 @@ fn macos_bare_and_bin_shells_resolve_strictly_under_sip_bin() {
             resolved.display()
         );
         assert_eq!(resolved, expected);
+    }
+}
+
+#[test]
+fn grant_token_binds_approval_source_and_rejects_static_or_query_mode_for_risky_scripts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let script = dir.path().join("action.sh");
+    fs::write(&script, "#!/bin/sh\nprintf ok\n").expect("write script");
+
+    let (server, token) = ScriptHostServer::bind(HostConfig::default()).expect("bind");
+
+    // 1. Tampering approval_source on a signed CoreGrantToken MUST fail HMAC verification.
+    let mut rev = script_spec_for_file(&script);
+    rev.effect = Some(EffectClass::Reversible);
+    rev.request_mode = Some(RequestMode::Execute);
+    let auth_rev = server.build_authorized_execution(&rev).expect("auth rev");
+    let static_claims = build_core_grant_claims(
+        "external-static:1",
+        GrantApprovalSource::StaticAllowed,
+        &auth_rev,
+        unix_now_ms() + 10_000,
+        "nonce-tamper-1",
+    );
+    let mut tampered = sign_core_grant_token(&token, static_claims.clone()).expect("sign static");
+    tampered.claims.approval_source = GrantApprovalSource::UserApproved;
+    let mut tampered_spec = rev.clone();
+    tampered_spec.grant_token = Some(tampered);
+    let err = server
+        .authorize_spec(&tampered_spec)
+        .expect_err("tampered approval_source must fail HMAC check");
+    assert!(err.to_string().contains("signature"), "got: {err}");
+
+    // 2. Signed StaticAllowed token MUST be rejected for non-pure AND risk-flagged pure scripts.
+    for (label, effect, sensitive, batch, cross_boundary) in [
+        ("reversible", EffectClass::Reversible, false, false, false),
+        ("compensable", EffectClass::Compensable, false, false, false),
+        (
+            "irreversible",
+            EffectClass::Irreversible,
+            false,
+            false,
+            false,
+        ),
+        ("pure-sensitive", EffectClass::Pure, true, false, false),
+        ("pure-batch", EffectClass::Pure, false, true, false),
+        ("pure-cross-boundary", EffectClass::Pure, false, false, true),
+    ] {
+        let mut s = script_spec_for_file(&script);
+        s.effect = Some(effect);
+        s.request_mode = Some(RequestMode::Execute);
+        s.sensitive = sensitive;
+        s.batch = batch;
+        s.cross_boundary_write = cross_boundary;
+        let auth = server.build_authorized_execution(&s).expect("auth");
+        let claims = build_core_grant_claims(
+            "external-static:risk",
+            GrantApprovalSource::StaticAllowed,
+            &auth,
+            unix_now_ms() + 10_000,
+            format!("nonce-static-{label}"),
+        );
+        s.grant_token = Some(sign_core_grant_token(&token, claims).expect("sign"));
+        assert!(
+            server.authorize_spec(&s).is_err(),
+            "StaticAllowed must be rejected for `{label}`"
+        );
+
+        // 3. RequestMode::Query MUST be rejected for non-pure / risk-flagged scripts
+        //    EVEN WHEN a valid UserApproved CoreGrantToken is attached!
+        let mut q = s.clone();
+        q.request_mode = Some(RequestMode::Query);
+        let q_auth = server.build_authorized_execution(&q).expect("auth q");
+        let q_claims = build_core_grant_claims(
+            "user-grant-query-bypass",
+            GrantApprovalSource::UserApproved,
+            &q_auth,
+            unix_now_ms() + 10_000,
+            format!("nonce-query-{label}"),
+        );
+        q.grant_token = Some(sign_core_grant_token(&token, q_claims).expect("sign q"));
+        assert!(
+            server.authorize_spec(&q).is_err(),
+            "RequestMode::Query with UserApproved grant must still fail closed for `{label}`"
+        );
+    }
+
+    // 4. `external-static:*` grant_id claiming `UserApproved` fails closed.
+    let spoof_claims = build_core_grant_claims(
+        "external-static:spoof",
+        GrantApprovalSource::UserApproved,
+        &auth_rev,
+        unix_now_ms() + 10_000,
+        "nonce-spoof-id",
+    );
+    let mut spoof_spec = rev;
+    spoof_spec.grant_token = Some(sign_core_grant_token(&token, spoof_claims).expect("sign"));
+    assert!(server.authorize_spec(&spoof_spec).is_err());
+}
+
+#[test]
+fn cmd_exe_batch_files_and_windows_unc_or_device_paths_fail_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let controlled = dir.path().to_string_lossy().into_owned();
+
+    let bat_file = dir.path().join("evil.bat");
+    let cmd_file = dir.path().join("evil.cmd");
+    let cmd_exe = dir.path().join("cmd.exe");
+    let symlink_to_bat = dir.path().join("innocent_tool");
+    write_executable(&bat_file, "#!/bin/sh\necho pwned\n");
+    write_executable(&cmd_file, "#!/bin/sh\necho pwned\n");
+    write_executable(&cmd_exe, "#!/bin/sh\necho pwned\n");
+    symlink(&bat_file, &symlink_to_bat).expect("symlink to bat");
+
+    for forbidden_prog in [
+        "cmd",
+        "cmd.exe",
+        "CMD.EXE",
+        bat_file.to_str().expect("utf8"),
+        cmd_file.to_str().expect("utf8"),
+        cmd_exe.to_str().expect("utf8"),
+        symlink_to_bat.to_str().expect("utf8"),
+        r"\\?\UNC\srv\share\run.py",
+        r"\\srv\share\run.py",
+        "//srv/share/run.py",
+        r"\\.\PhysicalDrive0",
+        r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\run.py",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1\run.py",
+    ] {
+        assert!(
+            resolve_controlled_program(forbidden_prog, &controlled).is_err(),
+            "expected forbidden program `{forbidden_prog}` to fail closed"
+        );
+    }
+
+    // Passing a `.bat` / `.cmd` script or Windows UNC/device path as a script arg also fails closed.
+    for bad_arg in [
+        bat_file.to_str().expect("utf8"),
+        cmd_file.to_str().expect("utf8"),
+        r"\\?\UNC\srv\share\run.py",
+        r"\\srv\share\run.py",
+        r"\\.\PhysicalDrive0",
+        r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\run.py",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1\run.py",
+    ] {
+        let mut s = ScriptSpec::new("/bin/sh");
+        s.args = vec![bad_arg.to_owned()];
+        assert!(
+            build_authorized_execution_spec(&s, QUERY_TIMEOUT).is_err(),
+            "expected forbidden script arg `{bad_arg}` to fail closed"
+        );
     }
 }

@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use serde_json::{Value, json};
-use sparkflow_core_capability::EffectClass;
+use sparkflow_core_capability::{EffectClass, GrantApprovalSource};
 use sparkflow_script_host::{
     AUTHORIZATION_DENIED_CODE, HostConfig, HostError, RequestMode, ScriptHostClient,
     ScriptHostServer, ScriptSpec, build_authorized_execution_spec, build_core_grant_claims,
@@ -51,7 +51,13 @@ fn authorized_invoke_spec(
     s.effect = Some(EffectClass::Reversible);
     s.request_mode = Some(RequestMode::Execute);
     let auth = build_authorized_execution_spec(&s, timeout).expect("authorize invoke spec");
-    let claims = build_core_grant_claims(grant_id, &auth, unix_now_ms() + 15_000, nonce);
+    let claims = build_core_grant_claims(
+        grant_id,
+        GrantApprovalSource::UserApproved,
+        &auth,
+        unix_now_ms() + 15_000,
+        nonce,
+    );
     let signed = sign_core_grant_token(token, claims).expect("sign invoke grant token");
     s.grant_token = Some(signed);
     s
@@ -134,7 +140,27 @@ fn timeout_and_output_limits_are_enforced() {
             pure_query_spec("/bin/sh", &["-c", "sleep 30 & wait"]),
         )
         .expect_err("slow script must time out");
+    assert!(
+        matches!(error, HostError::Timeout(_)),
+        "expected HostError::Timeout, got: {error:?}"
+    );
     assert!(error.to_string().contains("timed out"), "got: {error}");
+
+    // Persistent worker timeout (`JsonRpcError::TimedOut`) must also map to `HostError::Timeout`.
+    let worker_err = client
+        .query_persistent_worker(
+            "slow-worker",
+            "slow-worker-req",
+            pure_query_spec(
+                "/bin/sh",
+                &["-c", "while IFS= read -r _; do sleep 30; done"],
+            ),
+        )
+        .expect_err("slow persistent worker must time out");
+    assert!(
+        matches!(worker_err, HostError::Timeout(_)),
+        "expected HostError::Timeout for persistent worker, got: {worker_err:?}"
+    );
     drop(client);
     join.join().expect("join").expect("serve");
 
@@ -542,7 +568,8 @@ fn irreversible_and_non_pure_scripts_without_valid_grant_never_spawn_and_return_
 
     // 3. Reversible with tampered CoreGrantToken MAC -> rejected; NEVER spawns!
     let claims = build_core_grant_claims(
-        "grant-irrev-1",
+        "user-grant-irrev-1",
+        GrantApprovalSource::UserApproved,
         &auth_preview,
         unix_now_ms() + 15_000,
         "nonce-1",
@@ -567,7 +594,8 @@ fn irreversible_and_non_pure_scripts_without_valid_grant_never_spawn_and_return_
 
     // 4. Expired CoreGrantToken -> rejected; NEVER spawns!
     let expired_claims = build_core_grant_claims(
-        "grant-expired",
+        "user-grant-expired",
+        GrantApprovalSource::UserApproved,
         &auth_preview,
         unix_now_ms().saturating_sub(1_000),
         "nonce-expired",
@@ -664,6 +692,10 @@ fn zero_timeout_rejects_at_request_start_before_spawn() {
     let err = client
         .run_oneshot("zero-budget", zero)
         .expect_err("zero timeout must fail immediately");
+    assert!(
+        matches!(err, HostError::Timeout(_)),
+        "expected HostError::Timeout, got: {err:?}"
+    );
     assert!(err.to_string().contains("timed out"), "got: {err}");
     assert!(!marker.exists(), "zero-budget request must never spawn");
 
