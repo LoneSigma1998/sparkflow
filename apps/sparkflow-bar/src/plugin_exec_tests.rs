@@ -161,7 +161,7 @@ fn starter_uuid_generator_workflow_is_static_on_query_and_executes_only_with_gra
     if !cfg!(windows) {
         warmup
             .env_clear()
-            .envs(sanitized_env("starter.uuid-generator", "warmup"));
+            .envs(sanitized_env("starter.uuid-generator", "warmup").expect("sanitized env"));
     }
     assert!(warmup.output().is_ok_and(|o| o.status.success()));
 
@@ -931,4 +931,67 @@ fn p1_5_late_script_output_past_deadline_returns_timeout_and_zero_result() {
         .expect_err("late output past 25ms deadline must time out");
     assert!(matches!(err, PluginError::TimedOut { .. }), "got {err:?}");
     assert!(t0.elapsed() < Duration::from_millis(150));
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_configured_script_host_binary_fails_closed_with_zero_direct_fallback() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().expect("tmp");
+    let dir = tmp.path().join("no-fallback");
+    fs::create_dir_all(&dir).unwrap();
+    let marker = tmp.path().join("direct-exec-ran.flag");
+    fs::write(
+        dir.join("run.sh"),
+        format!(
+            "#!/bin/sh\nprintf ran > \"{}\"\nprintf '{{\"items\":[{{\"title\":\"DIRECT\"}}]}}'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("plugin.json"),
+        r#"{"id":"no.fallback","name":"NoFallback","keyword":"nf","script":"run.sh","interpreter":"/bin/sh","timeout_ms":120}"#,
+    )
+    .unwrap();
+
+    let missing_host = tmp.path().join("does-not-exist-script-host");
+    let symlink_host = tmp.path().join("symlink-script-host");
+    symlink("/bin/sh", &symlink_host).unwrap();
+
+    for bad_host in [missing_host, symlink_host] {
+        let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+        let plugin = reg.plugins()[0].clone();
+        let bridge = WarmPluginBridge::with_options(reg, 2, Some(bad_host));
+
+        let batch = bridge.query_batch_sync_bounded("nf hello", 1, Duration::from_millis(120));
+        assert!(
+            batch.items.is_empty(),
+            "invalid configured script-host MUST NOT fall back to direct query exec"
+        );
+        assert!(
+            !marker.exists(),
+            "query path fell back to direct execution!"
+        );
+
+        let err = bridge
+            .invoke_plugin(
+                &plugin,
+                &PluginInvokeRequest {
+                    query: "hello".into(),
+                    ..Default::default()
+                },
+                None,
+                Duration::from_millis(120),
+            )
+            .expect_err("invalid configured script-host MUST fail closed on invoke");
+        assert!(
+            err.to_string().contains("failed validation"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !marker.exists(),
+            "invoke path fell back to direct execution!"
+        );
+    }
 }

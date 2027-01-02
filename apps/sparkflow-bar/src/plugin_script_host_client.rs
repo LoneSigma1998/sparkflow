@@ -58,12 +58,12 @@ const SCRIPT_HOST_REAP_GRACE: Duration = Duration::from_millis(150);
 
 #[cfg(unix)]
 pub(crate) struct ScriptHostSession {
+    pid_guard: ChildPidGuard,
     child: Child,
     stdin: Option<std::process::ChildStdin>,
     stream: Option<std::os::unix::net::UnixStream>,
     grant_mac_key: [u8; 32],
     seq: u64,
-    pid_guard: ChildPidGuard,
     reaped: bool,
 }
 
@@ -159,6 +159,7 @@ fn reap_script_child_async(
         }
         pid_guard.mark_reaped();
         drop(pid_guard);
+        drop(child);
     });
 }
 
@@ -195,7 +196,10 @@ pub(super) fn invoke_via_script_host(
         return ScriptHostOutcome::HostBinaryUnavailable;
     };
     if !is_valid_script_host_bin(bin) {
-        return ScriptHostOutcome::HostBinaryUnavailable;
+        return ScriptHostOutcome::ProtocolError(format!(
+            "configured sparkflow-script-host binary `{}` failed validation",
+            bin.display()
+        ));
     }
     if Instant::now() >= deadline || core.is_shutting_down() {
         return ScriptHostOutcome::TimedOut;
@@ -324,7 +328,13 @@ pub(super) fn invoke_via_script_host(
         return ScriptHostOutcome::ProtocolError("missing stdout in script-host reply".into());
     };
     match serde_json::from_value::<Vec<u8>>(stdout_val) {
-        Ok(bytes) => ScriptHostOutcome::Completed(bytes),
+        Ok(bytes) => {
+            if Instant::now() >= deadline || core.is_shutting_down() {
+                ScriptHostOutcome::TimedOut
+            } else {
+                ScriptHostOutcome::Completed(bytes)
+            }
+        }
         Err(err) => ScriptHostOutcome::ProtocolError(err.to_string()),
     }
 }
@@ -343,7 +353,10 @@ pub(crate) fn try_script_host(
         return ScriptHostOutcome::HostBinaryUnavailable;
     };
     if !is_valid_script_host_bin(bin) {
-        return ScriptHostOutcome::HostBinaryUnavailable;
+        return ScriptHostOutcome::ProtocolError(format!(
+            "configured sparkflow-script-host binary `{}` failed validation",
+            bin.display()
+        ));
     }
     let Some(spec) = script_spec_for(&task.0.kind) else {
         return ScriptHostOutcome::Completed(PluginQueryBatch::default());
@@ -404,12 +417,16 @@ pub(crate) fn try_script_host(
     s.seq = s.seq.saturating_add(1);
     let req_id = format!("bar-{}", s.seq);
     let ms = rem.as_millis().clamp(1, MAX_SCRIPT_TIMEOUT_MS as u128) as u64;
+    let env = match sanitized_env(&task.0.id, &task.1) {
+        Ok(env) => env,
+        Err(err) => return ScriptHostOutcome::Rejected(err.to_string()),
+    };
     let req = serde_json::json!({ "QueryAlfredFilter": {
         "request_id": req_id,
         "spec": {
             "program": resolved_interp.canonical_path.to_string_lossy(),
             "args": interp_args(spec.interpreter, frozen_script.path(), spec.args),
-            "env": sanitized_env(&task.0.id, &task.1),
+            "env": env,
             "query": task.1,
             "timeout_ms": ms,
             "quarantined": false,
@@ -475,7 +492,14 @@ pub(crate) fn try_script_host(
     let Ok(bytes) = serde_json::to_vec(alfred) else {
         return ScriptHostOutcome::ProtocolError("failed to encode alfred payload".into());
     };
-    ScriptHostOutcome::Completed(parse_alfred_batch(&task.0.id, &bytes).unwrap_or_default())
+    if Instant::now() >= deadline || core.is_stale(task.2) || core.is_shutting_down() {
+        return ScriptHostOutcome::TimedOut;
+    }
+    let batch = parse_alfred_batch(&task.0.id, &bytes).unwrap_or_default();
+    if Instant::now() >= deadline || core.is_stale(task.2) || core.is_shutting_down() {
+        return ScriptHostOutcome::TimedOut;
+    }
+    ScriptHostOutcome::Completed(batch)
 }
 
 #[cfg(not(unix))]

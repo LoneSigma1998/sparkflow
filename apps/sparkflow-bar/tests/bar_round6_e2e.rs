@@ -251,21 +251,22 @@ fn real_wasm_host_sensitive_capability_enforces_permission_confirm_and_hmac_gran
     let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     write_sensitive_wasm_plugin(plugins_dir.path());
 
-    // 1. Warm up real sparkflow-wasm-host session, then invoke WITHOUT approval (`grant_id = None`).
+    // 1. Non-pure/sensitive WASM plugin MUST return static discoverable item on search
+    //    WITHOUT spawning/querying WASM, and MUST reject `grant_id = None` fail-closed!
     let direct_reg = PluginRegistry::scan_with_wasm_host(plugins_dir.path(), Some(&host_bin));
     let plugin = direct_reg.plugins()[0].clone();
     let direct_bridge = WarmPluginBridge::with_options(direct_reg, 2, None);
-    let mut warmed = false;
-    for seq in 1..=8_u64 {
-        let b =
-            direct_bridge.query_batch_sync_bounded("swasm 100 km", seq, Duration::from_millis(120));
-        if !b.items.is_empty() && b.items[0].meta.valid {
-            warmed = true;
-            break;
-        }
-        thread::sleep(Duration::from_millis(40));
-    }
-    assert!(warmed, "real sparkflow-wasm-host session must warm up");
+    let search_batch =
+        direct_bridge.query_batch_sync_bounded("swasm 100 km", 1, Duration::from_millis(120));
+    assert_eq!(search_batch.items.len(), 1);
+    assert_eq!(
+        search_batch.items[0].search_item.id,
+        "plugin:e2e.sensitive-fs-writer"
+    );
+    assert_eq!(
+        search_batch.items[0].search_item.title,
+        "Sensitive FS Writer"
+    );
     let unapproved_err = direct_bridge
         .invoke_plugin(
             &plugin,
@@ -277,10 +278,12 @@ fn real_wasm_host_sensitive_capability_enforces_permission_confirm_and_hmac_gran
             None,
             Duration::from_secs(2),
         )
-        .expect_err("unapproved sensitive WASM invoke MUST be rejected by sparkflow-wasm-host");
+        .expect_err("unapproved sensitive WASM invoke MUST fail closed without Core grant");
     assert!(
-        unapproved_err.to_string().contains("RequiresConfirmation"),
-        "expected RequiresConfirmation from real sparkflow-wasm-host, got: {unapproved_err}"
+        unapproved_err
+            .to_string()
+            .contains("explicit Core grant required"),
+        "expected explicit Core grant rejection, got: {unapproved_err}"
     );
     drop(direct_bridge);
 
@@ -289,7 +292,7 @@ fn real_wasm_host_sensitive_capability_enforces_permission_confirm_and_hmac_gran
     let (rt, rec) = open_rt(data_dir.path(), reg);
     let mut seq = 0_u64;
     search_select(&rt, &mut seq, "swasm 100 km", |id, title| {
-        id.starts_with("plugin:e2e.sensitive-fs-writer:") && title.contains("62.137 mi")
+        id == "plugin:e2e.sensitive-fs-writer" && title == "Sensitive FS Writer"
     });
     send_key(&rt, &mut seq, "Enter");
     assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
@@ -310,7 +313,7 @@ fn real_wasm_host_sensitive_capability_enforces_permission_confirm_and_hmac_gran
     //    sparkflow-bar mints HMAC-SHA256 ApprovedGrantToken, real sparkflow-wasm-host verifies
     //    and executes ONCE, returning sandbox output!
     search_select(&rt, &mut seq, "swasm 100 km", |id, title| {
-        id.starts_with("plugin:e2e.sensitive-fs-writer:") && title.contains("62.137 mi")
+        id == "plugin:e2e.sensitive-fs-writer" && title == "Sensitive FS Writer"
     });
     send_key(&rt, &mut seq, "Enter");
     assert_eq!(rt.snapshot().keyboard.mode, KeyboardMode::PermissionConfirm);
@@ -935,6 +938,10 @@ fn wasm_host_protocol_child_probe() {
             wr(&mut s, Value::String("Registered".into()));
         } else if let Some(q) = req.get("Query") {
             let pid = q["plugin_id"].as_str().unwrap();
+            assert_ne!(
+                pid, "wasm.risk",
+                "non-pure WASM plugin must never be queried on search"
+            );
             assert!(regd.contains_key(pid));
             let text = q["request"]["text"].as_str().unwrap_or("");
             if text == "hang" || (text == "hang-only-first" && pid == "wasm.hang") {
@@ -950,6 +957,13 @@ fn wasm_host_protocol_child_probe() {
             let pid = inv["plugin_id"].as_str().unwrap();
             let wf_hash = inv["expected_workflow_hash"].as_str().unwrap_or("");
             assert_eq!(regd.get(pid).map(String::as_str), Some(wf_hash));
+            if pid == "wasm.risk" {
+                assert_eq!(inv["effect"].as_str(), Some("irreversible"));
+                assert_eq!(inv["sensitive"].as_bool(), Some(true));
+                assert_eq!(inv["batch"].as_bool(), Some(true));
+                assert_eq!(inv["cross_boundary_write"].as_bool(), Some(true));
+                assert_eq!(inv["grant_id"].as_str(), Some("grant-risk"));
+            }
             // Verify approved_grants is attached whenever grant_id is Some.
             if let Some(gid) = inv["grant_id"].as_str() {
                 let grants = inv["approved_grants"].as_array().unwrap();
@@ -975,4 +989,82 @@ fn wasm_host_protocol_child_probe() {
             }
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_pure_wasm_plugin_returns_static_search_rejects_ungranted_and_propagates_risk_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path().join("risk-wasm");
+    fs::create_dir_all(&d).unwrap();
+    fs::write(d.join("plugin.wasm"), TINY_WASM).unwrap();
+    // `manifest.json` declares empty capabilities, while `workflow.toml` declares
+    // `irreversible` + sensitive/batch/cross-boundary capabilities.
+    fs::write(
+        d.join("manifest.json"),
+        demo_manifest("wasm.risk", "RiskyWasm", "wrisk"),
+    )
+    .unwrap();
+    fs::write(
+        d.join("workflow.toml"),
+        "schema_version = 1\nid = \"wasm.risk\"\nname = \"RiskyWasm\"\nkeyword = \"wrisk\"\n\
+         capabilities = [\"secret.batch\", \"network.write\"]\n\n\
+         [[nodes]]\nid = \"run\"\ntype = \"wasm\"\neffect = \"irreversible\"\n",
+    )
+    .unwrap();
+
+    let bin = write_probe_host(tmp.path());
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), Some(&bin));
+    assert_eq!(reg.len(), 1, "warnings: {:?}", reg.warnings());
+    let plugin = reg.plugins()[0].clone();
+    assert!(
+        plugin.trust.sensitive && plugin.trust.batch && plugin.trust.cross_boundary_write,
+        "expected all risk flags propagated from workflow.toml: {:?}",
+        plugin.trust
+    );
+
+    let b = WarmPluginBridge::with_options(reg, 2, None);
+    // 1. Search returns static discoverable item WITHOUT spawning/querying WASM!
+    let batch = b.query_batch_sync_bounded("wrisk hello", 1, Duration::from_millis(120));
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].search_item.id, "plugin:wasm.risk");
+    assert_eq!(batch.items[0].search_item.title, "RiskyWasm");
+
+    // 2. Invoke without grant_id fails closed BEFORE spawning/contacting host!
+    let err = b
+        .invoke_plugin(
+            &plugin,
+            &PluginInvokeRequest {
+                query: "hello".into(),
+                ..Default::default()
+            },
+            None,
+            Duration::from_millis(120),
+        )
+        .expect_err("non-pure WASM invoke without grant_id must fail closed");
+    assert!(
+        err.to_string().contains("explicit Core grant required"),
+        "got: {err}"
+    );
+
+    // 3. Granted invoke propagates `irreversible` + all 3 risk flags + signed ApprovedGrantToken
+    //    (asserted inside `wasm_host_protocol_child_probe`).
+    let mut inv = None;
+    for _ in 0..8 {
+        if let Ok(r) = b.invoke_plugin(
+            &plugin,
+            &PluginInvokeRequest {
+                query: "hello".into(),
+                ..Default::default()
+            },
+            Some("grant-risk"),
+            Duration::from_millis(120),
+        ) {
+            inv = Some(r);
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    let inv = inv.expect("granted non-pure WASM invoke must propagate risk flags and succeed");
+    assert!(inv.executed && inv.used_wasm_host);
 }

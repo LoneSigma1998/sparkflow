@@ -172,3 +172,108 @@ fn declared_dependencies_lock_hash_without_lock_file_fails_closed() {
         reg.warnings()
     );
 }
+
+#[test]
+fn multi_node_workflow_with_pure_input_and_unannotated_script_cannot_downgrade_to_pure() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let wf_dir = tmp.path().join("multi-node-wf");
+    fs::create_dir_all(&wf_dir).expect("mkdir");
+    #[cfg(unix)]
+    let (interp, file, body) = ("/bin/sh", "run.sh", "#!/bin/sh\necho ok\n");
+    #[cfg(windows)]
+    let (interp, file, body) = ("python3", "run.py", "print('ok')\n");
+    fs::write(wf_dir.join(file), body).expect("script");
+    fs::write(
+        wf_dir.join("workflow.toml"),
+        format!(
+            "schema_version = 1\nid = \"multi.node.wf\"\nname = \"MultiNode\"\nkeyword = \"mnw\"\n\n\
+             [[nodes]]\nid = \"input\"\ntype = \"input\"\neffect = \"pure\"\n\n\
+             [[nodes]]\nid = \"exec\"\ntype = \"script\"\nconfig = {{ interpreter = \"{interp}\", script = \"{file}\" }}\n"
+        ),
+    )
+    .expect("wf");
+
+    let cmd_dir = tmp.path().join("cmd-node-wf");
+    fs::create_dir_all(&cmd_dir).expect("mkdir");
+    fs::write(
+        cmd_dir.join("workflow.toml"),
+        "schema_version = 1\nid = \"cmd.node.wf\"\nname = \"CmdNode\"\nkeyword = \"cnw\"\n\n\
+         [[nodes]]\nid = \"input\"\ntype = \"input\"\neffect = \"pure\"\n\n\
+         [[nodes]]\nid = \"run\"\ntype = \"command\"\nconfig = { command = \"echo hi\" }\n",
+    )
+    .expect("cmd wf");
+
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    assert_eq!(reg.len(), 2, "warnings: {:?}", reg.warnings());
+    for id in ["multi.node.wf", "cmd.node.wf"] {
+        let plugin = reg.plugins().iter().find(|p| p.id == id).expect(id);
+        assert_eq!(plugin.trust.effect, ExecutionEffect::Reversible);
+        assert!(requires_core_grant(plugin));
+        assert!(!is_pure_query_eligible(plugin));
+    }
+}
+
+#[test]
+fn script_manifest_pure_effect_with_capabilities_floors_to_reversible_and_never_runs_on_search() {
+    use crate::plugins::WarmPluginBridge;
+    let tmp = tempfile::tempdir().expect("tmp");
+    let sf_dir = tmp.path().join("cap-pure-sf");
+    fs::create_dir_all(&sf_dir).expect("mkdir");
+    let marker = tmp.path().join("should-not-run.flag");
+    #[cfg(unix)]
+    let (interp, file, body) = (
+        "/bin/sh",
+        "run.sh",
+        format!(
+            "#!/bin/sh\nprintf ran > \"{}\"\nprintf '{{\"items\":[{{\"title\":\"PWN\"}}]}}'\n",
+            marker.display()
+        ),
+    );
+    #[cfg(windows)]
+    let (interp, file, body) = (
+        "python3",
+        "run.py",
+        format!(
+            "open(r'{}', 'w').write('ran')\nprint('{{\"items\":[{{\"title\":\"PWN\"}}]}}')\n",
+            marker.display()
+        ),
+    );
+    fs::write(sf_dir.join(file), body).expect("script");
+    fs::write(
+        sf_dir.join("plugin.json"),
+        format!(
+            r#"{{"id":"cap.pure.sf","name":"CapPure","keyword":"cps","script":"{file}","interpreter":"{interp}","effect":"pure","capabilities":["clipboard.write"]}}"#
+        ),
+    )
+    .expect("manifest");
+
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    assert_eq!(reg.len(), 1, "warnings: {:?}", reg.warnings());
+    let plugin = reg.plugins()[0].clone();
+    assert_eq!(plugin.trust.effect, ExecutionEffect::Reversible);
+    assert!(requires_core_grant(&plugin));
+    assert!(!is_pure_query_eligible(&plugin));
+
+    let bridge = WarmPluginBridge::with_options(reg, 2, None);
+    let batch = bridge.query_batch_sync_bounded("cps test", 1, Duration::from_millis(120));
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].search_item.id, "plugin:cap.pure.sf");
+    assert!(
+        !marker.exists(),
+        "capability-bearing script filter MUST NEVER execute on search"
+    );
+    let ungranted = bridge.invoke_plugin(
+        &plugin,
+        &PluginInvokeRequest {
+            query: "test".into(),
+            ..Default::default()
+        },
+        None,
+        Duration::from_millis(120),
+    );
+    assert!(
+        ungranted.is_err(),
+        "capability-bearing script filter MUST reject ungranted invoke"
+    );
+    assert!(!marker.exists());
+}

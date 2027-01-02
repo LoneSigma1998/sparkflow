@@ -362,3 +362,67 @@ fn macos_sh_and_bash_resolve_strictly_to_sip_protected_paths() {
         Path::new("/bin/bash")
     );
 }
+
+#[test]
+fn frozen_script_file_uses_csprng_dir_and_refuses_to_delete_swapped_inode() {
+    use crate::plugins::PluginRegistry;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("csprng-frozen");
+    fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    let (interp, file, body) = ("/bin/sh", "hello.sh", "#!/bin/sh\necho ok\n");
+    #[cfg(windows)]
+    let (interp, file, body) = ("python3", "hello.py", "print('ok')\n");
+    fs::write(dir.join(file), body).unwrap();
+    fs::write(
+        dir.join("plugin.json"),
+        format!(
+            r#"{{"id":"frozen.csprng","name":"CSPRNG","keyword":"fzc","script":"{file}","interpreter":"{interp}"}}"#
+        ),
+    )
+    .unwrap();
+    let reg = PluginRegistry::scan_with_wasm_host(tmp.path(), None);
+    let plugin = &reg.plugins()[0];
+
+    let f1 = FrozenScriptFile::materialize(plugin).unwrap();
+    let f2 = FrozenScriptFile::materialize(plugin).unwrap();
+    let d1 = f1.path().parent().unwrap().to_path_buf();
+    let d2 = f2.path().parent().unwrap().to_path_buf();
+    assert_ne!(d1, d2);
+    for d in [&d1, &d2] {
+        let name = d.file_name().unwrap().to_str().unwrap();
+        let suf = name
+            .strip_prefix("sf-sc-")
+            .expect("must use sf-sc-<hex> prefix");
+        assert_eq!(suf.len(), 32, "expected 128-bit hex suffix, got `{name}`");
+        assert!(suf.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    drop(f2);
+    assert!(!d2.exists());
+
+    #[cfg(unix)]
+    {
+        // Replace `d1` with a new directory (new inode) containing a decoy file with the
+        // same script name plus an unrelated precious file: Drop must leave both intact!
+        fs::remove_file(f1.path()).unwrap();
+        fs::remove_dir(&d1).unwrap();
+        fs::create_dir(&d1).unwrap();
+        let decoy_script = d1.join(file);
+        let precious = d1.join("keep.txt");
+        fs::write(&decoy_script, b"decoy").unwrap();
+        fs::write(&precious, b"precious").unwrap();
+        drop(f1);
+        assert!(
+            decoy_script.exists() && precious.exists(),
+            "FrozenScriptFile::drop must not delete files in a swapped-inode directory"
+        );
+        let _ = fs::remove_file(&decoy_script);
+        let _ = fs::remove_file(&precious);
+        let _ = fs::remove_dir(&d1);
+    }
+    #[cfg(not(unix))]
+    {
+        drop(f1);
+        assert!(!d1.exists());
+    }
+}

@@ -27,14 +27,15 @@ use super::parse_wasm_manifest;
 use super::plugin_script_exec::kill_process_tree;
 use super::{
     BridgeCore, ChildPidGuard, ExecTask, load_wasm_manifest_raw, simple_rich_item, try_lock_until,
+    workflow_rich_item,
 };
 #[cfg(unix)]
 use crate::plugins::plugin_integrity::plugin_interpreter::connect_unix_stream_with_deadline;
 use crate::plugins::plugin_integrity::{
     PreVerifiedExecution, build_wasm_wire_manifest_and_hash, decode_hex_32,
-    verify_plugin_package_integrity,
+    verify_plugin_package_integrity_with_deadline,
 };
-use crate::plugins::plugin_invoke::effect_to_wire_str;
+use crate::plugins::plugin_invoke::{effect_to_wire_str, requires_core_grant};
 use crate::plugins::plugin_reaper::submit_cleanup;
 use crate::plugins::{
     InstalledPlugin, MAX_SCRIPT_TIMEOUT_MS, PluginArg, PluginError, PluginInvokeRequest,
@@ -164,34 +165,27 @@ struct OwnedSocketDir {
 
 #[cfg(unix)]
 fn create_atomic_private_wasm_dir_at(dir: PathBuf) -> io::Result<OwnedSocketDir> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use rustix::fs::{CWD, Mode, OFlags, fchmod, fstat, openat};
+    use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let meta = fs::symlink_metadata(&dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "not a directory",
-        ));
-    }
-    if meta.permissions().mode() & 0o777 != 0o700 {
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        let v = fs::symlink_metadata(&dir)?;
-        if v.file_type().is_symlink()
-            || !v.is_dir()
-            || v.dev() != meta.dev()
-            || v.ino() != meta.ino()
-            || (v.permissions().mode() & 0o777) != 0o700
-        {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = openat(CWD, &dir, flags, Mode::empty()).map_err(io::Error::from)?;
+    let mut st = fstat(&fd).map_err(io::Error::from)?;
+    if (st.st_mode & 0o777) != 0o700 {
+        fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(io::Error::from)?;
+        st = fstat(&fd).map_err(io::Error::from)?;
+        if (st.st_mode & 0o777) != 0o700 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "dir identity/mode changed",
+                "dir mode changed",
             ));
         }
     }
+    #[allow(clippy::unnecessary_cast)]
     Ok(OwnedSocketDir {
         path: dir,
-        dev: meta.dev(),
-        ino: meta.ino(),
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
     })
 }
 
@@ -221,23 +215,22 @@ fn create_atomic_private_wasm_socket_in(base: &Path) -> io::Result<(OwnedSocketD
 
 #[cfg(unix)]
 fn remove_owned_socket_dir(owned: &OwnedSocketDir) {
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, openat, unlinkat};
     use std::os::unix::fs::MetadataExt;
-    let is_mine = || {
-        fs::symlink_metadata(&owned.path).is_ok_and(|m| {
-            !m.file_type().is_symlink()
-                && m.is_dir()
-                && m.dev() == owned.dev
-                && m.ino() == owned.ino
-        })
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(dirfd) = openat(CWD, &owned.path, flags, Mode::empty()) else {
+        return;
     };
-    if !is_mine() {
+    let Ok(st) = fstat(&dirfd) else { return };
+    #[allow(clippy::unnecessary_cast)]
+    if (st.st_dev as u64, st.st_ino as u64) != (owned.dev, owned.ino) {
         return;
     }
-    let sock = owned.path.join("h.sock");
-    if fs::symlink_metadata(&sock).is_ok_and(|sm| !sm.file_type().is_symlink()) {
-        let _ = fs::remove_file(&sock);
-    }
-    if is_mine() {
+    let _ = unlinkat(&dirfd, "h.sock", AtFlags::empty());
+    drop(dirfd);
+    if fs::symlink_metadata(&owned.path).is_ok_and(|m| {
+        !m.file_type().is_symlink() && m.is_dir() && (m.dev(), m.ino()) == (owned.dev, owned.ino)
+    }) {
         let _ = fs::remove_dir(&owned.path);
     }
 }
@@ -263,7 +256,9 @@ fn reap_connect_child_async(
 ) {
     submit_cleanup(move || {
         kill_process_tree(&mut child);
+        pid_guard.mark_reaped();
         drop(pid_guard);
+        drop(child);
         #[cfg(unix)]
         remove_owned_socket_dir(&dir);
     });
@@ -279,6 +274,9 @@ type WasmStream = std::os::unix::net::UnixStream;
 type WasmStream = sparkflow_core_control_plane::windows_pipe::NamedPipeStream;
 
 pub(super) struct WasmHostSession {
+    // Declared BEFORE `child` so `ChildPidGuard::drop` retires the PID before
+    // `child` closes its Win32 process handle (`CARBON-R7-P1-8`).
+    _pid_guard: ChildPidGuard,
     child: Child,
     stream: WasmStream,
     session_token: String,
@@ -287,7 +285,6 @@ pub(super) struct WasmHostSession {
     registered: HashSet<String>,
     query_seq: u64,
     invoke_seq: u64,
-    _pid_guard: ChildPidGuard,
 }
 
 impl Drop for WasmHostSession {
@@ -347,10 +344,23 @@ enum WasmErr {
     Rejected(String),
 }
 
+fn timeout_batch(warning: String) -> PluginQueryBatch {
+    PluginQueryBatch {
+        warnings: vec![warning],
+        ..Default::default()
+    }
+}
+
 pub(super) fn run_wasm_plugin(core: &BridgeCore, task: &ExecTask) -> PluginQueryBatch {
     let PluginKind::Wasm { host_binary, .. } = &task.0.kind else {
         return PluginQueryBatch::default();
     };
+    if requires_core_grant(&task.0) {
+        return PluginQueryBatch {
+            items: vec![workflow_rich_item(&task.0)],
+            ..Default::default()
+        };
+    }
     let Some(bin) = host_binary.as_deref() else {
         return wasm_error_batch(&task.0, "missing_host_binary", "未找到 sparkflow-wasm-host");
     };
@@ -365,13 +375,19 @@ pub(super) fn run_wasm_plugin(core: &BridgeCore, task: &ExecTask) -> PluginQuery
     if cancelled() {
         return PluginQueryBatch::default();
     }
-    if let Err(err) = verify_plugin_package_integrity(&task.0) {
-        if let Some(s) = core.wasm_session_slot(bin, &task.0.id)
-            && let Ok(mut g) = s.try_lock()
-        {
-            evict_wasm_session_async(&mut g);
+    match verify_plugin_package_integrity_with_deadline(&task.0, task.3) {
+        Ok(()) => {}
+        Err(PluginError::TimedOut { .. }) => {
+            return timeout_batch("wasm integrity verification timed out (120ms)".into());
         }
-        return wasm_error_batch(&task.0, "integrity_mismatch", &err.to_string());
+        Err(err) => {
+            if let Some(s) = core.wasm_session_slot(bin, &task.0.id)
+                && let Ok(mut g) = s.try_lock()
+            {
+                evict_wasm_session_async(&mut g);
+            }
+            return wasm_error_batch(&task.0, "integrity_mismatch", &err.to_string());
+        }
     }
     if cancelled() {
         return PluginQueryBatch::default();
@@ -382,10 +398,7 @@ pub(super) fn run_wasm_plugin(core: &BridgeCore, task: &ExecTask) -> PluginQuery
     let Some(mut guard) = try_lock_until(&slot, task.3, || {
         core.is_stale(task.2) || core.is_shutting_down()
     }) else {
-        return PluginQueryBatch {
-            warnings: vec!["wasm session_lock timed out (120ms)".into()],
-            ..Default::default()
-        };
+        return timeout_batch("wasm session_lock timed out (120ms)".into());
     };
     let outcome = ensure_registered_slot(&mut guard, bin, core, &task.0, task.3).and_then(|s| {
         if core.is_stale(task.2) || core.is_shutting_down() {
@@ -398,10 +411,7 @@ pub(super) fn run_wasm_plugin(core: &BridgeCore, task: &ExecTask) -> PluginQuery
         Ok(b) => b,
         Err((ph, WasmErr::TimedOut)) => {
             evict_wasm_session_async(&mut guard);
-            PluginQueryBatch {
-                warnings: vec![format!("wasm {ph} timed out (120ms)")],
-                ..Default::default()
-            }
+            timeout_batch(format!("wasm {ph} timed out (120ms)"))
         }
         Err((ph, WasmErr::Transport(r))) => {
             evict_wasm_session_async(&mut guard);
@@ -421,6 +431,12 @@ pub(crate) fn invoke_wasm_plugin(
     let exec_err = |m: &str| PluginError::Execution(m.into());
     if !verified.matches_plugin(&plugin.id) {
         return Err(exec_err("pre-verified execution token plugin_id mismatch"));
+    }
+    if requires_core_grant(plugin) && non_empty(grant_id).is_none() {
+        return Err(PluginError::Execution(format!(
+            "explicit Core grant required for non-pure WASM plugin `{}`",
+            plugin.id
+        )));
     }
     let (deadline, rem_ms) = (verified.deadline(), verified.budget_ms());
     let PluginKind::Wasm {
@@ -653,20 +669,19 @@ impl WasmHostSession {
             cmd.env("SystemRoot", &r)
                 .env("PATH", format!(r"{r}\System32;{r}"));
         }
+        #[cfg(unix)]
+        let drop_dir = |d: &OwnedSocketDir| {
+            let d = d.clone();
+            submit_cleanup(move || remove_owned_socket_dir(&d));
+        };
         let reservation = core.reserve_child_slot().map_err(|e| {
             #[cfg(unix)]
-            {
-                let d = socket_dir.clone();
-                submit_cleanup(move || remove_owned_socket_dir(&d));
-            }
+            drop_dir(&socket_dir);
             tr(e.to_string())
         })?;
         let child = cmd.spawn().map_err(|e| {
             #[cfg(unix)]
-            {
-                let d = socket_dir.clone();
-                submit_cleanup(move || remove_owned_socket_dir(&d));
-            }
+            drop_dir(&socket_dir);
             tr(e.to_string())
         })?;
         #[cfg(unix)]
@@ -679,21 +694,24 @@ impl WasmHostSession {
         let (mut child, pid_guard) = core
             .bind_child_slot(reservation, child, on_reaped)
             .map_err(|e| tr(e.to_string()))?;
-        let mut stream = match wait_for_stream(&ep, &mut child, core, deadline) {
-            Ok(s) => s,
-            Err(err) => {
-                reap_connect_child_async(
-                    child,
-                    pid_guard,
-                    #[cfg(unix)]
-                    socket_dir,
-                );
-                return Err(err);
-            }
-        };
         let hello = json!({ "Hello": { "token": tok, "session_id": Vec::<u8>::new() } });
-        match rpc(&mut stream, &hello, deadline) {
-            Ok(r) if r.get("Accepted").is_some() => Ok(Self {
+        let handshaked = wait_for_stream(&ep, &mut child, core, deadline).and_then(|mut stream| {
+            match rpc(&mut stream, &hello, deadline) {
+                Ok(r) if r.get("Accepted").is_some() => Ok(stream),
+                Ok(r) => {
+                    close_stream(&mut stream);
+                    let msg = r.pointer("/Rejected/reason").and_then(Value::as_str);
+                    Err(WasmErr::Rejected(msg.unwrap_or("rejected").into()))
+                }
+                Err(e) => {
+                    close_stream(&mut stream);
+                    Err(e)
+                }
+            }
+        });
+        match handshaked {
+            Ok(stream) => Ok(Self {
+                _pid_guard: pid_guard,
                 child,
                 stream,
                 session_token: tok_hex,
@@ -702,25 +720,13 @@ impl WasmHostSession {
                 registered: HashSet::new(),
                 query_seq: 0,
                 invoke_seq: 0,
-                _pid_guard: pid_guard,
             }),
-            outcome => {
-                close_stream(&mut stream);
-                reap_connect_child_async(
-                    child,
-                    pid_guard,
-                    #[cfg(unix)]
-                    socket_dir,
-                );
-                match outcome {
-                    Ok(r) => Err(WasmErr::Rejected(
-                        r.pointer("/Rejected/reason")
-                            .and_then(Value::as_str)
-                            .unwrap_or("rejected")
-                            .into(),
-                    )),
-                    Err(e) => Err(e),
-                }
+            Err(err) => {
+                #[cfg(unix)]
+                reap_connect_child_async(child, pid_guard, socket_dir);
+                #[cfg(not(unix))]
+                reap_connect_child_async(child, pid_guard);
+                Err(err)
             }
         }
     }
@@ -801,6 +807,9 @@ impl WasmHostSession {
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
+        if Instant::now() >= dl {
+            return Err(WasmErr::TimedOut);
+        }
         let items = raw
             .into_iter()
             .take(64)
@@ -820,6 +829,9 @@ impl WasmHostSession {
                 simple_rich_item(p, id, title, sub, arg, true, vars)
             })
             .collect();
+        if Instant::now() >= dl {
+            return Err(WasmErr::TimedOut);
+        }
         Ok(PluginQueryBatch {
             items,
             ..Default::default()
@@ -881,10 +893,10 @@ impl WasmHostSession {
                     "pure.compute".into(),
                     &[][..],
                     pairs,
-                    "pure",
-                    false,
-                    false,
-                    false,
+                    effect_to_wire_str(primary_effect),
+                    p.trust.sensitive,
+                    p.trust.batch,
+                    p.trust.cross_boundary_write,
                 )
             } else {
                 let claim = &manifest.capabilities[0];
@@ -919,6 +931,7 @@ impl WasmHostSession {
                 )
             };
 
+        let grant_id = non_empty(grant_id);
         let approved_grants = match grant_id {
             Some(gid) => vec![mint_approved_grant_token(
                 &self.session_token,
@@ -959,6 +972,9 @@ impl WasmHostSession {
             .ok_or_else(|| WasmErr::Rejected("unexpected invoke reply".into()))?;
         let parsed: Vec<WireExecutionEvent> = serde_json::from_value(raw_events)
             .map_err(|e| WasmErr::Rejected(format!("malformed invoke events: {e}")))?;
+        if Instant::now() >= dl {
+            return Err(WasmErr::TimedOut);
+        }
         let (mut events, mut outputs, mut completed_ok) =
             (Vec::with_capacity(parsed.len()), Vec::new(), None);
         for ev in parsed {
@@ -1094,30 +1110,15 @@ mod tests {
         );
         assert_eq!(d1, d2);
         let wf = format!("sha256:{}", "11".repeat(32));
-        let t = mint_approved_grant_token(
-            &"ab".repeat(32),
-            ("g1", "wf", &wf, "fs.write", "/tmp/a.txt"),
-            &decl,
-            &run,
-        )
-        .unwrap();
+        let meta = ("g1", "wf", wf.as_str(), "fs.write", "/tmp/a.txt");
+        let t = mint_approved_grant_token(&"ab".repeat(32), meta, &decl, &run).unwrap();
         let ttl =
             t["expires_at_unix_ms"].as_u64().unwrap() - t["issued_at_unix_ms"].as_u64().unwrap();
-        assert_eq!(
-            (
-                t["grant_id"].as_str(),
-                t["canonical_params_digest"].as_str()
-            ),
-            (Some("g1"), Some(d1.as_str()))
-        );
-        assert_eq!(
-            (
-                t["nonce"].as_str().unwrap().len(),
-                t["mac_hex"].as_str().unwrap().len(),
-                ttl
-            ),
-            (32, 64, APPROVED_GRANT_TTL_MS)
-        );
+        assert_eq!(t["grant_id"].as_str(), Some("g1"));
+        assert_eq!(t["canonical_params_digest"].as_str(), Some(d1.as_str()));
+        assert_eq!(t["nonce"].as_str().unwrap().len(), 32);
+        assert_eq!(t["mac_hex"].as_str().unwrap().len(), 64);
+        assert_eq!(ttl, APPROVED_GRANT_TTL_MS);
     }
 
     #[cfg(unix)]
@@ -1152,13 +1153,14 @@ mod tests {
         fs::write(&sock, b"x").unwrap();
         remove_owned_socket_dir(&owned);
         assert!(!owned.path.exists());
-        let (owned2, _) = create_atomic_private_wasm_socket_in(tmp.path()).unwrap();
+        let (owned2, sock2) = create_atomic_private_wasm_socket_in(tmp.path()).unwrap();
         fs::remove_dir(&owned2.path).unwrap();
         fs::create_dir(&owned2.path).unwrap();
         let victim = owned2.path.join("keep.txt");
         fs::write(&victim, b"precious").unwrap();
+        fs::write(&sock2, b"decoy").unwrap();
         remove_owned_socket_dir(&owned2);
-        assert!(victim.exists());
+        assert!(victim.exists() && sock2.exists());
     }
 
     #[cfg(unix)]
@@ -1166,9 +1168,7 @@ mod tests {
     fn rpc_and_post_read_check_reject_late_frames_finishing_past_deadline() {
         use std::os::unix::net::UnixStream;
         let (mut c1, _s1) = UnixStream::pair().unwrap();
-        let past = Instant::now()
-            .checked_sub(Duration::from_millis(1))
-            .unwrap_or_else(Instant::now);
+        let past = Instant::now() - Duration::from_millis(1);
         assert!(matches!(
             decode_reply_within_deadline(&mut c1, br#""Pong""#, past),
             Err(WasmErr::TimedOut)
@@ -1181,16 +1181,12 @@ mod tests {
             srv.read_exact(&mut b).unwrap();
             thread::sleep(Duration::from_millis(30));
             let r = br#""Pong""#;
-            let _ = srv
-                .write_all(&(r.len() as u32).to_be_bytes())
-                .and_then(|()| srv.write_all(r));
+            let _ = srv.write_all(&(r.len() as u32).to_be_bytes());
+            let _ = srv.write_all(r);
         });
+        let dl = Instant::now() + Duration::from_millis(10);
         assert!(matches!(
-            rpc(
-                &mut c2,
-                &json!("Ping"),
-                Instant::now() + Duration::from_millis(10)
-            ),
+            rpc(&mut c2, &json!("Ping"), dl),
             Err(WasmErr::TimedOut)
         ));
         peer.join().unwrap();

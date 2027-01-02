@@ -60,6 +60,7 @@ pub struct WorkflowNodeIr {
     pub capabilities: Vec<WorkflowCapabilityIr>,
     pub resources: Vec<WorkflowResourceIr>,
     pub parameters: BTreeMap<String, Value>,
+    pub has_exec_config: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,7 +315,13 @@ impl WarmPluginBridge {
                         timeout_ms: budget_ms,
                     });
                 }
-                Ok(parse_script_invoke_output(plugin, req, &bytes))
+                let parsed = parse_script_invoke_output(plugin, req, &bytes);
+                if Instant::now() >= deadline {
+                    return Err(PluginError::TimedOut {
+                        timeout_ms: budget_ms,
+                    });
+                }
+                Ok(parsed)
             }
             PluginKind::Workflow { script: None, .. } => Err(PluginError::Execution(format!(
                 "workflow `{}` has no runnable script entrypoint",
@@ -512,6 +519,10 @@ pub(crate) fn build_workflow_ir(
                 .map_err(|e| PluginError::InvalidManifest(format!("node param `{k}`: {e}")))?;
             params.insert(k.clone(), jv);
         }
+        let has_exec_config = node.config.as_ref().is_some_and(|cfg| {
+            non_empty(cfg.script.as_deref()).is_some()
+                || non_empty(cfg.command.as_deref()).is_some()
+        });
         nodes.push(WorkflowNodeIr {
             id: node.id.clone(),
             node_type: node.node_type.clone(),
@@ -520,6 +531,7 @@ pub(crate) fn build_workflow_ir(
             capabilities: node_caps,
             resources: node_res,
             parameters: params,
+            has_exec_config,
         });
     }
     let edges = wf
@@ -651,7 +663,14 @@ pub(crate) fn build_workflow_trust(
         frozen_script_bytes,
         script_filename,
     };
-    let effect = workflow_max_effect(ir, has_exec)?;
+    let capabilities = collect_workflow_capabilities(ir);
+    let base_effect = workflow_max_effect(ir, has_exec)?;
+    let has_exec_node = ir.nodes.iter().any(is_executable_workflow_node);
+    let effect = if has_exec || has_exec_node || !capabilities.is_empty() {
+        max_effect(base_effect, ExecutionEffect::Reversible)
+    } else {
+        base_effect
+    };
     Ok(finish_trust(
         signer,
         policy_version,
@@ -662,7 +681,7 @@ pub(crate) fn build_workflow_trust(
         resolved_interp,
         integrity,
         plugin_id,
-        collect_workflow_capabilities(ir),
+        capabilities,
         collect_workflow_resources(ir),
         effect,
         false,
@@ -750,7 +769,7 @@ pub(crate) fn build_wasm_trust(
         Some(ir) => workflow_max_effect(ir, false)?,
         None => ExecutionEffect::Pure,
     };
-    let effect = if manifest_caps.is_empty() {
+    let effect = if capabilities.is_empty() {
         wf_effect
     } else {
         max_effect(wf_effect, ExecutionEffect::Reversible)
@@ -829,8 +848,13 @@ pub(crate) fn build_script_trust(
             capabilities.push(trimmed.to_owned());
         }
     }
-    let effect = match non_empty(declared_effect) {
-        Some(raw) => parse_effect_str(raw)?,
+    let parsed_effect = match non_empty(declared_effect) {
+        Some(raw) => Some(parse_effect_str(raw)?),
+        None => None,
+    };
+    let effect = match parsed_effect {
+        Some(eff) if !capabilities.is_empty() => max_effect(eff, ExecutionEffect::Reversible),
+        Some(eff) => eff,
         None if capabilities.is_empty() => ExecutionEffect::Pure,
         None => ExecutionEffect::Reversible,
     };
@@ -976,22 +1000,40 @@ fn max_effect(a: ExecutionEffect, b: ExecutionEffect) -> ExecutionEffect {
     }
 }
 
+fn is_executable_workflow_node(node: &WorkflowNodeIr) -> bool {
+    let ty = node.node_type.trim();
+    ty.eq_ignore_ascii_case("script")
+        || ty.eq_ignore_ascii_case("command")
+        || ty.eq_ignore_ascii_case("shell")
+        || node.has_exec_config
+}
+
 fn workflow_max_effect(
     ir: &WorkflowIrMeta,
     default_reversible: bool,
 ) -> Result<ExecutionEffect, PluginError> {
     let mut found = None;
     for node in &ir.nodes {
-        if let Some(raw) = non_empty(node.effect.as_deref()) {
-            let eff = parse_effect_str(raw)?;
+        let node_eff = match non_empty(node.effect.as_deref()) {
+            Some(raw) => Some(parse_effect_str(raw)?),
+            None if is_executable_workflow_node(node) || !node.capabilities.is_empty() => {
+                Some(ExecutionEffect::Reversible)
+            }
+            None => None,
+        };
+        if let Some(eff) = node_eff {
             found = Some(found.map_or(eff, |prev| max_effect(prev, eff)));
         }
     }
-    Ok(found.unwrap_or(if default_reversible {
+    let mut effect = found.unwrap_or(if default_reversible {
         ExecutionEffect::Reversible
     } else {
         ExecutionEffect::Pure
-    }))
+    });
+    if default_reversible || !collect_workflow_capabilities(ir).is_empty() {
+        effect = max_effect(effect, ExecutionEffect::Reversible);
+    }
+    Ok(effect)
 }
 
 fn classify_risk_flags(
