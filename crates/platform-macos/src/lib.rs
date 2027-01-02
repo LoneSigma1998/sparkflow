@@ -11,6 +11,7 @@ pub mod calendar_grid;
 pub mod clipboard_monitor;
 #[cfg(any(target_os = "macos", test))]
 mod clipboard_reaper;
+pub mod diag_trace;
 pub mod dictionary_macos;
 pub mod icons;
 pub mod key_routing;
@@ -18,6 +19,7 @@ pub mod large_type;
 pub mod layout;
 pub mod metrics;
 pub mod paste_delivery;
+pub mod presentation;
 pub mod preview;
 pub mod preview_decode;
 pub mod session_state;
@@ -55,10 +57,21 @@ pub use layout::{
     DEFAULT_VISIBLE_ROWS, PanelLayout, ScreenPoint, ScreenRect, ViewportWindow, WindowGeometry,
     panel_origin_for_screen, select_screen_for_cursor,
 };
-pub use metrics::{MemorySample, RenderMetrics, measure_render, sample_memory};
+pub use metrics::{
+    MemorySample, RenderMetrics, measure_render, sample_memory, sample_phys_footprint_bytes,
+};
 pub use paste_delivery::is_accessibility_trusted;
 #[cfg(target_os = "macos")]
 pub use paste_delivery::paste_to_previous_app_async;
+pub use presentation::{
+    COMPACT_BAR_HEIGHT, COMPACT_BRAND_MARK_SIZE, COMPACT_CORNER_RADIUS, COMPACT_FOOTER_HEIGHT,
+    COMPACT_LIST_HEADER_HEIGHT, COMPACT_LIST_VERTICAL_PADDING, COMPACT_MAX_VISIBLE_ROWS,
+    COMPACT_ROW_HEIGHT, COMPACT_SEARCH_WELL_HEIGHT, COMPACT_SEARCH_WELL_MARGIN,
+    COMPACT_SEPARATOR_HEIGHT, COMPACT_WIDTH, PanelDimensions, PanelPresentationMode,
+    anchor_top_y_for_screen, anchored_panel_frame, classify_presentation_mode,
+    compute_scrollbar_thumb, dimensions_for_mode, effective_search_query,
+    is_calculator_primary_row, snapshot_result_count,
+};
 pub use preview::{
     ChipBarLayout, ChipPlacement, MAX_MEDIA_PREVIEW_BYTES, MediaPreviewSyntax, MediaPreviewTarget,
     classify_media_preview_syntax, layout_chip_bar, validate_local_image_source,
@@ -102,6 +115,8 @@ mod appkit_e2e;
 #[cfg(target_os = "macos")]
 mod appkit_list;
 #[cfg(target_os = "macos")]
+mod compact_list;
+#[cfg(target_os = "macos")]
 mod controls;
 #[cfg(target_os = "macos")]
 mod events;
@@ -114,8 +129,8 @@ mod smart_controls_macos;
 
 #[cfg(target_os = "macos")]
 pub use appkit::{
-    measure_panel, run_panel, run_panel_with_sink, run_panel_with_source, run_panel_with_theme,
-    run_resident_panel,
+    export_adaptive_screenshot, measure_panel, run_panel, run_panel_with_sink,
+    run_panel_with_source, run_panel_with_theme, run_resident_panel,
 };
 
 /// Non-macOS compatibility stub for [`run_resident_panel`].

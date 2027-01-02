@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 description = "Sparkflow hot-path desktop launcher binary linking core-kernel and native thin shells"
 
+[features]
+default = []
+diag-trace = ["sparkflow-platform-macos/diag-trace"]
+
 [dependencies]
 arc-swap = "1.7"
 getrandom.workspace = true

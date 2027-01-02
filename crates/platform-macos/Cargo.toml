@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 description = "macOS AppKit Plain Surface thin UI shell and platform integrations for Sparkflow"
 
+[features]
+default = []
+diag-trace = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

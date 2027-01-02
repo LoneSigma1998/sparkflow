@@ -132,6 +132,7 @@ pub fn verify_native_resident_session_e2e() -> Result<(), String> {
     verify_filter_bar_suppresses_cmd_1_to_5_row_badges(mtm);
     verify_continuous_refresh_caching_and_stale_search_guard(mtm);
     verify_native_polish_focus_ring_dynamic_badge_and_metric_dedup(mtm);
+    verify_adaptive_three_stage_presentation_and_top_edge_anchor(mtm);
     Ok(())
 }
 
@@ -634,6 +635,192 @@ fn verify_native_polish_focus_ring_dynamic_badge_and_metric_dedup(mtm: MainThrea
         }
     }
     assert!(saw_subtitle, "expected selected row subtitle in left rail");
+
+    let weak_state = Rc::downgrade(&session.state);
+    drop(session);
+    assert!(weak_state.upgrade().is_none());
+}
+
+fn verify_adaptive_three_stage_presentation_and_top_edge_anchor(mtm: MainThreadMarker) {
+    use crate::presentation::{
+        COMPACT_BAR_HEIGHT, COMPACT_WIDTH, PanelPresentationMode, dimensions_for_mode,
+    };
+
+    let make_app_snap = |seq: u64, query: &str, count: usize, calc: bool| -> UiStateSnapshot {
+        let mut items = Vec::with_capacity(count);
+        let mut nodes = Vec::with_capacity(count);
+        for i in 0..count {
+            let (id, title, subtitle) = if calc && i == 0 {
+                (
+                    "calc:3072".to_owned(),
+                    "3072".to_owned(),
+                    "128*24".to_owned(),
+                )
+            } else {
+                (
+                    format!("app:/Applications/App{i}.app"),
+                    format!("App {i}"),
+                    format!("/Applications/App{i}.app"),
+                )
+            };
+            items.push(title.clone());
+            nodes.push(SemanticNode::new(
+                id.clone(),
+                title.clone(),
+                Component::ListItem(ListItem {
+                    common: PrimitiveCommon::new(id, title.clone()),
+                    title,
+                    subtitle: Some(subtitle),
+                    status: Some(if calc && i == 0 { "calculator" } else { "app" }.into()),
+                }),
+            ));
+        }
+        let mut keyboard = KeyboardState::new(KeyboardMode::List, count, 0);
+        keyboard.search_query = query.into();
+        UiStateSnapshot {
+            protocol_version: 1,
+            sequence: seq,
+            keyboard,
+            capabilities: UiCapabilities::default(),
+            root: SemanticNode::new(
+                "root",
+                "Root",
+                Component::List(List {
+                    common: PrimitiveCommon::new("root", "Root"),
+                    items: vec![],
+                    selected_index: 0,
+                    empty_label: String::new(),
+                }),
+            )
+            .with_children(vec![
+                SemanticNode::new(
+                    "results",
+                    "Results",
+                    Component::List(List {
+                        common: PrimitiveCommon::new("results", "Results"),
+                        items,
+                        selected_index: 0,
+                        empty_label: "没有匹配结果".into(),
+                    }),
+                )
+                .with_children(nodes),
+            ]),
+            execution: None,
+        }
+    };
+
+    // 1. Empty query -> CompactBar (660 x 64), list/right/divider/footer all hidden!
+    let empty_snap = Arc::new(make_app_snap(1, "", 5, false));
+    let source: SnapshotSource = Arc::new({
+        let s = Arc::clone(&empty_snap);
+        move || Arc::clone(&s)
+    });
+    let sink: IntentSink = Arc::new(|_, _| {});
+    let session =
+        build_interactive_session_with_hide_for_e2e(&empty_snap, source, sink, None, None, mtm)
+            .expect("build adaptive session");
+
+    let initial_frame = session.panel.frame();
+    let anchor_top = initial_frame.origin.y + initial_frame.size.height;
+    assert_eq!(initial_frame.size.width, COMPACT_WIDTH);
+    assert_eq!(initial_frame.size.height, COMPACT_BAR_HEIGHT);
+    assert_eq!(
+        session.state.applied_presentation.get(),
+        Some(PanelPresentationMode::CompactBar)
+    );
+    assert!(!session.state.brand_mark.isHidden());
+    assert!(session.state.compact_list.isHidden());
+    assert!(session.state.left.isHidden());
+    assert!(session.state.right.isHidden());
+    assert!(session.state.divider.isHidden());
+    assert!(session.state.footer.isHidden());
+
+    // 2. Typing "128*24" -> CompactList (660 x dynamic height for 3 rows), top edge LOCKED!
+    let calc_snap = make_app_snap(2, "128*24", 3, true);
+    refresh_session(&session.state, &calc_snap, RenderMode::List, mtm);
+    let list_frame = session.panel.frame();
+    let expected_list = dimensions_for_mode(PanelPresentationMode::CompactList, 3);
+    assert_eq!(list_frame.size.width, expected_list.width);
+    assert_eq!(list_frame.size.height, expected_list.height);
+    assert!(
+        ((list_frame.origin.y + list_frame.size.height) - anchor_top).abs() < 1e-6,
+        "CompactList transition must keep top edge locked"
+    );
+    assert_eq!(
+        session.state.applied_presentation.get(),
+        Some(PanelPresentationMode::CompactList)
+    );
+    assert!(!session.state.compact_list.isHidden());
+    assert!(!session.state.footer.isHidden());
+    assert!(session.state.right.isHidden());
+    assert!(session.state.divider.isHidden());
+
+    // Verify calculator row 0 shows concise right tag and row 1 shows ⌘2.
+    let mut saw_calc_tag = false;
+    let mut saw_cmd2 = false;
+    for subview in session.state.compact_list.subviews() {
+        if let Ok(field) = subview.downcast::<NSTextField>() {
+            let text = field.stringValue().to_string();
+            if text == "Enter 复制 · ⌘L 大字" {
+                saw_calc_tag = true;
+            }
+            if text == "⌘2" {
+                saw_cmd2 = true;
+            }
+        }
+    }
+    assert!(saw_calc_tag, "expected calculator row 0 hint tag");
+    assert!(saw_cmd2, "expected ⌘2 badge on second compact list row");
+
+    // 2b. Overflow list (> 8 items) renders 4pt vertical scroll position indicator while locking top edge.
+    let overflow_snap = make_app_snap(3, "app", 12, false);
+    refresh_session(&session.state, &overflow_snap, RenderMode::List, mtm);
+    let overflow_frame = session.panel.frame();
+    let expected_overflow = dimensions_for_mode(PanelPresentationMode::CompactList, 12);
+    assert_eq!(overflow_frame.size.width, expected_overflow.width);
+    assert_eq!(overflow_frame.size.height, expected_overflow.height);
+    assert!(
+        ((overflow_frame.origin.y + overflow_frame.size.height) - anchor_top).abs() < 1e-6,
+        "overflow CompactList must keep top edge locked"
+    );
+    let saw_scrollbar = session.state.compact_list.subviews().iter().any(|subview| {
+        (subview.frame().size.width - 4.0).abs() < 1e-6 && subview.frame().size.height >= 24.0
+    });
+    assert!(
+        saw_scrollbar,
+        "expected 4pt scrollbar thumb when compact list exceeds 8 rows"
+    );
+
+    // 3. Smart Clipboard -> DualPane (760 x 460), top edge STILL LOCKED!
+    let cb_snap = list_snapshot(4, 5, false);
+    refresh_session(&session.state, &cb_snap, RenderMode::List, mtm);
+    let dual_frame = session.panel.frame();
+    assert_eq!(dual_frame.size.width, 760.0);
+    assert_eq!(dual_frame.size.height, 460.0);
+    assert!(
+        ((dual_frame.origin.y + dual_frame.size.height) - anchor_top).abs() < 1e-6,
+        "DualPane transition must keep top edge locked"
+    );
+    assert_eq!(
+        session.state.applied_presentation.get(),
+        Some(PanelPresentationMode::DualPane)
+    );
+    assert!(session.state.brand_mark.isHidden());
+    assert!(session.state.compact_list.isHidden());
+    assert!(!session.state.left.isHidden());
+    assert!(!session.state.right.isHidden());
+    assert!(!session.state.divider.isHidden());
+
+    // 4. Back to empty query -> collapses cleanly back to CompactBar (700 x 72), top edge LOCKED!
+    let back_empty = make_app_snap(5, "", 5, false);
+    refresh_session(&session.state, &back_empty, RenderMode::List, mtm);
+    let collapsed = session.panel.frame();
+    assert_eq!(collapsed.size.width, COMPACT_WIDTH);
+    assert_eq!(collapsed.size.height, COMPACT_BAR_HEIGHT);
+    assert!(
+        ((collapsed.origin.y + collapsed.size.height) - anchor_top).abs() < 1e-6,
+        "collapsing back to CompactBar must keep top edge locked"
+    );
 
     let weak_state = Rc::downgrade(&session.state);
     drop(session);

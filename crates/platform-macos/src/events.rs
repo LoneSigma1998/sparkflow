@@ -48,6 +48,11 @@ impl FocusTracker {
         if let Some(frontmost) = workspace.frontmostApplication()
             && frontmost.processIdentifier() != current_pid
         {
+            #[cfg(feature = "diag-trace")]
+            {
+                let bundle_id = frontmost.bundleIdentifier().map(|id| id.to_string());
+                crate::diag_trace::focus_capture(bundle_id.as_deref());
+            }
             record_previous_app_pid(frontmost.processIdentifier());
             *self.previous_app.borrow_mut() = Some(frontmost);
         }
@@ -55,8 +60,14 @@ impl FocusTracker {
 
     pub(crate) fn restore_previous(&self) {
         if let Some(previous) = self.previous_app.borrow_mut().take() {
-            let _ = previous
+            #[cfg(feature = "diag-trace")]
+            let bundle_id = previous.bundleIdentifier().map(|id| id.to_string());
+            let restored = previous
                 .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+            #[cfg(feature = "diag-trace")]
+            crate::diag_trace::focus_restore(bundle_id.as_deref(), restored);
+            #[cfg(not(feature = "diag-trace"))]
+            let _ = restored;
         }
     }
 }

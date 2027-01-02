@@ -38,8 +38,8 @@ pub const MAX_CACHED_ICONS: usize = 256;
 pub const MAX_FILE_ICON_BYTES: usize = 64 * 1024;
 /// Hard total byte budget across all cached native file/app icons (4 MiB).
 pub const MAX_CACHED_ICON_BYTES: usize = 4 * 1024 * 1024;
-/// Single-resolution raster target for native file/app icons (64×64 px = 32pt @2x Retina).
-pub const FILE_ICON_RASTER_PX: usize = 64;
+/// Single-resolution raster target for native file/app icons (80×80 px = 40pt @2x Retina).
+pub const FILE_ICON_RASTER_PX: usize = 80;
 /// Bounded LRU cache capacity for decoded local media previews.
 pub const MAX_CACHED_PREVIEWS: usize = 32;
 /// Hard file-size ceiling for background-loaded media preview images (10 MiB).
@@ -588,8 +588,8 @@ fn load_file_icon_background(path_str: &str) -> LoadedAsset {
         // NEVER call `image.TIFFRepresentation()` — on macOS `.icns` icons it
         // dumps every multi-resolution bitmap (1024×1024, 512×512, 256×256...)
         // as uncompressed multi-page TIFF (10–30 MiB per app icon!).
-        // Instead, resolve a single CGImage for 64×64px, rasterize into an
-        // exact 64×64 RGBA CGBitmapContext, and encode as compact PNG <= 64 KiB.
+        // Instead, resolve a single CGImage for 80×80px, rasterize into an
+        // exact 80×80 RGBA CGBitmapContext, and encode as compact PNG <= 64 KiB.
         let mut proposed = NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(FILE_ICON_RASTER_PX as f64, FILE_ICON_RASTER_PX as f64),

@@ -776,13 +776,9 @@ pub(crate) fn clear_container(container: &NSView) {
     }
 }
 
-/// Positions the launcher on the display containing the current mouse cursor
-/// at the Alfred 6 horizontal-center, upper-middle-third golden origin.
-pub(crate) fn position_panel_on_cursor_screen(
-    panel: &NSWindow,
-    layout: PanelLayout,
-    mtm: MainThreadMarker,
-) {
+/// Returns the visible frame of the display containing the current mouse
+/// cursor (falling back to the primary display if available).
+pub(crate) fn cursor_visible_screen_rect(mtm: MainThreadMarker) -> Option<ScreenRect> {
     let cursor = NSEvent::mouseLocation();
     let screens = NSScreen::screens(mtm);
     let mut frames = Vec::with_capacity(screens.count());
@@ -803,9 +799,19 @@ pub(crate) fn position_panel_on_cursor_screen(
             visible.size.height,
         ));
     }
-    if let Some(index) = select_screen_for_cursor(&frames, ScreenPoint::new(cursor.x, cursor.y))
-        && let Some(visible) = visible_frames.get(index).copied()
-    {
+    select_screen_for_cursor(&frames, ScreenPoint::new(cursor.x, cursor.y))
+        .and_then(|index| visible_frames.get(index).copied())
+}
+
+/// Positions the launcher on the display containing the current mouse cursor
+/// at the Alfred 6 horizontal-center, upper-middle-third golden origin.
+#[allow(dead_code)]
+pub(crate) fn position_panel_on_cursor_screen(
+    panel: &NSWindow,
+    layout: PanelLayout,
+    mtm: MainThreadMarker,
+) {
+    if let Some(visible) = cursor_visible_screen_rect(mtm) {
         let origin = panel_origin_for_screen(visible, layout);
         panel.setFrameOrigin(NSPoint::new(origin.x, origin.y));
         return;
