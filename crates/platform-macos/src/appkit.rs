@@ -40,7 +40,7 @@ use crate::shortcuts::{
 };
 use crate::smart_controls::{
     ButtonTarget, ButtonTargetRegistry, PermissionDecisionTarget, collect_left_rail_chips,
-    dispatch_button_target, layout_search_row,
+    dispatch_button_target, layout_search_row, snapshot_has_dismissible_overlay,
 };
 use crate::smart_controls_macos::{render_right, render_search_row_controls};
 use crate::theme::{PlainSurfaceTheme, ThemeMode};
@@ -553,9 +553,11 @@ fn build_interactive_session(
         let completion = make_main_refresh(Rc::clone(&refresh), mtm);
         *refresh_slot.borrow_mut() = Some(Arc::clone(&completion));
 
-        let source_for_mode = Arc::clone(&source);
-        let current_mode: Rc<dyn Fn() -> KeyboardMode> =
-            Rc::new(move || source_for_mode().keyboard.mode);
+        let source_for_context = Arc::clone(&source);
+        let current_key_context: Rc<dyn Fn() -> (KeyboardMode, bool)> = Rc::new(move || {
+            let snap = source_for_context();
+            (snap.keyboard.mode, snapshot_has_dismissible_overlay(&snap))
+        });
 
         let panel_for_keys = session.panel.clone();
         let search_for_keys = session.state.search.clone();
@@ -633,7 +635,7 @@ fn build_interactive_session(
             hint_visibility,
             Arc::clone(&completion),
             Rc::clone(&session.state.search_focused),
-            Rc::clone(&current_mode),
+            Rc::clone(&current_key_context),
             Rc::clone(&on_key_action),
         );
         unsafe {
@@ -650,7 +652,7 @@ fn build_interactive_session(
             window_ref,
             session.state.search.clone(),
             Rc::clone(&session.state.search_focused),
-            current_mode,
+            current_key_context,
             on_key_action,
         );
     }
@@ -835,6 +837,15 @@ pub(crate) fn refresh_session(
     );
     render_footer(&state.footer, snapshot, theme, mtm);
     drop(registry);
+    if snapshot.keyboard.mode == KeyboardMode::List
+        && let Some(panel) = window.as_deref()
+        && panel.isKeyWindow()
+        && state.search.currentEditor().is_none()
+        && panel.makeFirstResponder(Some(&state.search))
+    {
+        state.search_focused.set(true);
+        state.hint.setHidden(true);
+    }
     state.content.displayIfNeeded();
 }
 

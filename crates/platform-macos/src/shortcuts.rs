@@ -180,6 +180,7 @@ pub fn classify_key_event(
     cursor: CursorState,
     mode: KeyboardMode,
     search_is_empty: bool,
+    has_dismissible_overlay: bool,
 ) -> KeyAction {
     // Strict CJK IME guard: never hijack any key while composition is active.
     if cursor.has_marked_text {
@@ -265,18 +266,24 @@ pub fn classify_key_event(
         KEY_CODE_TAB => KeyAction::KeyPress("tab"),
         KEY_CODE_RETURN | KEY_CODE_KEYPAD_ENTER => KeyAction::KeyPress("enter"),
         KEY_CODE_FORWARD_DELETE => KeyAction::KeyPress("delete"),
-        KEY_CODE_ESCAPE => classify_escape(mode, search_is_empty),
+        KEY_CODE_ESCAPE => classify_escape(mode, search_is_empty, has_dismissible_overlay),
         _ => KeyAction::PassThrough,
     }
 }
 
-/// Two-stage Escape state transition:
+/// Progressive Escape state transition:
 /// - Modal (`PermissionConfirm` / `PopoverForm`) -> return to List
+/// - List with an open Smart Clipboard overlay (`sc-calendar` or `sc-filter-*`)
+///   -> dispatch `escape` to Core (`ExitModalMode`) without hiding or clearing
 /// - List with non-empty query -> clear search text
 /// - List with empty query -> hide panel and restore previous app
 #[must_use]
-pub const fn classify_escape(mode: KeyboardMode, search_is_empty: bool) -> KeyAction {
-    if !matches!(mode, KeyboardMode::List) {
+pub const fn classify_escape(
+    mode: KeyboardMode,
+    search_is_empty: bool,
+    has_dismissible_overlay: bool,
+) -> KeyAction {
+    if !matches!(mode, KeyboardMode::List) || has_dismissible_overlay {
         KeyAction::ExitModalMode
     } else if !search_is_empty {
         KeyAction::ClearSearch
@@ -610,16 +617,29 @@ mod tests {
                     ime_cursor,
                     KeyboardMode::List,
                     false,
+                    false,
                 ),
                 KeyAction::PassThrough
             );
         }
         assert_eq!(
             classify_key_event(
+                KEY_CODE_ESCAPE,
+                KeyModifiers::none(),
+                ime_cursor,
+                KeyboardMode::List,
+                true,
+                true,
+            ),
+            KeyAction::PassThrough
+        );
+        assert_eq!(
+            classify_key_event(
                 KEY_CODE_N,
                 KeyModifiers::control(),
                 ime_cursor,
                 KeyboardMode::List,
+                false,
                 false,
             ),
             KeyAction::PassThrough
@@ -653,7 +673,8 @@ mod tests {
                     KeyModifiers::command(),
                     cursor,
                     KeyboardMode::List,
-                    false
+                    false,
+                    false,
                 ),
                 KeyAction::KeyPress(key)
             );
@@ -664,7 +685,8 @@ mod tests {
                 KeyModifiers::control(),
                 cursor,
                 KeyboardMode::List,
-                false
+                false,
+                false,
             ),
             KeyAction::KeyPress("up")
         );
@@ -674,7 +696,8 @@ mod tests {
                 KeyModifiers::control(),
                 cursor,
                 KeyboardMode::List,
-                false
+                false,
+                false,
             ),
             KeyAction::KeyPress("down")
         );
@@ -684,7 +707,8 @@ mod tests {
                 KeyModifiers::shift(),
                 cursor,
                 KeyboardMode::List,
-                false
+                false,
+                false,
             ),
             KeyAction::OpenStudio
         );
@@ -694,7 +718,8 @@ mod tests {
                 KeyModifiers::none(),
                 cursor,
                 KeyboardMode::List,
-                false
+                false,
+                false,
             ),
             KeyAction::KeyPress("tab")
         );
@@ -716,6 +741,7 @@ mod tests {
                 mid_cursor,
                 KeyboardMode::List,
                 false,
+                false,
             ),
             KeyAction::PassThrough
         );
@@ -733,6 +759,7 @@ mod tests {
                 KeyModifiers::none(),
                 end_cursor,
                 KeyboardMode::List,
+                false,
                 false,
             ),
             KeyAction::KeyPress("right")
@@ -752,6 +779,7 @@ mod tests {
                 empty_cursor,
                 KeyboardMode::List,
                 true,
+                false,
             ),
             KeyAction::KeyPress("right")
         );
@@ -763,6 +791,7 @@ mod tests {
                 KeyModifiers::command(),
                 end_cursor,
                 KeyboardMode::List,
+                false,
                 false,
             ),
             KeyAction::CopySelection
@@ -779,6 +808,7 @@ mod tests {
                 selected_cursor,
                 KeyboardMode::List,
                 false,
+                false,
             ),
             KeyAction::PassThrough
         );
@@ -794,6 +824,7 @@ mod tests {
                 cursor,
                 KeyboardMode::PermissionConfirm,
                 true,
+                false,
             ),
             KeyAction::ExitModalMode
         );
@@ -804,6 +835,7 @@ mod tests {
                 cursor,
                 KeyboardMode::PopoverForm,
                 false,
+                false,
             ),
             KeyAction::ExitModalMode
         );
@@ -813,6 +845,7 @@ mod tests {
                 KeyModifiers::none(),
                 cursor,
                 KeyboardMode::List,
+                false,
                 false,
             ),
             KeyAction::ClearSearch
@@ -824,7 +857,54 @@ mod tests {
                 cursor,
                 KeyboardMode::List,
                 true,
+                false,
             ),
+            KeyAction::HidePanel
+        );
+    }
+
+    #[test]
+    fn progressive_escape_dismisses_smart_clipboard_overlay_before_clearing_or_hiding() {
+        let cursor = CursorState::default();
+        // Overlay open + empty query -> ExitModalMode (dispatches `escape`, NOT HidePanel).
+        assert_eq!(
+            classify_escape(KeyboardMode::List, true, true),
+            KeyAction::ExitModalMode
+        );
+        assert_eq!(
+            classify_key_event(
+                KEY_CODE_ESCAPE,
+                KeyModifiers::none(),
+                cursor,
+                KeyboardMode::List,
+                true,
+                true,
+            ),
+            KeyAction::ExitModalMode
+        );
+        // Overlay open + non-empty query ("rust") -> ExitModalMode (preserves query).
+        assert_eq!(
+            classify_escape(KeyboardMode::List, false, true),
+            KeyAction::ExitModalMode
+        );
+        assert_eq!(
+            classify_key_event(
+                KEY_CODE_ESCAPE,
+                KeyModifiers::none(),
+                cursor,
+                KeyboardMode::List,
+                false,
+                true,
+            ),
+            KeyAction::ExitModalMode
+        );
+        // Overlay closed -> ClearSearch when query non-empty, HidePanel when empty.
+        assert_eq!(
+            classify_escape(KeyboardMode::List, false, false),
+            KeyAction::ClearSearch
+        );
+        assert_eq!(
+            classify_escape(KeyboardMode::List, true, false),
             KeyAction::HidePanel
         );
     }
@@ -910,11 +990,11 @@ mod tests {
             (KEY_CODE_RETURN, KeyModifiers::control(), "ctrl+enter", true),
         ];
         for (code, mods, expected_key, executable) in cases {
-            let action = classify_key_event(code, mods, normal, KeyboardMode::List, false);
+            let action = classify_key_event(code, mods, normal, KeyboardMode::List, false, false);
             assert_eq!(action, KeyAction::KeyPress(expected_key));
             assert_eq!(is_executable_key_action(action), executable);
             assert_eq!(
-                classify_key_event(code, mods, ime, KeyboardMode::List, false),
+                classify_key_event(code, mods, ime, KeyboardMode::List, false, false),
                 KeyAction::PassThrough,
                 "IME composition must block {expected_key}"
             );
@@ -927,7 +1007,8 @@ mod tests {
                     KeyModifiers::command(),
                     normal,
                     KeyboardMode::List,
-                    false
+                    false,
+                    false,
                 ),
                 KeyAction::PassThrough
             );

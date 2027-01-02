@@ -85,6 +85,7 @@ fn build_quiet_icon_button(
     let button = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
     button.setButtonType(NSButtonType::MomentaryPushIn);
     button.setBordered(false);
+    button.setRefusesFirstResponder(true);
     button.setWantsLayer(true);
     button.setAlphaValue(control.opacity);
     button.setTag(BUTTON_TARGET_TAG_BASE + slot as isize);
@@ -209,6 +210,7 @@ fn build_calendar_button(
     let button = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
     button.setButtonType(NSButtonType::MomentaryPushIn);
     button.setBordered(false);
+    button.setRefusesFirstResponder(true);
     button.setWantsLayer(true);
     button.setTitle(&NSString::from_str(&placement.label));
     button.setAlignment(NSTextAlignment::Center);
@@ -265,6 +267,7 @@ pub(crate) fn render_auxiliary_action_button(
     let view = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
     view.setButtonType(NSButtonType::MomentaryPushIn);
     view.setBordered(false);
+    view.setRefusesFirstResponder(true);
     view.setWantsLayer(true);
     view.setEnabled(!button.disabled);
     view.setTitle(&NSString::from_str(&button.label));
@@ -801,7 +804,8 @@ fn run_native_appkit_e2e_on_main_thread(mtm: MainThreadMarker) {
     )
     .expect("build native AppKit session");
 
-    // 1. Verify search-row quiet 28x28 controls, opacity (0.55 vs 1.0), and zero overlap.
+    // 1. Verify search-row quiet 28x28 controls, opacity (0.55 vs 1.0), refusesFirstResponder,
+    // and zero overlap.
     let search_frame = session.state.search.frame();
     let controls_frame = session.state.search_controls.frame();
     assert!(!session.state.search_controls.isHidden());
@@ -826,10 +830,25 @@ fn run_native_appkit_e2e_on_main_thread(mtm: MainThreadMarker) {
             btn.toolTip().is_some(),
             "quiet icon button must have native tooltip"
         );
+        assert!(
+            btn.refusesFirstResponder(),
+            "quiet icon button {idx} must set refusesFirstResponder(true)"
+        );
+    }
+
+    // Every non-confirm Smart Clipboard NSButton (search-row, calendar, aux, left-rail rows)
+    // must refuse first responder so clicking them never steals NSTextField focus.
+    let all_buttons = collect_buttons(&session.state.content);
+    assert!(!all_buttons.is_empty());
+    for btn in &all_buttons {
+        assert!(
+            btn.refusesFirstResponder(),
+            "non-confirm Smart Clipboard button (tag={}) must refuse first responder",
+            btn.tag()
+        );
     }
 
     // 2. Click all 3 search-row controls + calendar preset/nav/day + auxiliary button via performClick!
-    let all_buttons = collect_buttons(&session.state.content);
     let expected_actions = [
         "sc:toggle:filter",
         "sc:toggle:date",
@@ -863,7 +882,121 @@ fn run_native_appkit_e2e_on_main_thread(mtm: MainThreadMarker) {
         .collect();
     assert_eq!(dispatched_actions, expected_actions);
 
-    // 3. Refresh to PermissionConfirm mode and verify native clicks dispatch PermissionDecision!
+    // 3. Verify progressive Esc in List mode through the live SearchDelegate:
+    //    (a) sc-calendar open + empty query -> ExitModalMode (KeyPress "escape", NOT HidePanel)
+    //    (b) sc-calendar open + "rust" query -> ExitModalMode (preserves "rust")
+    //    (c) overlay closed + "rust" query -> ClearSearch (wipes "rust")
+    //    (d) overlay closed + empty query -> HidePanel (dispatches Dismiss)
+    {
+        use crate::shortcuts::{KeyAction, classify_escape};
+        use crate::smart_controls::snapshot_has_dismissible_overlay;
+        use objc2_app_kit::{NSControlTextEditingDelegate, NSTextView};
+
+        let delegate = session
+            .delegate
+            .as_ref()
+            .expect("interactive session must have SearchDelegate");
+        let text_view = NSTextView::initWithFrame(
+            NSTextView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 20.0)),
+        );
+
+        // (a) Calendar open, empty query -> ExitModalMode (dispatches KeyPress("escape")).
+        assert!(snapshot_has_dismissible_overlay(&initial));
+        assert_eq!(
+            classify_escape(KeyboardMode::List, true, true),
+            KeyAction::ExitModalMode
+        );
+        recorded_intents.lock().expect("lock").clear();
+        session.state.search.setStringValue(&NSString::from_str(""));
+        let handled = unsafe {
+            delegate.control_textView_doCommandBySelector(
+                &session.state.search,
+                &text_view,
+                sel!(cancelOperation:),
+            )
+        };
+        assert!(handled);
+        assert!(matches!(
+            recorded_intents.lock().expect("lock").as_slice(),
+            [UiIntent {
+                kind: UiIntentKind::KeyPress { key },
+                ..
+            }] if key == "escape"
+        ));
+
+        // (b) Calendar open, non-empty query ("rust") -> ExitModalMode, query preserved!
+        recorded_intents.lock().expect("lock").clear();
+        session
+            .state
+            .search
+            .setStringValue(&NSString::from_str("rust"));
+        let handled = unsafe {
+            delegate.control_textView_doCommandBySelector(
+                &session.state.search,
+                &text_view,
+                sel!(cancelOperation:),
+            )
+        };
+        assert!(handled);
+        assert_eq!(session.state.search.stringValue().to_string(), "rust");
+        assert!(matches!(
+            recorded_intents.lock().expect("lock").as_slice(),
+            [UiIntent {
+                kind: UiIntentKind::KeyPress { key },
+                ..
+            }] if key == "escape"
+        ));
+
+        // (c) Overlay closed, query "rust" -> ClearSearch (clears query to "").
+        let mut closed = smart_clipboard_with_calendar_and_aux();
+        closed.root.children.retain(|n| n.id != "sc-calendar");
+        assert!(!snapshot_has_dismissible_overlay(&closed));
+        let closed = Arc::new(closed);
+        *current_snap.lock().expect("lock") = Arc::clone(&closed);
+        refresh_session(&session.state, &closed, RenderMode::List, mtm);
+        session
+            .state
+            .search
+            .setStringValue(&NSString::from_str("rust"));
+        recorded_intents.lock().expect("lock").clear();
+        let handled = unsafe {
+            delegate.control_textView_doCommandBySelector(
+                &session.state.search,
+                &text_view,
+                sel!(cancelOperation:),
+            )
+        };
+        assert!(handled);
+        assert_eq!(session.state.search.stringValue().to_string(), "");
+        assert!(matches!(
+            recorded_intents.lock().expect("lock").as_slice(),
+            [UiIntent {
+                kind: UiIntentKind::SearchChanged { query },
+                ..
+            }] if query.is_empty()
+        ));
+
+        // (d) Overlay closed, empty query -> HidePanel (dispatches Dismiss).
+        recorded_intents.lock().expect("lock").clear();
+        let handled = unsafe {
+            delegate.control_textView_doCommandBySelector(
+                &session.state.search,
+                &text_view,
+                sel!(cancelOperation:),
+            )
+        };
+        assert!(handled);
+        assert!(matches!(
+            recorded_intents.lock().expect("lock").as_slice(),
+            [UiIntent {
+                kind: UiIntentKind::Dismiss,
+                ..
+            }]
+        ));
+    }
+
+    // 4. Refresh to PermissionConfirm mode and verify native clicks dispatch PermissionDecision!
     let confirm = Arc::new(permission_confirm_snapshot());
     *current_snap.lock().expect("lock") = Arc::clone(&confirm);
     refresh_session(&session.state, &confirm, RenderMode::Confirm, mtm);
@@ -871,6 +1004,12 @@ fn run_native_appkit_e2e_on_main_thread(mtm: MainThreadMarker) {
 
     let confirm_buttons = collect_buttons(&session.state.right);
     assert_eq!(confirm_buttons.len(), 4);
+    for btn in &confirm_buttons {
+        assert!(
+            !btn.refusesFirstResponder(),
+            "PermissionConfirm buttons remain keyboard-focusable"
+        );
+    }
     unsafe {
         confirm_buttons[0].performClick(None);
         confirm_buttons[3].performClick(None);

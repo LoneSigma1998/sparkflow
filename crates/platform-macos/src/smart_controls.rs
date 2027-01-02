@@ -381,6 +381,27 @@ pub fn find_calendar_node(root: &SemanticNode) -> Option<&SemanticNode> {
     root.children.iter().find_map(find_calendar_node)
 }
 
+/// Returns `true` when the snapshot currently mounts a dismissible Smart
+/// Clipboard overlay (`sc-calendar` month calendar or any `sc-filter-*`
+/// category filter bar chip/node).
+#[must_use]
+pub fn snapshot_has_dismissible_overlay(snapshot: &UiStateSnapshot) -> bool {
+    find_calendar_node(&snapshot.root).is_some() || has_filter_bar_node(&snapshot.root)
+}
+
+fn has_filter_bar_node(node: &SemanticNode) -> bool {
+    if node.id.starts_with("sc-filter-") {
+        return true;
+    }
+    if matches!(
+        &node.component,
+        Component::Chip(chip) if chip.common.id.starts_with("sc-filter-")
+    ) {
+        return true;
+    }
+    node.children.iter().any(has_filter_bar_node)
+}
+
 fn is_calendar_node(node: &SemanticNode) -> bool {
     if node.id == CALENDAR_NODE_ID {
         return true;
@@ -1063,5 +1084,51 @@ mod tests {
                 .map(|i| &i.kind),
             Some(UiIntentKind::PermissionDecision { allowed: false })
         ));
+    }
+
+    #[test]
+    fn snapshot_has_dismissible_overlay_detects_calendar_and_filter_bar_only() {
+        let base = sample_smart_clipboard_snapshot(false, false, false, false);
+        assert!(!snapshot_has_dismissible_overlay(&base));
+
+        let with_calendar = sample_smart_clipboard_snapshot(false, true, false, true);
+        assert!(snapshot_has_dismissible_overlay(&with_calendar));
+
+        let mut with_filter_bar = sample_smart_clipboard_snapshot(true, false, false, false);
+        with_filter_bar.root.children.push(SemanticNode::new(
+            "sc-filter-all",
+            "分类筛选 全部",
+            Component::Chip(Chip {
+                common: PrimitiveCommon::new("sc-filter-all", "分类筛选 全部"),
+                text: "全部".into(),
+                tone: ChipTone::Accent,
+                removable: false,
+            }),
+        ));
+        assert!(snapshot_has_dismissible_overlay(&with_filter_bar));
+
+        // Status chips like sc-date-chip / sc-semantic-chip are NOT dismissible overlays.
+        let mut with_status_chips = sample_smart_clipboard_snapshot(false, true, true, false);
+        with_status_chips.root.children.push(SemanticNode::new(
+            "sc-date-chip",
+            "今天",
+            Component::Chip(Chip {
+                common: PrimitiveCommon::new("sc-date-chip", "今天"),
+                text: "今天".into(),
+                tone: ChipTone::Accent,
+                removable: true,
+            }),
+        ));
+        with_status_chips.root.children.push(SemanticNode::new(
+            "sc-semantic-chip",
+            "语义搜索 · 本地脱敏",
+            Component::Chip(Chip {
+                common: PrimitiveCommon::new("sc-semantic-chip", "语义搜索 · 本地脱敏"),
+                text: "语义搜索 · 本地脱敏".into(),
+                tone: ChipTone::Accent,
+                removable: true,
+            }),
+        ));
+        assert!(!snapshot_has_dismissible_overlay(&with_status_chips));
     }
 }

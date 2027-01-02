@@ -48,7 +48,7 @@ pub(crate) fn install_keyboard_monitor(
     panel: Retained<NSWindow>,
     search: Retained<NSTextField>,
     search_focused: Rc<Cell<bool>>,
-    current_mode: Rc<dyn Fn() -> KeyboardMode>,
+    current_key_context: Rc<dyn Fn() -> (KeyboardMode, bool)>,
     on_action: Rc<dyn Fn(KeyAction)>,
 ) -> Option<EventMonitor> {
     let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
@@ -59,9 +59,16 @@ pub(crate) fn install_keyboard_monitor(
         }
         let cursor = read_cursor_state(&search, search_focused.get());
         let search_is_empty = search.stringValue().is_empty();
-        let mode = current_mode();
+        let (mode, has_overlay) = current_key_context();
         let modifiers = modifiers_from_flags(event.modifierFlags());
-        let action = classify_key_event(event.keyCode(), modifiers, cursor, mode, search_is_empty);
+        let action = classify_key_event(
+            event.keyCode(),
+            modifiers,
+            cursor,
+            mode,
+            search_is_empty,
+            has_overlay,
+        );
         if action == KeyAction::PassThrough {
             return event_ptr.as_ptr();
         }

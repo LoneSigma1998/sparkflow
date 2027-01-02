@@ -649,6 +649,7 @@ pub(crate) fn transparent_button(
     button.setTitle(&NSString::from_str(""));
     button.setBordered(false);
     button.setTransparent(true);
+    button.setRefusesFirstResponder(true);
     button.setTag(tag);
     button.setAccessibilityLabel(Some(&NSString::from_str("选择工作流")));
     unsafe {

@@ -119,7 +119,7 @@ pub struct SearchDelegateIvars {
     pub hint_visibility: Rc<dyn Fn(bool)>,
     pub completion: RefreshCallback,
     pub focused: Rc<Cell<bool>>,
-    pub current_mode: Rc<dyn Fn() -> KeyboardMode>,
+    pub current_key_context: Rc<dyn Fn() -> (KeyboardMode, bool)>,
     pub on_key_action: Rc<dyn Fn(KeyAction)>,
 }
 
@@ -180,7 +180,7 @@ define_class!(
             if text_view.hasMarkedText() {
                 return false.into();
             }
-            let mode = (self.ivars().current_mode)();
+            let (mode, has_overlay) = (self.ivars().current_key_context)();
             let action = if selector == sel!(moveUp:) {
                 Some(KeyAction::KeyPress("up"))
             } else if selector == sel!(moveDown:) {
@@ -196,7 +196,7 @@ define_class!(
                 Some(KeyAction::KeyPress("enter"))
             } else if selector == sel!(cancelOperation:) {
                 let is_empty = self.ivars().search.stringValue().is_empty();
-                Some(classify_escape(mode, is_empty))
+                Some(classify_escape(mode, is_empty, has_overlay))
             } else {
                 None
             };
@@ -262,7 +262,7 @@ impl SearchDelegate {
         hint_visibility: Rc<dyn Fn(bool)>,
         completion: RefreshCallback,
         focused: Rc<Cell<bool>>,
-        current_mode: Rc<dyn Fn() -> KeyboardMode>,
+        current_key_context: Rc<dyn Fn() -> (KeyboardMode, bool)>,
         on_key_action: Rc<dyn Fn(KeyAction)>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(SearchDelegateIvars {
@@ -272,7 +272,7 @@ impl SearchDelegate {
             hint_visibility,
             completion,
             focused,
-            current_mode,
+            current_key_context,
             on_key_action,
         });
         // SAFETY: NSObject's designated initializer is used for this delegate.

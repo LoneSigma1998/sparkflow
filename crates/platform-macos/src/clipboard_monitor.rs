@@ -326,7 +326,7 @@ impl ClipboardTickSender {
 /// coalesces `changeCount` notifications, captures/redacts clipboard payloads
 /// off the main UI run loop, and shuts down cleanly on `Drop`.
 #[cfg(any(target_os = "macos", test))]
-struct ClipboardWorker {
+pub(crate) struct ClipboardWorker {
     sender_slot: Arc<Mutex<Option<SyncSender<isize>>>>,
     latest_change_count: Arc<AtomicIsize>,
     stop_flag: Arc<AtomicBool>,
@@ -349,6 +349,23 @@ impl ClipboardWorker {
     where
         F: FnMut(isize, &AtomicBool) -> Option<NativeClipboardEvent> + Send + 'static,
     {
+        Self::spawn_with_stop_and_reaper(capture, on_event, ClipboardWorkerReaper::global())
+    }
+
+    pub(crate) fn spawn_with_stop_and_reaper<F>(
+        capture: F,
+        on_event: ClipboardEventSink,
+        reaper: &ClipboardWorkerReaper,
+    ) -> Result<Self, String>
+    where
+        F: FnMut(isize, &AtomicBool) -> Option<NativeClipboardEvent> + Send + 'static,
+    {
+        if reaper.is_at_capacity() {
+            return Err(format!(
+                "clipboard worker reaper at capacity ({} pending); refusing to spawn worker",
+                reaper.pending_count()
+            ));
+        }
         let (tx, rx) = mpsc::sync_channel::<isize>(CLIPBOARD_TICK_CHANNEL_CAPACITY);
         let sender_slot = Arc::new(Mutex::new(Some(tx)));
         let latest_change_count = Arc::new(AtomicIsize::new(isize::MIN));
@@ -1124,14 +1141,10 @@ mod tests {
         .expect("spawn normal worker");
         let normal_sender = normal_worker.tick_sender();
         assert_eq!(normal_sender.try_notify(1), TickDispatch::Queued);
-        assert_eq!(
-            normal_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("normal event")
-                .text
-                .as_deref(),
-            Some("normal-1")
-        );
+        let normal_event = normal_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("normal event");
+        assert_eq!(normal_event.text.as_deref(), Some("normal-1"));
         assert!(normal_worker.shutdown_bounded(Duration::from_millis(100)));
         assert_eq!(normal_sender.try_notify(2), TickDispatch::Closed);
     }
@@ -1151,19 +1164,13 @@ mod tests {
         assert!(!joined, "stalled capture should hit 50ms timeout");
         assert!(
             elapsed < Duration::from_millis(150),
-            "shutdown_bounded stalled for {elapsed:?} (expected < 150ms)"
+            "stalled for {elapsed:?}"
         );
         assert_eq!(fixture.sender.try_notify(2), TickDispatch::Closed);
 
         // 2. Ownership of the unfinished JoinHandle was transferred to the reaper (not detached).
-        assert!(
-            fixture.worker.join_handle.is_none(),
-            "JoinHandle must be transferred out of ClipboardWorker on timeout"
-        );
-        assert!(
-            reaper.pending_count() >= 1,
-            "reaper must hold ownership of the unfinished JoinHandle"
-        );
+        assert!(fixture.worker.join_handle.is_none());
+        assert!(reaper.pending_count() >= 1);
         assert!(!fixture.worker_exited.load(Ordering::Acquire));
 
         // Dropping the ClipboardWorker must not block or detach the transferred handle.
@@ -1182,10 +1189,7 @@ mod tests {
             *lock.lock().expect("lock") = true;
             cvar.notify_all();
         }
-        assert!(
-            reaper.wait_until_idle(Duration::from_secs(2)),
-            "reaper did not drain timed-out clipboard worker within 2s"
-        );
+        assert!(reaper.wait_until_idle(Duration::from_secs(2)));
         assert_eq!(reaper.pending_count(), 0);
         assert!(reaper.total_reaped() > reaped_before);
         assert!(worker_exited.load(Ordering::Acquire));

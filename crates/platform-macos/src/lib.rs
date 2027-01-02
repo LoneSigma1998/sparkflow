@@ -48,7 +48,7 @@ pub use smart_controls::{
     SEARCH_ROW_CONTROL_IDS, SEARCH_ROW_CONTROL_SIZE, SEARCH_ROW_INACTIVE_ALPHA, SearchControlKind,
     SearchRowControlSpec, SearchRowLayout, collect_auxiliary_buttons, collect_confirm_buttons,
     collect_left_rail_chips, dispatch_button_target, extract_search_row_controls,
-    find_calendar_node, layout_calendar_card, layout_search_row,
+    find_calendar_node, layout_calendar_card, layout_search_row, snapshot_has_dismissible_overlay,
 };
 pub use theme::{
     PlainSurfaceTheme, RgbColor, ThemeMode, detect_system_dark_mode, resolve_theme,
