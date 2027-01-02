@@ -8,9 +8,9 @@ Windows Low-Integrity (`S-1-16-4096`) read-only sandbox.
 
 import json
 import os
-import shutil
 import subprocess
 import sys
+import zlib
 
 
 def emit_json(payload) -> None:
@@ -39,8 +39,14 @@ def emit_error(title: str, subtitle: str) -> None:
 
 
 def resolve_git_binary():
+    # Prefer direct native binaries before wrapper shims (e.g. Git for Windows
+    # `cmd\git.exe` spawns `mingw64\bin\git.exe`, doubling process startup cost
+    # inside the 120ms warm-plugin latency budget).
     candidates = (
         "/Library/Developer/CommandLineTools/usr/bin/git",
+        r"C:\Program Files\Git\mingw64\bin\git.exe",
+        r"C:\Program Files\Git\mingw32\bin\git.exe",
+        r"C:\Program Files (x86)\Git\mingw32\bin\git.exe",
         r"C:\Program Files\Git\cmd\git.exe",
         r"C:\Program Files (x86)\Git\cmd\git.exe",
         "/opt/homebrew/bin/git",
@@ -50,14 +56,133 @@ def resolve_git_binary():
     for cand in candidates:
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
+    import shutil
+
     return shutil.which("git")
 
 
-def run_git_parallel(git_bin, target_dir):
+def _find_git_dirs(target_dir):
+    cur = os.path.abspath(target_dir)
+    while True:
+        dotgit = os.path.join(cur, ".git")
+        if os.path.isdir(dotgit):
+            return dotgit, dotgit
+        if os.path.isfile(dotgit):
+            try:
+                with open(dotgit, "r", encoding="utf-8", errors="replace") as fh:
+                    first = fh.readline().strip()
+                if first.startswith("gitdir:"):
+                    raw_gd = first[len("gitdir:") :].strip()
+                    gd = raw_gd if os.path.isabs(raw_gd) else os.path.normpath(os.path.join(cur, raw_gd))
+                    cd = gd
+                    cd_file = os.path.join(gd, "commondir")
+                    if os.path.isfile(cd_file):
+                        with open(cd_file, "r", encoding="utf-8", errors="replace") as cfh:
+                            raw_cd = cfh.readline().strip()
+                        if raw_cd:
+                            cd = raw_cd if os.path.isabs(raw_cd) else os.path.normpath(os.path.join(gd, raw_cd))
+                    return gd, cd
+            except OSError:
+                return None, None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None, None
+        cur = parent
+
+
+def _is_hex_oid(value):
+    return len(value) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in value)
+
+
+def _read_ref_oid(gitdir, commondir, ref_name):
+    for base in (gitdir, commondir):
+        ref_path = os.path.join(base, *ref_name.split("/"))
+        if os.path.isfile(ref_path):
+            try:
+                with open(ref_path, "r", encoding="utf-8", errors="replace") as fh:
+                    val = fh.readline().strip()
+                if _is_hex_oid(val):
+                    return val.lower()
+            except OSError:
+                pass
+    for base in (commondir, gitdir):
+        packed = os.path.join(base, "packed-refs")
+        if os.path.isfile(packed):
+            try:
+                with open(packed, "r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if not line or line.startswith(("#", "^")):
+                            continue
+                        parts = line.strip().split(" ", 1)
+                        if len(parts) == 2 and parts[1] == ref_name and _is_hex_oid(parts[0]):
+                            return parts[0].lower()
+            except OSError:
+                pass
+    return ""
+
+
+def try_read_head_commit_fast(target_dir):
+    """Read HEAD loose commit metadata in pure Python (<1ms) to avoid a second git spawn."""
+    gitdir, commondir = _find_git_dirs(target_dir)
+    if not gitdir:
+        return None
+    head_path = os.path.join(gitdir, "HEAD")
+    try:
+        with open(head_path, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.readline().strip()
+    except OSError:
+        return None
+    if head.startswith("ref: "):
+        oid = _read_ref_oid(gitdir, commondir, head[5:].strip())
+    elif _is_hex_oid(head):
+        oid = head.lower()
+    else:
+        return None
+    if not oid:
+        return None
+    for base in (commondir, gitdir):
+        obj_path = os.path.join(base, "objects", oid[:2], oid[2:])
+        if not os.path.isfile(obj_path):
+            continue
+        try:
+            with open(obj_path, "rb") as fh:
+                raw = zlib.decompress(fh.read(65536))
+            if not raw.startswith(b"commit "):
+                return None
+            nul = raw.find(b"\x00")
+            if nul < 0:
+                return None
+            body = raw[nul + 1 :].decode("utf-8", errors="replace")
+            sep = body.find("\n\n")
+            msg = body[sep + 2 :] if sep >= 0 else ""
+            subject_lines = []
+            for line in msg.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    if subject_lines:
+                        break
+                    continue
+                subject_lines.append(stripped)
+            subject = " ".join(subject_lines)
+            return (oid[:7], oid, subject)
+        except (OSError, zlib.error):
+            return None
+    return None
+
+
+def run_git_queries(git_bin, target_dir, need_log):
     def start(args):
         try:
             return subprocess.Popen(
-                [git_bin, "-C", target_dir, "--no-optional-locks", *args],
+                [
+                    git_bin,
+                    "-C",
+                    target_dir,
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                    *args,
+                ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
@@ -74,7 +199,7 @@ def run_git_parallel(git_bin, target_dir):
             return ""
 
     p_status = start(["status", "--porcelain=v1", "-b"])
-    p_log = start(["log", "-1", "--format=%h\t%H\t%s"])
+    p_log = start(["log", "-1", "--format=%h\t%H\t%s"]) if need_log else None
     return finish(p_status), finish(p_log)
 
 
@@ -111,7 +236,8 @@ def main() -> None:
     if not git_bin:
         emit_error("Git not found", "Install git or ensure it is available on PATH")
 
-    status_out, log_out = run_git_parallel(git_bin, target_dir)
+    fast_commit = try_read_head_commit_fast(target_dir)
+    status_out, log_out = run_git_queries(git_bin, target_dir, need_log=fast_commit is None)
 
     branch = ""
     tracking = ""
@@ -162,11 +288,14 @@ def main() -> None:
     commit_hash = ""
     commit_full_hash = ""
     commit_subject = ""
-    first_log = log_out.splitlines()[0].rstrip("\r") if log_out.strip() else ""
-    if first_log:
-        parts = first_log.split("\t", 2)
-        if len(parts) == 3:
-            commit_hash, commit_full_hash, commit_subject = parts
+    if fast_commit is not None:
+        commit_hash, commit_full_hash, commit_subject = fast_commit
+    else:
+        first_log = log_out.splitlines()[0].rstrip("\r") if log_out.strip() else ""
+        if first_log:
+            parts = first_log.split("\t", 2)
+            if len(parts) == 3:
+                commit_hash, commit_full_hash, commit_subject = parts
 
     if changed_total == 0:
         changes_title = "Working tree clean"
