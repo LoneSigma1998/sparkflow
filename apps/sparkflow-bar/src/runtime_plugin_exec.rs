@@ -191,7 +191,12 @@ pub(super) fn execute_authorized_plugin(
     inv: &PendingPluginInvocation,
     grant_id: &str,
 ) -> ExecutionOutcome {
-    if let Err(err) = verify_plugin_package_integrity(&inv.plugin) {
+    let run_bridge = match &inv.plugin.kind {
+        PluginKind::Wasm { .. } | PluginKind::Workflow { .. } => true,
+        PluginKind::ScriptFilter { .. } => should_invoke_script_filter(inv),
+    };
+
+    if !run_bridge && let Err(err) = verify_plugin_package_integrity(&inv.plugin) {
         let outcome = ExecutionOutcome::keep_open(false, format!("插件完整性校验失败: {err}"));
         let _ = kernel.record_external_execution(
             &inv.workflow_id,
@@ -208,11 +213,6 @@ pub(super) fn execute_authorized_plugin(
         );
         return outcome;
     }
-
-    let run_bridge = match &inv.plugin.kind {
-        PluginKind::Wasm { .. } | PluginKind::Workflow { .. } => true,
-        PluginKind::ScriptFilter { .. } => should_invoke_script_filter(inv),
-    };
 
     let (executed, used_wasm_host, output_text, invoke_copy, events, base_message) = if run_bridge {
         match bridge.invoke_plugin(
