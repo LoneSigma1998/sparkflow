@@ -39,8 +39,8 @@ mod windows_pipe {
     use crate::HostError;
     use crate::transport::remaining_until;
     use crate::windows_irp::win_helpers::{
-        CancelDrainResult, WIN32_INFINITE, decide_nonblocking_cancel, duration_to_win32_ms,
-        pipe_open_mode,
+        CancelDrainResult, OverlappedGuard, WIN32_INFINITE, decide_nonblocking_cancel,
+        duration_to_win32_ms, is_still_in_flight, pipe_open_mode, should_reclaim_in_reaper,
     };
     use crate::windows_irp::{
         IrpReaperFull, IrpReaperPool, IrpSlotReservation, MAX_PENDING_CANCELLED_IRPS,
@@ -53,9 +53,9 @@ mod windows_pipe {
     use std::thread;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
-        ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-        GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
+        ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, ReadFile, WriteFile,
@@ -73,6 +73,7 @@ mod windows_pipe {
     const CONNECT_POLL_INTERVAL_MS: u32 = 20;
     const REAPER_MAX_WAIT_OBJECTS: usize = 64;
     const REAPER_SATURATED_POLL_MS: u32 = 50;
+    const REAPER_RETRY_POLL_MS: u32 = 5;
 
     static GLOBAL_IRP_POOL: IrpReaperPool = IrpReaperPool::new(MAX_PENDING_CANCELLED_IRPS);
     static GLOBAL_IRP_REAPER: OnceLock<Result<WindowsIrpReaper, String>> = OnceLock::new();
@@ -174,38 +175,43 @@ mod windows_pipe {
         }
     }
 
-    struct BoxedOverlapped {
-        ov_ptr: *mut OVERLAPPED,
-        event: EventHandle,
-        buf: Vec<u8>,
-        slot: IrpSlotReservation<'static>,
-    }
+    #[repr(transparent)]
+    struct SendOverlapped(OVERLAPPED);
 
-    // SAFETY: Exclusively owns heap `OVERLAPPED`, event, buffer, and static slot lease.
-    unsafe impl Send for BoxedOverlapped {}
+    // SAFETY: `SendOverlapped` is exclusively owned inside `BoxedOverlapped`
+    // and only transferred to the IRP reaper thread after cancelling the IRP.
+    unsafe impl Send for SendOverlapped {}
+
+    struct BoxedOverlapped(OverlappedGuard<'static, SendOverlapped, EventHandle>);
 
     impl BoxedOverlapped {
         fn new(event: EventHandle, buf: Vec<u8>, slot: IrpSlotReservation<'static>) -> Self {
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
             overlapped.hEvent = event.raw();
-            let ov_ptr = Box::into_raw(Box::new(overlapped));
-            Self {
-                ov_ptr,
+            Self(OverlappedGuard::new(
+                SendOverlapped(overlapped),
                 event,
                 buf,
                 slot,
-            }
+            ))
+        }
+        fn raw_ov_ptr(&self) -> *mut OVERLAPPED {
+            self.0.ov_ptr().cast::<OVERLAPPED>()
+        }
+        fn event(&self) -> &EventHandle {
+            self.0.event()
+        }
+        fn buf(&self) -> &[u8] {
+            self.0.buf()
+        }
+        fn buf_mut(&mut self) -> &mut [u8] {
+            self.0.buf_mut()
         }
         fn reclaim_immediate(self) -> (EventHandle, Vec<u8>) {
-            unsafe { drop(Box::from_raw(self.ov_ptr)) };
-            drop(self.slot);
-            (self.event, self.buf)
+            self.0.reclaim_immediate()
         }
         fn reclaim_in_reaper(self) {
-            unsafe { drop(Box::from_raw(self.ov_ptr)) };
-            drop(self.event);
-            drop(self.buf);
-            self.slot.mark_reaped();
+            self.0.reclaim_in_reaper();
         }
     }
 
@@ -243,13 +249,18 @@ mod windows_pipe {
         }
 
         fn submit(&self, op: BoxedOverlapped, handle: Option<RawPipeHandle>) {
-            let sent = self
+            match self
                 .tx
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .send(PendingCancelledIrp { op, handle });
-            if sent.is_ok() {
-                self.wake.set();
+                .send(PendingCancelledIrp { op, handle })
+            {
+                Ok(()) => self.wake.set(),
+                Err(mpsc::SendError(pending)) => {
+                    // Fail-safe against Kernel UAF: reaper thread is gone, so leak
+                    // un-reaped IRP buffers/OVERLAPPED/event/handle instead of freeing.
+                    std::mem::forget(pending);
+                }
             }
         }
     }
@@ -264,24 +275,49 @@ mod windows_pipe {
                 if let Some(ref pipe) = item.handle
                     && pipe.is_open()
                 {
-                    let _ = unsafe { CancelIoEx(pipe.raw(), item.op.ov_ptr) };
+                    let _ = unsafe { CancelIoEx(pipe.raw(), item.op.raw_ov_ptr()) };
                 }
                 pending.push(item);
             }
             let mut idx = 0;
+            let mut any_signaled_still_in_flight = false;
             while idx < pending.len() {
-                if unsafe { WaitForSingleObject(pending[idx].op.event.raw(), 0) } == WAIT_OBJECT_0 {
-                    let item = pending.swap_remove(idx);
-                    if let Some(ref pipe) = item.handle
+                if unsafe { WaitForSingleObject(pending[idx].op.event().raw(), 0) } == WAIT_OBJECT_0
+                {
+                    let can_reclaim = if let Some(ref pipe) = pending[idx].handle
                         && pipe.is_open()
                     {
                         let mut transferred: u32 = 0;
-                        let _ = unsafe {
-                            GetOverlappedResult(pipe.raw(), item.op.ov_ptr, &mut transferred, 0)
+                        let ok = unsafe {
+                            GetOverlappedResult(
+                                pipe.raw(),
+                                pending[idx].op.raw_ov_ptr(),
+                                &mut transferred,
+                                0,
+                            )
                         };
+                        let probe = if ok != 0 {
+                            Ok(transferred)
+                        } else {
+                            Err(unsafe { GetLastError() })
+                        };
+                        if should_reclaim_in_reaper(probe) {
+                            true
+                        } else {
+                            let _ = unsafe { CancelIoEx(pipe.raw(), pending[idx].op.raw_ov_ptr()) };
+                            any_signaled_still_in_flight = true;
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if can_reclaim {
+                        let item = pending.swap_remove(idx);
+                        item.op.reclaim_in_reaper();
+                        drop(item.handle);
+                    } else {
+                        idx += 1;
                     }
-                    item.op.reclaim_in_reaper();
-                    drop(item.handle);
                 } else {
                     idx += 1;
                 }
@@ -290,10 +326,16 @@ mod windows_pipe {
                 let _ = unsafe { WaitForSingleObject(wake_raw, WIN32_INFINITE) };
                 continue;
             }
+            if any_signaled_still_in_flight {
+                // Avoid busy-spinning on an already-signaled manual-reset event
+                // while waiting for `GetOverlappedResult` to report completion.
+                let _ = unsafe { WaitForSingleObject(wake_raw, REAPER_RETRY_POLL_MS) };
+                continue;
+            }
             handles[0] = wake_raw;
             let watched = pending.len().min(REAPER_MAX_WAIT_OBJECTS - 1);
             for (i, item) in pending.iter().take(watched).enumerate() {
-                handles[i + 1] = item.op.event.raw();
+                handles[i + 1] = item.op.event().raw();
             }
             let wait_ms = if pending.len() > watched {
                 REAPER_SATURATED_POLL_MS
@@ -315,11 +357,12 @@ mod windows_pipe {
     }
 
     fn cancel_pending_overlapped(handle: HANDLE, op: &BoxedOverlapped) -> (CancelDrainResult, u32) {
-        let _ = unsafe { CancelIoEx(handle, op.ov_ptr) };
-        let wait_status = unsafe { WaitForSingleObject(op.event.raw(), OVERLAPPED_CANCEL_WAIT_MS) };
+        let _ = unsafe { CancelIoEx(handle, op.raw_ov_ptr()) };
+        let wait_status =
+            unsafe { WaitForSingleObject(op.event().raw(), OVERLAPPED_CANCEL_WAIT_MS) };
         let mut transferred: u32 = 0;
         let probe = if wait_status == WAIT_OBJECT_0 {
-            let ok = unsafe { GetOverlappedResult(handle, op.ov_ptr, &mut transferred, 0) };
+            let ok = unsafe { GetOverlappedResult(handle, op.raw_ov_ptr(), &mut transferred, 0) };
             let err = if ok == 0 {
                 unsafe { GetLastError() }
             } else {
@@ -470,8 +513,9 @@ mod windows_pipe {
                 }
                 CancelDrainResult::StillPending => {
                     let owned_handle = self.handle.take_owned();
-                    if let Ok(reaper) = WindowsIrpReaper::global() {
-                        reaper.submit(op, owned_handle);
+                    match WindowsIrpReaper::global() {
+                        Ok(reaper) => reaper.submit(op, owned_handle),
+                        Err(_) => std::mem::forget((op, owned_handle)),
                     }
                     Err(timeout_or_os_err(
                         timed_out,
@@ -502,12 +546,12 @@ mod windows_pipe {
             if started_ok != 0 {
                 let mut transferred: u32 = 0;
                 let res = unsafe {
-                    GetOverlappedResult(self.handle.raw(), op.ov_ptr, &mut transferred, 0)
+                    GetOverlappedResult(self.handle.raw(), op.raw_ov_ptr(), &mut transferred, 0)
                 };
                 if res == 0 {
                     let ov_err = unsafe { GetLastError() };
-                    if ov_err == ERROR_IO_INCOMPLETE || ov_err == ERROR_IO_PENDING {
-                        return self.cancel_and_drain(op, is_read, true, ov_err);
+                    if is_still_in_flight(ov_err) {
+                        return self.cancel_and_drain(op, is_read, false, ov_err);
                     }
                     return self.finish_error(op, is_read, ov_err);
                 }
@@ -519,11 +563,11 @@ mod windows_pipe {
             if err != ERROR_IO_PENDING {
                 return self.finish_error(op, is_read, err);
             }
-            match unsafe { WaitForSingleObject(op.event.raw(), duration_to_win32_ms(timeout)) } {
+            match unsafe { WaitForSingleObject(op.event().raw(), duration_to_win32_ms(timeout)) } {
                 WAIT_OBJECT_0 => {
                     let mut transferred: u32 = 0;
                     let ok = unsafe {
-                        GetOverlappedResult(self.handle.raw(), op.ov_ptr, &mut transferred, 0)
+                        GetOverlappedResult(self.handle.raw(), op.raw_ov_ptr(), &mut transferred, 0)
                     };
                     if ok != 0 {
                         let (event, buf) = op.reclaim_immediate();
@@ -531,8 +575,8 @@ mod windows_pipe {
                         return Ok((transferred as usize, Some(buf)));
                     }
                     let ov_err = unsafe { GetLastError() };
-                    if ov_err == ERROR_IO_INCOMPLETE || ov_err == ERROR_IO_PENDING {
-                        self.cancel_and_drain(op, is_read, true, ov_err)
+                    if is_still_in_flight(ov_err) {
+                        self.cancel_and_drain(op, is_read, false, ov_err)
                     } else {
                         self.finish_error(op, is_read, ov_err)
                     }
@@ -551,13 +595,15 @@ mod windows_pipe {
             self.ensure_open()?;
             let chunk_len = buf.len().min(WINDOWS_PIPE_BUFFER_BYTES as usize);
             let mut op = self.start_op(vec![0_u8; chunk_len])?;
+            let buf_ptr = op.buf_mut().as_mut_ptr();
+            let ov_ptr = op.raw_ov_ptr();
             let ok = unsafe {
                 ReadFile(
                     self.handle.raw(),
-                    op.buf.as_mut_ptr(),
+                    buf_ptr,
                     chunk_len as u32,
                     std::ptr::null_mut(),
-                    op.ov_ptr,
+                    ov_ptr,
                 )
             };
             let (n, maybe_buf) = self.complete_overlapped_io(ok, op, self.read_timeout, true)?;
@@ -582,10 +628,10 @@ mod windows_pipe {
             let ok = unsafe {
                 WriteFile(
                     self.handle.raw(),
-                    op.buf.as_ptr(),
+                    op.buf().as_ptr(),
                     chunk_len as u32,
                     std::ptr::null_mut(),
-                    op.ov_ptr,
+                    op.raw_ov_ptr(),
                 )
             };
             let (n, _) = self.complete_overlapped_io(ok, op, self.write_timeout, false)?;
@@ -675,8 +721,9 @@ mod windows_pipe {
             }
             CancelDrainResult::StillPending => {
                 let owned_pipe = pipe.take_owned();
-                if let Ok(reaper) = WindowsIrpReaper::global() {
-                    reaper.submit(op, owned_pipe);
+                match WindowsIrpReaper::global() {
+                    Ok(reaper) => reaper.submit(op, owned_pipe),
+                    Err(_) => std::mem::forget((op, owned_pipe)),
                 }
             }
             CancelDrainResult::Aborted | CancelDrainResult::Failed(_) => {
@@ -692,7 +739,7 @@ mod windows_pipe {
         let _ = WindowsIrpReaper::global()?;
         let slot = GLOBAL_IRP_POOL.try_reserve().map_err(irp_reaper_full_err)?;
         let op = BoxedOverlapped::new(EventHandle::new_manual_reset()?, Vec::new(), slot);
-        let ok = unsafe { ConnectNamedPipe(pipe.raw(), op.ov_ptr) };
+        let ok = unsafe { ConnectNamedPipe(pipe.raw(), op.raw_ov_ptr()) };
         if ok != 0 {
             let _ = op.reclaim_immediate();
             pipe.connected = true;
@@ -709,18 +756,19 @@ mod windows_pipe {
             return Err(HostError::Io(io::Error::from_raw_os_error(err as i32)));
         }
         loop {
-            match unsafe { WaitForSingleObject(op.event.raw(), CONNECT_POLL_INTERVAL_MS) } {
+            match unsafe { WaitForSingleObject(op.event().raw(), CONNECT_POLL_INTERVAL_MS) } {
                 WAIT_OBJECT_0 => {
                     let mut transferred: u32 = 0;
-                    let done =
-                        unsafe { GetOverlappedResult(pipe.raw(), op.ov_ptr, &mut transferred, 0) };
+                    let done = unsafe {
+                        GetOverlappedResult(pipe.raw(), op.raw_ov_ptr(), &mut transferred, 0)
+                    };
                     if done != 0 {
                         let _ = op.reclaim_immediate();
                         pipe.connected = true;
                         return Ok(true);
                     }
                     let last = unsafe { GetLastError() };
-                    if last == ERROR_IO_INCOMPLETE || last == ERROR_IO_PENDING {
+                    if is_still_in_flight(last) {
                         cancel_connect_op(pipe, op);
                         return Err(HostError::Io(io::Error::from_raw_os_error(last as i32)));
                     }

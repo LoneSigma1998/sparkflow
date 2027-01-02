@@ -120,6 +120,7 @@ impl Drop for IrpSlotReservation<'_> {
 #[cfg(any(windows, test))]
 pub(crate) mod win_helpers {
     use super::FILE_FLAG_FIRST_PIPE_INSTANCE;
+    use super::IrpSlotReservation;
     #[cfg(test)]
     use super::OVERLAPPED_CANCEL_WAIT_MS;
     use std::time::Duration;
@@ -133,6 +134,130 @@ pub(crate) mod win_helpers {
     pub(crate) const ERROR_OPERATION_ABORTED: u32 = 995;
     pub(crate) const ERROR_IO_INCOMPLETE: u32 = 996;
     pub(crate) const ERROR_IO_PENDING: u32 = 997;
+
+    /// Returns `true` when `GetOverlappedResult(..., bWait = FALSE)` reports
+    /// that the Windows kernel still owns the `OVERLAPPED` struct and buffer.
+    pub(crate) const fn is_still_in_flight(err: u32) -> bool {
+        err == ERROR_IO_INCOMPLETE || err == ERROR_IO_PENDING
+    }
+
+    /// Returns `true` only when `GetOverlappedResult(..., 0)` confirms the IRP
+    /// is no longer in flight (succeeded or terminated with a non-in-flight error).
+    pub(crate) const fn should_reclaim_in_reaper(probe: Result<u32, u32>) -> bool {
+        match probe {
+            Ok(_) => true,
+            Err(err) => !is_still_in_flight(err),
+        }
+    }
+
+    /// Cross-platform fail-safe owner for a heap-allocated Win32 `OVERLAPPED`
+    /// structure, its manual-reset event, I/O buffer, and bounded reaper slot.
+    ///
+    /// Dropping an [`OverlappedGuard`] whose `reclaimed` flag is still `false`
+    /// intentionally leaks `ov_ptr`, `event`, `buf`, and `slot` instead of
+    /// freeing kernel-owned memory or closing handles while an IRP may still
+    /// be in flight (eliminating Kernel UAF).
+    pub(crate) struct OverlappedGuard<'a, O, E> {
+        ov_ptr: *mut O,
+        event: Option<E>,
+        buf: Option<Vec<u8>>,
+        slot: Option<IrpSlotReservation<'a>>,
+        reclaimed: bool,
+    }
+
+    // SAFETY: `OverlappedGuard` exclusively owns its heap-allocated `O`, event
+    // `E`, I/O buffer, and slot lease. Transferring across threads is sound
+    // whenever `O: Send` and `E: Send`.
+    unsafe impl<O: Send, E: Send> Send for OverlappedGuard<'_, O, E> {}
+
+    impl<'a, O, E> OverlappedGuard<'a, O, E> {
+        pub(crate) fn new(
+            overlapped: O,
+            event: E,
+            buf: Vec<u8>,
+            slot: IrpSlotReservation<'a>,
+        ) -> Self {
+            Self {
+                ov_ptr: Box::into_raw(Box::new(overlapped)),
+                event: Some(event),
+                buf: Some(buf),
+                slot: Some(slot),
+                reclaimed: false,
+            }
+        }
+
+        pub(crate) fn ov_ptr(&self) -> *mut O {
+            self.ov_ptr
+        }
+
+        pub(crate) fn event(&self) -> &E {
+            self.event
+                .as_ref()
+                .expect("OverlappedGuard event is present until reclaimed")
+        }
+
+        pub(crate) fn buf(&self) -> &[u8] {
+            self.buf
+                .as_deref()
+                .expect("OverlappedGuard buffer is present until reclaimed")
+        }
+
+        pub(crate) fn buf_mut(&mut self) -> &mut [u8] {
+            self.buf
+                .as_deref_mut()
+                .expect("OverlappedGuard buffer is present until reclaimed")
+        }
+
+        /// Reclaims resources immediately after Win32 confirms the IRP is no
+        /// longer in flight, returning the reusable event and I/O buffer.
+        pub(crate) fn reclaim_immediate(mut self) -> (E, Vec<u8>) {
+            self.reclaimed = true;
+            let ov_ptr = std::mem::replace(&mut self.ov_ptr, std::ptr::null_mut());
+            if !ov_ptr.is_null() {
+                // SAFETY: `ov_ptr` came from `Box::into_raw` in `Self::new` and
+                // the caller confirmed the kernel no longer references it.
+                unsafe { drop(Box::from_raw(ov_ptr)) };
+            }
+            drop(self.slot.take());
+            let event = self
+                .event
+                .take()
+                .expect("OverlappedGuard event is present until reclaimed");
+            let buf = self
+                .buf
+                .take()
+                .expect("OverlappedGuard buffer is present until reclaimed");
+            (event, buf)
+        }
+
+        /// Reclaims resources in the background reaper after
+        /// `GetOverlappedResult` confirms completion or a terminal error.
+        pub(crate) fn reclaim_in_reaper(mut self) {
+            self.reclaimed = true;
+            let ov_ptr = std::mem::replace(&mut self.ov_ptr, std::ptr::null_mut());
+            if !ov_ptr.is_null() {
+                // SAFETY: `ov_ptr` came from `Box::into_raw` in `Self::new` and
+                // the reaper confirmed the kernel no longer references it.
+                unsafe { drop(Box::from_raw(ov_ptr)) };
+            }
+            drop(self.event.take());
+            drop(self.buf.take());
+            if let Some(slot) = self.slot.take() {
+                slot.mark_reaped();
+            }
+        }
+    }
+
+    impl<O, E> Drop for OverlappedGuard<'_, O, E> {
+        fn drop(&mut self) {
+            if !self.reclaimed {
+                self.ov_ptr = std::ptr::null_mut();
+                std::mem::forget(self.event.take());
+                std::mem::forget(self.buf.take());
+                std::mem::forget(self.slot.take());
+            }
+        }
+    }
 
     pub(crate) const fn pipe_open_mode(first_instance: bool) -> u32 {
         let base = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
@@ -154,7 +279,7 @@ pub(crate) mod win_helpers {
     pub(crate) const fn classify_cancel_result(ok: i32, last_error: u32) -> CancelDrainResult {
         if ok != 0 {
             CancelDrainResult::Completed
-        } else if last_error == ERROR_IO_INCOMPLETE || last_error == ERROR_IO_PENDING {
+        } else if is_still_in_flight(last_error) {
             CancelDrainResult::StillPending
         } else if last_error == ERROR_OPERATION_ABORTED {
             CancelDrainResult::Aborted
@@ -294,5 +419,88 @@ mod tests {
         }
         assert_eq!(prod.in_flight(), 0);
         assert_eq!(prod.reclaimed_total(), 64);
+    }
+
+    #[test]
+    fn is_still_in_flight_and_reaper_reclaim_classification_are_fail_closed() {
+        assert!(is_still_in_flight(ERROR_IO_INCOMPLETE));
+        assert!(is_still_in_flight(ERROR_IO_PENDING));
+        for terminal in [0, 5, 109, 232, ERROR_OPERATION_ABORTED] {
+            assert!(!is_still_in_flight(terminal));
+            assert!(should_reclaim_in_reaper(Err(terminal)));
+        }
+        assert!(should_reclaim_in_reaper(Ok(0)));
+        assert!(should_reclaim_in_reaper(Ok(128)));
+        assert!(!should_reclaim_in_reaper(Err(ERROR_IO_INCOMPLETE)));
+        assert!(!should_reclaim_in_reaper(Err(ERROR_IO_PENDING)));
+    }
+
+    #[test]
+    fn overlapped_guard_drop_leaks_when_unreclaimed_and_frees_on_explicit_reclaim() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let pool = IrpReaperPool::new(4);
+
+        // 1. Unreclaimed drop leaks `ov`, `event`, `buf`, and `slot` (fail-safe against UAF).
+        let ov_drops = Arc::new(AtomicUsize::new(0));
+        let ev_drops = Arc::new(AtomicUsize::new(0));
+        {
+            let mut guard = OverlappedGuard::new(
+                DropCounter(Arc::clone(&ov_drops)),
+                DropCounter(Arc::clone(&ev_drops)),
+                vec![1_u8, 2, 3, 4],
+                pool.try_reserve().expect("slot 1"),
+            );
+            assert!(!guard.ov_ptr().is_null());
+            assert_eq!(guard.buf(), &[1, 2, 3, 4]);
+            guard.buf_mut()[0] = 9;
+            assert_eq!(guard.event().0.load(Ordering::SeqCst), 0);
+            // Dropped without calling `reclaim_immediate` or `reclaim_in_reaper`.
+        }
+        assert_eq!(ov_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(ev_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(pool.in_flight(), 1);
+        assert_eq!(pool.reclaimed_total(), 0);
+
+        // 2. `reclaim_immediate` frees `ov`, releases slot, and returns `event` + `buf`.
+        let imm_ov_drops = Arc::new(AtomicUsize::new(0));
+        let imm_ev_drops = Arc::new(AtomicUsize::new(0));
+        let guard = OverlappedGuard::new(
+            DropCounter(Arc::clone(&imm_ov_drops)),
+            DropCounter(Arc::clone(&imm_ev_drops)),
+            vec![7_u8; 8],
+            pool.try_reserve().expect("slot 2"),
+        );
+        let (event, buf) = guard.reclaim_immediate();
+        assert_eq!(imm_ov_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(imm_ev_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(buf, vec![7_u8; 8]);
+        assert_eq!(pool.in_flight(), 1);
+        assert_eq!(pool.reclaimed_total(), 0);
+        drop(event);
+        assert_eq!(imm_ev_drops.load(Ordering::SeqCst), 1);
+
+        // 3. `reclaim_in_reaper` frees `ov`, drops `event` + `buf`, and increments `reclaimed_total`.
+        let reap_ov_drops = Arc::new(AtomicUsize::new(0));
+        let reap_ev_drops = Arc::new(AtomicUsize::new(0));
+        let guard = OverlappedGuard::new(
+            DropCounter(Arc::clone(&reap_ov_drops)),
+            DropCounter(Arc::clone(&reap_ev_drops)),
+            vec![4_u8; 4],
+            pool.try_reserve().expect("slot 3"),
+        );
+        guard.reclaim_in_reaper();
+        assert_eq!(reap_ov_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(reap_ev_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.in_flight(), 1);
+        assert_eq!(pool.reclaimed_total(), 1);
     }
 }

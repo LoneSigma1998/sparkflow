@@ -12,7 +12,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sparkflow_core_capability::{
     AuthorizationDecision, AuthorizationRequest, Capability, EffectClass as CoreEffectClass,
-    Policy, ResourceScope, Signature, TrustBinding,
+    Policy, ResourceScope, Signature, TrustBinding, capability_floor_effect,
 };
 use sparkflow_plugin_sdk::{
     EffectClass as PluginEffectClass, ExecutionEvent, ExecutionRequest, MAX_FUEL, MAX_MEMORY_BYTES,
@@ -74,6 +74,26 @@ const fn effect_rank(effect: CoreEffectClass) -> u8 {
         CoreEffectClass::Compensable => 2,
         CoreEffectClass::Irreversible => 3,
     }
+}
+
+const fn max_effect(left: CoreEffectClass, right: CoreEffectClass) -> CoreEffectClass {
+    if effect_rank(left) >= effect_rank(right) {
+        left
+    } else {
+        right
+    }
+}
+
+fn manifest_capability_floor_effect(manifest: &PluginManifest) -> CoreEffectClass {
+    let mut floor = if manifest.capabilities.is_empty() {
+        CoreEffectClass::Pure
+    } else {
+        CoreEffectClass::Reversible
+    };
+    for claim in &manifest.capabilities {
+        floor = max_effect(floor, capability_floor_effect(&claim.name));
+    }
+    floor
 }
 
 /// Computes the canonical SHA-256 workflow hash over the plugin's canonical
@@ -332,6 +352,7 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
             if let Err(message) = validate_manifest_metadata(&manifest) {
                 return HostReply::Error { message };
             }
+            let capability_floor = manifest_capability_floor_effect(&manifest);
             if !manifest.capabilities.is_empty()
                 && matches!(declared_effect, Some(CoreEffectClass::Pure))
             {
@@ -340,12 +361,21 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                         .to_owned(),
                 };
             }
-            let effective_declared_effect =
-                declared_effect.unwrap_or(if manifest.capabilities.is_empty() {
-                    CoreEffectClass::Pure
-                } else {
-                    CoreEffectClass::Reversible
-                });
+            if let Some(declared) = declared_effect
+                && effect_rank(declared) < effect_rank(capability_floor)
+            {
+                return HostReply::Error {
+                    message: format!(
+                        "declared_effect `{}` is below capability floor `{}`",
+                        effect_class_name(declared),
+                        effect_class_name(capability_floor),
+                    ),
+                };
+            }
+            let effective_declared_effect = match declared_effect {
+                Some(declared) => max_effect(declared, capability_floor),
+                None => capability_floor,
+            };
             let is_pure_query_allowed = manifest.capabilities.is_empty()
                 && matches!(effective_declared_effect, CoreEffectClass::Pure);
             let module_hash = canonical_module_hash(&wasm);
@@ -684,9 +714,28 @@ pub(super) fn dispatch_request(request: HostRequest, state: &Arc<Mutex<HostState
                 },
                 None => registered_policy_version,
             };
-            if effect_rank(effect) < effect_rank(registered_declared_effect) {
-                let message =
-                    "effect cannot be downgraded below registered declared_effect".to_owned();
+            let capability_floor = capability_floor_effect(&capability.name);
+            let manifest_floor = manifest_capability_floor_effect(&manifest);
+            let required_floor = max_effect(
+                max_effect(capability_floor, manifest_floor),
+                registered_declared_effect,
+            );
+            if effect_rank(effect) < effect_rank(required_floor) {
+                let message = if effect_rank(effect) < effect_rank(capability_floor) {
+                    format!(
+                        "effect `{}` is below capability floor `{}` for `{}`",
+                        effect_class_name(effect),
+                        effect_class_name(capability_floor),
+                        capability.name,
+                    )
+                } else {
+                    format!(
+                        "effect `{}` cannot be downgraded below required floor `{}` (registered declared_effect `{}`)",
+                        effect_class_name(effect),
+                        effect_class_name(required_floor),
+                        effect_class_name(registered_declared_effect),
+                    )
+                };
                 append_invoke_denied(
                     &mut state,
                     &plugin_id,
