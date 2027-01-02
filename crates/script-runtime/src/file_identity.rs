@@ -2,9 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::io::Write;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const INITIAL_SHA256: [u32; 8] = [
     0x6a09_e667,
@@ -199,6 +203,51 @@ pub fn verify_path_matches_identity(
     max_bytes: u64,
     held_handle: Option<&File>,
 ) -> io::Result<File> {
+    verify_path_internal(
+        path,
+        expected_identity,
+        expected_sha256,
+        require_executable,
+        max_bytes,
+        held_handle,
+        false,
+    )
+    .map(|(file, _)| file)
+}
+
+/// Re-opens `path` without following symlinks, verifies its OS file identity,
+/// held handle identity, and SHA-256 digest in a single streaming read pass,
+/// and returns BOTH the open handle AND the exact verified bytes read from that
+/// handle (eliminating any TOCTOU window between hashing and reading bytes).
+pub fn verify_path_and_read_bytes(
+    path: &Path,
+    expected_identity: FileIdentity,
+    expected_sha256: Option<&str>,
+    require_executable: bool,
+    max_bytes: u64,
+    held_handle: Option<&File>,
+) -> io::Result<(File, Vec<u8>)> {
+    let (file, bytes) = verify_path_internal(
+        path,
+        expected_identity,
+        expected_sha256,
+        require_executable,
+        max_bytes,
+        held_handle,
+        true,
+    )?;
+    Ok((file, bytes.unwrap_or_default()))
+}
+
+fn verify_path_internal(
+    path: &Path,
+    expected_identity: FileIdentity,
+    expected_sha256: Option<&str>,
+    require_executable: bool,
+    max_bytes: u64,
+    held_handle: Option<&File>,
+    capture_bytes: bool,
+) -> io::Result<(File, Option<Vec<u8>>)> {
     if let Some(held) = held_handle {
         let held_id = file_identity_from_handle(held)?;
         if held_id != expected_identity {
@@ -223,10 +272,23 @@ pub fn verify_path_matches_identity(
             ),
         ));
     }
-    if let Some(expected_hash) = expected_sha256 {
+    let mut captured = None;
+    if expected_sha256.is_some() || capture_bytes {
         let expected_len = fresh.metadata()?.len();
-        let (actual_hash, total_read) = stream_sha256_file(&mut fresh, max_bytes)?;
-        if total_read != expected_len || actual_hash != expected_hash {
+        let (actual_hash, total_read, bytes) =
+            stream_sha256_file_with_bytes(&mut fresh, max_bytes, capture_bytes)?;
+        if total_read != expected_len {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "file `{}` size changed during verification ({total_read} != {expected_len})",
+                    path.display()
+                ),
+            ));
+        }
+        if let Some(expected_hash) = expected_sha256
+            && actual_hash != expected_hash
+        {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 format!(
@@ -236,8 +298,122 @@ pub fn verify_path_matches_identity(
             ));
         }
         let _ = fresh.seek(SeekFrom::Start(0));
+        captured = bytes;
     }
-    Ok(fresh)
+    Ok((fresh, captured))
+}
+
+/// Immutable read-only (`0o400`) snapshot of already-verified script bytes
+/// staged inside a freshly created `0o700` private directory on Unix.
+///
+/// The open file handle stays alive for the lifetime of the child process and
+/// both the sealed file and its private staging directory are removed on drop.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct SealedScriptSnapshot {
+    dir: PathBuf,
+    path: PathBuf,
+    identity: FileIdentity,
+    _file: File,
+}
+
+#[cfg(unix)]
+static SEALED_SNAPSHOT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+impl SealedScriptSnapshot {
+    /// Creates an immutable `0o400` snapshot containing `verified_bytes` inside
+    /// a newly created `0o700` private directory owned by the current process.
+    pub fn create(verified_bytes: &[u8], hint_name: Option<&Path>) -> io::Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::os::unix::io::AsRawFd;
+
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        let ext = hint_name
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .filter(|e| {
+                !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .unwrap_or("script");
+
+        let mut created_dir = None;
+        for _ in 0..16 {
+            let seq = SEALED_SNAPSHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let candidate = base.join(format!("sfsr-sealed-{pid}-{seq}-{nanos:x}"));
+            match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    created_dir = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        let dir = created_dir.ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::AlreadyExists,
+                "unable to allocate private sealed script staging directory",
+            )
+        })?;
+
+        let path = dir.join(format!("verified.{ext}"));
+        let create_result = (|| -> io::Result<(File, FileIdentity)> {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)?;
+            file.write_all(verified_bytes)?;
+            file.flush()?;
+            // Lock down permissions on the exact open fd before anyone else reads it.
+            // SAFETY: `file` is a valid open regular file descriptor.
+            if unsafe { libc::fchmod(file.as_raw_fd(), 0o400) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Re-open read-only with O_NOFOLLOW so our held descriptor has no write bit.
+            drop(file);
+            let ro = open_nofollow_readonly(&path)?;
+            let identity = file_identity_from_handle(&ro)?;
+            Ok((ro, identity))
+        })();
+
+        match create_result {
+            Ok((file, identity)) => Ok(Self {
+                dir,
+                path,
+                identity,
+                _file: file,
+            }),
+            Err(err) => {
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_dir(&dir);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn identity(&self) -> FileIdentity {
+        self.identity
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SealedScriptSnapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir(&self.dir);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -406,10 +582,27 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 }
 
 fn stream_sha256_file(file: &mut File, max_bytes: u64) -> io::Result<(String, u64)> {
+    stream_sha256_file_with_bytes(file, max_bytes, false).map(|(hash, total, _)| (hash, total))
+}
+
+fn stream_sha256_file_with_bytes(
+    file: &mut File,
+    max_bytes: u64,
+    capture_bytes: bool,
+) -> io::Result<(String, u64, Option<Vec<u8>>)> {
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = StreamingSha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
+    let mut captured = if capture_bytes {
+        let hint = file
+            .metadata()
+            .ok()
+            .map_or(0, |m| m.len().min(max_bytes) as usize);
+        Some(Vec::with_capacity(hint))
+    } else {
+        None
+    };
     loop {
         let read = match file.read(&mut buf) {
             Ok(0) => break,
@@ -425,8 +618,11 @@ fn stream_sha256_file(file: &mut File, max_bytes: u64) -> io::Result<(String, u6
             ));
         }
         hasher.update(&buf[..read]);
+        if let Some(out) = captured.as_mut() {
+            out.extend_from_slice(&buf[..read]);
+        }
     }
-    Ok((hasher.finalize_hex(), total))
+    Ok((hasher.finalize_hex(), total, captured))
 }
 
 #[cfg(test)]

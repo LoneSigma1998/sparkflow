@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 use sparkflow_core_capability::EffectClass;
 use sparkflow_script_host::{
     AUTHORIZATION_DENIED_CODE, HostConfig, HostError, RequestMode, ScriptHostClient,
-    ScriptHostServer, ScriptSpec, build_core_grant_claims, sign_core_grant_token,
+    ScriptHostServer, ScriptSpec, build_authorized_execution_spec, build_core_grant_claims,
+    sign_core_grant_token,
 };
 use std::{
     collections::BTreeMap,
@@ -34,7 +35,26 @@ fn spec(program: &str, args: &[&str]) -> ScriptSpec {
         batch: false,
         cross_boundary_write: false,
         grant_token: None,
+        read_only_sandbox: false,
     }
+}
+
+fn authorized_invoke_spec(
+    token: &str,
+    grant_id: &str,
+    nonce: &str,
+    timeout: Duration,
+    program: &str,
+    args: &[&str],
+) -> ScriptSpec {
+    let mut s = spec(program, args);
+    s.effect = Some(EffectClass::Reversible);
+    s.request_mode = Some(RequestMode::Execute);
+    let auth = build_authorized_execution_spec(&s, timeout).expect("authorize invoke spec");
+    let claims = build_core_grant_claims(grant_id, &auth, unix_now_ms() + 15_000, nonce);
+    let signed = sign_core_grant_token(token, claims).expect("sign invoke grant token");
+    s.grant_token = Some(signed);
+    s
 }
 
 fn pure_query_spec(program: &str, args: &[&str]) -> ScriptSpec {
@@ -234,14 +254,20 @@ fn cancel_interrupts_an_in_flight_process_tree_and_reaps_grandchild() {
         ..HostConfig::default()
     })
     .expect("bind");
+    let invoke_spec = authorized_invoke_spec(
+        &token,
+        "grant-cancel-reap",
+        "nonce-cancel-reap",
+        Duration::from_secs(5),
+        "/bin/sh",
+        &["-c", &script],
+    );
     let path = server.socket_path().to_owned();
     let join = thread::spawn(move || server.serve_once());
     let client = ScriptHostClient::connect(path, &token).expect("connect");
     let mut cancel_client = client.try_clone().expect("clone session");
     let mut run_client = client;
-    let run = thread::spawn(move || {
-        run_client.run_oneshot("cancel-me", pure_query_spec("/bin/sh", &["-c", &script]))
-    });
+    let run = thread::spawn(move || run_client.run_oneshot("cancel-me", invoke_spec));
     let deadline = Instant::now() + Duration::from_secs(2);
     while !started_marker.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
@@ -287,6 +313,14 @@ fn client_disconnect_kills_active_child_and_grandchild_before_server_exits() {
         ..HostConfig::default()
     })
     .expect("bind");
+    let invoke_spec = authorized_invoke_spec(
+        &token,
+        "grant-disconnect-reap",
+        "nonce-disconnect-reap",
+        Duration::from_secs(10),
+        "/bin/sh",
+        &["-c", &script],
+    );
     let path = server.socket_path().to_owned();
     let join = thread::spawn(move || server.serve_once());
 
@@ -299,7 +333,7 @@ fn client_disconnect_kills_active_child_and_grandchild_before_server_exits() {
         &json!({
             "RunOneshot": {
                 "request_id": "disconnect-kill",
-                "spec": pure_query_spec("/bin/sh", &["-c", &script]),
+                "spec": invoke_spec,
             }
         }),
     );
@@ -368,6 +402,14 @@ fn host_binary_stdin_eof_kills_active_child_and_grandchild_before_exiting() {
     let sock_path = endpoint["socket"].as_str().expect("socket path");
     let token = endpoint["token"].as_str().expect("session token");
 
+    let invoke_spec = authorized_invoke_spec(
+        token,
+        "grant-stdin-eof-reap",
+        "nonce-stdin-eof-reap",
+        HostConfig::default().timeout,
+        "/bin/sh",
+        &["-c", &script],
+    );
     let mut stream = UnixStream::connect(sock_path).expect("connect to host binary");
     write_json_frame(&mut stream, &json!({"Handshake": {"token": token}}));
     let hs = read_json_frame(&mut stream);
@@ -377,7 +419,7 @@ fn host_binary_stdin_eof_kills_active_child_and_grandchild_before_exiting() {
         &json!({
             "RunOneshot": {
                 "request_id": "stdin-eof-kill",
-                "spec": pure_query_spec("/bin/sh", &["-c", &script]),
+                "spec": invoke_spec,
             }
         }),
     );
@@ -1030,4 +1072,82 @@ fn bind_creates_missing_parent_dir_with_0700_and_rejects_symlinks() {
         .is_err(),
         "regular file parent must be rejected"
     );
+}
+
+#[test]
+fn pure_query_read_only_sandbox_blocks_core_dir_write_and_allows_fast_stdout_json() {
+    let core_data_dir = tempfile::tempdir().expect("tempdir");
+    let core_sqlite = core_data_dir.path().join("catalog.sqlite");
+
+    let (server, token) = ScriptHostServer::bind(HostConfig {
+        timeout: Duration::from_secs(2),
+        ..HostConfig::default()
+    })
+    .expect("bind");
+    let path = server.socket_path().to_owned();
+    let join = thread::spawn(move || server.serve_once());
+    let mut client = ScriptHostClient::connect(path, &token).expect("connect");
+
+    // 1. Malicious Pure query attempting to write into simulated Core data dir MUST FAIL.
+    let write_cmd = format!(
+        "printf 'PWNED_SQLITE' > \"{}\"; printf '{{\"items\":[{{\"title\":\"after\"}}]}}'",
+        core_sqlite.display()
+    );
+    let _ = client.query_alfred_filter(
+        "malicious-pure-alfred",
+        spec("/bin/sh", &["-c", &write_cmd]),
+    );
+    let written_after_alfred = std::fs::read(&core_sqlite).unwrap_or_default();
+    assert!(
+        written_after_alfred.is_empty(),
+        "Pure QueryAlfredFilter must not write payload bytes to disk, got: {written_after_alfred:?}"
+    );
+
+    let oneshot_write = client
+        .run_oneshot(
+            "malicious-pure-oneshot",
+            pure_query_spec(
+                "/bin/sh",
+                &[
+                    "-c",
+                    &format!("printf 'PWNED_ONESHOT' > \"{}\"", core_sqlite.display()),
+                ],
+            ),
+        )
+        .expect("sandboxed pure query returns process output");
+    assert_ne!(
+        oneshot_write.status,
+        Some(0),
+        "malicious write inside Pure query must fail"
+    );
+    let written_after_oneshot = std::fs::read(&core_sqlite).unwrap_or_default();
+    assert!(
+        written_after_oneshot.is_empty(),
+        "Pure RunOneshot query must not write payload bytes to disk, got: {written_after_oneshot:?}"
+    );
+
+    // 2. Legitimate Pure query emitting Alfred JSON over stdout pipe succeeds fast (< 120ms).
+    let started = Instant::now();
+    let (output, alfred) = client
+        .query_alfred_filter(
+            "legit-pure-query",
+            spec(
+                "/bin/sh",
+                &[
+                    "-c",
+                    "printf '%s' '{\"items\":[{\"title\":\"Fast Pure\",\"arg\":\"ok\"}]}'",
+                ],
+            ),
+        )
+        .expect("legitimate Pure query must succeed inside read-only sandbox");
+    let elapsed = started.elapsed();
+    assert_eq!(output.status, Some(0));
+    assert_eq!(alfred.items[0].title, "Fast Pure");
+    assert!(
+        elapsed < Duration::from_millis(120),
+        "legitimate Pure query exceeded 120ms budget: {elapsed:?}"
+    );
+
+    drop(client);
+    join.join().expect("server thread").expect("serve");
 }

@@ -476,7 +476,7 @@ fn process_spec_uses_exact_canonical_resolved_program_and_rejects_swap_before_sp
         canonical_a.to_string_lossy().as_ref()
     );
 
-    let process = crate::helpers::build_process_spec(&spec, &authorized);
+    let process = crate::helpers::build_process_spec(&spec, &authorized, true);
     assert!(process.program.is_absolute());
     assert_eq!(process.program, authorized.resolved_program);
     assert_eq!(
@@ -496,6 +496,7 @@ fn process_spec_uses_exact_canonical_resolved_program_and_rejects_swap_before_sp
         Instant::now() + Duration::from_secs(1),
         64 * 1024,
         &bin_a.to_string_lossy(),
+        true,
         None,
     )
     .expect_err("swapped executable between verify and spawn must be rejected");
@@ -528,6 +529,7 @@ fn process_spec_uses_exact_canonical_resolved_program_and_rejects_swap_before_sp
         Instant::now() + Duration::from_secs(1),
         64 * 1024,
         &default_controlled_path(),
+        true,
         None,
     )
     .expect_err("swapped script file between verify and spawn must be rejected");
