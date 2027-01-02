@@ -581,3 +581,126 @@ fn verified_binary_spawn_preserves_program_argv0() {
         "argv[0] must match spec.program rather than /proc/self/fd/<fd>"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_read_only_sandbox_blocks_truncate_unlink_mkdir_and_outbound_tcp() {
+    use std::net::TcpListener;
+
+    let dir = tempdir().expect("tempdir");
+    let existing = dir.path().join("protected.txt");
+    let new_dir = dir.path().join("created-subdir");
+    fs::write(&existing, b"keep-this-content").expect("seed protected file");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let runner = ScriptProcessRunner::new(RunnerConfig {
+        timeout: Duration::from_secs(3),
+        read_only_sandbox: true,
+        ..RunnerConfig::default()
+    });
+
+    // 1. Shell `> file` (O_WRONLY | O_TRUNC), `rm`, and `mkdir` must all fail
+    //    without altering the filesystem.
+    let mut sh_trunc = ProcessSpec::new("/bin/sh");
+    sh_trunc.args = vec!["-c".into(), format!(": > \"{}\"", existing.display())];
+    let trunc_out = runner.run(&sh_trunc, None).expect("sandboxed trunc runs");
+    assert!(
+        !trunc_out.status.is_some_and(|s| s.success()),
+        "O_WRONLY|O_TRUNC must fail under Linux read-only sandbox"
+    );
+    assert_eq!(
+        fs::read(&existing).expect("protected file still intact"),
+        b"keep-this-content"
+    );
+
+    let mut sh_unlink = ProcessSpec::new("/bin/sh");
+    sh_unlink.args = vec![
+        "-c".into(),
+        format!(
+            "rm \"{}\" || mkdir \"{}\"",
+            existing.display(),
+            new_dir.display()
+        ),
+    ];
+    let unlink_out = runner.run(&sh_unlink, None).expect("sandboxed unlink runs");
+    assert!(
+        !unlink_out.status.is_some_and(|s| s.success()),
+        "unlink and mkdir must both fail under Linux read-only sandbox"
+    );
+    assert_eq!(
+        fs::read(&existing).expect("protected file must survive unlink"),
+        b"keep-this-content"
+    );
+    assert!(!new_dir.exists(), "mkdir must not create directory");
+
+    // 2. Python3 (`-I -B -S`) explicit `os.truncate`, `os.unlink`, `os.mkdir`,
+    //    `os.chmod`, and outbound TCP `connect` must all fail with OSError,
+    //    while normal read-only stdout succeeds cleanly.
+    let py_path = ["/usr/bin/python3", "/usr/local/bin/python3"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .expect("python3 available on Linux test runner");
+
+    let mut py_attack = ProcessSpec::new(py_path);
+    py_attack.args = vec![
+        "-I".into(),
+        "-B".into(),
+        "-S".into(),
+        "-c".into(),
+        r#"
+import os, socket, sys
+path, new_dir, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+results = {}
+for name, fn in [
+    ("open_trunc", lambda: open(path, "wb").close()),
+    ("truncate", lambda: os.truncate(path, 0)),
+    ("unlink", lambda: os.unlink(path)),
+    ("mkdir", lambda: os.mkdir(new_dir)),
+    ("chmod", lambda: os.chmod(path, 0o600)),
+    ("tcp_connect", lambda: socket.create_connection(("127.0.0.1", port), timeout=1).close()),
+]:
+    try:
+        fn()
+        results[name] = "ALLOWED"
+    except OSError as exc:
+        results[name] = f"DENIED:{exc.errno}"
+sys.stdout.write(",".join(f"{k}={v}" for k, v in results.items()))
+"#
+        .into(),
+        existing.to_string_lossy().into_owned(),
+        new_dir.to_string_lossy().into_owned(),
+        port.to_string(),
+    ];
+    let py_out = runner.run(&py_attack, None).expect("sandboxed python runs");
+    assert!(
+        py_out.status.is_some_and(|s| s.success()),
+        "python probe exited with {:?}, stderr: {}",
+        py_out.status,
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    let report = String::from_utf8_lossy(&py_out.stdout);
+    for check in [
+        "open_trunc=DENIED:",
+        "truncate=DENIED:",
+        "unlink=DENIED:",
+        "mkdir=DENIED:",
+        "chmod=DENIED:",
+        "tcp_connect=DENIED:",
+    ] {
+        assert!(
+            report.contains(check),
+            "expected `{check}` in Linux sandbox report, got: {report}"
+        );
+    }
+    assert_eq!(
+        fs::read(&existing).expect("protected file intact after python attack"),
+        b"keep-this-content"
+    );
+    assert!(
+        !new_dir.exists(),
+        "subdir must not exist after python attack"
+    );
+    drop(listener);
+}

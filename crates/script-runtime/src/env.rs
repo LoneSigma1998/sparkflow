@@ -183,7 +183,9 @@ pub(crate) fn sanitized_environment_with_sandbox(
     let mut result = BTreeMap::new();
     result.insert(String::from("PATH"), controlled_path.to_owned());
     for (key, value) in explicit {
-        if key != "PATH" && (!is_sensitive_env(key) || allowed_sensitive.contains(key)) {
+        if !key.eq_ignore_ascii_case("PATH")
+            && (!is_sensitive_env(key) || allowed_sensitive.contains(key))
+        {
             if read_only_sandbox
                 && (key.eq_ignore_ascii_case("TMPDIR")
                     || key.eq_ignore_ascii_case("TEMP")
@@ -464,5 +466,30 @@ mod tests {
         assert!(!sanitized.contains_key("SPARKFLOW_SESSION_TOKEN"));
         assert!(!sanitized.contains_key("AWS_SECRET_ACCESS_KEY"));
         assert!(!sanitized.contains_key("OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn case_insensitive_path_variants_are_stripped_and_cannot_override_controlled_path() {
+        let mut explicit = BTreeMap::new();
+        explicit.insert("PATH".into(), "/evil/upper".into());
+        explicit.insert("Path".into(), r"C:\Evil\Mixed".into());
+        explicit.insert("path".into(), "/evil/lower".into());
+        explicit.insert("pAtH".into(), "/evil/weird".into());
+        explicit.insert("SAFE_KEY".into(), "ok".into());
+
+        let allowed = BTreeSet::new();
+        let sanitized =
+            sanitized_environment_with_sandbox("/controlled/bin", &explicit, &allowed, true);
+        assert_eq!(
+            sanitized.get("PATH").map(String::as_str),
+            Some("/controlled/bin")
+        );
+        for forbidden in ["Path", "path", "pAtH"] {
+            assert!(
+                !sanitized.contains_key(forbidden),
+                "case variant `{forbidden}` must be stripped from sanitized env"
+            );
+        }
+        assert_eq!(sanitized.get("SAFE_KEY").map(String::as_str), Some("ok"));
     }
 }

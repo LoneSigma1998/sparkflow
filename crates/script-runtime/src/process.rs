@@ -35,7 +35,7 @@ const PGID_REAP_WAIT_LIMIT: Duration = Duration::from_millis(200);
 #[cfg(target_os = "macos")]
 const MACOS_SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
 #[cfg(target_os = "macos")]
-pub(crate) const MACOS_READ_ONLY_SEATBELT_PROFILE: &str = r#"(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null"))(deny network-outbound)"#;
+pub(crate) const MACOS_READ_ONLY_SEATBELT_PROFILE: &str = r#"(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null"))(deny network*)"#;
 
 /// Windows Job Object policy reserved for the native host implementation.
 #[cfg(windows)]
@@ -674,6 +674,8 @@ fn spawn_supervised_child(
                 effective_args,
                 env_map,
                 current_dir,
+                false,
+                true,
             )
             .map_err(ProcessError::Spawn)?;
             return Ok(SupervisedChild::new_restricted(restricted, job, held));
@@ -1001,8 +1003,11 @@ fn configure_process_group_with_checks(
                 if libc::getppid() != parent_pid {
                     libc::_exit(128 + libc::SIGKILL);
                 }
-                if read_only_sandbox && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                    return Err(io::Error::last_os_error());
+                if read_only_sandbox {
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    crate::linux_sandbox::apply_read_only_sandbox()?;
                 }
             }
             if read_only_sandbox {

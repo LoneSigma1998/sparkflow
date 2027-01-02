@@ -15,7 +15,9 @@ import zlib
 
 def emit_json(payload) -> None:
     sys.stdout.buffer.write(
-        (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        (json.dumps(payload, ensure_ascii=False) + "\n").encode(
+            "utf-8", errors="replace"
+        )
     )
     sys.stdout.buffer.flush()
 
@@ -208,7 +210,8 @@ def main() -> None:
     # return the authorized selected Git argument directly without re-scanning.
     if os.environ.get("SPARKFLOW_GRANT_ID"):
         arg = sys.argv[1] if len(sys.argv) > 1 else ""
-        sys.stdout.write(arg + "\n")
+        sys.stdout.buffer.write((arg + "\n").encode("utf-8", errors="replace"))
+        sys.stdout.buffer.flush()
         return
 
     query = (sys.argv[1] if len(sys.argv) > 1 else "").strip()

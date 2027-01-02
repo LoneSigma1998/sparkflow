@@ -3,7 +3,10 @@ pub mod alfred;
 pub(crate) mod env;
 pub mod file_identity;
 pub mod jsonrpc;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod linux_sandbox;
 pub mod process;
+pub mod windows_irp;
 #[cfg(windows)]
 pub(crate) mod windows_job;
 pub mod windows_pipe;

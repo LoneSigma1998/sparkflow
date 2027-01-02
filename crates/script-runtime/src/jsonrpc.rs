@@ -260,12 +260,64 @@ struct WorkerResponse {
     bytes: Vec<u8>,
 }
 
+#[cfg(windows)]
+enum WorkerChild {
+    Std(Child),
+    Restricted(crate::windows_sandbox::RestrictedWindowsChild),
+}
+
+#[cfg(windows)]
+impl WorkerChild {
+    fn kill(&mut self) -> io::Result<()> {
+        match self {
+            Self::Std(c) => c.kill(),
+            Self::Restricted(c) => c.kill(),
+        }
+    }
+
+    fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Std(c) => c.wait(),
+            Self::Restricted(c) => c.wait(),
+        }
+    }
+}
+
+#[cfg(windows)]
+enum WorkerStdin {
+    Std(std::process::ChildStdin),
+    Pipe(fs::File),
+}
+
+#[cfg(windows)]
+impl Write for WorkerStdin {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Std(s) => s.write(buf),
+            Self::Pipe(f) => f.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Std(s) => s.flush(),
+            Self::Pipe(f) => f.flush(),
+        }
+    }
+}
+
 pub struct PersistentJsonRpcWorker {
+    #[cfg(unix)]
     child: Mutex<Child>,
+    #[cfg(windows)]
+    child: Mutex<WorkerChild>,
     #[cfg(windows)]
     job: Mutex<crate::windows_job::WindowsJobObject>,
     _held_program_file: Option<fs::File>,
+    #[cfg(unix)]
     stdin: Mutex<std::process::ChildStdin>,
+    #[cfg(windows)]
+    stdin: Mutex<WorkerStdin>,
     responses: Mutex<Receiver<Result<WorkerResponse, JsonRpcError>>>,
     query_lock: Mutex<()>,
     next_id: AtomicU64,
@@ -351,68 +403,121 @@ impl PersistentJsonRpcWorker {
             )?;
             held_program_file = Some(fresh);
         }
-        #[cfg(target_os = "macos")]
-        let mut command = if config.read_only_sandbox {
-            let mut cmd = Command::new("/usr/bin/sandbox-exec");
-            cmd.arg("-p")
-                .arg(crate::process::MACOS_READ_ONLY_SEATBELT_PROFILE)
-                .arg("--")
-                .arg(&config.program)
-                .args(&config.args);
-            cmd
-        } else {
-            let mut cmd = Command::new(&config.program);
-            cmd.args(&config.args);
-            cmd
-        };
-        #[cfg(not(target_os = "macos"))]
-        let mut command = {
-            let mut cmd = Command::new(&config.program);
-            cmd.args(&config.args);
-            cmd
-        };
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        command.env_clear();
-        for (key, value) in sanitized_environment_with_sandbox(
+        let sanitized_env = sanitized_environment_with_sandbox(
             &controlled_path,
             env,
             &config.allowed_sensitive_env,
             config.read_only_sandbox,
-        ) {
-            command.env(key, value);
-        }
-        #[cfg(unix)]
-        crate::process::configure_process_group_sandboxed(&mut command, config.read_only_sandbox);
-        #[cfg(not(unix))]
-        configure_process_group(&mut command);
-        let mut child = command.spawn()?;
+        );
+
         #[cfg(windows)]
-        let job = match crate::windows_job::WindowsJobObject::attach_suspended_child(
-            &child,
-            config.read_only_sandbox,
-        ) {
-            Ok(job) => job,
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error.into());
+        let (worker_child, job, stdin, receiver) = if config.read_only_sandbox {
+            // Fail closed: Low-IL restricted token is mandatory for read-only workers
+            // on Windows — never fall back to Medium/High IL.
+            let (mut restricted, job) = crate::windows_sandbox::spawn_low_integrity_child(
+                Path::new(&config.program),
+                &config.args,
+                &sanitized_env,
+                None,
+                true,
+                false,
+            )?;
+            let stdin = restricted
+                .take_stdin()
+                .map(WorkerStdin::Pipe)
+                .ok_or_else(|| io::Error::other("worker stdin unavailable"))?;
+            let stdout = restricted
+                .take_stdout()
+                .ok_or_else(|| io::Error::other("worker stdout unavailable"))?;
+            let (sender, receiver) = mpsc::channel();
+            spawn_response_reader(stdout, config.mode, config.max_frame_bytes, sender);
+            (WorkerChild::Restricted(restricted), job, stdin, receiver)
+        } else {
+            let mut command = Command::new(&config.program);
+            command
+                .args(&config.args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            command.env_clear();
+            for (key, value) in &sanitized_env {
+                command.env(key, value);
             }
+            configure_process_group(&mut command);
+            let mut child = command.spawn()?;
+            let job =
+                match crate::windows_job::WindowsJobObject::attach_suspended_child(&child, false) {
+                    Ok(job) => job,
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(error.into());
+                    }
+                };
+            let stdin = child
+                .stdin
+                .take()
+                .map(WorkerStdin::Std)
+                .ok_or_else(|| io::Error::other("worker stdin unavailable"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("worker stdout unavailable"))?;
+            let (sender, receiver) = mpsc::channel();
+            spawn_response_reader(stdout, config.mode, config.max_frame_bytes, sender);
+            (WorkerChild::Std(child), job, stdin, receiver)
         };
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("worker stdin unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("worker stdout unavailable"))?;
-        let (sender, receiver) = mpsc::channel();
-        spawn_response_reader(stdout, config.mode, config.max_frame_bytes, sender);
+
+        #[cfg(unix)]
+        let (worker_child, stdin, receiver) = {
+            #[cfg(target_os = "macos")]
+            let mut command = if config.read_only_sandbox {
+                let mut cmd = Command::new("/usr/bin/sandbox-exec");
+                cmd.arg("-p")
+                    .arg(crate::process::MACOS_READ_ONLY_SEATBELT_PROFILE)
+                    .arg("--")
+                    .arg(&config.program)
+                    .args(&config.args);
+                cmd
+            } else {
+                let mut cmd = Command::new(&config.program);
+                cmd.args(&config.args);
+                cmd
+            };
+            #[cfg(not(target_os = "macos"))]
+            let mut command = {
+                let mut cmd = Command::new(&config.program);
+                cmd.args(&config.args);
+                cmd
+            };
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            command.env_clear();
+            for (key, value) in &sanitized_env {
+                command.env(key, value);
+            }
+            crate::process::configure_process_group_sandboxed(
+                &mut command,
+                config.read_only_sandbox,
+            );
+            let mut child = command.spawn()?;
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("worker stdin unavailable"))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("worker stdout unavailable"))?;
+            let (sender, receiver) = mpsc::channel();
+            spawn_response_reader(stdout, config.mode, config.max_frame_bytes, sender);
+            (child, stdin, receiver)
+        };
+
         Ok(Self {
-            child: Mutex::new(child),
+            child: Mutex::new(worker_child),
             #[cfg(windows)]
             job: Mutex::new(job),
             _held_program_file: held_program_file,
@@ -755,5 +860,129 @@ mod tests {
         assert_eq!(response["pid"], "demo");
         assert_eq!(response["tok"], "var-secret");
         assert_eq!(response["host"], "UNSET");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use tempfile::tempdir;
+
+    #[test]
+    fn windows_read_only_persistent_worker_blocks_disk_writes_and_deletes_while_serving_rpc() {
+        let where_out = std::process::Command::new("where.exe")
+            .arg("python.exe")
+            .output();
+        let Some(py_path) = where_out
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.to_ascii_lowercase().contains("windowsapps"))
+                    .map(PathBuf::from)
+            })
+            .and_then(|p| fs::canonicalize(p).ok())
+        else {
+            return;
+        };
+
+        let dir = tempdir().expect("tempdir");
+        let existing = dir.path().join("protected.txt");
+        let created = dir.path().join("forbidden.txt");
+        fs::write(&existing, b"original-data").expect("seed protected file");
+
+        let script = r#"
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    rid = req["id"]
+    method = req["method"]
+    params = req.get("params") or {}
+    if method == "echo":
+        res = {"echo": params.get("msg")}
+    elif method == "write":
+        try:
+            with open(params["path"], "w", encoding="utf-8") as fh:
+                fh.write("CORRUPTED")
+            res = {"denied": False}
+        except OSError as exc:
+            res = {"denied": True, "errno": exc.errno}
+    elif method == "delete":
+        try:
+            os.unlink(params["path"])
+            res = {"denied": False}
+        except OSError as exc:
+            res = {"denied": True, "errno": exc.errno}
+    else:
+        res = {"unknown": method}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}) + "\n")
+    sys.stdout.flush()
+"#;
+
+        let mut config = PersistentWorkerConfig::try_new(py_path.to_string_lossy().into_owned())
+            .expect("config");
+        config.args = vec![
+            "-I".into(),
+            "-B".into(),
+            "-S".into(),
+            "-u".into(),
+            "-c".into(),
+            script.into(),
+        ];
+        config.read_only_sandbox = true;
+
+        let worker = PersistentJsonRpcWorker::spawn_config(config).expect("spawn Low-IL worker");
+        let echo1: serde_json::Value = worker
+            .query(
+                "echo",
+                serde_json::json!({"msg": "hello"}),
+                Duration::from_secs(3),
+            )
+            .expect("echo1");
+        assert_eq!(echo1["echo"], "hello");
+
+        let write_res: serde_json::Value = worker
+            .query(
+                "write",
+                serde_json::json!({"path": created.to_string_lossy()}),
+                Duration::from_secs(3),
+            )
+            .expect("write probe");
+        assert_eq!(
+            write_res["denied"], true,
+            "Low-IL worker must not create/write Medium-IL file"
+        );
+        assert!(
+            !created.exists() || fs::read(&created).unwrap_or_default().is_empty(),
+            "Low-IL worker must not write bytes to disk"
+        );
+
+        let delete_res: serde_json::Value = worker
+            .query(
+                "delete",
+                serde_json::json!({"path": existing.to_string_lossy()}),
+                Duration::from_secs(3),
+            )
+            .expect("delete probe");
+        assert_eq!(
+            delete_res["denied"], true,
+            "Low-IL worker must not delete Medium-IL file"
+        );
+        assert_eq!(
+            fs::read(&existing).expect("protected file must survive"),
+            b"original-data"
+        );
+
+        let echo2: serde_json::Value = worker
+            .query(
+                "echo",
+                serde_json::json!({"msg": "still-alive"}),
+                Duration::from_secs(3),
+            )
+            .expect("echo2");
+        assert_eq!(echo2["echo"], "still-alive");
     }
 }
