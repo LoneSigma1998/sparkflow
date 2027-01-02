@@ -1130,26 +1130,24 @@ fn r7_p1_10_audit_redacts_web_query_text_copy_calc_and_quicklook_targets() {
     use sparkflow_core_kernel::ActionKind;
     use sparkflow_ui_protocol::{List, ListItem, PrimitiveCommon, SemanticNode};
 
-    assert_eq!(
-        sanitize_audit_url(
-            "https://alice:TopSecretPass@docs.sparkflow.dev/guide?q=--api-key%3DSecret123#frag"
-        ),
-        "https://docs.sparkflow.dev/guide"
-    );
-    assert_eq!(
-        sanitize_audit_workflow_id(
-            "web:https://alice:TopSecretPass@google.com/search?q=--api-key%3DSecret123#top"
-        ),
-        "web:https://google.com/search"
-    );
-    assert_eq!(
-        sanitize_audit_workflow_id("text:copy:SuperSecretClipboardPayload999"),
-        "text:copy:<redacted>"
-    );
-    assert_eq!(
-        sanitize_audit_workflow_id("calc:1337+42"),
-        "calc:<redacted>"
-    );
+    let u = "https://alice:TopSecretPass@docs.sparkflow.dev/guide?q=--api-key%3DSecret123#frag";
+    assert_eq!(sanitize_audit_url(u), "https://docs.sparkflow.dev/guide");
+    let cases = [
+        "web:https://alice:TopSecretPass@google.com/search?q=--api-key%3DSecret123#top|web:https://google.com/search",
+        "text:copy:SuperSecretClipboardPayload999|text:copy:<redacted>",
+        "calc:1337+42|calc:<redacted>",
+        "  WEB:HTTPS://u:SecretPass@google.com/s?q=Secret999#h |web:https://google.com/s",
+        "HTTPS://u:SecretPass@example.com/doc?q=Secret999#h|https://example.com/doc",
+        "HTTP://example.com/p?tok=Secret999|http://example.com/p",
+        "TEXT:COPY:SecretClip999|text:copy:<redacted>",
+        "CALC:99+1|calc:<redacted>",
+        "plugin:demo:https://example.com/search?q=Secret999|plugin:demo:https://example.com/search",
+        "plugin:demo:item?token=Secret999|plugin:demo:item",
+        "plugin:demo:alice:pw@corp.internal|plugin:demo:<redacted>",
+    ];
+    for (raw, want) in cases.iter().map(|s| s.split_once('|').unwrap()) {
+        assert_eq!(sanitize_audit_workflow_id(raw), want, "raw={raw}");
+    }
 
     let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (interp, file) = platform_interp_and_file();
@@ -1242,13 +1240,18 @@ fn r7_p1_10_audit_redacts_web_query_text_copy_calc_and_quicklook_targets() {
         };
         execute_plugin_quicklook(&kernel, executor.as_ref(), &bridge, wf, &meta, None).unwrap()
     };
-    assert!(run_ql("ql.audit", "plugin:ql.audit:row1", allowed_url).executed);
     assert!(
-        executor
-            .recorded()
-            .iter()
-            .any(|r| matches!(&r.request.kind, ActionKind::OpenUrl { url } if url == allowed_url))
+        run_ql(
+            "ql.audit",
+            "plugin:ql.audit:https://example.com/search?q=Secret999",
+            allowed_url
+        )
+        .executed
     );
+    assert!(executor.recorded().iter().any(|r| {
+        r.request.workflow_id == "plugin:quicklook:plugin:ql.audit:https://example.com/search"
+            && matches!(&r.request.kind, ActionKind::OpenUrl { url } if url == allowed_url)
+    }));
     assert!(!run_ql("ql.audit", "plugin:ql.audit:row1", denied_escape).executed);
     assert!(
         !run_ql(
@@ -1259,6 +1262,35 @@ fn r7_p1_10_audit_redacts_web_query_text_copy_calc_and_quicklook_targets() {
         .executed
     );
 
+    let bad_http = "http://corp.internal/search?q=SecretToken";
+    let bad_trav = "../../vault/SecretKey.pem";
+    let alfred_bytes = serde_json::to_vec(&json!({"items":[
+        {"uid":"h1","title":"BadHttp","quicklookurl":bad_http,"valid":true},
+        {"uid":"t1","title":"BadTrav","quicklookurl":bad_trav,"valid":true}
+    ]}))
+    .unwrap();
+    let batch = crate::plugins::parse_alfred_batch("ql.audit", &alfred_bytes).unwrap();
+    assert!(
+        batch
+            .warnings
+            .iter()
+            .all(|w| !w.contains("SecretToken") && !w.contains("SecretKey.pem"))
+    );
+    let mut rej = BTreeMap::new();
+    super::runtime_plugin_exec::record_rejected_quicklooks(&mut rej, &batch.warnings);
+    for it in &batch.items {
+        let m = &it.meta;
+        let out = execute_plugin_quicklook(
+            &kernel,
+            executor.as_ref(),
+            &bridge,
+            &m.item_id,
+            m,
+            rej.get(&m.item_id),
+        );
+        assert!(!out.unwrap().executed);
+    }
+
     let records = kernel.audit_log().query(&Default::default()).unwrap();
     for rec in &records {
         let s = serde_json::to_string(rec).unwrap();
@@ -1266,6 +1298,10 @@ fn r7_p1_10_audit_redacts_web_query_text_copy_calc_and_quicklook_targets() {
             "--api-key%3DSecret123",
             "--api-key=Secret123",
             "Secret123",
+            "Secret999",
+            "SecretToken",
+            "SecretKey.pem",
+            "corp.internal",
             "TopSecretPass",
             "Pass123",
             "SuperSecretClipboardPayload999",
@@ -1302,6 +1338,8 @@ fn r7_p1_10_audit_redacts_web_query_text_copy_calc_and_quicklook_targets() {
     for (raw, reason) in [
         (denied_escape, "outside_plugin_root_or_symlink"),
         (denied_missing, "missing_plugin_root"),
+        (bad_http, "rejected_quicklookurl"),
+        (bad_trav, "rejected_quicklookurl"),
     ] {
         assert!(
             records
@@ -1329,6 +1367,10 @@ fn r7_p1_11_open_smart_clipboard_canonical_hotkey_clears_largetype_confirm_and_r
         "⌘⇧v",
     ] {
         assert!(is_open_smart_clipboard_key(alias), "missing `{alias}`");
+        assert!(
+            super::runtime_plugin_exec::is_direct_builtin_workflow_id(alias),
+            "P2-3 parity missing `{alias}`"
+        );
     }
 
     let (data_dir, plugins_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

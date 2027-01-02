@@ -730,17 +730,18 @@ fn r7_p2_16_queue_saturation_notice_invokes_stored_refresh_callback() {
 
     let repaints = Arc::new(AtomicUsize::new(0));
     let saw_notice_on_repaint = Arc::new(AtomicBool::new(false));
-    let rt_ref = Arc::clone(&runtime);
+    let rt_ref = Arc::downgrade(&runtime);
     let repaints_cb = Arc::clone(&repaints);
     let saw_cb = Arc::clone(&saw_notice_on_repaint);
     let ui_refresh = Arc::new(move || {
         repaints_cb.fetch_add(1, Ordering::AcqRel);
-        if rt_ref
-            .snapshot()
-            .root
-            .children
-            .iter()
-            .any(|n| n.id == "queue-saturation-notice")
+        if let Some(rt) = rt_ref.upgrade()
+            && rt
+                .snapshot()
+                .root
+                .children
+                .iter()
+                .any(|n| n.id == "queue-saturation-notice")
         {
             saw_cb.store(true, Ordering::Release);
         }
@@ -781,6 +782,15 @@ fn r7_p2_16_queue_saturation_notice_invokes_stored_refresh_callback() {
     assert!(
         repaints.load(Ordering::Acquire) >= 2,
         "expected initial action repaint + saturation notice repaint"
+    );
+    // Worker must release `last_refresh_callback` when draining to idle, leaving zero retain cycle.
+    wait_until(|| Arc::weak_count(&runtime) == 0);
+    assert_eq!(Arc::strong_count(&runtime), 1);
+    let dropped_probe = Arc::downgrade(&runtime);
+    drop(runtime);
+    assert!(
+        dropped_probe.upgrade().is_none(),
+        "KernelRuntime must drop and exit its worker thread cleanly with zero retain cycle"
     );
 }
 
@@ -865,5 +875,115 @@ fn r7_p2_17_alloc_sequence_and_show_largetype_keep_sequence_watermarks_monotonic
         alloc_2,
         alloc_1 + 1,
         "consecutive alloc_sequence() calls must be strictly monotonic"
+    );
+}
+
+#[test]
+fn r8_p1_5_snapshot_sequence_strictly_monotonic_after_notices_largetype_and_live_clipboard() {
+    // 1. SearchChanged(1) -> background notice -> rapid seq=2 -> rapid seq=3 (NO duplicate `3`!).
+    let data_dir = tempfile::tempdir().expect("tempdir");
+    let runtime = KernelRuntime::open(KernelConfig::new(data_dir.path())).expect("runtime opens");
+    runtime.dispatch(UiIntent::new(
+        1,
+        UiIntentKind::SearchChanged {
+            query: "sqrt(9)".into(),
+        },
+    ));
+    let s1 = runtime.snapshot().sequence;
+    runtime.report_paste_delivery_notice("Notice".into(), "copy only".into());
+    wait_until(|| runtime.snapshot().sequence > s1);
+    let s_notice = runtime.snapshot().sequence;
+    assert!(s_notice > s1);
+
+    runtime.dispatch(UiIntent::new(
+        2,
+        UiIntentKind::SearchChanged {
+            query: "sqrt(16)".into(),
+        },
+    ));
+    let s2 = runtime.snapshot().sequence;
+    runtime.dispatch(UiIntent::new(
+        3,
+        UiIntentKind::SearchChanged {
+            query: "sqrt(25)".into(),
+        },
+    ));
+    let s3 = runtime.snapshot().sequence;
+    assert!(
+        s1 < s_notice && s_notice < s2 && s2 < s3,
+        "rapid intents after notice must never duplicate sequence: s1={s1}, notice={s_notice}, s2={s2}, s3={s3}"
+    );
+
+    // 2. Background notice -> Cmd+L (show_largetype) -> Esc (dismiss_largetype) -> next rapid intent.
+    let data_dir2 = tempfile::tempdir().expect("tempdir");
+    let rt2 = KernelRuntime::open(KernelConfig::new(data_dir2.path())).expect("runtime opens");
+    rt2.dispatch(UiIntent::new(
+        1,
+        UiIntentKind::SearchChanged {
+            query: "sqrt(9)".into(),
+        },
+    ));
+    let b1 = rt2.snapshot().sequence;
+    rt2.report_paste_delivery_notice("Notice".into(), "copy only".into());
+    wait_until(|| rt2.snapshot().sequence > b1);
+    let b_notice = rt2.snapshot().sequence;
+    rt2.dispatch(UiIntent::new(
+        2,
+        UiIntentKind::KeyPress {
+            key: "cmd+l".into(),
+        },
+    ));
+    let b_lt = rt2.snapshot().sequence;
+    rt2.dispatch(UiIntent::new(
+        3,
+        UiIntentKind::KeyPress {
+            key: "escape".into(),
+        },
+    ));
+    let b_esc = rt2.snapshot().sequence;
+    rt2.dispatch(UiIntent::new(
+        4,
+        UiIntentKind::SearchChanged {
+            query: "sqrt(36)".into(),
+        },
+    ));
+    let b_next = rt2.snapshot().sequence;
+    assert!(
+        b1 < b_notice && b_notice < b_lt && b_lt < b_esc && b_esc < b_next,
+        "largetype show/dismiss + next rapid intent must strictly increase: {b1} < {b_notice} < {b_lt} < {b_esc} < {b_next}"
+    );
+
+    // 3. Open Smart Clipboard -> live ClipboardCapture / ClipboardCaptureAt strictly advance sequence!
+    let data_dir3 = tempfile::tempdir().expect("tempdir");
+    let mut cfg = KernelConfig::new(data_dir3.path());
+    cfg.clipboard_ttl = Duration::from_secs(86_400);
+    let rt3 = KernelRuntime::open(cfg).expect("runtime opens");
+    rt3.dispatch(UiIntent::new(
+        1,
+        UiIntentKind::Execute {
+            workflow_id: "open-smart-clipboard".into(),
+        },
+    ));
+    assert!(
+        rt3.kernel().is_smart_clipboard_active(),
+        "P2-3: Execute(open-smart-clipboard) must activate Smart Clipboard in KernelRuntime"
+    );
+    let c0 = rt3.snapshot().sequence;
+    let ts = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    rt3.ingest_clipboard_capture_at(clipboard_capture("live-clip-at"), ts)
+        .expect("ingest capture at");
+    let c1 = rt3.snapshot().sequence;
+    assert!(
+        c1 > c0,
+        "live ClipboardCaptureAt must advance snapshot.sequence ({c0} -> {c1})"
+    );
+    rt3.enqueue_clipboard_capture(clipboard_capture("live-clip-async"));
+    wait_until(|| rt3.snapshot().sequence > c1);
+    let c2 = rt3.snapshot().sequence;
+    assert!(
+        c2 > c1,
+        "live ClipboardCapture must advance snapshot.sequence ({c1} -> {c2})"
     );
 }

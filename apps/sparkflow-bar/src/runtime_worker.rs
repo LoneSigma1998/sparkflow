@@ -29,11 +29,10 @@ use crate::runtime::{
 pub(crate) use runtime_plugin_exec::resolve_non_plugin_copy_payload;
 use runtime_plugin_exec::{
     ExternalDispatchResult, PLUGIN_INVOKE_TIMEOUT, PendingPluginInvocation, PreparedPluginAction,
-    ScheduledRerun, authorize_and_execute_plugin, build_paste_delivery_notice_snapshot,
-    build_warning_notice_snapshot, clamp_rerun_duration, execute_authorized_plugin,
-    execute_plugin_quicklook, find_owning_plugin, is_direct_builtin_workflow_id,
-    prepare_largetype_overlay, prepare_plugin_invocation, record_rejected_quicklooks,
-    resolve_copy_for_modifier, sanitize_audit_workflow_id,
+    ScheduledRerun, authorize_and_execute_plugin, build_warning_notice_snapshot,
+    clamp_rerun_duration, execute_authorized_plugin, execute_plugin_quicklook, find_owning_plugin,
+    is_direct_builtin_workflow_id, prepare_largetype_overlay, prepare_plugin_invocation,
+    record_rejected_quicklooks, resolve_copy_for_modifier, sanitize_audit_workflow_id,
 };
 use runtime_queue::{PendingPluginBatch, signal_waiters};
 pub(crate) use runtime_queue::{
@@ -97,7 +96,7 @@ struct KernelWorker {
     selected_index: usize,
     plugin_items: Vec<SearchItem>,
     plugin_metas: BTreeMap<String, PluginItemMeta>,
-    rejected_quicklooks: BTreeMap<String, String>,
+    rejected_quicklooks: BTreeMap<String, (String, usize)>,
     pending_rerun: Option<ScheduledRerun>,
     pending_plugin_invocation: Option<Box<PendingPluginInvocation>>,
     largetype_restore: Option<Arc<UiStateSnapshot>>,
@@ -107,31 +106,63 @@ impl KernelWorker {
     fn run(&mut self) {
         loop {
             let due_at = self.pending_rerun.as_ref().map(|r| r.due_at);
-            let next_cmd = self.shared.wait_next_command(due_at);
+            let next_cmd = self.next_command_or_idle(due_at);
             if self.shared.shutting_down.load(Ordering::Acquire) {
                 break;
             }
-            match next_cmd {
-                Some(cmd) => self.handle_command(cmd),
-                None => {
-                    if let Some(due) = self.pending_rerun.take() {
-                        if Instant::now() >= due.due_at {
-                            self.fire_scheduled_rerun(due);
-                        } else {
-                            self.pending_rerun = Some(due);
-                        }
-                    }
+            if let Some(cmd) = next_cmd {
+                self.handle_command(cmd);
+            } else if let Some(due) = self.pending_rerun.take() {
+                if Instant::now() >= due.due_at {
+                    self.fire_scheduled_rerun(due);
+                } else {
+                    self.pending_rerun = Some(due);
                 }
             }
         }
         self.cancel_rerun();
         self.shared.drain_on_shutdown();
         self.flush_paste_notice_completions();
+        drop(self.take_refresh_callback());
+    }
+
+    fn take_refresh_callback(&self) -> Option<RuntimeCompletion> {
+        self.last_refresh_callback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn next_command_or_idle(&mut self, due_at: Option<Instant>) -> Option<WorkerCommand> {
+        let sh = &self.shared;
+        let cleared = {
+            let mut guard = sh.queue.lock().ok()?;
+            if sh.shutting_down.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(cmd) = guard.pop_next() {
+                return Some(cmd);
+            }
+            if sh.pending_saturation_notice.load(Ordering::Acquire) {
+                return Some(WorkerCommand::FlushSaturationNotice);
+            }
+            self.take_refresh_callback()
+        };
+        drop(cleared);
+        sh.wait_next_command(due_at)
     }
 
     fn cancel_rerun(&mut self) {
         self.pending_rerun = None;
         self.shared.rerun_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn refresh_active_smart_clipboard(&mut self) {
+        if self.kernel.is_smart_clipboard_active() {
+            let seq = self.kernel.snapshot().sequence;
+            self.notice_seq_bump_pending = true;
+            self.reset_from_kernel(None, seq);
+        }
     }
 
     fn handle_command(&mut self, cmd: WorkerCommand) {
@@ -163,16 +194,11 @@ impl KernelWorker {
                 } else {
                     completion();
                 }
-                if let Some(tx) = sync_done {
-                    let _ = tx.try_send(());
-                }
+                signal_waiters(sync_done, Vec::new());
             }
             WorkerCommand::ClipboardCapture(capture) => {
                 let _ = self.kernel.ingest_clipboard_capture(capture);
-                if self.kernel.is_smart_clipboard_active() {
-                    let seq = self.kernel.snapshot().sequence;
-                    self.reset_from_kernel(None, seq);
-                }
+                self.refresh_active_smart_clipboard();
             }
             WorkerCommand::ClipboardCaptureAt {
                 capture,
@@ -180,9 +206,8 @@ impl KernelWorker {
                 reply,
             } => {
                 let outcome = self.kernel.ingest_clipboard_capture_at(capture, now);
-                if outcome.is_ok() && self.kernel.is_smart_clipboard_active() {
-                    let seq = self.kernel.snapshot().sequence;
-                    self.reset_from_kernel(None, seq);
+                if outcome.is_ok() {
+                    self.refresh_active_smart_clipboard();
                 }
                 let _ = reply.try_send(outcome);
             }
@@ -190,20 +215,12 @@ impl KernelWorker {
                 self.handle_plugin_batch(batch);
             }
             WorkerCommand::PasteDeliveryNotice { title, body } => {
-                let current = self.shared.snapshot.load_full();
-                let next_seq = self
-                    .published_snapshot_sequence
-                    .max(current.sequence)
-                    .saturating_add(1);
-                self.shared.set_keep_open_for_sequence(next_seq);
-                if let Some(updated) =
-                    build_paste_delivery_notice_snapshot(&current, next_seq, &title, &body)
-                {
-                    self.published_snapshot_sequence =
-                        self.published_snapshot_sequence.max(updated.sequence);
-                    self.notice_seq_bump_pending = true;
-                    self.shared.snapshot.store(updated);
-                }
+                self.publish_warning_notice(
+                    "paste-delivery-notice",
+                    "剪贴板粘贴状态",
+                    &title,
+                    &body,
+                );
                 let _ = self.kernel.audit_log().append_value(
                     "smart_clipboard.paste_delivery",
                     serde_json::json!({ "title": title, "body": body }),
@@ -649,7 +666,7 @@ impl KernelWorker {
         }
         if is_quicklook_key(kl) {
             if let Some((wf, meta)) = self.selected_plugin_meta(snap) {
-                let rejected = self.rejected_quicklooks.get(&wf).map(String::as_str);
+                let rejected = self.rejected_quicklooks.get(&wf);
                 if let Some(outcome) = execute_plugin_quicklook(
                     &self.kernel,
                     self.executor.as_ref(),
@@ -1069,12 +1086,12 @@ impl KernelWorker {
             "操作队列已满",
             "部分快速操作因队列达到上限已被安全拒绝，请稍后重试",
         );
-        if let Some(refresh) = self
+        let cb = self
             .last_refresh_callback
             .lock()
             .ok()
-            .and_then(|slot| slot.clone())
-        {
+            .and_then(|s| s.clone());
+        if let Some(refresh) = cb {
             refresh();
         }
     }
@@ -1103,32 +1120,29 @@ impl KernelWorker {
     }
 
     fn store_snapshot(&mut self, snap: Arc<UiStateSnapshot>) {
-        if snap.sequence < self.published_snapshot_sequence
-            || (self.notice_seq_bump_pending && snap.sequence == self.published_snapshot_sequence)
-        {
+        let next_seq = self.next_snapshot_sequence(&snap);
+        let out = if next_seq != snap.sequence {
             let mut bumped = (*snap).clone();
-            bumped.sequence = self.published_snapshot_sequence.saturating_add(1);
-            self.published_snapshot_sequence = bumped.sequence;
-            self.notice_seq_bump_pending = false;
-            self.shared.snapshot.store(Arc::new(bumped));
+            bumped.sequence = next_seq;
+            Arc::new(bumped)
         } else {
-            if snap.sequence > self.published_snapshot_sequence {
-                self.published_snapshot_sequence = snap.sequence;
-                self.notice_seq_bump_pending = false;
-            }
-            self.shared.snapshot.store(snap);
+            snap
+        };
+        if out.sequence > self.published_snapshot_sequence {
+            self.published_snapshot_sequence = out.sequence;
+            self.notice_seq_bump_pending =
+                self.published_snapshot_sequence > self.published_sequence;
         }
+        self.shared.snapshot.store(out);
     }
 
     fn flush_paste_notice_completions(&self) {
-        let callbacks: Vec<RuntimeCompletion> = self
+        let cbs: Vec<_> = self
             .paste_notice_completions
             .lock()
             .map(|mut q| q.drain(..).collect())
             .unwrap_or_default();
-        for done in callbacks {
-            done();
-        }
+        cbs.into_iter().for_each(|done| done());
     }
 
     fn selected_plugin_meta(&self, snapshot: &UiStateSnapshot) -> Option<(String, PluginItemMeta)> {
@@ -1155,8 +1169,9 @@ fn is_ctrl_digit_key(kl: &str) -> bool {
 
 fn workflow_id_at(snapshot: &UiStateSnapshot, index: usize) -> Option<String> {
     collect_result_items(snapshot)
-        .get(index)
-        .map(|(_, id)| id.clone())
+        .into_iter()
+        .nth(index)
+        .map(|(_, id)| id)
 }
 
 fn snapshot_contains_workflow_id(snapshot: &UiStateSnapshot, workflow_id: &str) -> bool {

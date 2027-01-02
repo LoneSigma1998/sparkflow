@@ -218,7 +218,7 @@ fn deny_invalid_approval_source(
     let _ = kernel.audit_log().append_value(
         "external_workflow.denied",
         json!({
-            "workflow_id": inv.workflow_id,
+            "workflow_id": sanitize_audit_workflow_id(&inv.workflow_id),
             "plugin_id": inv.plugin.id,
             "grant_id": grant_id,
             "approval_source": approval_source,
@@ -503,6 +503,7 @@ pub(super) fn sanitize_audit_url(raw: &str) -> String {
         let clean_authority = authority
             .rsplit_once('@')
             .map_or(authority, |(_, host)| host);
+        let scheme = scheme.to_ascii_lowercase();
         match path_rest {
             Some(path) => format!("{scheme}://{clean_authority}/{path}"),
             None => format!("{scheme}://{clean_authority}"),
@@ -512,22 +513,61 @@ pub(super) fn sanitize_audit_url(raw: &str) -> String {
     }
 }
 
-/// Redacts inline user payloads from `web:*`, `text:copy:*`, `calc:*`, and raw URL workflow IDs
-/// so plaintext search queries, secrets, and clipboard payloads never enter `audit.sqlite` (`P1-10`).
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
+/// Redacts inline user payloads from `web:*`, `text:copy:*`, `calc:*`, `plugin:<id>:<uid>`,
+/// and raw URL workflow IDs so secrets never enter `audit.sqlite` (`P1-10`, `P1-3`).
 pub(super) fn sanitize_audit_workflow_id(workflow_id: &str) -> String {
-    if let Some(rest) = workflow_id.strip_prefix("web:") {
+    let t = workflow_id.trim();
+    if let Some(rest) = strip_ascii_prefix(t, "web:") {
         return format!("web:{}", sanitize_audit_url(rest));
     }
-    if workflow_id.starts_with("text:copy:") {
+    if strip_ascii_prefix(t, "text:copy:").is_some() {
         return "text:copy:<redacted>".into();
     }
-    if workflow_id.starts_with("calc:") {
+    if strip_ascii_prefix(t, "calc:").is_some() {
         return "calc:<redacted>".into();
     }
-    if workflow_id.starts_with("https://") || workflow_id.starts_with("http://") {
-        return sanitize_audit_url(workflow_id);
+    if strip_ascii_prefix(t, "https://").is_some() || strip_ascii_prefix(t, "http://").is_some() {
+        return sanitize_audit_url(t);
     }
-    workflow_id.to_owned()
+    if let Some(rest) = strip_ascii_prefix(t, "plugin:")
+        && let Some((pid, uid)) = rest.split_once(':')
+    {
+        if uid.contains("://") {
+            return format!("plugin:{pid}:{}", sanitize_audit_url(uid));
+        }
+        if uid.contains(['?', '#', '@']) {
+            let head = uid.split(['?', '#']).next().unwrap_or("");
+            let clean = if head.is_empty() || head.contains('@') {
+                "<redacted>"
+            } else {
+                head
+            };
+            return format!("plugin:{pid}:{clean}");
+        }
+    }
+    t.to_owned()
+}
+
+fn deny_quicklook(
+    kernel: &SparkflowKernel,
+    wf: &str,
+    plugin_id: &str,
+    sha: &str,
+    len: usize,
+    reason: &str,
+    msg: &str,
+) -> Option<ExecutionOutcome> {
+    let _ = kernel.audit_log().append_value(
+        "plugin.quicklook.denied",
+        json!({ "workflow_id": wf, "plugin_id": plugin_id, "target_sha256": sha, "target_len": len, "reason": reason }),
+    );
+    Some(ExecutionOutcome::keep_open(false, msg))
 }
 
 /// Strictly validates QuickLook against the owning plugin's canonical root directory.
@@ -538,60 +578,42 @@ pub(super) fn execute_plugin_quicklook(
     bridge: &WarmPluginBridge,
     workflow_id: &str,
     meta: &PluginItemMeta,
-    rejected_reason: Option<&str>,
+    rejected: Option<&(String, usize)>,
 ) -> Option<ExecutionOutcome> {
     let safe_wf_id = sanitize_audit_workflow_id(workflow_id);
-    let raw = match meta.quicklook_url.as_deref() {
-        Some(raw) => raw,
-        None => {
-            let reason = rejected_reason?;
-            let _ = kernel.audit_log().append_value(
-                "plugin.quicklook.denied",
-                json!({
-                    "workflow_id": safe_wf_id,
-                    "plugin_id": meta.plugin_id,
-                    "reason": reason,
-                }),
-            );
-            return Some(ExecutionOutcome::keep_open(
-                false,
-                "已拒绝越权 QuickLook 预览路径",
-            ));
-        }
-    };
-
-    let Some(plugin) = find_owning_plugin(bridge.registry(), workflow_id, Some(meta)) else {
-        let _ = kernel.audit_log().append_value(
-            "plugin.quicklook.denied",
-            json!({
-                "workflow_id": safe_wf_id,
-                "plugin_id": meta.plugin_id,
-                "target_sha256": sha256_str_hex(raw),
-                "target_len": raw.len(),
-                "reason": "missing_plugin_root",
-            }),
-        );
-        return Some(ExecutionOutcome::keep_open(
-            false,
-            "已拒绝 QuickLook：无法验证插件根目录",
-        ));
-    };
-
-    let Some(resolved) = resolve_quicklook_under_plugin_root(raw, &plugin.root_dir) else {
-        let _ = kernel.audit_log().append_value(
-            "plugin.quicklook.denied",
-            json!({
-                "workflow_id": safe_wf_id,
-                "plugin_id": plugin.id,
-                "target_sha256": sha256_str_hex(raw),
-                "target_len": raw.len(),
-                "reason": "outside_plugin_root_or_symlink",
-            }),
-        );
-        return Some(ExecutionOutcome::keep_open(
-            false,
+    let Some(raw) = meta.quicklook_url.as_deref() else {
+        let (sha, len) = rejected?;
+        return deny_quicklook(
+            kernel,
+            &safe_wf_id,
+            &meta.plugin_id,
+            sha,
+            *len,
+            "rejected_quicklookurl",
             "已拒绝越权 QuickLook 预览路径",
-        ));
+        );
+    };
+    let Some(plugin) = find_owning_plugin(bridge.registry(), workflow_id, Some(meta)) else {
+        return deny_quicklook(
+            kernel,
+            &safe_wf_id,
+            &meta.plugin_id,
+            &sha256_str_hex(raw),
+            raw.len(),
+            "missing_plugin_root",
+            "已拒绝 QuickLook：无法验证插件根目录",
+        );
+    };
+    let Some(resolved) = resolve_quicklook_under_plugin_root(raw, &plugin.root_dir) else {
+        return deny_quicklook(
+            kernel,
+            &safe_wf_id,
+            &plugin.id,
+            &sha256_str_hex(raw),
+            raw.len(),
+            "outside_plugin_root_or_symlink",
+            "已拒绝越权 QuickLook 预览路径",
+        );
     };
 
     let (kind, audited_target) = match resolved {
@@ -605,7 +627,7 @@ pub(super) fn execute_plugin_quicklook(
         }
     };
     let request = ActionRequest {
-        workflow_id: format!("plugin:quicklook:{workflow_id}"),
+        workflow_id: format!("plugin:quicklook:{safe_wf_id}"),
         kind,
         effect: ExecutionEffect::Pure,
     };
@@ -626,13 +648,25 @@ pub(super) fn execute_plugin_quicklook(
     Some(outcome)
 }
 
-/// Extracts `(item_id, reason)` pairs for any QuickLook URLs rejected during Alfred JSON parsing.
-pub(super) fn extract_rejected_quicklooks(warnings: &[String]) -> Vec<(String, String)> {
+/// Extracts redacted `(item_id, (sha256_hex, raw_len))` metadata for rejected QuickLook URLs.
+pub(super) fn extract_rejected_quicklooks(warnings: &[String]) -> Vec<(String, (String, usize))> {
     warnings
         .iter()
         .filter_map(|w| {
-            let (item_id, reason) = w.split_once(": rejected quicklookurl:")?;
-            Some((item_id.trim().to_owned(), reason.trim().to_owned()))
+            let (item_id, rest) = w.split_once(": rejected quicklookurl:")?;
+            let body = rest
+                .trim()
+                .strip_prefix("unsafe plugin path:")
+                .map_or(rest.trim(), str::trim);
+            let meta = body
+                .strip_prefix("sha256=")
+                .and_then(|s| s.split_once(" len="))
+                .and_then(|(h, l)| {
+                    (h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| l.parse::<usize>().ok().map(|n| (h.to_owned(), n)))?
+                })
+                .unwrap_or_else(|| (sha256_str_hex(body), body.len()));
+            Some((item_id.trim().to_owned(), meta))
         })
         .collect()
 }
@@ -730,28 +764,11 @@ pub(super) fn build_warning_notice_snapshot(
     Some(Arc::new(next))
 }
 
-/// Builds a protocol-valid snapshot surfacing an honest copy-only paste delivery status
-/// (`P1-12`) without claiming auto-paste succeeded when Accessibility or foreground focus failed.
-pub(super) fn build_paste_delivery_notice_snapshot(
-    current: &UiStateSnapshot,
-    seq: u64,
-    title: &str,
-    body: &str,
-) -> Option<Arc<UiStateSnapshot>> {
-    build_warning_notice_snapshot(
-        current,
-        seq,
-        "paste-delivery-notice",
-        "剪贴板粘贴状态",
-        title,
-        body,
-    )
-}
-
 /// Returns `true` when `workflow_id` is a recognized built-in / direct action identifier
 /// that may be dispatched even when it is not currently rendered as a list row.
 pub(super) fn is_direct_builtin_workflow_id(workflow_id: &str) -> bool {
     matches!(workflow_id, "studio:open" | "daily_workflow")
+        || crate::runtime::is_open_smart_clipboard_key(&workflow_id.trim().to_ascii_lowercase())
         || [
             "sc:",
             "system.",
@@ -830,7 +847,7 @@ pub(super) fn prepare_plugin_invocation(
     let Some(plugin) = find_owning_plugin(bridge.registry(), workflow_id, meta) else {
         let _ = kernel.audit_log().append_value(
             "external_workflow.denied",
-            json!({ "workflow_id": workflow_id, "reason": "PluginNotFound" }),
+            json!({ "workflow_id": sanitize_audit_workflow_id(workflow_id), "reason": "PluginNotFound" }),
         );
         return PreparedPluginAction::Denied(format!("未找到插件: {workflow_id}"));
     };
@@ -866,56 +883,38 @@ pub(super) fn prepare_plugin_invocation(
             ),
         }
     } else {
-        match resolve_plugin_execution(workflow_id, item, bridge.registry()) {
+        let fallback_arg = match resolve_plugin_execution(workflow_id, item, bridge.registry()) {
             PluginExecutionPlan::Autocomplete(query) => {
                 return PreparedPluginAction::Autocomplete(query);
             }
-            PluginExecutionPlan::CopyText(text) => {
-                let args = if text.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![text.clone()]
-                };
-                (
-                    PluginInvokeRequest {
-                        query: query_arg,
-                        arg: text,
-                        args,
-                        variables: BTreeMap::new(),
-                        modifier: modifier.and_then(normalize_modifier_key),
-                        copy_text: None,
-                    },
-                    false,
-                )
-            }
+            PluginExecutionPlan::CopyText(text) => text,
             PluginExecutionPlan::Workflow(wf_target) => {
-                let fallback_arg = if !query_arg.is_empty() {
+                if !query_arg.is_empty() {
                     query_arg.clone()
                 } else {
                     wf_target
                         .strip_prefix("plugin:")
-                        .map(|_| "")
-                        .unwrap_or("")
+                        .map_or("", |_| "")
                         .to_owned()
-                };
-                let args = if fallback_arg.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![fallback_arg.clone()]
-                };
-                (
-                    PluginInvokeRequest {
-                        query: query_arg,
-                        arg: fallback_arg,
-                        args,
-                        variables: BTreeMap::new(),
-                        modifier: modifier.and_then(normalize_modifier_key),
-                        copy_text: None,
-                    },
-                    false,
-                )
+                }
             }
-        }
+        };
+        let args = if fallback_arg.is_empty() {
+            Vec::new()
+        } else {
+            vec![fallback_arg.clone()]
+        };
+        (
+            PluginInvokeRequest {
+                query: query_arg,
+                arg: fallback_arg,
+                args,
+                variables: BTreeMap::new(),
+                modifier: modifier.and_then(normalize_modifier_key),
+                copy_text: None,
+            },
+            false,
+        )
     };
 
     match plugin.trust_metadata() {
@@ -930,7 +929,7 @@ pub(super) fn prepare_plugin_invocation(
             let _ = kernel.audit_log().append_value(
                 "external_workflow.denied",
                 json!({
-                    "workflow_id": workflow_id,
+                    "workflow_id": sanitize_audit_workflow_id(workflow_id),
                     "plugin_id": plugin.id,
                     "reason": format!("InvalidTrustMetadata: {err}"),
                 }),
@@ -969,7 +968,7 @@ pub(super) fn authorize_and_execute_plugin(
             let _ = kernel.audit_log().append_value(
                 "external_workflow.denied",
                 json!({
-                    "workflow_id": inv.workflow_id,
+                    "workflow_id": sanitize_audit_workflow_id(&inv.workflow_id),
                     "plugin_id": inv.plugin.id,
                     "reason": format!("DeadlineExceeded: {timeout_ms}ms"),
                 }),
@@ -983,7 +982,7 @@ pub(super) fn authorize_and_execute_plugin(
             let _ = kernel.audit_log().append_value(
                 "external_workflow.denied",
                 json!({
-                    "workflow_id": inv.workflow_id,
+                    "workflow_id": sanitize_audit_workflow_id(&inv.workflow_id),
                     "plugin_id": inv.plugin.id,
                     "reason": format!("PackageIntegrityMismatch: {err}"),
                 }),
@@ -1068,19 +1067,19 @@ pub(super) fn prepare_largetype_overlay(
     Some(overlay)
 }
 
-/// Inserts a rejected QuickLook entry into a bounded map so memory stays O(1)-capped.
+/// Inserts a redacted rejected QuickLook entry into a bounded map so memory stays O(1)-capped.
 pub(super) fn record_rejected_quicklooks(
-    target: &mut BTreeMap<String, String>,
+    target: &mut BTreeMap<String, (String, usize)>,
     warnings: &[String],
 ) {
-    for (id, reason) in extract_rejected_quicklooks(warnings) {
+    for (id, meta) in extract_rejected_quicklooks(warnings) {
         if target.len() >= MAX_REJECTED_QUICKLOOKS
             && !target.contains_key(&id)
             && let Some(first) = target.keys().next().cloned()
         {
             target.remove(&first);
         }
-        target.insert(id, reason);
+        target.insert(id, meta);
     }
 }
 

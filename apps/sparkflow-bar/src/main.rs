@@ -310,8 +310,13 @@ fn main() {
             event_runtime.dispatch_with_refresh(intent, completion);
         });
         let source: sparkflow_platform_macos::SnapshotSource = {
-            let source_runtime = Arc::clone(&runtime);
-            Arc::new(move || source_runtime.snapshot())
+            let source_runtime = Arc::downgrade(&runtime);
+            let fallback_snapshot = Arc::clone(&snapshot);
+            Arc::new(move || {
+                source_runtime
+                    .upgrade()
+                    .map_or_else(|| Arc::clone(&fallback_snapshot), |rt| rt.snapshot())
+            })
         };
         let decision_runtime = Arc::clone(&runtime);
         let decisions: sparkflow_platform_macos::DecisionSink =
@@ -322,27 +327,31 @@ fn main() {
         let open_studio: sparkflow_platform_macos::OpenStudioCallback = Arc::new(move || {
             spawn_studio_on_demand_async(studio_data_dir.clone());
         });
-        let hide_runtime = Arc::clone(&runtime);
+        let hide_runtime = Arc::downgrade(&runtime);
         let studio_launcher = Arc::clone(&open_studio);
         let refresh_handle = sparkflow_platform_macos::PanelRefreshHandle::new();
         let paste_refresh_handle = refresh_handle.clone();
         let should_hide_hook: sparkflow_platform_macos::ShouldHideHook = Arc::new(move || {
-            let current_seq = hide_runtime.snapshot().sequence;
-            if hide_runtime.consume_open_studio_request() {
+            let Some(rt) = hide_runtime.upgrade() else {
+                return false;
+            };
+            let current_seq = rt.snapshot().sequence;
+            if rt.consume_open_studio_request() {
                 studio_launcher();
             }
-            if let Some(paste_text) =
-                hide_runtime.consume_paste_to_frontmost_text_for_sequence(current_seq)
-            {
+            if let Some(paste_text) = rt.consume_paste_to_frontmost_text_for_sequence(current_seq) {
                 use std::sync::atomic::{AtomicBool, Ordering};
 
                 let in_sync_phase = Arc::new(AtomicBool::new(true));
                 let in_sync_phase_cb = Arc::clone(&in_sync_phase);
                 let sync_keep_open = Arc::new(AtomicBool::new(false));
                 let sync_keep_open_cb = Arc::clone(&sync_keep_open);
-                let feedback_runtime = Arc::clone(&hide_runtime);
+                let feedback_runtime = Arc::downgrade(&rt);
                 let notice_refresh = paste_refresh_handle.clone();
                 sparkflow_platform_macos::paste_to_previous_app_async(&paste_text, move |result| {
+                    let Some(feedback_rt) = feedback_runtime.upgrade() else {
+                        return;
+                    };
                     if let Some((title, body)) = macos_paste_feedback(result) {
                         eprintln!("sparkflow-bar: {title}: {body}");
                         let was_sync = in_sync_phase_cb.load(Ordering::Acquire);
@@ -350,7 +359,7 @@ fn main() {
                             sync_keep_open_cb.store(true, Ordering::Release);
                         }
                         let refresh = notice_refresh.clone();
-                        feedback_runtime.report_paste_delivery_notice_with_refresh(
+                        feedback_rt.report_paste_delivery_notice_with_refresh(
                             title.to_owned(),
                             body,
                             Some(Arc::new(move || {
@@ -368,7 +377,7 @@ fn main() {
                     return false;
                 }
             }
-            hide_runtime.should_hide_for_sequence(current_seq)
+            rt.should_hide_for_sequence(current_seq)
         });
         let secondary_hotkey = resolved_secondary_hotkey(&options);
         let mut resident_options = sparkflow_platform_macos::ResidentOptions::default()
@@ -449,8 +458,13 @@ fn main() {
             event_runtime.dispatch_with_refresh(intent, completion);
         });
         let source: sparkflow_platform_windows::SnapshotSource = {
-            let source_runtime = Arc::clone(&runtime);
-            Arc::new(move || source_runtime.snapshot())
+            let source_runtime = Arc::downgrade(&runtime);
+            let fallback_snapshot = Arc::clone(&snapshot);
+            Arc::new(move || {
+                source_runtime
+                    .upgrade()
+                    .map_or_else(|| Arc::clone(&fallback_snapshot), |rt| rt.snapshot())
+            })
         };
         let decision_runtime = Arc::clone(&runtime);
         let decisions: sparkflow_platform_windows::DecisionSink =
@@ -461,29 +475,26 @@ fn main() {
         let open_studio: sparkflow_platform_windows::OpenStudioCallback = Arc::new(move || {
             spawn_studio_on_demand_async(studio_data_dir.clone());
         });
-        let hide_runtime = Arc::clone(&runtime);
+        let hide_runtime = Arc::downgrade(&runtime);
         let studio_launcher = Arc::clone(&open_studio);
         let win_refresh_handle = sparkflow_platform_windows::PanelRefreshHandle::new();
         let paste_refresh_handle = win_refresh_handle.clone();
         let should_hide_hook: sparkflow_platform_windows::ShouldHideHook = Arc::new(move || {
-            let current_seq = hide_runtime.snapshot().sequence;
-            if hide_runtime.consume_open_studio_request() {
+            let Some(rt) = hide_runtime.upgrade() else {
+                return false;
+            };
+            let current_seq = rt.snapshot().sequence;
+            if rt.consume_open_studio_request() {
                 studio_launcher();
             }
-            if let Some(paste_text) =
-                hide_runtime.consume_paste_to_frontmost_text_for_sequence(current_seq)
-            {
+            if let Some(paste_text) = rt.consume_paste_to_frontmost_text_for_sequence(current_seq) {
                 let result =
                     sparkflow_platform_windows::paste_to_previous_app_detailed(&paste_text);
-                if !handle_windows_paste_outcome(
-                    hide_runtime.as_ref(),
-                    result,
-                    &paste_refresh_handle,
-                ) {
+                if !handle_windows_paste_outcome(rt.as_ref(), result, &paste_refresh_handle) {
                     return false;
                 }
             }
-            hide_runtime.should_hide_for_sequence(current_seq)
+            rt.should_hide_for_sequence(current_seq)
         });
         let mut resident_options =
             build_win_resident_options(&options, open_studio, should_hide_hook)
